@@ -276,7 +276,6 @@ class CinemaPlayerPage extends StatefulWidget {
     this.originalEngine,
     this.originalSearch,
     this.measuredQuality,
-    this.regularComparisonComplete = false,
     this.posterImage,
     this.backgroundPlaybackClock,
   });
@@ -313,7 +312,6 @@ class CinemaPlayerPage extends StatefulWidget {
   @visibleForTesting
   final CinemaOriginalSearch? originalSearch;
   final CinemaMediaProbeResult? measuredQuality;
-  final bool regularComparisonComplete;
   @visibleForTesting
   final ImageProvider? posterImage;
   @visibleForTesting
@@ -365,11 +363,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool _tvHlsUpgrading = false;
   late final _mediaProbe =
       widget.mediaProbe ??
-      (widget.qualityMode != null
-          ? CinemaMediaProbe.detail(preferFullHD: true)
-          : CinemaMediaProbe(
-              preferFullHD: widget.source.kind == CinemaSourceKind.maccms,
-            ));
+      CinemaMediaProbe(
+        preferFullHD: widget.qualityMode != null ||
+            widget.source.kind == CinemaSourceKind.maccms,
+      );
   CancelToken? _routeProbeToken;
   CinemaPlaybackCandidate? _routeComparisonAnchor;
   int _probeCompleted = 0, _probeTotal = 0;
@@ -391,7 +388,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _originalConnectionBudget - _originalConnectionTime.elapsed;
   Duration _originalTimeout(Duration limit, {bool decoding = false}) {
     if (!_originalConnectionTime.isRunning) return limit;
-    return originalStartupTimeout(_originalTimeLeft, limit, decoding: decoding);
+    final primed = decoding && _originalLease?.hasPrimedMedia == true;
+    final grace = primed ? const Duration(seconds: 8) : Duration.zero;
+    return originalStartupTimeout(_originalTimeLeft + grace, limit + grace,
+        decoding: decoding);
   }
 
   final _refusedRoutes = <String>{};
@@ -1238,7 +1238,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _qualityMode == null &&
         !(_compareMacRoutes && initial && widget.measuredQuality?.ok == true);
     _probeResults.clear();
-    if (initial && widget.measuredQuality != null) {
+    if (initial && widget.measuredQuality != null &&
+        _qualityMode != CinemaPlaybackQuality.fullHD) {
       _probeResults[anchor.key] = widget.measuredQuality!;
     }
     _refusedRoutes.clear();
@@ -1349,15 +1350,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     var selected = anchor;
     if (automaticSelection &&
         original == null &&
-        _qualityMode == CinemaPlaybackQuality.fullHD &&
-        !(initial &&
-            widget.regularComparisonComplete &&
-            (widget.measuredQuality?.confirmedQualityTier ?? 0) > 0 &&
-            widget.measuredQuality!.confirmedQualityTier < 2160 &&
-            (!NakuDevice.isTV ||
-                CinemaTVMediaEnvironment.instance.supports(
-                  widget.measuredQuality!,
-                )))) {
+        _qualityMode == CinemaPlaybackQuality.fullHD) {
       selected = await _bestRegularRoute(anchor, generation) ?? anchor;
     }
     if (automaticSelection &&
@@ -4022,7 +4015,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   target.headers,
                   hls: target.hls,
                   cancel: token,
-                  timeout: const Duration(seconds: 4),
+                  timeout: const Duration(seconds: 7),
                 )
                 .then<void>((result) {
                   if (token.isCancelled || !_isCurrent(generation)) return;

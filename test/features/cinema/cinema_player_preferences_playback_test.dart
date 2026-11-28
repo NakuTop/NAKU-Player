@@ -1882,6 +1882,10 @@ void main() {
           await tester.pump(const Duration(milliseconds: 100));
         }
         expect(probe.requests.keys, contains('https://fixture.invalid/1.mp4'));
+        if (!fromOriginal) {
+          expect(probe.requests.keys.any((url) => url.endsWith('/juliang.mp4')), isTrue,
+              reason: 'The quick detail probe must also enter the full startup race.');
+        }
         for (final entry in probe.requests.entries) {
           if (!entry.key.endsWith('/1.mp4')) {
             entry.value.complete(

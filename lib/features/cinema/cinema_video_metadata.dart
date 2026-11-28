@@ -522,3 +522,161 @@ CinemaVideoMetadata? _h264(Uint8List bytes) {
       ? CinemaVideoMetadata(width, height, 'H.264')
       : null;
 }
+
+/// A large Attachments element directly before media can make a player read
+/// tens of MB of fonts and cover art before the first decodable block.
+typedef CinemaMkvLayout = ({
+  int start,
+  int end,
+  Uint8List header,
+  Uint8List voidHeader,
+});
+
+CinemaMkvLayout? cinemaMkvLeadingAttachments(Uint8List prefix, int length) {
+  if (prefix.length < 16 ||
+      ByteData.sublistView(prefix).getUint32(0) != 0x1a45dfa3) {
+    return null;
+  }
+  try {
+    (int, int) vint(int at, {bool id = false}) {
+      final b = prefix[at];
+      if (b == 0) throw const FormatException();
+      final width = 9 - b.bitLength;
+      if (id && width > 4) throw const FormatException();
+      int value = id ? b : b ^ (0x100 >> width);
+      for (int i = 1; i < width; i++) {
+        value = (value << 8) | prefix[at + i];
+      }
+      return (value, width);
+    }
+
+    int cursor = 0, segmentSizeAt = 0, segmentWidth = 0;
+    bool hasTracks = false;
+    final header = Uint8List.fromList(prefix);
+    while (cursor < prefix.length) {
+      final (id, iw) = vint(cursor, id: true);
+      final (size, sw) = vint(cursor + iw);
+      final start = cursor + iw + sw, end = start + size;
+      if (id == 0x18538067) {
+        if (segmentWidth != 0 || size != (1 << (sw * 7)) - 1 && end != length) {
+          return null;
+        }
+        segmentSizeAt = cursor + iw;
+        segmentWidth = sw;
+        cursor = start;
+        continue;
+      }
+      if (id == 0x1f43b675 || id == 0xbf) return null;
+      if (id == 0x1654ae6b && end <= prefix.length) hasTracks = true;
+      if (id == 0x114d9b74 && end <= prefix.length) {
+        int nextEntry = start;
+        for (final seek in _ebmlChildren(prefix, start, end)) {
+          final entry = nextEntry;
+          nextEntry = seek.end;
+          if (seek.id == 0xbf) {
+            // This checksum covers the SeekHead we are editing. CRC-32 is
+            // optional in Matroska. Preserve the byte layout with a Void.
+            if (seek.end - seek.start != 4) return null;
+            header.setAll(entry, _mkvVoidHeader(seek.end - entry));
+            continue;
+          }
+          if (seek.id != 0x4dbb) continue;
+          for (final field in _ebmlChildren(prefix, seek.start, seek.end)) {
+            if (field.id == 0x53ab &&
+                field.end - field.start == 4 &&
+                ByteData.sublistView(prefix).getUint32(field.start) ==
+                    0x1941a469) {
+              // Replace the complete obsolete Seek entry with a valid Void.
+              // The remaining Seek entries keep their original positions.
+              final padding = _mkvVoidHeader(seek.end - entry);
+              header.setAll(entry, padding);
+            }
+          }
+        }
+      }
+      if (id == 0x1941a469 &&
+          segmentWidth > 0 &&
+          hasTracks &&
+          size >= 2 << 20 &&
+          end < length &&
+          size <= 512 << 20) {
+        final span = end - cursor;
+        // Append the complete original Attachments at EOF inside the Segment.
+        // All original cue/cluster offsets remain valid in the streaming view.
+        final (old, _) = vint(segmentSizeAt);
+        if (old != (1 << (7 * segmentWidth)) - 1) {
+          final updated = old + span;
+          if (updated >= (1 << (7 * segmentWidth)) - 1) return null;
+          int v = updated;
+          for (int j = segmentWidth - 1; j >= 0; j--) {
+            header[segmentSizeAt + j] = v & 255;
+            v >>= 8;
+          }
+          header[segmentSizeAt] |= 0x100 >> segmentWidth;
+        }
+        return (
+          start: cursor,
+          end: end,
+          header: Uint8List.sublistView(header, 0, cursor),
+          voidHeader: _mkvVoidHeader(span),
+        );
+      }
+      if (end > prefix.length || end <= cursor) return null;
+      cursor = end;
+    }
+  } on RangeError {
+    return null;
+  } on FormatException {
+    return null;
+  }
+  return null;
+}
+
+Uint8List _mkvVoidHeader(int span) {
+  int width = 1;
+  while (span - 1 - width >= (1 << (7 * width)) - 1) {
+    width++;
+  }
+  final pad = Uint8List(1 + width)..[0] = 0xec;
+  int value = span - pad.length;
+  for (int j = width; j > 0; j--) {
+    pad[j] = value & 255;
+    value >>= 8;
+  }
+  pad[1] |= 0x100 >> width;
+  return pad;
+}
+
+/// Permit a small Tags, Chapters or padding element between the relocated
+/// attachment and the first Cluster. Never search for magic inside payloads.
+bool cinemaMkvStartsWithMedia(Uint8List bytes) {
+  final data = ByteData.sublistView(bytes);
+  int pos = 0;
+  while (pos + 4 <= bytes.length) {
+    if (data.getUint32(pos) == 0x1f43b675) return true;
+    final first = bytes[pos];
+    if (first == 0) return false;
+    final width = 9 - first.bitLength;
+    if (width > 4 || pos + width >= bytes.length) return false;
+    int id = 0;
+    for (int i = 0; i < width; i++) {
+      id = (id << 8) | bytes[pos++];
+    }
+    if (!const {0xec, 0x1254c367, 0x1043a770, 0x1c53bb6b}.contains(id)) {
+      return false;
+    }
+    final marker = bytes[pos];
+    if (marker == 0) return false;
+    final count = 9 - marker.bitLength;
+    if (pos + count > bytes.length) return false;
+    int size = bytes[pos++] ^ (0x100 >> count);
+    for (int i = 1; i < count; i++) {
+      size = (size << 8) | bytes[pos++];
+    }
+    if (size > bytes.length - pos || size == (1 << (7 * count)) - 1) {
+      return false;
+    }
+    pos += size;
+  }
+  return false;
+}

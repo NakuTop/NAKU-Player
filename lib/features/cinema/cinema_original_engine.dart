@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart' show CancelToken;
 import 'cinema_original_match.dart';
 import 'cinema_video_metadata.dart';
+import 'cinema_original_stream_view.dart';
 
 /// Once real bytes arrive, give the demuxer and decoder time to produce a frame,
 /// even when the peer connected near the end of the discovery window.
@@ -23,8 +24,11 @@ Duration originalStartupTimeout(
 }
 
 class OriginalStream {
-  OriginalStream(this.url, this.headers, this.file, this._release);
-  final Uri url;
+  OriginalStream(this.originalUrl, this.headers, this.file, this._release);
+  final Uri originalUrl;
+  CinemaOriginalStreamView? _view;
+  Uri get url => _view?.url ?? originalUrl;
+  bool get hasPrimedMedia => _view != null;
   final Map<String, String> headers;
   final OriginalFile file;
   final Future<void> Function() _release;
@@ -33,7 +37,11 @@ class OriginalStream {
   Future<void> close() async {
     if (!_closed) {
       _closed = true;
-      await _release();
+      try {
+        await _view?.close();
+      } finally {
+        await _release();
+      }
     }
   }
 }
@@ -504,7 +512,7 @@ class CinemaOriginalEngine {
       final n = min(384 * 1024, stream.file.length);
       if (n < 1) throw const FormatException('原画文件为空');
       Future<HttpClientResponse> range(int start, int end) async {
-        final request = await client.getUrl(stream.url);
+        final request = await client.getUrl(stream.originalUrl);
         request.followRedirects = false;
         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${end - 1}');
         final response = await request.close();
@@ -514,6 +522,21 @@ class CinemaOriginalEngine {
           throw const FormatException('原画分段不可读');
         }
         return response;
+      }
+
+      Future<Uint8List> readRange(int start, int end) async {
+        final response = await range(start, end);
+        final bytes = BytesBuilder(copy: false);
+        await for (final chunk in response) {
+          if (bytes.length + chunk.length > end - start) {
+            throw const FormatException('原画首段范围有误');
+          }
+          bytes.add(chunk);
+        }
+        if (bytes.length != end - start) {
+          throw const FormatException('原画首段读取不完整');
+        }
+        return bytes.takeBytes();
       }
 
       Future<void> warm(int start, int end) async {
@@ -530,7 +553,25 @@ class CinemaOriginalEngine {
       int used = 0;
       bool inspected = false;
       Future<Object?>? index;
+      CinemaMkvLayout? layout;
+      Uint8List? cluster;
+      Future<Object?>? media;
+
       void warmIndex() {
+        final prefix = Uint8List.sublistView(head, 0, used);
+        layout ??= cinemaMkvLeadingAttachments(prefix, stream.file.length);
+        final leading = layout;
+        if (leading != null) {
+          media ??=
+              readRange(
+                leading.end,
+                min(stream.file.length, leading.end + (128 << 10)),
+              ).then<Object?>((bytes) {
+                cluster = bytes;
+                return null;
+              }, onError: (Object error) => error);
+          return;
+        }
         final spans = cinemaMatroskaStartupRanges(
           Uint8List.sublistView(head, 0, used),
           stream.file.length,
@@ -555,12 +596,44 @@ class CinemaOriginalEngine {
           inspected = true;
           warmIndex();
         }
+        if (layout != null) break;
       }
-      if (used != n) throw const FormatException('节点未送达完整首段');
-      if (index == null) warmIndex();
+      if (layout == null && used != n) throw const FormatException('节点未送达完整首段');
+      if (layout == null && (index == null || used == n)) {
+        // The first network chunk can end in the middle of Tracks.
+        if (index == null ||
+            cinemaMkvLeadingAttachments(head, stream.file.length) != null) {
+          warmIndex();
+        }
+      }
+      final readFailure = await media;
+      if (readFailure != null) throw readFailure;
+      final leading = layout, first = cluster;
+      if (leading != null &&
+          first != null &&
+          cinemaMkvStartsWithMedia(first) &&
+          !cancel.isCancelled &&
+          !stream._closed) {
+        final view = await CinemaOriginalStreamView.open(
+          stream.originalUrl,
+          stream.file.length,
+          leading,
+          {leading.end: first},
+          indexSpans: cinemaMatroskaStartupRanges(
+            leading.header,
+            stream.file.length,
+            n,
+          ),
+        );
+        if (cancel.isCancelled || stream._closed) {
+          await view.close();
+        } else {
+          stream._view = view;
+        }
+      }
       final failure = await index;
       if (failure != null) throw failure;
-      return cinemaVideoMetadata(head);
+      return cinemaVideoMetadata(Uint8List.sublistView(head, 0, used));
     } finally {
       timer.cancel();
       client.close(force: true);

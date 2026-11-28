@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:dio/dio.dart' show DioException, DioExceptionType;
 import 'package:flutter/foundation.dart';
+import 'package:xml/xml.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
@@ -279,7 +280,7 @@ class CinemaOriginalSearch {
       cinemaWorkTitleKey(title.title, title.year),
       cinemaTitleAliases(title.aliases).toList()..sort(),
       title.year,
-      title.originalReference?.imdbId ?? '',
+      title.subtitleImdbId,
       series ? 'series' : title.category,
       if (series || coordinate.episode != null && coordinate.episode! > 1)
         [coordinate.season, coordinate.episode ?? episode],
@@ -459,9 +460,7 @@ class CinemaOriginalSearch {
       names: sorted,
       years: years,
       imdbId: parseCinemaImdbId(
-        entry?.imdbId.isNotEmpty == true
-            ? entry!.imdbId
-            : t.originalReference?.imdbId,
+        entry?.imdbId.isNotEmpty == true ? entry!.imdbId : t.subtitleImdbId,
       ),
       episodeCount: entry?.episodeCount ?? 0,
       doubanId: t.doubanId.isNotEmpty
@@ -482,9 +481,18 @@ class CinemaOriginalSearch {
     final rows = <String, OriginalEdition>{};
     bool interrupted = false, answeredIndex = false, accepting = true;
     OriginalWork? resolvedWork;
-    Future<void> searchWork(OriginalWork work, {bool verified = false}) async {
+    Future<void> searchWork(
+      OriginalWork work, {
+      bool verified = false,
+      bool resolveName = true,
+    }) async {
       if (!accepting) return;
-      if (verified || resolvedWork == null) resolvedWork = work;
+      if (verified ||
+          resolvedWork == null ||
+          work.names.length > resolvedWork!.names.length &&
+              work.imdbId == resolvedWork!.imdbId) {
+        resolvedWork = work;
+      }
       Future<void> collect(
         Uri uri,
         String field,
@@ -583,7 +591,79 @@ class CinemaOriginalSearch {
           // Subtitle groups index individual episodes by number without an SxxExx tag.
           byName('$internationalName CHS', false),
         ],
+        if (RegExp(
+          r'动漫|動畫|动画|アニメ|anime',
+          caseSensitive: false,
+        ).hasMatch(t.category))
+          for (final name in {
+            internationalName,
+            ...work.names.where((n) => RegExp(r'[ぁ-ヿ]').hasMatch(n)).take(1),
+          })
+            collect(
+              Uri.https('nyaa.si', '/', {
+                'page': 'rss',
+                'c': '1_0',
+                'q': work.series ? '$name S$s 2160p' : '$name 2160p',
+              }),
+              'torrents',
+              (row) => parseOriginalIndexRow(work, row, knaben: false),
+            ),
         batch(primary),
+        for (final alias in work.names.skip(1).take(2)) batch(alias),
+        if (work.imdbId.isNotEmpty) ...[
+          collect(
+            Uri.https('therarbg.com', '/api/v1/title/${work.imdbId}/'),
+            'torrents',
+            (row) {
+              if (parseCinemaImdbId(row['imdb']) != work.imdbId) return null;
+              return _originalEdition(
+                work,
+                name: row['name'],
+                infoHash: row['infoHash'],
+                seeds: row['seeders'],
+                size: int.tryParse('${row['size']}'),
+                magnet: row['magnet'],
+              );
+            },
+          ),
+          if (resolveName)
+            () async {
+              final kind = work.series ? 'series' : 'movie';
+              final uri = Uri.https(
+                'v3-cinemeta.strem.io',
+                '/meta/$kind/${work.imdbId}.json',
+              );
+              try {
+                final data = await requests.putIfAbsent(uri, () => _get(uri));
+                final meta = data is Map ? data['meta'] : null;
+                if (!accepting ||
+                    meta is! Map ||
+                    meta['type'] != kind ||
+                    parseCinemaImdbId(meta['id']) != work.imdbId) {
+                  return;
+                }
+                final name = meta['name'];
+                if (name is! String ||
+                    name.trim().isEmpty ||
+                    name.length > 150 ||
+                    work.keys.contains(originalNameKey(name))) {
+                  return;
+                }
+                final enriched = OriginalWork(
+                  names: [name, ...work.names],
+                  years: work.years,
+                  imdbId: work.imdbId,
+                  doubanId: work.doubanId,
+                  episodeCount: work.episodeCount,
+                  season: work.season,
+                  episode: work.episode,
+                );
+                await searchWork(enriched, resolveName: false);
+              } on Exception {
+                /* Other indexes are already running. */
+              }
+            }(),
+        ],
         if (work.imdbId.isNotEmpty)
           collect(
             Uri.https(
@@ -598,7 +678,6 @@ class CinemaOriginalSearch {
       ]);
       if (accepting && rows.isEmpty) {
         await Future.wait([
-          for (final alias in work.names.skip(1).take(2)) batch(alias),
           for (final knaben in [true, false])
             byName(
               work.series
@@ -680,7 +759,12 @@ class CinemaOriginalSearch {
     try {
       final request = await client.getUrl(uri);
       request.followRedirects = false;
-      request.headers.set('Accept', 'application/json');
+      request.headers.set(
+        'Accept',
+        uri.host == 'nyaa.si'
+            ? 'application/rss+xml, application/xml'
+            : 'application/json',
+      );
       request.headers.set('User-Agent', 'NakuPlayer/Originals');
       final resp = await request.close();
       if (const {408, 502, 503, 504}.contains(resp.statusCode)) {
@@ -692,12 +776,46 @@ class CinemaOriginalSearch {
         if (bytes.length + chunk.length > 1024 * 1024) return null;
         bytes.addAll(chunk);
       }
-      return jsonDecode(utf8.decode(bytes));
+      final text = utf8.decode(bytes);
+      if (uri.host == 'nyaa.si') return parseOriginalAnimeRss(text);
+      return jsonDecode(text);
     } finally {
       timer.cancel();
       client.close(force: true);
     }
   }
+}
+
+Map<String, dynamic> parseOriginalAnimeRss(String text) {
+  final root = XmlDocument.parse(text).rootElement;
+  final channel = root.getElement('channel');
+  if (root.name.local != 'rss' || channel == null) {
+    throw const FormatException('原画索引格式无效');
+  }
+  const ns = 'https://nyaa.si/xmlns/nyaa';
+  return {
+    'torrents': [
+      for (final item in channel.findElements('item').take(75))
+        {
+          'name': item.getElement('title')?.innerText,
+          'infohash': item.getElement('infoHash', namespace: ns)?.innerText,
+          'seeders': item.getElement('seeders', namespace: ns)?.innerText,
+          'size_bytes': _originalRssSize(
+            item.getElement('size', namespace: ns)?.innerText ?? '',
+          ),
+        },
+    ],
+  };
+}
+
+int? _originalRssSize(String text) {
+  final m = RegExp(
+    r'^([0-9]+(?:\.[0-9]+)?)\s*([kmgt]?)i?B$',
+    caseSensitive: false,
+  ).firstMatch(text.trim());
+  if (m == null) return null;
+  final power = ['', 'k', 'm', 'g', 't'].indexOf(m[2]!.toLowerCase());
+  return (double.parse(m[1]!) * (1 << (10 * power))).round();
 }
 
 OriginalEdition? parseOriginalIndexRow(
