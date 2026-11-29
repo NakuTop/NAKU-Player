@@ -51,6 +51,18 @@
             "base_build": 165,
             "base_sha256": "6fbd543055e70c52ebf8b95c08bd8a43d498e816fc59dc4d08001b17b331a607",
             "target_sha256": "13b5c79bc4ce9c087b31e7a0a858b7cd4e3312cec7aaa87bed965bf99160497a"
+          },
+          {
+            "name": "NAKU-TV-159-168.gdiff.gz",
+            "state": "uploaded",
+            "size": 26815482,
+            "digest": "sha256:a407b64fc790563b852d0b18821be80c849b3f5f5dcd50010f6822d61f3b8ba0",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.40%2B168/NAKU-TV-159-168.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.31",
+            "base_build": 159,
+            "base_sha256": "3b581b1d610ad9a8e316321367f7d8e4c284abc5117d863b529f22002cbd6671",
+            "target_sha256": "13b5c79bc4ce9c087b31e7a0a858b7cd4e3312cec7aaa87bed965bf99160497a"
           }
         ]
       }
