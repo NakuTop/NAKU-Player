@@ -1,55 +1,55 @@
 {
-  "tag_name": "3.2.39",
-  "name": "NAKU Android 手机版 3.2.39",
-  "body": "1080p 自动播放会在起播前并行比较同集线路，按实测分辨率和加载速度选线。4K 原画同时按作品编号和多语言片名查询，结果分批显示。含大型前置附件的 MKV 可优先读取影音数据，保留拖动进度的能力。\n",
-  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.39-android",
-  "published_at": "2026-11-29T10:17:53Z",
+  "tag_name": "3.2.40",
+  "name": "NAKU Android 手机版 3.2.40",
+  "body": "电影、剧集和综艺使用独立的近期热门榜，电影和剧集结合 TMDB 本周趋势。原画新增公开索引，普通 MKV 起播复用已读首段，拖动时复用索引范围。\n",
+  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.40-android",
+  "published_at": "2026-11-29T16:28:15Z",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "NAKUPlayer-3.2.39-Android-Mobile.apk",
+      "name": "NAKUPlayer-3.2.40-Android-Mobile.apk",
       "state": "uploaded",
-      "size": 166077568,
-      "digest": "sha256:d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf",
-      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.39-android/NAKUPlayer-3.2.39-Android-Mobile.apk",
-      "build": 167,
+      "size": 166089084,
+      "digest": "sha256:e38f7695fcbbb497a9f30a58aa5ab8e5edd5bc2d9e73a1a37fbb4e462cbbc7f0",
+      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.40-android/NAKUPlayer-3.2.40-Android-Mobile.apk",
+      "build": 168,
       "deltas": [
         {
-          "name": "NAKU-Mobile-166-167.gdiff.gz",
+          "name": "NAKU-Mobile-167-168.gdiff.gz",
           "state": "uploaded",
-          "size": 26804901,
-          "digest": "sha256:fa65df27c5e149310e72f7aa89d3e7e20ed6d88cb82121a90461cc93e8d65137",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.39-android/NAKU-Mobile-166-167.gdiff.gz",
+          "size": 26814878,
+          "digest": "sha256:fec0da4f8861b196ab9cfbf3faa968c8aa3b951ad5d65a684aae97a69ebe4e78",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.40-android/NAKU-Mobile-167-168.gdiff.gz",
+          "format": "gdiff4-gzip",
+          "base_version": "3.2.39",
+          "base_build": 167,
+          "base_sha256": "d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf",
+          "target_sha256": "e38f7695fcbbb497a9f30a58aa5ab8e5edd5bc2d9e73a1a37fbb4e462cbbc7f0"
+        },
+        {
+          "name": "NAKU-Mobile-166-168.gdiff.gz",
+          "state": "uploaded",
+          "size": 26814892,
+          "digest": "sha256:eb70f7fbf90b35861a086ccc107f01feeb686235f2c8b662d56ea85eeaf0de7a",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.40-android/NAKU-Mobile-166-168.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.38",
           "base_build": 166,
           "base_sha256": "e0fb78759a4fa33c303790b5cf526085209db02922c2ad8c347c797681a045fc",
-          "target_sha256": "d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf"
+          "target_sha256": "e38f7695fcbbb497a9f30a58aa5ab8e5edd5bc2d9e73a1a37fbb4e462cbbc7f0"
         },
         {
-          "name": "NAKU-Mobile-165-167.gdiff.gz",
+          "name": "NAKU-Mobile-165-168.gdiff.gz",
           "state": "uploaded",
-          "size": 26804899,
-          "digest": "sha256:8113cdcf365133ab640f406be851295818ea98e73e5b0a985fb942acae03394a",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.39-android/NAKU-Mobile-165-167.gdiff.gz",
+          "size": 26814860,
+          "digest": "sha256:a0d88adb2af04e1fc748baae0b4a9c5a28ebd543a8b7b51551bbea195b1f7cda",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.40-android/NAKU-Mobile-165-168.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.37",
           "base_build": 165,
           "base_sha256": "2a8d96f7951cdbd6fa0ba2c65f0141d1f8fc71bf2054e6e5e3e1a491e2cf20da",
-          "target_sha256": "d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf"
-        },
-        {
-          "name": "NAKU-Mobile-159-167.gdiff.gz",
-          "state": "uploaded",
-          "size": 26804897,
-          "digest": "sha256:30a512d99053c962dcac628733650f1d4a6be2ed49889caabedc7e62fadb81ce",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.39-android/NAKU-Mobile-159-167.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.31",
-          "base_build": 159,
-          "base_sha256": "2d6ac2bb451cd049d42d10b5694db4d6c0a7d5c843b7b0400715e70b604d4572",
-          "target_sha256": "d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf"
+          "target_sha256": "e38f7695fcbbb497a9f30a58aa5ab8e5edd5bc2d9e73a1a37fbb4e462cbbc7f0"
         }
       ]
     }
