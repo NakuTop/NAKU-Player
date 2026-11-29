@@ -61,6 +61,16 @@ void main() {
     },
   );
   test(
+    'offline downloads reach Media3 as file URIs with literal reserved characters',
+    () async {
+      final uri = Uri.file('/data/user/0/naku/离线/第 1 集 #100%.mp4');
+      await player.open(Media(uri.toString()));
+      expect(calls.last.method, 'open');
+      expect(calls.last.arguments['url'], uri.toString());
+      expect(calls.last.arguments['proxy'], isNull);
+    },
+  );
+  test(
     'caption clearance is bounded, coalesced and preserves video intent',
     () async {
       await player.open(Media('https://fixture.invalid/movie.mkv'));
@@ -78,6 +88,21 @@ void main() {
       expect(player.state.playing, true);
     },
   );
+  test('diagnostic-only packets reach the HUD without updating the media clock', () async {
+    final positions = <Duration>[];
+    final sub = player.stream.position.listen(positions.add);
+    var updates = 0;
+    player.diagnostics.addListener(() => updates++);
+    final sample = {'segment': 1, 'time': 2000, 'phase': 'paused', 'ahead': 1500, 'hz': 60.0};
+    events.add({'id': player.id + 1, 'tvDiagnostics': sample});
+    events.add({'id': player.id, 'tvDiagnostics': sample});
+    await Future<void>.delayed(Duration.zero);
+    expect(updates, 1);
+    expect(player.diagnostics.status, '已暂停');
+    expect(positions, isEmpty);
+    await sub.cancel();
+  });
+
   test('dimensions cannot complete the first-frame gate', () async {
     var rendered = false;
     unawaited(player.waitUntilFirstFrameRendered.then((_) => rendered = true));

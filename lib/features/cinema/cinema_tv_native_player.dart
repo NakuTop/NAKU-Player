@@ -7,6 +7,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'cinema_subtitle_clock.dart';
+import 'cinema_tv_diagnostics.dart';
 
 /// TV uses Android's MediaCodec/AudioTrack pipeline and a real SurfaceView.
 /// Implementing Player avoids constructing a libmpv player or GPU texture.
@@ -34,6 +35,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     'naku/tv-player/events',
   ).receiveBroadcastStream().asBroadcastStream();
   final int id;
+  final diagnostics = CinemaTVDiagnostics();
   String? mediaMimeType;
   Uri? httpProxy;
   final MethodChannel _channel;
@@ -78,6 +80,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
 
   void _event(dynamic raw) {
     if (_disposed || raw is! Map || raw['id'] != id) return;
+    if (raw['tvDiagnostics'] case final Map sample) diagnostics.sample(sample);
     if (raw['firstFrame'] == true && !_firstFrame.isCompleted) {
       _firstFrame.complete();
     }
@@ -252,10 +255,15 @@ class CinemaTVNativePlayer extends PlatformPlayer
     completedController.add(false);
     bufferingController.add(true);
     playingController.add(play);
+    // media_kit normalizes file URIs to absolute paths for mpv. Media3
+    // receives a URI, including for local downloads with #, spaces or %.
+    final url = media.uri.startsWith('/')
+        ? Uri.file(media.uri).toString()
+        : media.uri;
     await _call('open', {
-      'url': media.uri,
+      'url': url,
       'mimeType': mediaMimeType,
-      'proxy': cinemaTVNativeProxyArguments(Uri.parse(media.uri), httpProxy),
+      'proxy': cinemaTVNativeProxyArguments(Uri.parse(url), httpProxy),
       'headers': media.httpHeaders ?? const <String, String>{},
       'positionMs': media.start?.inMilliseconds ?? 0,
       'play': play,
@@ -379,6 +387,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     try {
       await _channel.invokeMethod<void>('dispose', {'id': id});
     } finally {
+      diagnostics.dispose();
       await super.dispose();
     }
   }

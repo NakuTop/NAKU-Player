@@ -24,6 +24,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     required Iterable<CinemaSource> sources,
     required CinemaRepository repository,
     CinemaMediaProbe? probe,
+    this.onMeasured,
     this.preferFullHD = false,
     this.initialRoute = 0,
     this.initialEpisode = 0,
@@ -38,6 +39,7 @@ class CinemaDetailComparison extends ChangeNotifier {
        _ownsProbe = probe == null,
        _initialTitle = title;
 
+  final void Function(CinemaSource, CinemaMediaProbeResult)? onMeasured;
   final CinemaPlaybackCatalogue catalogue;
   final CinemaMediaProbe _probe;
   final bool _ownsProbe, preferFullHD;
@@ -379,6 +381,10 @@ class CinemaDetailComparison extends ChangeNotifier {
                 onResult: (_, result) {
                   if (!current()) return;
                   completed[target.identity] = result;
+                  final sources = {for (final c in target.candidates) c.source.id: c.source};
+                  for (final source in sources.values) {
+                    onMeasured?.call(source, result);
+                  }
                   for (final c in target.candidates) {
                     results[c.key] = result;
                     pending.remove(c.key);

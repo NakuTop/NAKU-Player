@@ -29,6 +29,55 @@ class CinemaPlaybackCandidate {
   String get key => '${title.key}::$routeIndex::$episodeIndex';
 }
 
+/// CDN expiry is useful only when the parameter explicitly carries an epoch.
+bool cinemaSavedAddressExpired(String address, DateTime now) {
+  final uri = Uri.tryParse(address);
+  if (uri == null || !{'http', 'https'}.contains(uri.scheme)) return false;
+  final query = uri.queryParameters;
+  for (final entry in query.entries) {
+    final key = entry.key.toLowerCase();
+    if (!const {'exp', 'expires', 'expire', 'expiry'}.contains(key)) continue;
+    final value = entry.value;
+    if (!RegExp(r'^(?:[0-9]{10}|[0-9]{13})$').hasMatch(value)) continue;
+    final epoch = int.parse(value) * (value.length == 10 ? 1000 : 1);
+    return now.millisecondsSinceEpoch >= epoch;
+  }
+  return false;
+}
+
+/// Refresh only the requested source, edition and uniquely identified episode.
+/// Playback failover can relax edition preferences separately after this step.
+CinemaPlaybackCandidate? cinemaRefreshedRoute(
+  CinemaPlaybackCandidate saved,
+  CinemaTitle fresh,
+) {
+  final old = saved.title;
+  bool conflict(String a, String b) => a.isNotEmpty && b.isNotEmpty && a != b;
+  final oldSeason = cinemaSeasonName(old.title)?.number;
+  final newSeason = cinemaSeasonName(fresh.title)?.number;
+  if (fresh.key != old.key ||
+      conflict(old.year, fresh.year) ||
+      conflict(parseCinemaDoubanId(old.doubanId), parseCinemaDoubanId(fresh.doubanId)) ||
+      conflict(parseCinemaImdbId(old.imdbId), parseCinemaImdbId(fresh.imdbId)) ||
+      oldSeason != null && newSeason != null && oldSeason != newSeason) {
+    return null;
+  }
+  final matches = <CinemaPlaybackCandidate>[];
+  for (final (road, route) in fresh.routes.indexed) {
+    if (route.name.trim() != saved.route.name.trim()) continue;
+    final label = _episodeName(saved.episode.name);
+    if (label.isEmpty) continue;
+    for (final (index, episode) in route.episodes.indexed) {
+      if (_episodeName(episode.name) == label) {
+        matches.add(CinemaPlaybackCandidate(
+          title: fresh, source: saved.source, routeIndex: road, episodeIndex: index,
+        ));
+      }
+    }
+  }
+  return matches.singleOrNull;
+}
+
 bool cinemaSamePlaybackWork(CinemaTitle first, CinemaTitle second) =>
     first.key == second.key || groupCinemaTitles([first, second]).length == 1;
 

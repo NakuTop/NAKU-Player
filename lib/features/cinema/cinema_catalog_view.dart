@@ -15,6 +15,7 @@ class CinemaCatalogViewCache {
   List<CinemaTitleGroup> _groups = const [];
   Map<String, List<CinemaTitle>> _variants = const {};
   CinemaCatalogView? _view;
+  String _query = '';
 
   CinemaCatalogView resolve({
     required List<CinemaTitle> items,
@@ -53,7 +54,11 @@ class CinemaCatalogViewCache {
           ? const []
           : search.trim().isEmpty
           ? groupCinemaTitles(filtered, sourcePriority: sourcePriority)
-          : groupCinemaTitles(all, sourcePriority: sourcePriority, discoverySuggestions: discovery.isNotEmpty)
+          : groupCinemaTitles(
+                  all,
+                  sourcePriority: sourcePriority,
+                  discoverySuggestions: discovery.isNotEmpty,
+                )
                 .where(
                   (g) =>
                       filters.matches(g.catalogTitle) ||
@@ -80,7 +85,33 @@ class CinemaCatalogViewCache {
     var visible = sort == null
         ? _representatives
         : sortCinemaTitles(_representatives, sort, scoreOf: scoreOf);
+    final slots = <String, String>{};
     if (search.trim().isNotEmpty) {
+      final previous = _query == search ? _view : null;
+      final priorOrder = <String, int>{
+        for (final entry in (previous?.visible ?? <CinemaTitle>[]).indexed)
+          previous!.slotOf(entry.$2): entry.$1,
+      };
+      for (final title in visible) {
+        // Keep the card whose source identity is still a member. If an
+        // ambiguous work splits, only that member inherits the old focus.
+        slots[title.key] =
+            (_variants[title.key] ?? [title])
+                .map((v) => v.key)
+                .where(priorOrder.containsKey)
+                .firstOrNull ??
+            title.key;
+      }
+      final originalOrder = {for (final (i, t) in visible.indexed) t.key: i};
+      if (sort != CinemaCatalogSort.rating) {
+        visible = [...visible]
+          ..sort((a, b) {
+            final next = priorOrder.length;
+            final i = priorOrder[slots[a.key]] ?? next + originalOrder[a.key]!;
+            final j = priorOrder[slots[b.key]] ?? next + originalOrder[b.key]!;
+            return i.compareTo(j);
+          });
+      }
       visible = rankCinemaSearch(
         visible,
         search,
@@ -88,7 +119,9 @@ class CinemaCatalogViewCache {
         preferredKind: preferredKind,
       );
     }
+    _query = search;
     return _view = CinemaCatalogView(
+      slots: slots,
       groups: _groups,
       representatives: _representatives,
       visible: visible,
@@ -193,7 +226,10 @@ class CinemaCatalogView {
     required this.visible,
     required this.variants,
     required this.indices,
+    this.slots = const {},
   });
+  final Map<String, String> slots;
+  String slotOf(CinemaTitle title) => slots[title.key] ?? title.key;
   final List<CinemaTitleGroup> groups;
   final List<CinemaTitle> representatives, visible;
   final Map<String, List<CinemaTitle>> variants;

@@ -29,6 +29,72 @@ class CinemaCastReplayGuard {
   }
 }
 
+/// Each decrypted handoff creates a distinct title instance. Only that
+/// request's player may acknowledge a rendered frame to its sender.
+class CinemaCastFrameReceipt {
+  CinemaTitle? _request;
+  Completer<bool>? _pending;
+
+  Future<bool> start(
+    CinemaTitle request, {
+    Duration timeout = const Duration(seconds: 35),
+  }) {
+    cancel();
+    _request = request;
+    final pending = _pending = Completer<bool>();
+    return pending.future.timeout(timeout, onTimeout: () => false).whenComplete(
+      () {
+        if (identical(_pending, pending)) cancel();
+      },
+    );
+  }
+
+  void presented(CinemaTitle request) {
+    if (identical(_request, request)) _finish(true);
+  }
+
+  void cancel() => _finish(false);
+
+  void _finish(bool rendered) {
+    _pending?.complete(rendered);
+    _pending = null;
+    _request = null;
+  }
+}
+
+/// The original TV closes after the single word "accepted". A newer TV can
+/// flush that receipt immediately, then acknowledge presentation on this same
+/// authenticated exchange. Losing the second message never resends the movie.
+Future<bool> cinemaReadCastReceipt(
+  Stream<List<int>> bytes,
+  void Function()? onAccepted,
+) async {
+  var accepted = false, size = 0;
+  final lines = bytes
+      .timeout(const Duration(seconds: 40))
+      .map((chunk) {
+        size += chunk.length;
+        if (size > 128) throw const FormatException('电视回执无效');
+        return chunk;
+      })
+      .transform(utf8.decoder)
+      .transform(const LineSplitter());
+  try {
+    await for (final line in lines) {
+      if (line == 'accepted' && !accepted) {
+        accepted = true;
+        onAccepted?.call();
+      } else if (line == 'first-frame' && accepted) {
+        return true;
+      }
+    }
+  } catch (_) {
+    if (!accepted) rethrow;
+  }
+  if (!accepted) throw const FormatException('未收到电视回执');
+  return false;
+}
+
 /// The LAN advert contains only a random ID. Its encryption key can be obtained
 /// only through the logged-in account's private NAS directory, not from NSD.
 class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
@@ -39,6 +105,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
   final _nas = CinemaNASClient();
   final _random = Random.secure();
   final _replay = CinemaCastReplayGuard();
+  final frames = CinemaCastFrameReceipt();
   HttpServer? _server;
   Timer? _timer;
   String _namespace = '', _secret = '', _id = '', status = '登录 NAS 后可接收手机发送的影片';
@@ -143,6 +210,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
         return;
       }
       if (_server != null) {
+        frames.cancel();
         await _server!.close(force: true);
         _server = null;
         await _channel.invokeMethod<void>('stop');
@@ -233,15 +301,28 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
           parseNASMediaReference(ref)['nas'] != _namespace) {
         throw const FormatException();
       }
-      // Return an acknowledgement before navigation. Only authenticated account
-      // peers can reach this point; no NAS password/token crosses the LAN.
-      request.response.statusCode = 200;
-      request.response.write('accepted');
-      await request.response.close();
+      final frame = data['frameReceipt'] == true && NakuDevice.isTV
+          ? frames.start(title)
+          : null;
+      final response = request.response;
+      response.statusCode = 200;
+      response.bufferOutput = false;
+      response.write(frame == null ? 'accepted' : 'accepted\n');
       unawaited(onPlay!(title, source, road, episode, position));
+      if (frame != null) {
+        await response.flush();
+        response.write(await frame ? 'first-frame\n' : 'unconfirmed\n');
+      }
+      await response.close();
     } catch (_) {
-      request.response.statusCode = 403;
-      await request.response.close();
+      try {
+        request.response.statusCode = 403;
+        await request.response.close();
+      } on StateError {
+        // The peer can close the second half of a receipt after acceptance.
+      } on IOException {
+        // Disconnected LAN peer.
+      }
     }
   }
 
@@ -272,14 +353,15 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> send(
+  Future<bool> send(
     Map<String, dynamic> target,
     CinemaTitle title,
     CinemaSource source,
     int road,
     int episode,
-    int position,
-  ) async {
+    int position, {
+    void Function()? onAccepted,
+  }) async {
     final current = await _nas.call('currentSession'),
         ns = current['namespace'];
     if (ns == null) throw const FormatException('请先登录 NAS。');
@@ -299,6 +381,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
         'road': road,
         'episode': episode,
         'position': position,
+        'frameReceipt': true,
       }),
     });
     if (!CinemaAndroidNAS.privateIPv4('${target['host']}')) {
@@ -318,17 +401,18 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({'payload': payload}));
       final response = await req.close().timeout(const Duration(seconds: 15));
-      await response.drain<void>();
       if (response.statusCode != 200) {
         _tickets.remove('${target['id']}');
         throw const FormatException('电视未接受播放请求，请检查两端的 NAS 账号。');
       }
+      return await cinemaReadCastReceipt(response, onAccepted);
     } finally {
       client.close(force: true);
     }
   }
 
   Future<void> stop() async {
+    frames.cancel();
     _generation++;
     if (_observing) WidgetsBinding.instance.removeObserver(this);
     _observing = false;
@@ -365,6 +449,7 @@ Future<void> showCinemaCast(
   }
   if (!context.mounted) return;
   var sending = false;
+  final messenger = ScaffoldMessenger.of(context);
   await showDialog<void>(
     context: context,
     builder: (context) => StatefulBuilder(
@@ -395,18 +480,28 @@ Future<void> showCinemaCast(
                         : () async {
                             update(() => sending = true);
                             try {
-                              await cast.send(
+                              final rendered = await cast.send(
                                 target,
                                 title,
                                 source,
                                 road,
                                 episode,
                                 position,
+                                onAccepted: () {
+                                  if (!context.mounted ||
+                                      ModalRoute.of(context)?.isCurrent != true) {
+                                    return;
+                                  }
+                                  Navigator.pop(context);
+                                  messenger.showSnackBar(
+                                    const SnackBar(content: Text('电视已收到播放请求')),
+                                  );
+                                },
                               );
-                              if (context.mounted) {
-                                Navigator.pop(context);
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('已发送，电视将开始播放。')),
+                              if (rendered && messenger.mounted) {
+                                messenger.hideCurrentSnackBar();
+                                messenger.showSnackBar(
+                                  const SnackBar(content: Text('电视已开始播放')),
                                 );
                               }
                             } catch (_) {

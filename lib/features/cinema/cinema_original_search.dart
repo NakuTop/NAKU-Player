@@ -546,13 +546,12 @@ class CinemaOriginalSearch {
 
       // Knaben category IDs are exact. Some movie and TV subcategories omit
       // the parent ID, so classify each returned record by type and identity.
+      String searchWords(String query) => query
+          .replaceAll(RegExp(r'[!！?？:：&|()*"“”]+'), ' ')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
       Future<void> byName(String query, bool knaben) {
-        // Search backends interpret punctuation such as "!" and "|" as
-        // operators. Use words for retrieval and the complete name for identity.
-        final words = query
-            .replaceAll(RegExp(r'[!！?？:：&|()*"“”]+'), ' ')
-            .replaceAll(RegExp(r'\s+'), ' ')
-            .trim();
+        final words = searchWords(query);
         return collect(
           knaben
               ? Uri.https('api.knaben.org', '/v2/search', {
@@ -592,7 +591,7 @@ class CinemaOriginalSearch {
           if (work.imdbId.isNotEmpty) work.imdbId,
           '$internationalName ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
         })
-          collect(Uri.https('apibay.org', '/q.php', {'q': query}), '', (row) {
+          collect(Uri.https('apibay.org', '/q.php', {'q': searchWords(query)}), '', (row) {
             if (!{
               '201',
               '202',
@@ -634,7 +633,7 @@ class CinemaOriginalSearch {
               Uri.https('nyaa.si', '/', {
                 'page': 'rss',
                 'c': '1_0',
-                'q': work.series ? '$name S$s 2160p' : '$name 2160p',
+                'q': searchWords(work.series ? '$name S$s 2160p' : '$name 2160p'),
               }),
               'torrents',
               (row) => parseOriginalIndexRow(work, row, knaben: false),

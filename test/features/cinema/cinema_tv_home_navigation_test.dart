@@ -168,6 +168,55 @@ class _Repository extends CinemaRepository {
       : _movie;
 }
 
+class _LatePosterRepository extends _Repository {
+  static const prioritySource = CinemaSource(
+    id: 'priority',
+    name: '首选测试源',
+    kind: CinemaSourceKind.maccms,
+    url: 'https://priority.invalid/api',
+  );
+  static const early = CinemaTitle(
+    id: 'night',
+    sourceId: 'tv-fixture',
+    title: '灯塔之夜',
+    category: '剧情片',
+    year: '2024',
+    imdbId: 'tt0001241',
+  );
+  final preferred = early.copyWith(
+    id: 'preferred-night',
+    sourceId: prioritySource.id,
+  );
+  static const exact = CinemaTitle(
+    id: 'tower',
+    sourceId: 'priority',
+    title: '灯塔',
+    category: '剧情片',
+    year: '2018',
+    imdbId: 'tt0001242',
+  );
+  final latePage = Completer<CinemaPage>();
+  final opened = <String>[];
+
+  @override
+  Future<CinemaPage> search(
+    CinemaSource source,
+    String keyword, {
+    int page = 1,
+  }) {
+    if (keyword != '灯塔') return super.search(source, keyword, page: page);
+    return source.id == prioritySource.id
+        ? latePage.future
+        : Future.value(CinemaPage(items: [early]));
+  }
+
+  @override
+  Future<CinemaTitle> detail(CinemaSource source, CinemaTitle title) async {
+    opened.add(title.key);
+    return title.copyWith(routes: _movie.routes);
+  }
+}
+
 class _Discovery extends DoubanRepository {
   final kinds = <DoubanKind>[];
   @override
@@ -569,6 +618,64 @@ void main() {
     expect(find.text('20261120 下'), findsOneWidget);
     await clean(tester);
   });
+  testWidgets(
+    'TV focus follows the same work when a late preferred source moves its poster',
+    (tester) async {
+      final repo = _LatePosterRepository();
+      repository = repo;
+      await tester.runAsync(() async {
+        await store.saveSource(_LatePosterRepository.prioritySource);
+        await store.reorderMovieSources([
+          _LatePosterRepository.prioritySource.id,
+          _source.id,
+        ]);
+      });
+      await mount(tester);
+      await tester.tap(find.byKey(const ValueKey('tv-nav-search')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('tv-search-field')),
+        '灯塔',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      for (var i = 0; i < 5; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      Finder card(CinemaTitle t) => find.byKey(ValueKey('title-card:${t.key}'));
+      final early = card(_LatePosterRepository.early);
+      expect(early, findsOneWidget);
+      for (var i = 0; i < 6 && !Focus.of(tester.element(early)).hasFocus; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(Focus.of(tester.element(early)).hasFocus, isTrue);
+      final focused = FocusManager.instance.primaryFocus;
+      final position = tester.getCenter(early);
+      repo.latePage.complete(
+        CinemaPage(items: [_LatePosterRepository.exact, repo.preferred]),
+      );
+      await tester.pumpAndSettle();
+      final merged = card(repo.preferred),
+          other = card(_LatePosterRepository.exact);
+      expect(merged, findsOneWidget);
+      expect(other, findsOneWidget);
+      expect(early, findsNothing);
+      expect(tester.getCenter(other).dx, lessThan(tester.getCenter(merged).dx));
+      expect(tester.getCenter(merged).dx, greaterThan(position.dx));
+      expect(FocusManager.instance.primaryFocus, same(focused));
+      expect(Focus.of(tester.element(merged)).hasFocus, isTrue);
+      expect(Focus.of(tester.element(other)).hasFocus, isFalse);
+      repo.opened.clear();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(repo.opened, contains(repo.preferred.key));
+      expect(repo.opened, isNot(contains(_LatePosterRepository.exact.key)));
+      expect(find.byKey(const ValueKey('tv-detail-poster')), findsOneWidget);
+      expect(find.text('灯塔之夜'), findsWidgets);
+      await clean(tester);
+    },
+  );
+
   testWidgets('TV search shows animation without opening an anime category', (
     tester,
   ) async {

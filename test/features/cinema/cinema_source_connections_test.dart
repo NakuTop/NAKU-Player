@@ -33,7 +33,7 @@ void main() {
         requestHeaders: const {'X-View': 'source'},
       );
       var apiStatus = 200, sampleStatus = 200, apiReads = 0, mediaReads = 0;
-      var hasSample = true, html = false;
+      var hasSample = true, html = false, denyManifest = false;
       server.listen((r) async {
         final out = r.response;
         if (r.headers.value('X-View') != 'source') {
@@ -56,6 +56,7 @@ void main() {
             }),
           );
         } else if (r.uri.path == '/clip.m3u8') {
+          if (denyManifest) out.statusCode = 403;
           out.write(
             '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\nsegment.ts\n#EXT-X-ENDLIST\n',
           );
@@ -91,10 +92,23 @@ void main() {
       expect(health.record(source)!.ok, isTrue);
       expect(health.connectionLabel(source, media: true), contains('403'));
       expect(health.record(source, media: true)!.mbps, isNull);
+      expect(
+        health.record(source, media: true)!.stage,
+        CinemaMediaStage.segment,
+      );
+      expect(health.connectionLabel(source, media: true), contains('清单可读'));
+      denyManifest = true;
+      await check();
+      expect(
+        health.record(source, media: true)!.stage,
+        CinemaMediaStage.playlist,
+      );
+      expect(health.record(source, media: true)!.playlistRead, isFalse);
+      denyManifest = false;
       final previous = mediaReads;
       apiStatus = 403;
       await check();
-      expect(apiReads, 3);
+      expect(apiReads, 4);
       expect(health.connectionLabel(source), contains('HTTP 403'));
       expect(health.connectionLabel(source, media: true), contains('本次未检测'));
       expect(mediaReads, previous);

@@ -23,6 +23,14 @@ Duration originalStartupTimeout(
   return available < limit ? available : limit;
 }
 
+enum OriginalStartupPhase {
+  startingEngine,
+  findingNodes,
+  requestingVideo,
+  readingVideo,
+  openingVideo,
+}
+
 class OriginalStream {
   OriginalStream(this.originalUrl, this.headers, this.file, this._release);
   final Uri originalUrl;
@@ -303,6 +311,7 @@ class CinemaOriginalEngine {
     OriginalEdition edition, {
     required CancelToken cancel,
     Duration budget = const Duration(seconds: 15),
+    void Function()? onMetadataRequested,
   }) async {
     _idle?.cancel();
     _users++;
@@ -352,6 +361,8 @@ class CinemaOriginalEngine {
           });
         }
       });
+      check();
+      onMetadataRequested?.call();
       final watch = Stopwatch()..start();
       while (watch.elapsed < budget) {
         check();
@@ -396,6 +407,7 @@ class CinemaOriginalEngine {
     bool Function(CinemaVideoMetadata)? acceptsVideo,
     void Function(OriginalSelection)? onFailure,
     void Function()? onFirstBytes,
+    void Function(OriginalStartupPhase)? onStage,
   }) async {
     final choices = [
       first,
@@ -408,6 +420,28 @@ class CinemaOriginalEngine {
     final clock = Stopwatch()..start();
     var finished = 0;
     var receivedPayload = false;
+    final active = <String, OriginalStartupPhase>{};
+    OriginalStartupPhase? reported;
+    void report() {
+      if (onStage == null ||
+          result.isCompleted ||
+          cancel.isCancelled ||
+          active.isEmpty) {
+        return;
+      }
+      // A hedged read can fail while the other rendition is still connecting.
+      // Report the furthest *live* candidate, without keeping its stale status.
+      final stage = active.values.reduce((a, b) => a.index >= b.index ? a : b);
+      if (reported == stage) return;
+      reported = stage;
+      onStage(stage);
+    }
+
+    void stageFor(OriginalSelection choice, OriginalStartupPhase stage) {
+      if (onStage == null) return;
+      active[choice.edition.hash] = stage;
+      report();
+    }
     void fail(Object error) {
       if (!result.isCompleted) result.completeError(error);
     }
@@ -420,14 +454,23 @@ class CinemaOriginalEngine {
       OriginalStream? lease;
       var keep = false;
       try {
+        stageFor(choice, OriginalStartupPhase.startingEngine);
         lease = await open(
           choice.matches,
           choice.edition,
           cancel: token,
           budget: budget - clock.elapsed,
+          onMetadataRequested: onStage == null
+              ? null
+              : () => stageFor(choice, OriginalStartupPhase.findingNodes),
         );
         if (result.isCompleted || token.isCancelled) return;
+        stageFor(choice, OriginalStartupPhase.requestingVideo);
         lease._firstBytes = () {
+          if (result.isCompleted || cancel.isCancelled || token.isCancelled) {
+            return;
+          }
+          stageFor(choice, OriginalStartupPhase.readingVideo);
           receivedPayload = true;
           onFirstBytes?.call();
         };
@@ -443,9 +486,12 @@ class CinemaOriginalEngine {
             throw const FormatException('本机无法播放此版本的实测格式');
           }
         }
+        stageFor(choice, OriginalStartupPhase.openingVideo);
         keep = true;
         result.complete((selection: choice, stream: lease));
       } catch (error) {
+        active.remove(choice.edition.hash);
+        report();
         if (!result.isCompleted && !token.isCancelled) onFailure?.call(choice);
         finished++;
         if (finished == choices.length) {

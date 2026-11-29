@@ -125,6 +125,12 @@ void main() {
           find.byKey(const ValueKey('mobile-destination-variety')),
         );
         await tester.pumpAndSettle();
+        // This test supplies a source catalogue. The initial recent-popular
+        // tab uses the separate chart provider; switch to catalogue browsing.
+        final latest = find.byKey(const ValueKey('catalog-sort-latest'));
+        await tester.ensureVisible(latest);
+        await tester.tap(latest);
+        await tester.pumpAndSettle();
         await tester.scrollUntilVisible(
           find.byKey(const ValueKey('title-card:maccms-feifan::42')),
           120,
@@ -136,10 +142,6 @@ void main() {
               .first,
         );
         expect(find.text('周末综艺'), findsWidgets);
-        final latest = find.byKey(const ValueKey('catalog-sort-latest'));
-        await tester.ensureVisible(latest);
-        await tester.tap(latest);
-        await tester.pumpAndSettle();
         final field = find.byKey(const ValueKey('mobile-search-field'));
         await tester.enterText(field, '星际穿越');
         await tester.testTextInput.receiveAction(TextInputAction.search);

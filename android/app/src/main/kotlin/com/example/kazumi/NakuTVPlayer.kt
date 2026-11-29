@@ -5,6 +5,7 @@ import android.app.Application
 import android.content.Context
 import android.net.Uri
 import android.os.Handler
+import android.os.SystemClock
 import android.os.Looper
 import android.os.Bundle
 import android.util.Log
@@ -200,6 +201,14 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         private var mediaEpoch = 0
         private var compatibilityError: String? = null
         private var droppedFrames = 0
+        private var diagnosticSegment = 0
+        private var diagnosticPhase = ""
+        private var diagnosticTime = -1000L
+        private var seekPosition: Long? = null
+        fun resetDiagnostics() {
+            diagnosticSegment++
+            diagnosticPhase = ""
+        }
         var trackRows: List<Map<String, Any?>> = emptyList()
         private var cues: List<String> = emptyList()
         private val packets = NakuTVPlayerEvents()
@@ -292,6 +301,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             val factory = DefaultMediaSourceFactory(dataSource)
             firstFrame = false
             mediaEpoch++
+            droppedFrames = 0
+            resetDiagnostics()
+            seekPosition = null
             compatibilityError = null
             trackRows = emptyList()
             cues = emptyList()
@@ -306,6 +318,39 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             player.prepare()
             emit(full = true)
             refreshTicker()
+        }
+
+        // Runs on the existing foreground ticker. Sample codec counters at most
+        // once per second during steady playback, without per-frame callbacks.
+        @Suppress("DEPRECATION")
+        private fun sampleDiagnostics(full: Boolean): Map<String, Any?>? {
+            val now = SystemClock.elapsedRealtime()
+            if (player.isPlaying && seekPosition?.let { player.currentPosition >= it + 250L } == true) seekPosition = null
+            val phase = when {
+                player.playbackState == Player.STATE_ENDED -> "ended"
+                player.playbackState == Player.STATE_IDLE -> "idle"
+                !player.playWhenReady -> "paused"
+                player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE -> "waiting"
+                seekPosition != null -> "seeking"
+                !firstFrame -> "starting"
+                player.playbackState == Player.STATE_BUFFERING -> "buffering"
+                player.isPlaying -> "playing"
+                else -> "waiting"
+            }
+            if (!foreground || (!full && phase == diagnosticPhase && now - diagnosticTime < 1000)) return null
+            diagnosticPhase = phase
+            diagnosticTime = now
+            val counters = player.videoDecoderCounters
+            counters?.ensureUpdated()
+            return mapOf("segment" to diagnosticSegment, "time" to now, "phase" to phase,
+                "ahead" to player.totalBufferedDuration.coerceAtLeast(0L),
+                "decoder" to counters?.let { System.identityHashCode(it) },
+                "decoderActive" to counters?.let { it.decoderInitCount > it.decoderReleaseCount },
+                "queuedVideoInputs" to counters?.queuedInputBufferCount,
+                "dropped" to counters?.droppedBufferCount, "rendered" to counters?.renderedOutputBufferCount,
+                "fps" to player.videoFormat?.frameRate?.toDouble(),
+                "rate" to player.playbackParameters.speed.toDouble(),
+                "hz" to runCatching { activity.windowManager.defaultDisplay.refreshRate.toDouble() }.getOrNull())
         }
 
         fun emit(extra: Map<String, Any?> = emptyMap(), full: Boolean = false) {
@@ -324,7 +369,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 "Android TV 播放错误（${it.errorCode}）"
             })?.let { mapOf("error" to it) } ?: emptyMap() else emptyMap()
             val metadata = if (full) mapOf("tracks" to trackRows, "cues" to cues) + replayError + extra else extra
-            val packet = packets.packet(id, snapshot, metadata, full) ?: return
+            val diagnostics = sampleDiagnostics(full)
+            val packet = packets.packet(id, snapshot, if (diagnostics == null) metadata else
+                metadata + ("tvDiagnostics" to diagnostics), full) ?: return
             sink?.success(packet)
         }
 
@@ -361,7 +408,13 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         override fun onIsPlayingChanged(isPlaying: Boolean) { emit(); refreshTicker() }
         override fun onIsLoadingChanged(isLoading: Boolean) { emit() }
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,
-            newPosition: Player.PositionInfo, reason: Int) { emit(); refreshTicker() }
+            newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
+                seekPosition = newPosition.positionMs
+                resetDiagnostics()
+            }
+            emit(); refreshTicker()
+        }
         override fun onVideoSizeChanged(videoSize: VideoSize) { emit() }
         override fun onRenderedFirstFrame() { firstFrame = true; emit() }
         override fun onPlayerError(error: PlaybackException) {
@@ -512,6 +565,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     override fun onActivityResumed(value: Activity) {
         if (value !== activity) return
         foreground = true
+        sessions.values.forEach { it.resetDiagnostics() }
         sessions.values.forEach { it.emit(full = true); it.refreshTicker() }
     }
     override fun onActivityPaused(value: Activity) {

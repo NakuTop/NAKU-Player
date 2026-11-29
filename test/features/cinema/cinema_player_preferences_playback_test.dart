@@ -19,6 +19,7 @@ import 'package:kazumi/features/cinema/cinema_tracks_sheet.dart';
 import 'package:kazumi/features/cinema/cinema_external_subtitles.dart';
 import 'package:kazumi/features/cinema/cinema_danmaku.dart';
 import 'package:kazumi/features/cinema/cinema_tv_native_player.dart';
+import 'package:kazumi/features/cinema/cinema_lan_cast.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -105,7 +106,9 @@ class _OriginalFixture extends CinemaOriginalEngine {
     OriginalEdition edition, {
     required CancelToken cancel,
     Duration budget = const Duration(seconds: 1),
+    void Function()? onMetadataRequested,
   }) async {
+    onMetadataRequested?.call();
     attempts.add(edition.hash);
     if (openGate != null) await openGate!.future;
     if (cancel.isCancelled) throw const FormatException('cancelled');
@@ -621,6 +624,7 @@ void main() {
     CinemaMediaCache? cache,
     int? initialPosition,
     CinemaHistory? resumeHistory,
+    bool castHandoff = false,
     CinemaTitle? selectedTitle,
     CinemaSource? selectedSource,
     List<CinemaTitle> variants = const [],
@@ -653,6 +657,7 @@ void main() {
       title: selectedTitle ?? _title,
       variants: variants,
       episodeIndex: initialEpisode,
+      castHandoff: castHandoff,
       subtitleClientFactory:
           subtitleClientFactory ??
           (originalEngine == null ? null : _EpisodeSubtitleClient.new),
@@ -2539,6 +2544,95 @@ void main() {
       await unmount(tester);
     },
   );
+
+  testWidgets('TV handoff refreshes an expired link before opening and preserves the selected route', (tester) async {
+    final stale = _title.copyWith(routes: [
+      const CinemaRoute(name: 'mp4', episodes: [
+        CinemaEpisode(name: '第1集', url: 'https://fixture.invalid/stale.mp4?Expires=1500000000'),
+      ]),
+      _title.routes[1],
+    ]);
+    final repository = _RotatedHistoryRepository();
+    await mount(tester, {'playerDisableAnimations': true},
+      selectedTitle: stale, initialPosition: 120, repository: repository,
+      castHandoff: true, manualRouteSelection: true,
+    );
+    await tester.pumpAndSettle();
+    expect(repository.calls, 1);
+    expect(backends.single.opened?.uri, 'https://fixture.invalid/new-1.mp4');
+    expect(backends.single.opened?.start, const Duration(seconds: 120));
+    await unmount(tester);
+  });
+
+  testWidgets('opaque cast URL rejected at open refreshes once before any other source', (tester) async {
+    final repository = _RotatedHistoryRepository();
+    final attempts = <String>[];
+    await mount(tester, {'playerDisableAnimations': true},
+      initialPosition: 123, castHandoff: true, manualRouteSelection: true, repository: repository,
+      playerFactory: (config) {
+        final backend = _Backend(config, rejectOpen: (media) {
+          attempts.add(media.uri);
+          return true;
+        });
+        backends.add(backend);
+        return _Player(backend);
+      },
+    );
+    await tester.pumpAndSettle();
+    expect(repository.calls, 1);
+    expect(attempts, ['https://fixture.invalid/1.mp4', 'https://fixture.invalid/new-1.mp4']);
+    await unmount(tester);
+  });
+
+  testWidgets('TV reports only the refreshed cast candidate’s real native first frame', (tester) async {
+    final wasTV = NakuDevice.isTV;
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = wasTV);
+    const channel = MethodChannel('test/tv-rotated-cast');
+    final events = StreamController<dynamic>.broadcast();
+    final opens = <MethodCall>[];
+    final repo = _RotatedHistoryRepository();
+    final frames = CinemaLanCast.instance.frames;
+    bool? rendered;
+    unawaited(frames.start(_title).then((value) { rendered = value; }));
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'open') {
+        opens.add(call);
+        if (opens.length == 1) throw PlatformException(code: 'io', message: 'HTTP error 403');
+        events.add({
+          'id':call.arguments['id'], 'width':1920, 'height':1080,
+          'durationMs':1200000, 'positionMs':call.arguments['positionMs'],
+          'playing':true, 'buffering':false,
+        });
+      }
+      return null;
+    });
+    addTearDown(() async {
+      frames.cancel();
+      await events.close();
+      messenger.setMockMethodCallHandler(channel,null);
+    });
+    await mount(tester, {'playerDisableAnimations':true},
+      viewport: const Size(1280,720), stallFirst: true, castHandoff: true,
+      manualRouteSelection:true, initialPosition:91, repository:repo,
+      playerFactory: (config) => CinemaTVNativePlayer(configuration:config,channel:channel,events:events.stream),
+    );
+    for (var i=0;i<50 && opens.length<2;i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds:10)));
+      await tester.pump(const Duration(milliseconds:50));
+    }
+    expect(repo.calls, 1);
+    expect(opens, hasLength(2));
+    expect(opens.last.arguments['positionMs'], 91000);
+    expect(opens.last.arguments['url'], 'https://fixture.invalid/new-1.mp4');
+    events.add({'id': opens.first.arguments['id'], 'firstFrame':true});
+    await tester.pump();
+    expect(rendered, isNull);
+    events.add({'id': opens.last.arguments['id'], 'firstFrame':true});
+    await tester.pump();
+    expect(rendered, isTrue);
+    await unmount(tester);
+  });
 
   for (final autoPlay in [true, false]) {
     testWidgets(

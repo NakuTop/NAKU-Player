@@ -57,6 +57,31 @@ class Repo extends CinemaRepository {
 }
 
 void main() {
+  test('detects explicit CDN expiry without treating an ID or a TTL as a timestamp', () {
+    final now = DateTime.fromMillisecondsSinceEpoch(1800000000000);
+    for (final expired in ['?expires=1700000000', '?Expires=1700000000000']) {
+      expect(cinemaSavedAddressExpired('https://a.org/m.mp4$expired', now), isTrue);
+    }
+    for (final valid in ['?exp=1900000000', '?id=1700000000', '?expires=600', '?token=opaque']) {
+      expect(cinemaSavedAddressExpired('https://a.org/m.mp4$valid', now), isFalse);
+    }
+  });
+
+  test('rotation keeps episode, edition, season and source identity', () {
+    final old = work('a', episodes: ['第01集', '第02集']);
+    final saved = candidate(old);
+    final rotated = work('a', episodes: ['EP02', 'EP01']);
+    expect(cinemaRefreshedRoute(saved, rotated)?.episodeIndex, 1);
+    expect(cinemaRefreshedRoute(saved, work('b')), isNull);
+    expect(cinemaRefreshedRoute(saved, work('a', year: '2023')), isNull);
+    expect(cinemaRefreshedRoute(saved, work('a', name: '流人第二季')), isNull);
+    expect(cinemaRefreshedRoute(saved, work('a', episodes: ['EP01', '第1集'])), isNull);
+    final wrongEdition = old.copyWith(routes: [
+      CinemaRoute(name:'另一剪辑版',episodes:rotated.routes.single.episodes),
+    ]);
+    expect(cinemaRefreshedRoute(saved, wrongEdition), isNull);
+  });
+
   test(
     'ordinary fallback maps explicit season and episode independent of row order',
     () {

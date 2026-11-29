@@ -98,6 +98,8 @@ import 'cinema_mobile_video_controls.dart';
 import 'cinema_player_entrance.dart';
 import 'cinema_player_poster_light.dart';
 import 'cinema_tv_player_controls.dart';
+import 'cinema_tv_diagnostics.dart';
+import 'cinema_tv_original_startup.dart';
 import 'cinema_tv_motion.dart';
 import 'cinema_tv_media_policy.dart';
 import 'cinema_tv_session.dart';
@@ -266,6 +268,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.offlinePaths,
     this.initialPositionSeconds,
     this.resumeHistory,
+    this.castHandoff = false,
     this.mediaProbe,
     this.mediaCache,
     this.autoSelectBestRoute,
@@ -295,6 +298,7 @@ class CinemaPlayerPage extends StatefulWidget {
   final int episodeIndex;
   final int? initialPositionSeconds;
   final CinemaHistory? resumeHistory;
+  final bool castHandoff;
   @visibleForTesting
   final CinemaMediaProbe? mediaProbe;
   @visibleForTesting
@@ -610,7 +614,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   CinemaPlaybackCandidate? _failoverAnchor;
   _CinemaPlayback? _playback;
   final _recovery = CinemaPlaybackRecovery();
-  bool _historyRefreshed = false;
+  bool _savedAddressChecked = false;
+  int? _refreshingAddressGeneration;
   Timer? _recoveryTimer;
   Timer? _historyTimer;
   Timer? _loadTimer;
@@ -641,6 +646,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool _queueingDownload = false;
   bool _closing = false;
   String _phase = '正在准备播放';
+  ({int generation, OriginalStartupPhase phase})? _tvOriginalStartup;
   String? _error;
   String? _historyError;
   String? _playbackNotice;
@@ -745,6 +751,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   // Keep the existing native video output alive across fullscreen/PiP layouts.
   final _videoSurfaceKey = GlobalKey(debugLabel: 'cinema-video-surface');
   bool _tvControlsVisible = true;
+  bool _tvInfoVisible = false;
   bool _tvSheetOpen = false;
   ({int generation, String message, CinemaPlaybackFailure failure})?
   _tvDeferredFailure;
@@ -754,14 +761,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   final _tvPlayFocus = FocusNode(debugLabel: 'TV play');
   final _tvEpisodeFocus = FocusNode(debugLabel: 'TV episodes');
   final _tvSubtitleFocus = FocusNode(debugLabel: 'TV subtitles');
+  final _tvInfoFocus = FocusNode(debugLabel: 'TV playback info');
   final _tvDanmakuFocus = FocusNode(debugLabel: 'TV danmaku');
   Duration? _tvHeldSeek;
   LogicalKeyboardKey? _tvHeldDirection;
   bool _androidPip = false;
   Timer? _tvControlsTimer;
+  void _toggleTVInfo() {
+    setState(() => _tvInfoVisible = !_tvInfoVisible);
+    _scheduleTVControlsHide();
+  }
+
   void _scheduleTVControlsHide() {
     _tvControlsTimer?.cancel();
     if (!NakuDevice.isTV ||
+        _tvInfoVisible ||
         _tvSheetOpen ||
         _tvTimeline.active ||
         _loading ||
@@ -801,6 +815,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
+    }
+    if (_playback?.player is CinemaTVNativePlayer &&
+        (key == LogicalKeyboardKey.info ||
+            (_loading && key == LogicalKeyboardKey.arrowUp))) {
+      if (event is KeyDownEvent) _toggleTVInfo();
+      return KeyEventResult.handled;
     }
     if (!_tvControlsVisible) {
       if (key == LogicalKeyboardKey.select ||
@@ -843,6 +863,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvEpisodeFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
+      _tvInfoFocus,
     ];
     if (_tvControlsVisible &&
         !_tvTimelineFocus.hasFocus &&
@@ -1170,11 +1191,60 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
   }
 
-  Future<void> _startInitialPlayback({int? resumeAt}) => _startPlayback(
-    anchor: _selection,
-    resumeAt: resumeAt ?? widget.initialPositionSeconds,
-    initial: true,
-  );
+  bool _isSavedRoute(CinemaPlaybackCandidate? candidate) {
+    if (candidate == null ||
+        widget.offlinePaths != null ||
+        widget.resumeHistory == null && !widget.castHandoff ||
+        candidate.source.kind == CinemaSourceKind.direct ||
+        candidate.source.id == originalCatalogSource.id ||
+        candidate.source.id == cinemaNASSource.id ||
+        candidate.title.key != widget.title.key) return false;
+    final route = widget.title.routes.elementAtOrNull(widget.routeIndex);
+    final episode = route?.episodes.elementAtOrNull(widget.episodeIndex);
+    return episode != null &&
+        candidate.route.name == route!.name &&
+        candidate.episode.name == episode.name &&
+        candidate.episode.url == episode.url;
+  }
+
+  Future<CinemaPlaybackCandidate?> _refreshSavedAddress(
+    CinemaPlaybackCandidate saved,
+  ) async {
+    _savedAddressChecked = true;
+    setState(() => _phase = '正在更新本集播放地址');
+    try {
+      final title = await _catalogue.refresh(saved.title).timeout(
+        const Duration(seconds: 4),
+      );
+      final fresh = cinemaRefreshedRoute(saved, title);
+      if (fresh == null ||
+          fresh.episode.url == saved.episode.url &&
+              cinemaUsesDirectMedia(saved.source, saved.route, saved.episode)) {
+        return null;
+      }
+      return fresh;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _startInitialPlayback({int? resumeAt}) async {
+    final saved = _selection;
+    var anchor = saved;
+    if (!_savedAddressChecked &&
+        saved != null && _isSavedRoute(saved) &&
+        cinemaSavedAddressExpired(saved.episode.url, DateTime.now())) {
+      final generation = ++_generation;
+      anchor = await _refreshSavedAddress(saved) ?? saved;
+      if (!_isCurrent(generation)) return;
+    }
+    await _startPlayback(
+      anchor: anchor,
+      resumeAt: resumeAt ?? widget.initialPositionSeconds,
+      initial: true,
+      resumeSavedRoute: _isSavedRoute(saved),
+    );
+  }
 
   Future<void> _selectEpisode(
     int routeIndex,
@@ -1206,6 +1276,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     required CinemaPlaybackCandidate? anchor,
     int? resumeAt,
     bool initial = false,
+    bool resumeSavedRoute = false,
     bool? playWhenReady,
   }) async {
     if (_closing) return;
@@ -1229,7 +1300,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           title: anchor.title,
         );
     final automaticSelection =
-        _autoBestRoute && !_manualRouteSelection && widget.offlinePaths == null;
+        _autoBestRoute && !_manualRouteSelection && widget.offlinePaths == null &&
+        !resumeSavedRoute;
     _preparePlayerEntrance(selectionChanged: !initial);
     _cancelRouteProbe();
     final generation = ++_generation;
@@ -2004,8 +2076,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           onFailure: (s) {
             if (_isCurrent(generation)) _triedOriginals.add(s.edition.hash);
           },
+          onStage: !NakuDevice.isTV
+              ? null
+              : (phase) {
+                  if (_isCurrent(generation) && !cancel.isCancelled) {
+                    setState(() => _tvOriginalStartup = (
+                      generation: generation,
+                      phase: phase,
+                    ));
+                  }
+                },
           onFirstBytes: () {
-            if (_isCurrent(generation) && _phase != '正在缓冲本集首段') {
+            if (!NakuDevice.isTV &&
+                _isCurrent(generation) &&
+                _phase != '正在缓冲本集首段') {
               setState(() => _phase = '正在缓冲本集首段');
             }
           },
@@ -3578,8 +3662,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _observeNativeFirstFrame(_CinemaPlayback playback) {
     if (playback.firstFrameObserved) return;
     playback.firstFrameObserved = true;
-    if (widget.videoSurfaceBuilder != null) {
-      // An injected test surface has no native texture/controller to signal.
+    if (widget.videoSurfaceBuilder != null &&
+        !(widget.castHandoff && playback.player is CinemaTVNativePlayer)) {
+      // An injected surface has no texture. For cast receipts Media3's
+      // independent frame event is still required, even with a test surface.
       playback.firstFrameRendered = true;
       return;
     }
@@ -3598,6 +3684,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               setState(() => playback.firstFrameRendered = true);
               if (_original != null && playback.ready) _finishOriginalStartup();
               _recordFirstFrame(playback);
+              if (widget.castHandoff && NakuDevice.isTV) {
+                final sent = CinemaPlaybackCandidate(
+                  title: widget.title, source: widget.source,
+                  routeIndex: widget.routeIndex, episodeIndex: widget.episodeIndex,
+                );
+                final target = cinemaRefreshedRoute(sent, playback.title);
+                if (target?.routeIndex == playback.routeIndex &&
+                    target?.episodeIndex == playback.episodeIndex) {
+                  CinemaLanCast.instance.frames.presented(widget.title);
+                }
+              }
               playback.logStage('first-frame-rendered');
             },
             onError: (Object error, StackTrace _) {
@@ -3632,6 +3729,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       media: true,
       confirmedVideo: true,
       firstFrameMs: rendered ? clock.elapsedMilliseconds : null,
+      stage: rendered ? CinemaMediaStage.firstFrame : null,
     );
   }
 
@@ -3806,12 +3904,33 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
   }
 
+  Future<void> _reopenSavedAfterFailure(
+    CinemaPlaybackCandidate saved, int generation, String message,
+    CinemaPlaybackFailure failure,
+  ) async {
+    _refreshingAddressGeneration = generation;
+    final position = _positionForEpisode(saved.routeIndex, saved.episodeIndex);
+    final fresh = await _refreshSavedAddress(saved);
+    if (!_isCurrent(generation)) return;
+    _refreshingAddressGeneration = null;
+    if (fresh == null) {
+      _fail(generation, message, failure: failure);
+      return;
+    }
+    await _playEpisode(
+      fresh.routeIndex, fresh.episodeIndex,
+      title: fresh.title, source: fresh.source, resumeAt: position,
+      automatic: true, playWhenReady: _pendingPlayIntent,
+    );
+  }
+
   void _fail(
     int generation,
     String message, {
     CinemaPlaybackFailure failure = CinemaPlaybackFailure.unknown,
   }) {
-    if (!_isCurrent(generation) || _recoveryTimer != null) return;
+    if (!_isCurrent(generation) ||
+        _recoveryTimer != null || _refreshingAddressGeneration == generation) return;
     _cancelTVBackground('当前播放正在恢复', reset: true);
     if (NakuDevice.isTV && _tvSheetOpen) {
       _tvDeferredFailure = (
@@ -3822,6 +3941,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     final selection = _selection;
+    if (widget.offlinePaths == null && _original == null) {
+      final started = _playback?.firstFrameRendered == true;
+      _health.observe(_source, ok: false, media: true,
+        stage: started ? CinemaMediaStage.playback : CinemaMediaStage.startup,
+        reason: switch (failure) {
+          CinemaPlaybackFailure.accessDenied => '访问被拒绝',
+          CinemaPlaybackFailure.unavailable => '地址不可用',
+          CinemaPlaybackFailure.decoder => '解码失败',
+          CinemaPlaybackFailure.format => '格式不兼容',
+          CinemaPlaybackFailure.transientNetwork => '传输中断',
+          CinemaPlaybackFailure.unknown => started ? '视频未能继续' : '未能出画',
+        });
+    }
     if (NakuDevice.isTV && _original == null) {
       _mediaProbe.invalidate();
       final uri = Uri.tryParse(_playback?.mediaUrl ?? '');
@@ -3831,6 +3963,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (_original != null) {
       unawaited(_advanceAfterFailure(message));
+      return;
+    }
+    if (!_savedAddressChecked && _isSavedRoute(selection) &&
+        failure != CinemaPlaybackFailure.decoder &&
+        failure != CinemaPlaybackFailure.format) {
+      unawaited(_reopenSavedAfterFailure(selection!, generation, message, failure));
       return;
     }
     if ((_playback?.ready != true ||
@@ -3891,9 +4029,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
       });
       return;
-    }
-    if (widget.offlinePaths == null && _original == null) {
-      _health.observe(_source, ok: false, media: true, reason: '视频未能继续');
     }
     if (_downgradeTVHLS(failure) || _downgradeTVNAS(generation, failure)) {
       return;
@@ -4049,7 +4184,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final failedOriginal = _original != null;
     if (widget.offlinePaths != null ||
         !explicit &&
-            Platform.isMacOS &&
+            (Platform.isMacOS || widget.castHandoff) &&
             _manualRouteSelection &&
             !failedOriginal &&
             !_usesNASPlayback) {
@@ -4141,45 +4276,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           return;
         }
       }
-    }
-    // A saved URL may rotate. Refresh this exact history source once, map the
-    // episode by URL/name (never stale indexes), then retain normal failover.
-    final history = widget.resumeHistory;
-    final savedSelection = history == null
-        ? null
-        : cinemaResumeSelection(_title, history);
-    if (!_historyRefreshed &&
-        history != null &&
-        savedSelection?.routeIndex == _routeIndex &&
-        savedSelection?.episodeIndex == _episodeIndex &&
-        _source.kind != CinemaSourceKind.direct) {
-      _historyRefreshed = true;
-      final previous = _selection;
-      setState(() => _phase = '正在更新历史记录的播放地址');
-      try {
-        final fresh = await _catalogue.refresh(history.title);
-        if (!_isCurrent(generation)) return;
-        final selection = cinemaResumeSelection(fresh, history);
-        if (selection != null &&
-            fresh
-                    .routes[selection.routeIndex]
-                    .episodes[selection.episodeIndex]
-                    .url !=
-                previous?.episode.url) {
-          await _playEpisode(
-            selection.routeIndex,
-            selection.episodeIndex,
-            title: fresh,
-            source: _source,
-            resumeAt: position,
-            automatic: true,
-          );
-          return;
-        }
-      } catch (_) {
-        /* Continue the bounded alternate-source scan. */
-      }
-      if (!_isCurrent(generation)) return;
     }
     while (_isCurrent(generation) && anchor != null && !_attempts.exhausted) {
       final next = await _catalogue.firstMatching(
@@ -4365,15 +4461,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       final key = _selection?.key;
       if (key != null) _updateProbeDisplay(() => _probeResults[key] = result);
-      _health.observe(
-        _source,
-        ok: result.ok,
-        media: true,
-        confirmedVideo: result.confirmedQualityTier > 0,
-        mbps: result.mbps,
-        latencyMs: result.firstByteMs,
-        reason: result.reason,
-      );
+      _health.observeProbe(_source, result);
     } catch (_) {
       // Optional diagnostics must not fail the current media route.
     } finally {
@@ -4686,15 +4774,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final seen = <String>{};
           for (final candidate in target.candidates) {
             if (seen.add(candidate.source.id)) {
-              _health.observe(
-                candidate.source,
-                ok: result.ok,
-                media: true,
-                confirmedVideo: result.confirmedQualityTier > 0,
-                mbps: result.mbps,
-                latencyMs: result.firstByteMs,
-                reason: result.reason,
-              );
+              _health.observeProbe(candidate.source, result);
             }
           }
         },
@@ -5171,6 +5251,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvEpisodeFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
+      _tvInfoFocus,
     ]) {
       node.dispose();
     }
@@ -5222,7 +5303,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         return;
       }
       if (!didPop && NakuDevice.isTV && _fullscreen) {
-        if (_tvTimeline.active) {
+        if (_tvInfoVisible) {
+          _toggleTVInfo();
+          _tvInfoFocus.requestFocus();
+        } else if (_tvTimeline.active) {
           _tvTimeline.cancel();
         } else if (_tvControlsVisible && !_loading && _error == null) {
           setState(() => _tvControlsVisible = false);
@@ -5651,6 +5735,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (_canChooseSource) _tvSourceFocus,
         _tvSubtitleFocus,
         _tvDanmakuFocus,
+        if (playback.player is CinemaTVNativePlayer) _tvInfoFocus,
       ],
       onActivity: _scheduleTVControlsHide,
       child: Column(
@@ -5759,6 +5844,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 icon: const Icon(Icons.comment_outlined, size: 22),
                 label: const Text('弹幕', style: TextStyle(fontSize: 17)),
               ),
+              if (playback.player is CinemaTVNativePlayer)
+                OutlinedButton.icon(
+                  focusNode: _tvInfoFocus,
+                  style: _tvButtonStyle(),
+                  onPressed: _toggleTVInfo,
+                  icon: const Icon(Icons.info_outline, size: 22),
+                  label: const Text('播放信息'),
+                ),
             ],
           ),
         ],
@@ -5813,11 +5906,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 else
                   Icon(Icons.error_outline_rounded, color: _copper, size: 38),
                 const SizedBox(height: 22),
-                Text(
-                  _error ?? (_loading ? _phase : '正在等待视频首帧'),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(fontSize: 21, height: 1.5),
-                ),
+                if (_error == null && _tvOriginalStartup?.generation == _generation)
+                  CinemaTVOriginalStartupLabel(
+                    key: ValueKey(_generation),
+                    phase: _tvOriginalStartup!.phase,
+                    diagnostics: switch (_playback?.player) {
+                      CinemaTVNativePlayer p => p.diagnostics,
+                      _ => null,
+                    },
+                  )
+                else
+                  Text(
+                    _error ?? (_loading ? _phase : '正在等待视频首帧'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 21, height: 1.5),
+                  ),
                 const SizedBox(height: 22),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -6656,6 +6759,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               Align(
                 alignment: Alignment.bottomCenter,
                 child: _tvControlOverlay(playback),
+              ),
+            if (playback?.player case final CinemaTVNativePlayer native
+                when NakuDevice.isTV && _tvInfoVisible && _error == null)
+              SafeArea(
+                child: Align(
+                  alignment: Alignment.topRight,
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: CinemaTVPlaybackInfo(
+                      diagnostics: native.diagnostics,
+                      original: _original != null,
+                      offline: widget.offlinePaths != null,
+                    ),
+                  ),
+                ),
               ),
             if (NakuDevice.isTV && _tvHeldSeek != null)
               Center(

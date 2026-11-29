@@ -31,7 +31,9 @@ class _RangeEngine extends CinemaOriginalEngine {
     OriginalEdition edition, {
     required CancelToken cancel,
     Duration budget = const Duration(seconds: 15),
+    void Function()? onMetadataRequested,
   }) async {
+    onMetadataRequested?.call();
     opened.add(edition.hash);
     return OriginalStream(
       origin.resolve(edition.hash),
@@ -46,7 +48,85 @@ class _RangeEngine extends CinemaOriginalEngine {
 
 void main() {
   test(
-    'a Matroska stream primes its remote Cues and Tags without reading the intervening film',
+    'hedged startup reports real file/byte events and retires a failed reader',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final engine = _RangeEngine(Uri.parse('http://127.0.0.1:${server.port}'));
+      final first = _edition('primary', 10), other = _edition('backup', 8);
+      final matches = OriginalMatches(
+        OriginalWork(names: ['Film'], years: {'2020'}),
+        [first, other],
+      );
+      final stages = <OriginalStartupPhase>[];
+      final backupWaiting = Completer<void>(), receiving = Completer<void>();
+      final primaryFinish = Completer<void>(), backupFinish = Completer<void>();
+      final readingBackup = Completer<void>();
+      server.listen((r) async {
+        try {
+          r.response
+            ..statusCode = 206
+            ..headers.set('Content-Range', 'bytes 0-65535/65536');
+          if (r.uri.path == '/primary') {
+            r.response.add(Uint8List(16384));
+            await r.response.flush();
+            await primaryFinish
+                .future; // Truncated range, only the other file remains.
+          } else {
+            backupWaiting.complete();
+            await backupFinish.future;
+            r.response.add(Uint8List(65536));
+          }
+          await r.response.close();
+        } on IOException {
+          // Losing HTTP ranges are cancelled when a version wins.
+        }
+      });
+      try {
+        final opening = engine.openPlayable(
+          (matches: matches, edition: first),
+          alternate: (matches: matches, edition: other),
+          hedge: const Duration(milliseconds: 10),
+          cancel: CancelToken(),
+          onStage: (s) {
+            stages.add(s);
+            if (s == OriginalStartupPhase.readingVideo &&
+                !receiving.isCompleted) {
+              receiving.complete();
+            }
+            if (s == OriginalStartupPhase.requestingVideo &&
+                receiving.isCompleted &&
+                !readingBackup.isCompleted) {
+              readingBackup.complete();
+            }
+          },
+        );
+        await Future.wait([backupWaiting.future, receiving.future]);
+        expect(stages, [
+          OriginalStartupPhase.startingEngine,
+          OriginalStartupPhase.findingNodes,
+          OriginalStartupPhase.requestingVideo,
+          OriginalStartupPhase.readingVideo,
+        ]);
+        primaryFinish.complete();
+        await readingBackup.future.timeout(const Duration(seconds: 5));
+        expect(stages.last, OriginalStartupPhase.requestingVideo);
+        backupFinish.complete();
+        final winner = await opening;
+        expect(winner.selection.edition.hash, other.hash);
+        expect(stages.sublist(stages.length - 2), [
+          OriginalStartupPhase.readingVideo,
+          OriginalStartupPhase.openingVideo,
+        ]);
+        await winner.stream.close();
+      } finally {
+        if (!primaryFinish.isCompleted) primaryFinish.complete();
+        if (!backupFinish.isCompleted) backupFinish.complete();
+        await server.close(force: true);
+      }
+    },
+  );
+  test(
+    'a verified Matroska stream opens while its shared tail index is still pending',
     () async {
       final fileSize = 3 << 20;
       final indexStart = 2 << 20;
@@ -87,8 +167,12 @@ void main() {
           0xa0,
           ...seek([0x1c, 0x53, 0xbb, 0x6b], indexStart - header.length),
           ...seek([0x12, 0x54, 0xc3, 0x67], indexStart + 2048 - header.length),
+          // A 3840 x 2160 video TrackEntry makes this a playable MKV prefix.
+          0x16, 0x54, 0xae, 0x6b, 0x8f, 0xae, 0x8d, 0x83, 0x81, 1,
+          0xe0, 0x88, 0xb0, 0x82, 0x0f, 0x00, 0xba, 0x82, 0x08, 0x70,
         ]);
-      final indexRead = Completer<void>(), ranges = <String>[];
+      final indexRead = Completer<void>(), deliverIndex = Completer<void>();
+      final indexSent = Completer<void>(), ranges = <String>[];
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       server.listen((r) async {
         final range = r.headers.value('Range')!;
@@ -99,15 +183,14 @@ void main() {
           ..statusCode = 206
           ..headers.set('Content-Range', 'bytes $a-$b/$fileSize');
         if (a == 0) {
-          r.response.add(head.sublist(0, 32768));
-          await r.response.flush();
-          await indexRead.future.timeout(const Duration(seconds: 2));
-          r.response.add(head.sublist(32768));
+          r.response.add(head);
         } else {
-          r.response.add(Uint8List(b - a + 1));
           indexRead.complete();
+          await deliverIndex.future;
+          r.response.add(Uint8List(b - a + 1));
         }
         await r.response.close();
+        if (a != 0) indexSent.complete();
       });
       try {
         final url = Uri.parse('http://127.0.0.1:${server.port}/episode.mkv');
@@ -117,16 +200,23 @@ void main() {
           OriginalFile(1, 'S01E01.mkv', fileSize),
           () async {},
         );
-        await CinemaOriginalEngine().readOriginalHead(
+        final metadata = await CinemaOriginalEngine().readOriginalHead(
           lease,
           CancelToken(),
           const Duration(seconds: 5),
         );
+        expect(metadata?.width, 3840);
+        expect(lease.hasPrimedMedia, isTrue);
+        await indexRead.future.timeout(const Duration(seconds: 2));
+        deliverIndex.complete();
+        await indexSent.future;
+        await lease.close();
         expect(ranges, [
           'bytes=0-393215',
           'bytes=$indexStart-${indexStart + 2048 + 128 * 1024 - 1}',
         ]);
       } finally {
+        if (!deliverIndex.isCompleted) deliverIndex.complete();
         await server.close(force: true);
       }
     },

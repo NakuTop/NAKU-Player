@@ -160,11 +160,19 @@ class CinemaMediaTransport {
 
 enum CinemaQualityEvidence { unknown, manifest, videoHeader }
 
+enum CinemaMediaStage {
+  playlist('播放清单'), segment('视频分片'), file('视频文件'), startup('起播'), firstFrame('首帧'), playback('播放中');
+  const CinemaMediaStage(this.label);
+  final String label;
+}
+
 class CinemaMediaProbeResult {
   const CinemaMediaProbeResult({
     required this.ok,
     required this.elapsedMs,
     this.firstByteMs,
+    this.stage,
+    this.playlistRead = false,
     this.mbps,
     this.width,
     this.height,
@@ -175,6 +183,8 @@ class CinemaMediaProbeResult {
     this.hasUhdVariant = false,
     this.qualityEvidence = CinemaQualityEvidence.unknown,
   });
+  final CinemaMediaStage? stage;
+  final bool playlistRead;
   final String codec;
   final List<Uri> hlsVariants;
   final bool hasUhdVariant;
@@ -210,7 +220,7 @@ class CinemaMediaProbeResult {
                 : mbps! * 1000000 > bitrate! * 1.3 * CinemaPlaybackBufferPolicy(rate).rate
                 ? ' · 码率余量充足'
                 : ' · 码率余量偏低'}'
-      : reason;
+      : [if (playlistRead) '清单可读', if (stage != null) stage!.label, reason].join(' · ');
 }
 
 /// Reads actual media bytes, not the catalogue API. Samples are capped at 2 MiB
@@ -315,12 +325,15 @@ class CinemaMediaProbe {
     var codec = '';
     var hasUhdVariant = false;
     final selectedVariants = <Uri>[];
+    var stage = CinemaMediaStage.file;
+    var playlistRead = false;
     try {
       var target = Uri.parse(url);
       if (!['http', 'https'].contains(target.scheme)) {
         throw const FormatException('仅支持网络视频');
       }
       if (hls || target.path.toLowerCase().endsWith('.m3u8')) {
+        stage = CinemaMediaStage.playlist;
         for (var depth = 0; depth < 4; depth++) {
           final document = await transport.read(
             target,
@@ -371,6 +384,9 @@ class CinemaMediaProbe {
             break;
           }
         }
+        if (sampleResource == null) throw const FormatException('清单嵌套层数过多');
+        playlistRead = true;
+        stage = CinemaMediaStage.segment;
       }
       CinemaVideoMetadata? metadata;
       final keys = <Uri, Uint8List?>{};
@@ -519,6 +535,8 @@ class CinemaMediaProbe {
       }
       if (token.isCancelled) throw const FormatException('检测已取消');
       return CinemaMediaProbeResult(
+        stage: stage,
+        playlistRead: playlistRead,
         ok: true,
         elapsedMs: timer.elapsedMilliseconds,
         firstByteMs: firstByte,
@@ -533,6 +551,8 @@ class CinemaMediaProbe {
       );
     } catch (error) {
       return CinemaMediaProbeResult(
+        stage: stage,
+        playlistRead: playlistRead,
         ok: false,
         elapsedMs: timer.elapsedMilliseconds,
         hasUhdVariant: hasUhdVariant,

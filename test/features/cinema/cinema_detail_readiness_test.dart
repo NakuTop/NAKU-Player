@@ -165,6 +165,7 @@ class _OriginalEngine extends CinemaOriginalEngine {
     OriginalEdition edition, {
     required CancelToken cancel,
     Duration budget = const Duration(seconds: 15),
+    void Function()? onMetadataRequested,
   }) => throw StateError('Opening the detail page must not start any torrent');
 }
 

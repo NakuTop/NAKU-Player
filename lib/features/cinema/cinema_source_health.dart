@@ -5,7 +5,8 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'cinema_models.dart';
-import 'cinema_media_transport.dart' show CinemaMediaProbeResult;
+import 'cinema_media_transport.dart'
+    show CinemaMediaProbeResult, CinemaMediaStage;
 
 class CinemaHealthRecord {
   const CinemaHealthRecord({
@@ -17,10 +18,13 @@ class CinemaHealthRecord {
     this.mbps,
     this.reason = '',
     this.confirmedVideo = false,
+    this.stage,
+    this.playlistRead = false,
     this.retryAt,
   });
   final DateTime checkedAt;
-  final bool ok, confirmedVideo;
+  final bool ok, confirmedVideo, playlistRead;
+  final CinemaMediaStage? stage;
   final int failures;
   final int? latencyMs, firstFrameMs;
   final double? mbps;
@@ -30,6 +34,8 @@ class CinemaHealthRecord {
     'at': checkedAt.toIso8601String(),
     'ok': ok,
     'confirmedVideo': confirmedVideo,
+    if (stage != null) 'stage': stage!.name,
+    if (playlistRead) 'playlistRead': true,
     'failures': failures,
     'latencyMs': latencyMs,
     'firstFrameMs': firstFrameMs,
@@ -47,6 +53,10 @@ class CinemaHealthRecord {
     return CinemaHealthRecord(
       checkedAt: at,
       ok: value['ok'],
+      stage: CinemaMediaStage.values
+          .where((s) => s.name == value['stage'])
+          .firstOrNull,
+      playlistRead: value['playlistRead'] == true,
       confirmedVideo: value['confirmedVideo'] == true,
       failures: integer('failures') ?? 0,
       latencyMs: integer('latencyMs'),
@@ -147,6 +157,8 @@ class CinemaSourceHealth extends ChangeNotifier {
     required bool ok,
     bool media = false,
     bool confirmedVideo = false,
+    CinemaMediaStage? stage,
+    bool playlistRead = false,
     int? latencyMs,
     int? firstFrameMs,
     double? mbps,
@@ -165,6 +177,8 @@ class CinemaSourceHealth extends ChangeNotifier {
         : 60;
     _records[key] = CinemaHealthRecord(
       confirmedVideo: confirmedVideo,
+      stage: stage,
+      playlistRead: playlistRead,
       checkedAt: _now(),
       ok: ok,
       failures: failures,
@@ -178,6 +192,8 @@ class CinemaSourceHealth extends ChangeNotifier {
     );
     final event = CinemaHealthRecord(
       confirmedVideo: confirmedVideo,
+      stage: stage,
+      playlistRead: playlistRead,
       checkedAt: _now(),
       ok: ok,
       failures: failures,
@@ -199,6 +215,20 @@ class CinemaSourceHealth extends ChangeNotifier {
         unawaited(flush());
       });
     }
+  }
+
+  void observeProbe(CinemaSource source, CinemaMediaProbeResult result) {
+    observe(
+      source,
+      media: true,
+      ok: result.ok,
+      confirmedVideo: result.confirmedQualityTier > 0,
+      stage: result.stage,
+      playlistRead: result.playlistRead,
+      latencyMs: result.firstByteMs,
+      mbps: result.mbps,
+      reason: result.reason.isEmpty ? '样片未能读取' : result.reason,
+    );
   }
 
   static String _failure(Object error) {
@@ -246,7 +276,16 @@ class CinemaSourceHealth extends ChangeNotifier {
         : item.latencyMs != null
         ? ' · ${item.latencyMs} ms'
         : '';
-    final reading = '$status$metric · $time';
+    final evidence = [
+      if (media && item.playlistRead) '清单可读',
+      if (media &&
+          item.stage != null &&
+          item.stage != CinemaMediaStage.firstFrame)
+        item.stage!.label,
+      '$status$metric',
+      time,
+    ];
+    final reading = evidence.join(' · ');
     return note == null ? reading : '$note · 上次检测 $reading';
   }
 
@@ -313,15 +352,7 @@ class CinemaSourceHealth extends ChangeNotifier {
                     ? '目录未提供可测样片'
                     : '样片仅提供 4K';
               } else {
-                observe(
-                  source,
-                  ok: result.ok,
-                  media: true,
-                  confirmedVideo: result.confirmedQualityTier > 0,
-                  latencyMs: result.firstByteMs,
-                  mbps: result.mbps,
-                  reason: result.reason.isEmpty ? '样片未能读取' : result.reason,
-                );
+                observeProbe(source, result);
               }
             }
           } catch (error) {

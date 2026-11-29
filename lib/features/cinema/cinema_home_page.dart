@@ -300,6 +300,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   String _tvSearchFilter = 'all', _tvSubmittedQuery = '';
   final _tvQuery = TextEditingController();
   final _tvSearchFocus = FocusNode(debugLabel: 'tv-search-input');
+  final _tvSearchResultsNav = FocusNode(debugLabel: 'tv-search-results-nav');
   final _tvHomeFocus = FocusNode(debugLabel: 'tv-home-nav');
   Map<String, dynamic> _tvSession = {};
   Timer? _tvSessionTimer;
@@ -428,6 +429,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                         routeIndex: road,
                         episodeIndex: episode,
                         initialPositionSeconds: position,
+                        castHandoff: true,
                         // The phone has already selected this route. Open it
                         // immediately; probing first would delay LAN handoff.
                         autoSelectBestRoute: false,
@@ -488,6 +490,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   routeIndex: road,
                   episodeIndex: episode,
                   initialPositionSeconds: position,
+                  castHandoff: true,
+                  autoSelectBestRoute: false,
+                  manualRouteSelection: true,
                 ),
               ),
             ),
@@ -1163,6 +1168,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     _tvSessionTimer?.cancel();
     _tvQuery.dispose();
     _tvSearchFocus.dispose();
+    _tvSearchResultsNav.dispose();
     _tvHomeFocus.dispose();
     _sectionSwipe.dispose();
     _moyuSession.dispose();
@@ -2880,11 +2886,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     _tvHomeFocus.requestFocus();
   }
 
-  Future<void> _tvRunSearch() async {
+  Future<void> _tvRunSearch({bool fromInput = false}) async {
     final query = _tvQuery.text.trim();
     setState(() => _tvSubmittedQuery = query);
     if (query.isEmpty) return;
-    _tvSearchFocus.unfocus();
+    if (fromInput) {
+      // Leaving the IME at an editable field traps vertical arrows in its
+      // editing shortcuts. Continue from the selected results filter instead.
+      _tvSearchResultsNav.requestFocus();
+    } else {
+      _tvSearchFocus.unfocus();
+    }
     _search.text = query;
     if (_tvSearchFilter != 'nas') await _runSearch();
   }
@@ -3283,7 +3295,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             controller: _tvQuery,
             focusNode: _tvSearchFocus,
             textInputAction: TextInputAction.search,
-            onSubmitted: (_) => _tvRunSearch(),
+            onSubmitted: (_) => _tvRunSearch(fromInput: true),
             style: const TextStyle(fontSize: 20),
             decoration: InputDecoration(
               hintText: '搜索电影、剧集、综艺与 NAS',
@@ -3314,7 +3326,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   if (option.$1 != 'nas' && _tvSubmittedQuery.isNotEmpty) {
                     unawaited(_tvRunSearch());
                   }
-                }, selected: _tvSearchFilter == option.$1),
+                }, selected: _tvSearchFilter == option.$1,
+                  focusNode: _tvSearchFilter == option.$1 ? _tvSearchResultsNav : null,
+                ),
             ],
           ),
         ),
@@ -3353,29 +3367,40 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     );
   }
 
-  Widget _tvGrid(
-    List<CinemaTitle> titles, {
-    bool history = false,
-  }) => GridView.builder(
-    key: PageStorageKey(
-      'tv-library-${_tvDestination.name}-$_tvHistory-$_tvSearchFilter-$_tvSubmittedQuery',
-    ),
-    padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 32),
-    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: _tvColumns,
-      childAspectRatio: .61,
-      crossAxisSpacing: 24,
-      mainAxisSpacing: 28,
-    ),
-    itemCount: titles.length,
-    itemBuilder: (_, i) => _titleCard(
-      titles[i],
-      variants: _catalogView.variants[titles[i].key] ?? const [],
-      onOpen: history
-          ? () => _openTitle(titles[i], resume: _store.historyFor(titles[i]))
-          : null,
-    ),
-  );
+  Widget _tvGrid(List<CinemaTitle> titles, {bool history = false}) {
+    final view = _catalogView;
+    String slot(CinemaTitle t) =>
+        _tvDestination == _TVDestination.search ? view.slotOf(t) : t.key;
+    final indices = {
+      for (final (i, t) in titles.indexed)
+        ValueKey('poster-slot:${slot(t)}'): i,
+    };
+    return GridView.builder(
+      findChildIndexCallback: (key) => indices[key],
+      key: PageStorageKey(
+        'tv-library-${_tvDestination.name}-$_tvHistory-$_tvSearchFilter-$_tvSubmittedQuery',
+      ),
+      padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 32),
+      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: _tvColumns,
+        childAspectRatio: .61,
+        crossAxisSpacing: 24,
+        mainAxisSpacing: 28,
+      ),
+      itemCount: titles.length,
+      itemBuilder: (_, i) => KeyedSubtree(
+        key: ValueKey('poster-slot:${slot(titles[i])}'),
+        child: _titleCard(
+          titles[i],
+          variants: view.variants[titles[i].key] ?? const [],
+          onOpen: history
+              ? () =>
+                    _openTitle(titles[i], resume: _store.historyFor(titles[i]))
+              : null,
+        ),
+      ),
+    );
+  }
 
   Widget _tvMine() => Column(
     children: [
@@ -4423,31 +4448,19 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               .where((title) => !featuredKeys.contains(title.key))
               .toList();
     final wallIndices = {
-      for (var index = 0; index < wallItems.length; index++)
-        wallItems[index].key: index,
+      for (final (index, title) in wallItems.indexed)
+        ValueKey('poster-slot:${view.slotOf(title)}'): index,
     };
-    // SliverLayoutBuilder receives new scrollOffset/cache constraints on every
-    // scroll frame. Keep the child delegate stable within this catalogue build
-    // so those geometry updates do not rebuild every mounted poster, rating and
-    // resource badge. Data, sorting and filtering create a fresh delegate here.
     final wallChildren = SliverChildBuilderDelegate(
       (context, index) {
-        final t = wallItems[index];
-        final card = _titleCard(t, variants: variantsByKey[t.key] ?? const []);
-        return unified && t.sourceId == originalCatalogSource.id
-            ? KeyedSubtree(
-                key: ValueKey('discovery-title:${t.id}'),
-                child: card,
-              )
-            : card;
+        final title = wallItems[index];
+        return KeyedSubtree(
+          key: ValueKey('poster-slot:${view.slotOf(title)}'),
+          child: _titleCard(title, variants: variantsByKey[title.key] ?? const []),
+        );
       },
       childCount: wallItems.length,
-      findChildIndexCallback: (key) =>
-          key is ValueKey<String> && key.value.startsWith('title-card:')
-          ? wallIndices[key.value.substring('title-card:'.length)]
-          : key is ValueKey<String> && key.value.startsWith('discovery-title:')
-          ? wallIndices['${originalCatalogSource.id}::${key.value.substring('discovery-title:'.length)}']
-          : null,
+      findChildIndexCallback: (key) => wallIndices[key],
     );
     // Keep this widget stable across scroll-only sliver constraint updates.
     final featuredWall = featured.isEmpty
@@ -5149,114 +5162,123 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     ].where((s) => s.isNotEmpty).join(' · ');
     return CinemaTVFocus(
       child: InkWell(
-        key: ValueKey('title-card:${title.key}'),
+        key: _searching ? null : ValueKey('title-card:${title.key}'),
         hoverColor: desktop ? Colors.transparent : null,
         onTap: onOpen ?? () => _openTitle(title, variants: variants),
         borderRadius: BorderRadius.circular(10),
-        child: _posterCardSurface(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                child: CinemaPosterLift(
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _poster(title, null, null, variants),
-                      if (nasPoster != null)
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(9),
-                          child: nasPoster,
-                        ),
-                      if (!NakuDevice.isTV &&
-                          (title.sourceId == 'douban-discovery' ||
-                              (_isCatalog && !_searching)))
-                        Positioned(
-                          top: 8,
-                          left: 8,
-                          right: 8,
-                          child: Align(
-                            alignment: Alignment.topLeft,
-                            child: CinemaResourceBadge(
-                              title: title,
-                              sources: _activeSources,
-                              variants: variants,
-                              service: _resources,
-                              compact: desktop,
+        child: KeyedSubtree(
+          key: _searching ? ValueKey('title-card:${title.key}') : null,
+          child: KeyedSubtree(
+            key: _searching && title.sourceId == originalCatalogSource.id
+                ? ValueKey('discovery-title:${title.id}')
+                : null,
+            child: _posterCardSurface(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: CinemaPosterLift(
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _poster(title, null, null, variants),
+                          if (nasPoster != null)
+                            ClipRRect(
+                              borderRadius: BorderRadius.circular(9),
+                              child: nasPoster,
                             ),
-                          ),
-                        ),
-                      if (!NakuDevice.isTV && title.remarks.isNotEmpty)
-                        Positioned(
-                          bottom: 8,
-                          left: 8,
-                          right: 8,
-                          child: Align(
-                            alignment: Alignment.bottomRight,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: .8),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                title.remarks,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  color: Colors.white,
+                          if (!NakuDevice.isTV &&
+                              (title.sourceId == 'douban-discovery' ||
+                                  (_isCatalog && !_searching)))
+                            Positioned(
+                              top: 8,
+                              left: 8,
+                              right: 8,
+                              child: Align(
+                                alignment: Alignment.topLeft,
+                                child: CinemaResourceBadge(
+                                  title: title,
+                                  sources: _activeSources,
+                                  variants: variants,
+                                  service: _resources,
+                                  compact: desktop,
                                 ),
                               ),
                             ),
-                          ),
-                        ),
-                    ],
+                          if (!NakuDevice.isTV && title.remarks.isNotEmpty)
+                            Positioned(
+                              bottom: 8,
+                              left: 8,
+                              right: 8,
+                              child: Align(
+                                alignment: Alignment.bottomRight,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: .8),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: Text(
+                                    title.remarks,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                cinemaMediaBaseTitle(title.title),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: NakuDevice.isTV ? 18 : 13,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              if (metadata.isNotEmpty || desktop) ...[
-                const SizedBox(height: 4),
-                if (metadata.isEmpty)
-                  SizedBox(
-                    height: MediaQuery.textScalerOf(context).scale(11) * 1.32,
-                  )
-                else
+                  const SizedBox(height: 10),
                   Text(
-                    metadata,
+                    cinemaMediaBaseTitle(title.title),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: NakuDevice.isTV ? 14 : 11,
-                      height: desktop ? 1.32 : null,
-                      color: CinemaTheme.muted,
+                      fontSize: NakuDevice.isTV ? 18 : 13,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-              ],
-              const SizedBox(height: 5),
-              if (!title.isDirectMedia)
-                CinemaCardRatings(
-                  title: title,
-                  onlyAvailable: desktop,
-                  repository: _ratings,
-                  resolveTitle: NakuDevice.isTV
-                      ? _resolveTVRatingTitle
-                      : _ratingTitles.resolve,
-                ),
-            ],
+                  if (metadata.isNotEmpty || desktop) ...[
+                    const SizedBox(height: 4),
+                    if (metadata.isEmpty)
+                      SizedBox(
+                        height:
+                            MediaQuery.textScalerOf(context).scale(11) * 1.32,
+                      )
+                    else
+                      Text(
+                        metadata,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: NakuDevice.isTV ? 14 : 11,
+                          height: desktop ? 1.32 : null,
+                          color: CinemaTheme.muted,
+                        ),
+                      ),
+                  ],
+                  const SizedBox(height: 5),
+                  if (!title.isDirectMedia)
+                    CinemaCardRatings(
+                      title: title,
+                      onlyAvailable: desktop,
+                      repository: _ratings,
+                      resolveTitle: NakuDevice.isTV
+                          ? _resolveTVRatingTitle
+                          : _ratingTitles.resolve,
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -5862,6 +5884,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     sources: widget.store.enabledSources,
     repository: widget.repository,
     probe: widget.mediaProbe,
+    onMeasured: widget.repository.health?.observeProbe,
     preferFullHD:
         _compactQuality ||
         (NakuDevice.isTV && widget.source.kind == CinemaSourceKind.maccms),

@@ -26,6 +26,30 @@ CinemaTitle title(
 
 void main() {
   test(
+    'a late preferred edition keeps its search slot and older results keep their order',
+    () {
+      final cache = CinemaCatalogViewCache();
+      final first = title('a', source: 'slow', name: '星际之旅');
+      final other = title('b', source: 'slow', name: '星际寻踪');
+      final preferred = title('c', source: 'fast', name: '星际之旅');
+      CinemaCatalogView results(List<CinemaTitle> rows) => cache.resolve(
+        items: rows,
+        filters: const CinemaFilters(),
+        grouped: true,
+        search: '星际',
+        sourcePriority: const ['fast', 'slow'],
+      );
+      final before = results([first, other]);
+      final after = results([preferred, other, first]);
+      expect(
+        after.visible.map(after.slotOf),
+        before.visible.map(before.slotOf),
+      );
+      expect(after.variants[preferred.key]!.length, 2);
+      expect(after.slotOf(preferred), first.key);
+    },
+  );
+  test(
     'search ranks an exact family by season across aliases and late pages',
     () {
       final rows = [
