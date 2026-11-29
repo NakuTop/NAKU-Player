@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,7 +20,11 @@ class DoubanException implements Exception {
 /// Public endpoints used by Douban's own /explore and /tv/ pages.
 /// No account cookies, API keys, challenge bypasses or automatic retries.
 class DoubanRepository {
-  DoubanRepository({Dio? dio}) : _dio = dio ?? _defaultDio();
+  DoubanRepository({Dio? dio}) : _dio = dio ?? _defaultDio(), _homeFeed = false;
+  DoubanRepository.home({Dio? dio})
+    : _dio = dio ?? _defaultDio(),
+      _homeFeed = true;
+  final bool _homeFeed;
   final Dio _dio;
   static const baseUrl = 'https://m.douban.com/rexxar/api/v2';
 
@@ -65,15 +70,22 @@ class DoubanRepository {
     }
     final selectedTags = {...filters.tags(kind), ...tags}.toList();
     _validateFilters(filters, selectedTags);
-    final json = await _request(kind, '/recommend', {
-      'start': start,
-      'count': count,
-      'selected_categories': jsonEncode(filters.categories(kind)),
-      'uncollect': 'false',
-      'score_range': '0,10',
-      if (sort != null && sort.isNotEmpty) 'sort': sort,
-      if (selectedTags.isNotEmpty) 'tags': selectedTags.join(','),
-    }, cancelToken);
+    final homeChart =
+        _homeFeed &&
+        sort == 'U' &&
+        tags.isEmpty &&
+        filters.copyWith(format: '').isEmpty;
+    final json = homeChart
+        ? await _recentChart(kind, filters.format, start, count, cancelToken)
+        : await _request(kind, '/${kind.apiType}/recommend', {
+            'start': start,
+            'count': count,
+            'selected_categories': jsonEncode(filters.categories(kind)),
+            'uncollect': 'false',
+            'score_range': '0,10',
+            if (sort != null && sort.isNotEmpty) 'sort': sort,
+            if (selectedTags.isNotEmpty) 'tags': selectedTags.join(','),
+          }, cancelToken);
     try {
       for (final row in (json['items'] as List? ?? []).whereType<Map>()) {
         final data = Map<String, dynamic>.from(row);
@@ -87,15 +99,91 @@ class DoubanRepository {
     }
   }
 
+  Future<Map<String, dynamic>> _recentChart(
+    DoubanKind kind,
+    String format,
+    int start,
+    int count,
+    CancelToken? token,
+  ) async {
+    final collection = kind == DoubanKind.movie
+        ? 'movie_hot_gaia'
+        : format == '综艺'
+        ? 'tv_variety_show'
+        : 'tv_hot';
+    Future<Map<String, dynamic>> direct() => _request(
+      kind,
+      '/subject_collection/$collection/items',
+      {'start': start, 'count': count},
+      token,
+    );
+    Map<String, dynamic>? ranked;
+    if (collection != 'tv_variety_show' &&
+        count == 40 &&
+        (start == 0 || start == 40)) {
+      final deadline = CancelToken();
+      if (token != null) {
+        if (token.isCancelled) throw token.cancelError!;
+        unawaited(token.whenCancel.then((_) => deadline.cancel()));
+      }
+      final timer = Timer(
+        const Duration(milliseconds: 1500),
+        () => deadline.cancel(),
+      );
+      try {
+        final response = await _dio.get<Object>(
+          'https://naku-mobile.pages.dev/api/home-chart',
+          queryParameters: {
+            'kind': kind == DoubanKind.movie ? 'movie' : 'series',
+            'start': start,
+          },
+          cancelToken: deadline,
+          options: Options(responseType: ResponseType.json),
+        );
+        final value = response.data;
+        if (response.statusCode == 200 &&
+            value is Map<String, dynamic> &&
+            value['format'] == 'naku-home-weekly-1' &&
+            value['subject_collection_items'] is List)
+          ranked = value;
+      } on Exception {
+        if (token?.isCancelled == true) throw token!.cancelError!;
+      } finally {
+        timer.cancel();
+      }
+    }
+    final data = ranked ?? await direct();
+    final rows = data['subject_collection_items'];
+    if (rows is! List) throw const DoubanException('豆瓣近期热门榜暂时无法读取');
+    return {
+      'total': data['total'],
+      'items': [
+        for (final row in rows)
+          if (row is Map)
+            {
+              ...row,
+              'card': row['card'] ?? 'subject',
+              if (row['pic'] == null && row['cover'] is Map)
+                'pic': {'large': row['cover']['url']},
+            }
+          else
+            row,
+      ],
+    };
+  }
+
   Future<List<DoubanTagGroup>> tagGroups({
     required DoubanKind kind,
     DoubanFilters filters = const DoubanFilters(),
     CancelToken? cancelToken,
   }) async {
     _validateFilters(filters, filters.tags(kind));
-    final json = await _request(kind, '/recommend/filter_tags', {
-      'selected_categories': jsonEncode(filters.categories(kind)),
-    }, cancelToken);
+    final json = await _request(
+      kind,
+      '/${kind.apiType}/recommend/filter_tags',
+      {'selected_categories': jsonEncode(filters.categories(kind))},
+      cancelToken,
+    );
     try {
       return parseDoubanTagGroups(json);
     } on FormatException catch (error) {
@@ -295,7 +383,7 @@ class DoubanRepository {
     try {
       final response = await _dio
           .get<Object>(
-            '$baseUrl/${kind.apiType}$path',
+            '$baseUrl$path',
             queryParameters: query,
             cancelToken: token,
             options: Options(

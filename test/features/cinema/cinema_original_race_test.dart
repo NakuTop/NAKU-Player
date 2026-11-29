@@ -96,6 +96,61 @@ void main() {
   });
 
   test(
+    'plain MKV starts from primed bytes while its tail index is stalled',
+    () async {
+      final source = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final tail = Completer<void>();
+      final requests = <String>[];
+      source.listen((req) async {
+        final value = req.headers.value('range')!;
+        requests.add(value);
+        final m = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(value)!;
+        final a = int.parse(m[1]!), b = int.parse(m[2]!);
+        if (a == 60) await tail.future;
+        req.response.statusCode = 206;
+        req.response.headers.set('Content-Range', 'bytes $a-$b/64');
+        req.response.add([for (int i = a; i <= b; i++) i]);
+        await req.response.close();
+      });
+      final view = await CinemaOriginalStreamView.open(
+        Uri.parse('http://127.0.0.1:${source.port}/m'),
+        64,
+        null,
+        {
+          0: Uint8List.fromList([0, 1, 2, 3]),
+        },
+        indexSpans: [(start: 60, end: 64)],
+      );
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() async {
+        if (!tail.isCompleted) tail.complete();
+        client.close(force: true);
+        await view.close();
+        await source.close(force: true);
+      });
+      Future<List<int>> read(String range) async {
+        final req = await client.getUrl(view.url);
+        req.headers.set('Range', range);
+        return (await req.close()).fold<List<int>>([], (a, b) => a..addAll(b));
+      }
+
+      expect(await read('bytes=0-3').timeout(const Duration(seconds: 1)), [
+        0,
+        1,
+        2,
+        3,
+      ]);
+      expect(await read('bytes=48-51'), [48, 49, 50, 51]);
+      tail.complete();
+      expect(await read('bytes=58-63'), [58, 59, 60, 61, 62, 63]);
+      expect(
+        requests,
+        unorderedEquals(['bytes=60-63', 'bytes=48-51', 'bytes=58-59']),
+      );
+    },
+  );
+
+  test(
     'seekable MKV view serves primed bytes and retains the entire attachment',
     () async {
       // Unknown-length Segment, Tracks, a 2 MiB Attachments element, then Cluster.

@@ -93,7 +93,7 @@ class CinemaAggregateCatalogController extends ChangeNotifier {
     DateTime Function()? now,
     CinemaHomeCache? cache,
   }) : _repository = repository,
-       _discovery = discoveryRepository ?? DoubanRepository(),
+       _discovery = discoveryRepository ?? DoubanRepository.home(),
        _cache = cache,
        _now = now ?? DateTime.now;
 
@@ -127,6 +127,10 @@ class CinemaAggregateCatalogController extends ChangeNotifier {
         )
         .toList();
     final key = jsonEncode([
+      if (sort == CinemaCatalogSort.popular &&
+          filters.isEmpty &&
+          kind != CinemaAggregateKind.ultraHd)
+        'home-charts-v1',
       if (kind == CinemaAggregateKind.variety) 'variety-season-routes-v3',
       if (_repository.hideShortDramas) 'catalog-ai-drama-filter-v1',
       kind.name,
@@ -448,6 +452,7 @@ class CinemaAggregateCatalogController extends ChangeNotifier {
           CinemaCatalogSort.rating => 'S',
         },
         filters: DoubanFilters(
+          format: session.kind == CinemaAggregateKind.variety ? '综艺' : '',
           year: cursor.year,
           region: switch (filters.region) {
             '大陆' => '中国大陆',
@@ -469,7 +474,9 @@ class CinemaAggregateCatalogController extends ChangeNotifier {
           id: title.id,
           sourceId: 'douban-discovery',
           title: title.title,
-          category: title.genres.any((genre) => genre.contains('纪录'))
+          category: session.kind == CinemaAggregateKind.variety
+              ? '综艺'
+              : title.genres.any((genre) => genre.contains('纪录'))
               ? '纪录片'
               : title.genres.any((genre) => genre.contains('动画'))
               ? '动画片'
@@ -836,15 +843,17 @@ class _Session {
   DateTime? fetchedAt;
   CancelToken? cancel;
   bool get recentPopular =>
-      kind.hasDoubanFeed && sort == CinemaCatalogSort.popular;
+      sort == CinemaCatalogSort.popular &&
+      (kind.hasDoubanFeed ||
+          (kind == CinemaAggregateKind.variety && filters.isEmpty));
   bool get usesMetadata =>
-      kind.hasDoubanFeed && (recentPopular || !filters.isEmpty);
+      recentPopular || (kind.hasDoubanFeed && !filters.isEmpty);
   bool get metadataOnly =>
-      kind.hasDoubanFeed &&
-      (recentPopular ||
-          filters.region.isNotEmpty ||
-          filters.genre.isNotEmpty ||
-          filters.year == '更早');
+      recentPopular ||
+      (kind.hasDoubanFeed &&
+          (filters.region.isNotEmpty ||
+              filters.genre.isNotEmpty ||
+              filters.year == '更早'));
 }
 
 class _SourceCursor {

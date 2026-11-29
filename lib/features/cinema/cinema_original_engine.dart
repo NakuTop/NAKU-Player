@@ -539,20 +539,9 @@ class CinemaOriginalEngine {
         return bytes.takeBytes();
       }
 
-      Future<void> warm(int start, int end) async {
-        final response = await range(start, end);
-        int count = 0;
-        await for (final bytes in response) {
-          count += bytes.length;
-          if (count > end - start) throw const FormatException('原画索引范围有误');
-        }
-        if (count != end - start) throw const FormatException('节点未送达原画索引');
-      }
-
       final head = Uint8List(n);
       int used = 0;
       bool inspected = false;
-      Future<Object?>? index;
       CinemaMkvLayout? layout;
       Uint8List? cluster;
       Future<Object?>? media;
@@ -572,16 +561,6 @@ class CinemaOriginalEngine {
               }, onError: (Object error) => error);
           return;
         }
-        final spans = cinemaMatroskaStartupRanges(
-          Uint8List.sublistView(head, 0, used),
-          stream.file.length,
-          n,
-        );
-        if (spans.isNotEmpty) {
-          index = Future.wait([
-            for (final span in spans) warm(span.start, span.end),
-          ]).then<Object?>((_) => null, onError: (Object e) => e);
-        }
       }
 
       await for (final bytes in await range(0, n)) {
@@ -599,28 +578,35 @@ class CinemaOriginalEngine {
         if (layout != null) break;
       }
       if (layout == null && used != n) throw const FormatException('节点未送达完整首段');
-      if (layout == null && (index == null || used == n)) {
-        // The first network chunk can end in the middle of Tracks.
-        if (index == null ||
-            cinemaMkvLeadingAttachments(head, stream.file.length) != null) {
-          warmIndex();
-        }
-      }
+      if (layout == null) warmIndex();
       final readFailure = await media;
       if (readFailure != null) throw readFailure;
       final leading = layout, first = cluster;
-      if (leading != null &&
-          first != null &&
-          cinemaMkvStartsWithMedia(first) &&
-          !cancel.isCancelled &&
-          !stream._closed) {
+      final prefix = Uint8List.sublistView(head, 0, used);
+      final metadata = cinemaVideoMetadata(prefix);
+      final mkv =
+          used >= 4 &&
+          head[0] == 0x1a &&
+          head[1] == 0x45 &&
+          head[2] == 0xdf &&
+          head[3] == 0xa3;
+      final primed =
+          leading != null && first != null && cinemaMkvStartsWithMedia(first);
+      if (!cancel.isCancelled &&
+          !stream._closed &&
+          (primed || (leading == null && mkv && metadata != null))) {
         final view = await CinemaOriginalStreamView.open(
           stream.originalUrl,
           stream.file.length,
           leading,
-          {leading.end: first},
+          {
+            if (leading != null && first != null)
+              leading.end: first
+            else
+              0: prefix,
+          },
           indexSpans: cinemaMatroskaStartupRanges(
-            leading.header,
+            leading?.header ?? prefix,
             stream.file.length,
             n,
           ),
@@ -631,9 +617,7 @@ class CinemaOriginalEngine {
           stream._view = view;
         }
       }
-      final failure = await index;
-      if (failure != null) throw failure;
-      return cinemaVideoMetadata(Uint8List.sublistView(head, 0, used));
+      return metadata;
     } finally {
       timer.cancel();
       client.close(force: true);

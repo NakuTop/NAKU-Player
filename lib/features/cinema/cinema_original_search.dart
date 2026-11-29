@@ -505,7 +505,11 @@ class CinemaOriginalSearch {
             () => _readWithRetry(() => accepting ? _get(uri) : Future.value()),
           );
           if (!accepting) return;
-          final list = data is Map ? data[field] : null;
+          final list = data is List && uri.host == 'apibay.org'
+              ? data
+              : data is Map
+              ? data[field]
+              : null;
           if (list is! List) {
             interrupted = true;
             return;
@@ -584,6 +588,33 @@ class CinemaOriginalSearch {
       );
       final coordinate = work.series ? 'S${s}E$e' : '2160p';
       await Future.wait([
+        for (final query in {
+          if (work.imdbId.isNotEmpty) work.imdbId,
+          '$internationalName ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
+        })
+          collect(Uri.https('apibay.org', '/q.php', {'q': query}), '', (row) {
+            if (!{
+              '201',
+              '202',
+              '205',
+              '207',
+              '208',
+              '209',
+              '211',
+              '212',
+            }.contains('${row['category']}'))
+              return null;
+            final id = parseCinemaImdbId(row['imdb']);
+            if (id.isNotEmpty && work.imdbId.isNotEmpty && id != work.imdbId)
+              return null;
+            return _originalEdition(
+              work,
+              name: row['name'],
+              infoHash: row['info_hash'],
+              seeds: row['seeders'],
+              size: int.tryParse('${row['size']}'),
+            );
+          }),
         if (chineseName != null) byName('$chineseName $coordinate 中字', true),
         byName('$internationalName $coordinate CHS', false),
         if (work.series) ...[

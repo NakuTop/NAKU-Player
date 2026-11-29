@@ -155,6 +155,7 @@ class _Repository extends CinemaRepository {
         ],
       );
     }
+    if (keyword == _variety.title) return CinemaPage(items: [_variety]);
     return CinemaPage(items: [keyword.contains('剧') ? _series : _movie]);
   }
 
@@ -183,8 +184,16 @@ class _Discovery extends DoubanRepository {
     return DoubanResultPage(
       items: [
         DoubanTitle(
-          id: kind == DoubanKind.movie ? '100001' : '100002',
-          title: kind == DoubanKind.movie ? _movie.title : _series.title,
+          id: kind == DoubanKind.movie
+              ? '100001'
+              : filters.format == '综艺'
+              ? '100004'
+              : '100002',
+          title: kind == DoubanKind.movie
+              ? _movie.title
+              : filters.format == '综艺'
+              ? _variety.title
+              : _series.title,
           kind: kind,
           year: '2026',
         ),

@@ -51,7 +51,11 @@ class _CatalogDiscovery extends DoubanRepository {
     calls.add(filters);
     if (fail) throw const DoubanException('fixture unavailable');
     if (sort == 'U') {
-      final prefix = kind == DoubanKind.movie ? '电影' : '剧集';
+      final prefix = kind == DoubanKind.movie
+          ? '电影'
+          : filters.format == '综艺'
+          ? '综艺'
+          : '剧集';
       final suffix = start == 0 ? '' : '第2页';
       return DoubanResultPage(
         items:
@@ -961,19 +965,25 @@ void main() {
     },
   );
 
-  testWidgets('macOS variety tab browses source shows and returns to movies', (
-    tester,
-  ) async {
-    await mount(tester);
-    await tester.tap(find.text('综艺').first);
-    await tester.pumpAndSettle();
-    expect(repository.browsed, contains('31'));
-    expect(find.text('综艺测试节目'), findsWidgets);
-    expect(find.text('电影测试作品'), findsNothing);
-    await tester.tap(find.text('电影').first);
-    await tester.pumpAndSettle();
-    expect(find.text('综艺测试节目'), findsNothing);
-  }, skip: !Platform.isMacOS);
+  testWidgets(
+    'macOS variety opens on current shows and can switch to its source catalogue',
+    (tester) async {
+      await mount(tester);
+      await tester.tap(find.text('综艺').first);
+      await tester.pumpAndSettle();
+      expect(find.text('综艺较早热门'), findsWidgets);
+      expect(repository.browsed, isNot(contains('31')));
+      await tapSort(tester, CinemaCatalogSort.latest);
+      await tester.pumpAndSettle();
+      expect(repository.browsed, contains('31'));
+      expect(find.text('综艺测试节目'), findsWidgets);
+      expect(find.text('电影测试作品'), findsNothing);
+      await tester.tap(find.text('电影').first);
+      await tester.pumpAndSettle();
+      expect(find.text('综艺测试节目'), findsNothing);
+    },
+    skip: !Platform.isMacOS,
+  );
 
   testWidgets(
     'unified catalogues load real movie and series leaves without provider tabs',

@@ -18,7 +18,7 @@ class CinemaOriginalStreamView {
   );
   final Uri _origin;
   final int _length;
-  final CinemaMkvLayout _layout;
+  final CinemaMkvLayout? _layout;
   final Map<int, Uint8List> _blocks;
   final HttpServer _server;
   final Uri url;
@@ -30,7 +30,7 @@ class CinemaOriginalStreamView {
   static Future<CinemaOriginalStreamView> open(
     Uri origin,
     int length,
-    CinemaMkvLayout layout,
+    CinemaMkvLayout? layout,
     Map<int, Uint8List> media, {
     List<({int start, int end})> indexSpans = const [],
   }) async {
@@ -47,7 +47,13 @@ class CinemaOriginalStreamView {
       origin,
       length,
       layout,
-      {0: layout.header, layout.start: layout.voidHeader, ...media},
+      {
+        if (layout != null) ...{
+          0: layout.header,
+          layout.start: layout.voidHeader,
+        },
+        ...media,
+      },
       server,
       url,
     );
@@ -57,7 +63,7 @@ class CinemaOriginalStreamView {
     int budget = 2 << 20;
     for (final span in indexSpans.take(4)) {
       final count = span.end - span.start;
-      if (span.start < layout.end ||
+      if (span.start < (layout?.end ?? 0) ||
           span.end > length ||
           count <= 0 ||
           count > budget) {
@@ -130,7 +136,8 @@ class CinemaOriginalStreamView {
         response.statusCode = 405;
         return;
       }
-      final size = _length + _layout.end - _layout.start;
+      final layout = _layout;
+      final size = _length + (layout == null ? 0 : layout.end - layout.start);
       final range = request.headers.value('range');
       int start = 0, end = size;
       if (range != null) {
@@ -170,9 +177,9 @@ class CinemaOriginalStreamView {
           await response.flush();
           continue;
         }
-        if (pos >= _layout.start && pos < _layout.end) {
+        if (layout != null && pos >= layout.start && pos < layout.end) {
           // Void bytes need no peer traffic even for readers that skip by reading.
-          final n = min(_zeros.length, min(end, _layout.end) - pos);
+          final n = min(_zeros.length, min(end, layout.end) - pos);
           response.add(Uint8List.sublistView(_zeros, 0, n));
           pos += n;
           await response.flush();
@@ -193,9 +200,12 @@ class CinemaOriginalStreamView {
             continue;
           }
         }
-        final next = blocks.where((b) => b.key > pos).firstOrNull?.key ?? end;
+        var next = blocks.where((b) => b.key > pos).firstOrNull?.key ?? end;
+        for (final span in _indexReads.keys) {
+          if (span.start > pos && span.start < next) next = span.start;
+        }
         final until = min(end, min(next, pos < _length ? _length : size));
-        final original = pos < _length ? pos : _layout.start + pos - _length;
+        final original = pos < _length ? pos : layout!.start + pos - _length;
         final client = upstream ??= (HttpClient()
           ..autoUncompress = false
           ..connectionTimeout = const Duration(seconds: 5)

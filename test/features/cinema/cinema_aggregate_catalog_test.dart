@@ -124,6 +124,79 @@ DoubanResultPage metadataPage({
 );
 
 void main() {
+  test(
+    'default home ranks use the three time-specific charts, including after pagination',
+    () async {
+      final dio = Dio();
+      final requests = <Uri>[];
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) {
+            final uri = options.uri;
+            requests.add(uri);
+            final isFilm = uri.path.contains('movie_hot_gaia');
+            final second = uri.queryParameters['start'] == '40';
+            Map<String, dynamic> row(int id, int score) => {
+              'id': '$id',
+              'type': isFilm ? 'movie' : 'tv',
+              'title': '榜单作品$id',
+              'cover': {'url': 'https://images.example/$id.jpg'},
+              'rating': {'max': 10, 'value': score},
+            };
+            handler.resolve(
+              Response(
+                requestOptions: options,
+                statusCode: 200,
+                data: {
+                  'total': 41,
+                  'subject_collection_items': second
+                      ? [row(99, 7)]
+                      : [
+                          row(51, 6),
+                          row(52, 9),
+                          row(51, 6),
+                          {...row(61, 10), 'card': 'ad'},
+                          {...row(62, 10), 'type': isFilm ? 'tv' : 'movie'},
+                        ],
+                },
+              ),
+            );
+          },
+        ),
+      );
+      final controller = CinemaAggregateCatalogController(
+        repository: _Repo(),
+        discoveryRepository: DoubanRepository.home(dio: dio),
+      );
+      addTearDown(controller.dispose);
+      for (final (kind, name) in [
+        (CinemaAggregateKind.movies, 'movie_hot_gaia'),
+        (CinemaAggregateKind.series, 'tv_hot'),
+        (CinemaAggregateKind.variety, 'tv_variety_show'),
+      ]) {
+        await controller.load(
+          sources: [],
+          kind: kind,
+          sort: CinemaCatalogSort.popular,
+        );
+        expect(requests.last.path, endsWith('/subject_collection/$name/items'));
+        expect(controller.snapshot.items.map((t) => t.id), ['51', '52']);
+        expect(
+          controller.snapshot.items.first.poster,
+          'https://images.example/51.jpg',
+        );
+        if (kind == CinemaAggregateKind.variety) {
+          expect(controller.snapshot.items.first.category, '综艺');
+        }
+        expect(controller.snapshot.hasMore, isTrue);
+        await controller.loadMore();
+        expect(requests.last.queryParameters['start'], '40');
+        expect(controller.snapshot.items.map((t) => t.id), ['51', '52', '99']);
+        expect(controller.snapshot.hasMore, isFalse);
+      }
+    },
+  );
+
   test('variety reveals buffered works forty at a time', () async {
     final repo = _Repo()
       ..categoryData = const [CinemaCategory(id: '9', name: '综艺')];
@@ -188,7 +261,7 @@ void main() {
       await controller.load(
         sources: [source('a'), source('b')],
         kind: CinemaAggregateKind.variety,
-        sort: CinemaCatalogSort.popular,
+        sort: CinemaCatalogSort.latest,
       );
       expect(discovery.calls, isEmpty);
       expect(repo.calls.map((v) => v.$2).toSet(), {'52', '4'});

@@ -5,6 +5,8 @@ import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_repository.dart';
 import 'cinema_seasons.dart';
+import 'cinema_catalog_categories.dart';
+import 'cinema_variety_episode.dart';
 
 /// Discover additional compatible variants without blocking the initial detail.
 /// Three source requests at a time; errors leave other sources usable.
@@ -20,9 +22,28 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   bool fillAvailableSlots = false,
 }) async* {
   if (anchor.isDirectMedia) return;
-  // Some providers catalog verified theatrical films under their ethics label.
-  // Only an exact official name and release year can supply the missing kind.
   CinemaTitle classify(CinemaTitle item) {
+    if (anchor.sourceId == 'douban-discovery' &&
+        anchor.category == '综艺' &&
+        item.year.isEmpty &&
+        cinemaVarietyCategory(item.category) &&
+        RegExp(r'^\d{4}$').hasMatch(anchor.year)) {
+      final years = <String>{};
+      for (final label in [
+        item.remarks,
+        for (final route in item.routes)
+          for (final episode in route.episodes) episode.name,
+      ]) {
+        final day = CinemaShowEpisode(label).day;
+        if (day.isNotEmpty) years.add(day.substring(0, 4));
+        if (years.length > 1) break;
+      }
+      if (years.length == 1 && years.single == anchor.year) {
+        // The grouping pass still checks title, season, kind and external IDs.
+        return item.copyWith(year: anchor.year);
+      }
+    }
+    // A verified theatrical release may be filed under a provider's ethics label.
     if (anchor.sourceId != 'douban-discovery' ||
         anchor.category != '电影' ||
         item.category != '伦理片' ||

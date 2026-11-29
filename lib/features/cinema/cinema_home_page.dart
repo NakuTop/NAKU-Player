@@ -1218,6 +1218,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   CinemaCatalogSort get _currentCatalogSort =>
       _catalogSort[_section] ?? CinemaCatalogSort.latest;
 
+  bool get _showsFeedPopularity =>
+      !_searching && (_section != _Section.variety || _catalog.filters.isEmpty);
+
   String get _catalogSortExplanation {
     if (_searching &&
         NakuDevice.unifiedCinema &&
@@ -1225,8 +1228,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       return '按片名和别名的匹配程度排列，同一剧集按季序展示。';
     }
     if (_currentCatalogSort == CinemaCatalogSort.popular &&
-        !_searching &&
-        _section != _Section.variety) {
+        _showsFeedPopularity) {
       return '按豆瓣近期热门顺序展示，打开详情可检测画质。';
     }
     if (_currentCatalogSort == CinemaCatalogSort.rating) {
@@ -4221,7 +4223,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 key: ValueKey('catalog-sort-${sort.name}'),
                 label: Text(switch (sort) {
                   CinemaCatalogSort.popular =>
-                    _searching || _section == _Section.variety ? '热度' : '近期热门',
+                    _showsFeedPopularity ? '近期热门' : '热度',
                   CinemaCatalogSort.latest => '最新',
                   CinemaCatalogSort.rating => '评分',
                 }),
@@ -4298,9 +4300,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 child: Text(
                   switch (_currentCatalogSort) {
                     CinemaCatalogSort.popular =>
-                      _searching || _section == _Section.variety
-                          ? '片源热度'
-                          : '豆瓣 · 近期热门',
+                      _showsFeedPopularity ? '豆瓣 · 近期热门' : '片源热度',
                     CinemaCatalogSort.latest => '已加载作品 · 片源更新时间',
                     CinemaCatalogSort.rating => '已加载作品 · 评分从高到低',
                   },
@@ -4335,7 +4335,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     final provider = _scoreProviders[section] ?? '豆瓣';
     final keepFeedOrder =
         !searching &&
-        section != _Section.variety &&
+        (section != _Section.variety || state.filters.isEmpty) &&
         sort == CinemaCatalogSort.popular;
     return state.viewCache.resolve(
       items: state.items,
