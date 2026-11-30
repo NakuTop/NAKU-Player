@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_android_nas.dart';
@@ -26,12 +27,12 @@ class _Headers implements HttpHeaders {
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
-  _Response(this.bytes, this.headers);
+  _Response(this.bytes, this.headers, {this.statusCode = 200});
   final List<int> bytes;
   @override
   final HttpHeaders headers;
   @override
-  int get statusCode => 200;
+  final int statusCode;
   @override
   StreamSubscription<List<int>> listen(
     void Function(List<int>)? onData, {
@@ -79,12 +80,16 @@ class _Request implements HttpClientRequest {
           'linkParams': jsonEncode({
             'token': 'encrypted-token',
             'token_safe': true,
+            'auth_type': transport.authType,
             'public_key': 'test-public-key',
             if (transport.wrongQRAccount) 'username': 'mallory',
           }),
         },
       };
     } else if (url.path.endsWith('/current/user')) {
+      if (transport.currentUserErrors.isNotEmpty) {
+        result['code'] = transport.currentUserErrors.removeAt(0);
+      }
       result['data'] = {'username': 'alice', 'uid': 1000};
     } else if (url.path.endsWith('/machine/common')) {
       result['data'] = {
@@ -97,8 +102,10 @@ class _Request implements HttpClientRequest {
     } else if (url.path.endsWith('/verify/check')) {
       responseHeaders.set('X-Rsa-Token', 'test-public-key');
     } else if (url.path.endsWith('/verify/login')) {
+      transport.fileToken = 'secret-token';
       result['data'] = {
         'token': 'secret-token',
+        'auth_type': transport.authType,
         'public_key': 'test-public-key',
         'sn': 'TEST-NAS',
         'nas_name': 'Test NAS',
@@ -163,12 +170,37 @@ class _Request implements HttpClientRequest {
         );
       }
     } else if (url.path.endsWith('/downloadFile')) {
-      return _Response(
-        utf8.encode(
-          transport.files[url.queryParameters['paths']!.split('/').last]!,
-        ),
-        responseHeaders,
+      final missingToken =
+          transport.authType == 'header' &&
+          (headers.value('X-Ugreen-Token') != 'rsa-${transport.fileToken}' ||
+              url.queryParameters.containsKey('token'));
+      final code = missingToken
+          ? 1010
+          : transport.fileErrors.isEmpty
+          ? null
+          : transport.fileErrors.removeAt(0);
+      if (code != null) {
+        return _Response(
+          utf8.encode(
+            jsonEncode({
+              'code': code,
+              'msg': code == 1010 ? 'Token cannot be empty!' : 'request failed',
+            }),
+          ),
+          responseHeaders,
+        );
+      }
+      final bytes = utf8.encode(
+        transport.files[url.queryParameters['paths']!.split('/').last]!,
       );
+      if (transport.partialDownload) {
+        responseHeaders.set(
+          'Content-Range',
+          'bytes 0-${bytes.length - 1}/${bytes.length + 2}',
+        );
+        return _Response(bytes, responseHeaders, statusCode: 206);
+      }
+      return _Response(bytes, responseHeaders);
     } else if (url.path.endsWith('/get_all')) {
       if (transport.expireOnce) {
         result['code'] = 9902;
@@ -189,12 +221,16 @@ class _Request implements HttpClientRequest {
 
 class _Client implements HttpClient {
   final requests = <_Request>[];
+  final currentUserErrors = <int>[];
   final files = <String, String>{};
   final playbackOverrides = <String, dynamic>{};
   String account = "";
   String remoteHint = "pinned-device", lanHint = "wrong-device";
   bool expireOnce = false, wrongQRAccount = false;
   int qrCode = 81520;
+  String authType = 'url', fileToken = 'decrypted-token';
+  final fileErrors = <int>[];
+  bool partialDownload = false;
   int hintFailures = 0;
   String lanSerial = 'TEST-NAS';
   @override
@@ -205,6 +241,8 @@ class _Client implements HttpClient {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
+
+const revision = '11111111-1111-1111-1111-111111111111-000000000001.json';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -254,11 +292,13 @@ void main() {
           })
           as Map;
   test(
-    'Windows NAS client uses shared protocol and native secure bridge',
+    'Windows NAS login and sync use the same protected header session',
     () async {
       expect(NakuDevice.hasNAS, isTrue);
+      http.authType = 'header';
+      final client = CinemaNASClient();
       final session = await HttpOverrides.runZoned(
-        () => CinemaNASClient().call('login', {
+        () => client.call('login', {
           'address': 'https://example.ug.link',
           'username': 'alice',
           'password': 'pass',
@@ -266,12 +306,17 @@ void main() {
         createHttpClient: (_) => http,
       );
       expect(session['username'], 'alice');
-      expect(session['namespace'], isNotEmpty);
       expect(jsonDecode(saved!)['username'], 'alice');
-      expect(
-        http.requests.any((r) => r.url.path.endsWith('/verify/login')),
-        isTrue,
+      http.account = session['namespace'] as String;
+      const document = '{"version":1,"entries":{}}';
+      http.files[revision] = document;
+      final pull = await client.call('syncPull', {'namespace': http.account});
+      expect(pull['documents'], [document]);
+      final read = http.requests.lastWhere(
+        (r) => r.url.path.endsWith('/downloadFile'),
       );
+      expect(read.headers.value('X-Ugreen-Token'), 'rsa-secret-token');
+      expect(read.url.queryParameters.containsKey('token'), isFalse);
     },
     skip: !Platform.isWindows,
   );
@@ -642,6 +687,121 @@ void main() {
       final pulled =
           await nas.invoke('syncPull', {'namespace': info['namespace']}) as Map;
       expect(pulled['documents'], [args['document']]);
+    },
+  );
+
+  test(
+    'QR header session reads back and pulls without exposing its token in the URL',
+    () async {
+      http.authType = 'header';
+      http.qrCode = 200;
+      await nas.invoke('qrCreate', {'address': 'https://example.ug.link'});
+      final session = await nas.invoke('qrPoll') as Map;
+      http.account = session['namespace'] as String;
+      const document =
+          '{"format":"NAKU-Account-Sync","version":1,"entries":{}}';
+      await nas.invoke('syncPush', {
+        'namespace': http.account,
+        'device': revision.substring(0, 36),
+        'sequence': 1,
+        'document': document,
+      });
+      final result = await nas.invoke('syncPull', {'namespace': http.account});
+      expect(result['documents'], [document]);
+      final reads = http.requests.where(
+        (r) => r.url.path.endsWith('/downloadFile'),
+      );
+      expect(reads, hasLength(2));
+      for (final read in reads) {
+        expect(read.headers.value('X-Ugreen-Token'), 'rsa-decrypted-token');
+        expect(read.url.queryParameters.containsKey('token'), isFalse);
+      }
+    },
+  );
+
+  test(
+    'HTTP 200 UGOS expiry during upload readback restores and verifies the same immutable revision',
+    () async {
+      http.account = (await login())['namespace'] as String;
+      http.fileErrors.add(1010);
+      const document = '{"version":1,"entries":{}}';
+      await nas.invoke('syncPush', {
+        'namespace': http.account,
+        'device': revision.substring(0, 36),
+        'sequence': 1,
+        'document': document,
+      });
+      expect(
+        http.requests.where((r) => r.url.path.endsWith('/verify/login')),
+        hasLength(2),
+      );
+      expect(
+        http.requests.where((r) => r.url.path.endsWith('/fileUpload')),
+        hasLength(2),
+      );
+      expect(http.files, {revision: document});
+      final read = http.requests.lastWhere(
+        (r) => r.url.path.endsWith('/downloadFile'),
+      );
+      expect(read.url.queryParameters['token'], 'secret-token');
+    },
+  );
+
+  test(
+    'UGOS denial remains a permission failure and never becomes a snapshot',
+    () async {
+      http.account = (await login())['namespace'] as String;
+      http.files[revision] = '{"version":1}';
+      http.fileErrors.add(403);
+      await expectLater(
+        nas.invoke('syncPull', {'namespace': http.account}),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.code,
+            'code',
+            'nas_forbidden',
+          ),
+        ),
+      );
+      expect(
+        http.requests.where((r) => r.url.path.endsWith('/verify/login')),
+        hasLength(1),
+      );
+    },
+  );
+
+  test(
+    'file 403 on an expired session retries the original sync once',
+    () async {
+      http.account = (await login())['namespace'] as String;
+      http.files[revision] = '{"version":1}';
+      http.fileErrors.add(403);
+      http.currentUserErrors.add(9902);
+      final result = await nas.invoke('syncPull', {'namespace': http.account});
+      expect(result['documents'], [http.files[revision]]);
+      expect(
+        http.requests.where((r) => r.url.path.endsWith('/verify/login')),
+        hasLength(2),
+      );
+    },
+  );
+
+  test(
+    'partial snapshot is rejected even if the returned prefix is valid JSON',
+    () async {
+      http.account = (await login())['namespace'] as String;
+      http.files[revision] = '{"version":1}';
+      http.partialDownload = true;
+      await expectLater(
+        nas.invoke('syncPull', {'namespace': http.account}),
+        throwsA(
+          isA<PlatformException>().having(
+            (e) => e.message,
+            'message',
+            contains('不完整'),
+          ),
+        ),
+      );
     },
   );
 

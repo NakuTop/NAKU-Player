@@ -85,13 +85,7 @@ class SyncSettingsPage extends StatelessWidget {
                     ),
                     if (account != null)
                       OutlinedButton.icon(
-                        onPressed:
-                            account.busy ||
-                                account.paused ||
-                                !account.enabled ||
-                                account.account == null
-                            ? null
-                            : () => unawaited(account.sync()),
+                        onPressed: account.canSyncNow ? account.syncNow : null,
                         icon: account.busy
                             ? const SizedBox(
                                 width: 16,
@@ -101,7 +95,7 @@ class SyncSettingsPage extends StatelessWidget {
                                 ),
                               )
                             : const Icon(Icons.sync),
-                        label: const Text('立即同步'),
+                        label: Text(account.busy ? '正在同步…' : '立即同步'),
                       ),
                   ],
                 ),

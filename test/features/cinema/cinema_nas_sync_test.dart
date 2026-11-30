@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:kazumi/pages/settings/sync/sync_settings_page.dart';
 import 'dart:io';
@@ -320,11 +321,92 @@ void main() {
     await tester.tap(find.byType(SwitchListTile));
     await tester.pumpAndSettle();
     expect(sync.enabled, isFalse);
+    for (final offline in [true, false]) {
+      cloud.fail = offline;
+      await tester.tap(find.text('立即同步'));
+      await tester.pump();
+      expect(find.text('正在同步…'), findsOneWidget);
+      for (var i = 0; i < 100 && sync.busy; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump();
+      }
+      expect(sync.busy, isFalse);
+      await tester.pumpAndSettle();
+      expect(find.text(sync.status), findsOneWidget);
+      expect(sync.status, offline ? contains('待同步') : '全部历史和收藏已同步至 NAS');
+      expect(sync.enabled, isFalse);
+    }
     await tester.pumpWidget(const SizedBox());
     sync.dispose();
     await tester.runAsync(() => store.flush());
     store.dispose();
   });
+  test(
+    'manual retry joins a running pull and works with auto sync off after restart',
+    () async {
+      final library = CinemaStore(
+        file: File('${root.path}/tv-manual-library.json'),
+        defaults: [],
+      );
+      final file = File('${root.path}/tv-manual-sync.json');
+      final started = Completer<void>();
+      final release = Completer<void>();
+      var pulls = 0;
+      final cloud = CinemaNASClient(
+        invoke: (method, _) async {
+          if (method == 'syncPush') return {};
+          expect(method, 'syncPull');
+          if (++pulls == 2) {
+            started.complete();
+            await release.future;
+            throw const SocketException('temporary disconnect');
+          }
+          return {'documents': <String>[]};
+        },
+      );
+      var sync = CinemaNASSync(library, client: cloud, file: file);
+      addTearDown(() async {
+        if (!release.isCompleted) release.complete();
+        sync.dispose();
+        await library.flush();
+        library.dispose();
+      });
+      await sync.bind(account);
+      await settled(sync);
+      expect(pulls, 1);
+      final background = sync.sync();
+      await started.future;
+      var joinedFinished = false;
+      final manual = sync.syncNow().then((_) {
+        joinedFinished = true;
+      });
+      await Future<void>.delayed(Duration.zero);
+      final waitedForNAS = !joinedFinished;
+      release.complete();
+      await Future.wait([background, manual]);
+      expect(waitedForNAS, isTrue);
+      expect(pulls, 2);
+      expect(sync.status, contains('待同步'));
+      await sync.setEnabled(false);
+      sync.dispose();
+      sync = CinemaNASSync(library, client: cloud, file: file);
+      await sync.start();
+      await sync.refresh();
+      expect(pulls, 2);
+      expect(sync.enabled, isFalse);
+      await sync.syncNow();
+      expect(pulls, 3);
+      expect(sync.enabled, isFalse);
+      expect(sync.account, account);
+      expect(sync.status, '全部历史和收藏已同步至 NAS');
+      sync.pause();
+      await sync.syncNow();
+      expect(pulls, 3);
+    },
+  );
+
   test(
     'unchanged NAS revisions skip document transfer and still upload local edits',
     () async {
@@ -429,6 +511,76 @@ void main() {
       expect(pulls, 3);
       expect(pushes, 0);
       expect(sync.status, '全部历史和收藏已同步至 NAS');
+    },
+  );
+  test(
+    'unreadable sync state survives login and retry until its same-account pending revision can be restored',
+    () async {
+      final store = CinemaStore(
+        file: File('${root.path}/read-recovery-library.json'),
+        defaults: [],
+      );
+      await store.load();
+      await store.toggleFavorite(movie);
+      final file = File('${root.path}/read-recovery-state.json');
+      final cloud = Cloud()..loseAck = true;
+      var sync = CinemaNASSync(store, client: cloud, file: file);
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
+      await sync.bind(account);
+      await settled(sync);
+      sync.dispose();
+      final saved = await file.readAsString();
+      final original = jsonDecode(saved) as Map;
+      expect(original['pending'], isNotNull);
+      final damaged = jsonEncode({...original, 'document': '{'});
+      await file.writeAsString(damaged, flush: true);
+      sync = CinemaNASSync(store, client: cloud, file: file);
+      final before = cloud.pushes;
+      await sync.bind(account);
+      await settled(sync);
+      expect(await file.readAsString(), damaged);
+      await sync.syncNow();
+      expect(await file.readAsString(), damaged);
+      expect(cloud.pushes, before);
+      expect(sync.account, isNull);
+      expect(sync.canSyncNow, isTrue);
+      await file.writeAsString(saved, flush: true);
+      await sync.bind('b' * 64);
+      await settled(sync);
+      await sync.syncNow();
+      expect(sync.status, contains('另一个'));
+      expect(cloud.pushes, before);
+      expect(await file.readAsString(), saved);
+      await sync.bind(account);
+      await settled(sync);
+      expect(sync.status, '全部历史和收藏已同步至 NAS');
+      expect(cloud.revisions, hasLength(1));
+      expect(cloud.pushes, before + 1);
+      final recovered = jsonDecode(await file.readAsString()) as Map;
+      expect(recovered['device'], original['device']);
+      expect(recovered['sequence'], original['sequence']);
+      expect(recovered['pending'], isNull);
+      sync.dispose();
+      await file.writeAsString(
+        jsonEncode({
+          ...original,
+          'pending': {'document': 42},
+        }),
+        flush: true,
+      );
+      sync = CinemaNASSync(store, client: cloud, file: file);
+      await sync.bind(account);
+      await settled(sync);
+      expect(sync.canSyncNow, isTrue);
+      expect(sync.account, isNull);
+      await file.writeAsString(saved, flush: true);
+      await sync.syncNow();
+      expect(sync.status, '全部历史和收藏已同步至 NAS');
+      expect(cloud.revisions, hasLength(1));
     },
   );
   test('restart retries the exact unacknowledged immutable revision', () async {
