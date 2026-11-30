@@ -181,7 +181,7 @@ void main() {
     await GStorage.init();
   });
   tearDownAll(() async {
-    await Hive.close();
+    await GStorage.closeForTesting();
     PathProviderPlatform.instance = originalPaths;
     await root.delete(recursive: true);
   });

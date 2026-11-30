@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'personal_defaults.dart';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:hive_ce/hive.dart';
 import 'package:kazumi/services/logging/logger.dart';
 import 'package:path_provider/path_provider.dart';
@@ -195,6 +196,13 @@ class GStorage {
       await _guard!.release();
       rethrow;
     }
+  }
+
+  // Closing Hive does not release the process-wide storage lease.
+  @visibleForTesting
+  static Future<void> closeForTesting() async {
+    await Hive.close();
+    await _guard?.release();
   }
 
   static Future<Box<T>> _openBoxSafe<T>(String boxName) =>
