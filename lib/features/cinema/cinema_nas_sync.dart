@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
@@ -29,6 +30,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   Completer<void>? _flight;
   bool _observing = false, _flushQueued = false;
   bool _captureNeedsSave = false, _readFailed = false, _checkpointSeen = false;
+  bool _recoveryPull = false, _recoveryRebase = false;
   String? _boundNamespace;
   Timer? _timer, _debounce;
   String? _pullRevision;
@@ -65,94 +67,258 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> start() => _starting ??= _start();
   Future<void> _start() async {
+    var failure = '本地片库读取失败，已暂停同步';
     try {
       await store.load();
+      failure = '本机同步文件暂时无法读取，请重试';
       _file ??= File(
         '${(await getApplicationSupportDirectory()).path}/cinema/nas-sync-v1.json',
       );
-      if (await _file!.exists()) {
-        _checkpointSeen = true;
-        final raw =
-            jsonDecode(await _file!.readAsString()) as Map<String, dynamic>;
-        _restoreState(raw);
-      } else if (_checkpointSeen) {
-        // An existing checkpoint became unreadable. Only its successful
-        // recovery can authorize another upload with this device identity.
-        throw const FormatException('等待恢复本机同步记录');
-      }
+      await _loadCheckpoint();
       if (_closed) return;
-      store.addListener(_changed);
-      try {
-        _subscriptions.add(
-          GStorage.histories.watch().listen((_) => _changed()),
-        );
-        _subscriptions.add(
-          GStorage.collectibles.watch().listen((_) => _changed()),
-        );
-      } catch (_) {
-        /* Standalone cinema builds may not initialize anime boxes. */
+      if (!_observing) {
+        store.addListener(_changed);
+        try {
+          _subscriptions.add(
+            GStorage.histories.watch().listen((_) => _changed()),
+          );
+          _subscriptions.add(
+            GStorage.collectibles.watch().listen((_) => _changed()),
+          );
+        } catch (_) {
+          /* Standalone cinema builds may not initialize anime boxes. */
+        }
+        WidgetsBinding.instance.addObserver(this);
+        _observing = true;
+        _schedulePoll(WidgetsBinding.instance.lifecycleState);
       }
-      WidgetsBinding.instance.addObserver(this);
-      _observing = true;
-      _schedulePoll(WidgetsBinding.instance.lifecycleState);
       _readFailed = false;
       if (_state != null && _boundNamespace == null) unawaited(sync());
-    } catch (_) {
+    } catch (error) {
       _readFailed = true;
       _starting = null;
       _paused = true;
-      status = '同步状态读取失败，已保留本地资料，请检查后重试';
+      status = error is _CheckpointBlocked ? error.message : failure;
       _notify();
     }
   }
 
-  void _restoreState(Map<String, dynamic> raw) {
+  Future<void> _loadCheckpoint() async {
+    final primary = await _SyncCheckpointFile.read(_file!);
+    final committed = _checkCheckpoint(primary?.data);
+    if (primary != null) {
+      _checkpointSeen = true;
+      if (committed == null) primary.checkVersion();
+    }
+
+    final temporary = await _SyncCheckpointFile.read(
+      File('${_file!.path}.tmp'),
+    );
+    final staged = _checkCheckpoint(temporary?.data);
+    if (committed != null) {
+      final namespace = committed.state.account;
+      if (staged != null &&
+          (_boundNamespace == null || _boundNamespace == namespace) &&
+          staged.state.account == namespace &&
+          staged.state.device == committed.state.device &&
+          staged.sequence > committed.sequence &&
+          staged.pending != null) {
+        // The staged writer allocated a new immutable revision before an
+        // interrupted rename. Retain it and verify the cloud before retry.
+        await primary!.backup();
+        await temporary!.backup();
+        _restoreCheckpoint(staged);
+        _recoveryPull = true;
+        _pullRevision = null;
+        _pullSnapshots = const [];
+      } else {
+        await temporary?.backup();
+        _restoreCheckpoint(committed);
+      }
+      return;
+    }
+    if (primary == null && temporary == null) {
+      if (_checkpointSeen) {
+        throw const _CheckpointBlocked('等待恢复本机同步记录');
+      }
+      return;
+    }
+    _checkpointSeen = true;
+    final namespace = _boundNamespace;
+    if (namespace == null) {
+      throw const _CheckpointBlocked('登录原 NAS 账号后可恢复本机同步');
+    }
+    primary?.checkAccount(namespace);
+    temporary?.checkAccount(namespace);
+    temporary?.checkVersion();
+    if (primary?.provesAccount(namespace) != true &&
+        staged?.state.account != namespace) {
+      throw const _CheckpointBlocked('无法确认本机同步记录所属账号，已保留原文件');
+    }
+
+    final checked =
+        staged ?? await _rebuildCheckpoint(namespace, primary?.data);
+    // Preserve both candidates before a save can reuse the temporary filename.
+    await primary?.backup();
+    await temporary?.backup();
+    if (_closed || _boundNamespace != namespace) {
+      throw const _CheckpointBlocked('NAS 账号已切换，等待重新同步');
+    }
+    _restoreCheckpoint(checked);
+    _recoveryPull = true;
+    _recoveryRebase = staged == null || checked.raw['recoveryRebase'] == true;
+    _pullRevision = null;
+    _pullSnapshots = const [];
+  }
+
+  Future<_CheckedSyncCheckpoint> _rebuildCheckpoint(
+    String namespace,
+    Map<String, dynamic>? raw,
+  ) async {
+    final pending = _validPending(raw, namespace);
+    final state = CinemaNASSyncState(
+      namespace,
+      pending == null
+          ? HistorySyncDevice.generateDeviceId()
+          : raw!['device'] as String,
+    );
+    // The library is an independent, validated store. Seed without a missing
+    // baseline so recovering old local records never invents deletion clocks.
+    final current = await _capture();
+    state.observe(current);
+    final saved = _validSnapshot(state, raw?['document']);
+    if (saved != null) {
+      // If the readable snapshot and library agree on a deletion, retain its
+      // exact register. The missing baseline cannot create any new deletes.
+      state.merge({
+        for (final entry in saved.entries)
+          if (entry.value['deleted'] == true && !current.containsKey(entry.key))
+            entry.key: entry.value,
+      });
+    }
+    if (pending != null) {
+      state.merge(state.decode(pending['document'] as String));
+    }
+    return (
+      state: state,
+      sequence: pending == null ? 0 : pending['sequence'] as int,
+      pending: pending,
+      raw: raw ?? const {},
+      resetPublished: true,
+    );
+  }
+
+  static _CheckedSyncCheckpoint? _checkCheckpoint(Map<String, dynamic>? raw) {
+    if (raw == null) return null;
     final account = raw['account'],
         device = raw['device'],
         sequence = raw['sequence'];
     if (raw['version'] != 1 ||
         account is! String ||
-        !RegExp(r'^[a-f0-9]{64}$').hasMatch(account) ||
+        !_SyncCheckpointFile.accountPattern.hasMatch(account) ||
         device is! String ||
-        !RegExp(r'^[a-f0-9-]{36}$').hasMatch(device) ||
+        !_SyncCheckpointFile.devicePattern.hasMatch(device) ||
         sequence is! int ||
         sequence < 0 ||
         sequence >= 1000000000000) {
-      throw const FormatException('本机同步记录无效');
+      return null;
     }
-    final restored = CinemaNASSyncState(account, device);
-    restored.merge(restored.decode(raw['document'] as String));
-    final baseline = Map<String, dynamic>.from(raw['baseline'] as Map);
-    for (final entry in baseline.entries) {
-      CinemaNASSyncState.validateRecord(entry.key, entry.value);
-    }
-    restored.baseline = baseline;
-    restored.initialized = raw['initialized'] != false;
-    final pending = raw['pending'] as Map<String, dynamic>?;
-    if (pending != null) {
-      if (pending['sequence'] != sequence ||
-          sequence < 1 ||
-          pending['document'] is! String) {
-        throw const FormatException('本机待上传记录无效');
+    try {
+      final state = CinemaNASSyncState(account, device);
+      state.merge(state.decode(raw['document'] as String));
+      final baseline = Map<String, dynamic>.from(raw['baseline'] as Map);
+      for (final entry in baseline.entries) {
+        CinemaNASSyncState.validateRecord(entry.key, entry.value);
       }
-      restored.decode(pending['document'] as String);
+      state.baseline = baseline;
+      state.initialized = raw['initialized'] != false;
+      final pending = _validPending(raw, account);
+      if ((raw['pending'] != null && pending == null) ||
+          (raw['published'] != null && raw['published'] is! String) ||
+          (raw['lastSuccess'] != null && raw['lastSuccess'] is! String)) {
+        return null;
+      }
+      return (
+        state: state,
+        sequence: sequence,
+        pending: pending,
+        raw: raw,
+        resetPublished: false,
+      );
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    } on ArgumentError {
+      return null;
     }
-    final published = raw['published'] as String? ?? '';
-    final enabled = raw['enabled'] != false;
+  }
+
+  static Map<String, dynamic>? _validPending(
+    Map<String, dynamic>? raw,
+    String account,
+  ) {
+    final pending = raw?['pending'], device = raw?['device'];
+    if (device is! String ||
+        !_SyncCheckpointFile.devicePattern.hasMatch(device) ||
+        pending is! Map<String, dynamic> ||
+        pending['sequence'] is! int ||
+        pending['sequence'] != raw?['sequence'] ||
+        (pending['sequence'] as int) < 1 ||
+        (pending['sequence'] as int) >= 1000000000000 ||
+        pending['document'] is! String) {
+      return null;
+    }
+    return _validSnapshot(
+              CinemaNASSyncState(account, device),
+              pending['document'],
+            ) ==
+            null
+        ? null
+        : pending;
+  }
+
+  static Map<String, Map<String, dynamic>>? _validSnapshot(
+    CinemaNASSyncState state,
+    Object? value,
+  ) {
+    if (value is! String) return null;
+    try {
+      return state.decode(value);
+    } on FormatException {
+      return null;
+    } on TypeError {
+      return null;
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  void _restoreCheckpoint(_CheckedSyncCheckpoint checked) {
+    final raw = checked.raw;
+    _state = checked.state;
+    _pending = checked.pending;
+    _sequence = checked.sequence;
+    _enabled = raw['enabled'] != false;
+    _recoveryPull = raw['recoveryPull'] == true;
+    _recoveryRebase = _recoveryPull && raw['recoveryRebase'] == true;
+    if (!_enabled) status = '自动同步已关闭，可立即同步';
+    if (checked.resetPublished) {
+      _published = '';
+      _pullRevision = null;
+      _pullSnapshots = const [];
+      lastSuccess = null;
+      return;
+    }
+    _published = raw['published'] as String? ?? '';
     final revision = raw['pullRevision'];
     final snapshots = _snapshotTokens(raw['pullSnapshots']);
+    _pullRevision =
+        revision is String && revision.length <= 128 && snapshots != null
+        ? revision
+        : null;
+    _pullSnapshots = _pullRevision == null ? const [] : snapshots!;
     final last = raw['lastSuccess'] as String?;
-    // Publish the checkpoint only after every persisted field has been read.
-    _state = restored;
-    _pending = pending;
-    _sequence = sequence;
-    _published = published;
-    _enabled = enabled;
-    if (!enabled) status = '自动同步已关闭，可立即同步';
-    if (revision is String && revision.length <= 128 && snapshots != null) {
-      _pullRevision = revision;
-      _pullSnapshots = snapshots;
-    }
     lastSuccess = last == null ? null : DateTime.tryParse(last);
   }
 
@@ -197,8 +363,18 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       namespace,
       HistorySyncDevice.generateDeviceId(),
     );
+    try {
+      await _save();
+    } catch (_) {
+      _readFailed = true;
+      _starting = null;
+      _paused = true;
+      status = '本机同步文件暂时无法保存，请重试';
+      _notify();
+      return;
+    }
+    if (_closed || _boundNamespace != namespace) return;
     _paused = false;
-    await _save();
     unawaited(sync());
   }
 
@@ -347,6 +523,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         !_closed &&
         !_paused &&
         (manual || _enabled) &&
+        (_boundNamespace == null || _boundNamespace == state.account) &&
         identical(state, _state);
     var succeeded = false;
     var stage = '读取本机记录';
@@ -359,7 +536,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         _captureNeedsSave = false;
       }
       if (!active()) return;
-      if (_pending != null) {
+      if (_pending != null && !_recoveryPull) {
         stage = '上传待同步记录';
         await _pushPending(state);
       }
@@ -369,8 +546,8 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       stage = '读取 NAS 同步文件';
       final remote = await client.call('syncPull', {
         'namespace': state.account,
-        if (_pullRevision != null) 'revision': _pullRevision,
-        'snapshots': _pullSnapshots,
+        if (!_recoveryPull && _pullRevision != null) 'revision': _pullRevision,
+        'snapshots': _recoveryPull ? const <String>[] : _pullSnapshots,
       });
       if (!active()) return;
       stage = '校验 NAS 同步文件';
@@ -378,7 +555,9 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       final unchanged = remote['notModified'] == true;
       var snapshots = _pullSnapshots;
       if (unchanged) {
-        if (_pullRevision == null || revision != _pullRevision) {
+        if (_recoveryPull ||
+            _pullRevision == null ||
+            revision != _pullRevision) {
           throw const FormatException('NAS 同步版本无效');
         }
       } else {
@@ -406,9 +585,41 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
             .map((v) => state.decode(v as String))
             .toList();
         stage = '合并本机记录';
-        needsPublication = state.observe(await _capture()) || needsPublication;
+        final current = await _capture();
+        if (!active()) return;
+        final recoveryCloud = _recoveryRebase
+            ? CinemaNASSyncState(state.account, state.device)
+            : null;
+        if (recoveryCloud != null) {
+          for (final document in incoming) {
+            recoveryCloud.merge(document);
+          }
+          final cloudKeys = recoveryCloud.entries.keys.toSet();
+          final pending = _pending;
+          final trusted = pending == null
+              ? const <String>{}
+              : state.decode(pending['document'] as String).keys.toSet();
+          final edited = {
+            for (final key in {...state.baseline.keys, ...current.keys})
+              if (!_equal.equals(state.baseline[key], current[key])) key,
+          };
+          // Even an older clock from the NAS is authoritative over a
+          // re-seeded local copy with uncertain publication history.
+          for (final key in cloudKeys.difference(trusted).difference(edited)) {
+            if (state.entries[key]?['deleted'] != true) {
+              state.entries.remove(key);
+            }
+          }
+        }
+        needsPublication = state.observe(current) || needsPublication;
         for (final document in incoming) {
           state.merge(document);
+        }
+        if (recoveryCloud != null) {
+          needsPublication = state.entries.entries.any(
+            (entry) =>
+                !_equal.equals(recoveryCloud.entries[entry.key], entry.value),
+          );
         }
         if (!active()) return;
         final expected = Map<String, dynamic>.from(state.baseline);
@@ -421,8 +632,15 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
             for (final k in skipped)
               if (expected.containsKey(k)) k: expected[k],
           };
-          needsPublication =
-              state.observe(await _capture()) || needsPublication;
+          final actual = await _capture();
+          if (_recoveryRebase) {
+            // The local display history can be capped and normalized.
+            // Those absent cloud entries are not local user deletions.
+            state.baseline.removeWhere(
+              (key, _) => !skipped.contains(key) && !actual.containsKey(key),
+            );
+          }
+          needsPublication = state.observe(actual) || needsPublication;
         }
         // Data pulled from another writer is already on the NAS. Do not
         // upload it back unless this client also has an unpublished edit.
@@ -430,6 +648,11 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         await _save();
       }
       if (!active()) return;
+      if (_recoveryPull && _pending != null) {
+        stage = '上传待同步记录';
+        await _pushPending(state);
+        if (!active()) return;
+      }
       final document = state.encode();
       final needsPush = document != _published;
       if (needsPush) {
@@ -445,6 +668,9 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       lastSuccess = DateTime.now();
       final previousRevision = _pullRevision;
       final previousSnapshots = _pullSnapshots;
+      final wasRecovering = _recoveryPull, wasRebasing = _recoveryRebase;
+      _recoveryPull = false;
+      _recoveryRebase = false;
       _pullRevision = revision is String && revision.length <= 128
           ? revision
           : null;
@@ -454,6 +680,8 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       } catch (_) {
         _pullRevision = previousRevision;
         _pullSnapshots = previousSnapshots;
+        _recoveryPull = wasRecovering;
+        _recoveryRebase = wasRebasing;
         lastSuccess = previousSuccess;
         rethrow;
       }
@@ -501,6 +729,8 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       'document': _state!.encode(),
       'baseline': _state!.baseline,
       'initialized': _state!.initialized,
+      if (_recoveryPull) 'recoveryPull': true,
+      if (_recoveryRebase) 'recoveryRebase': true,
       'pending': _pending,
       'sequence': _sequence,
       'published': _published,
@@ -534,5 +764,116 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(sub.cancel());
     }
     super.dispose();
+  }
+}
+
+// The document and the local checkpoint have separate version and account
+// envelopes. A torn JSON can still prove ownership through its writer prefix.
+typedef _CheckedSyncCheckpoint = ({
+  CinemaNASSyncState state,
+  int sequence,
+  Map<String, dynamic>? pending,
+  Map<String, dynamic> raw,
+  bool resetPublished,
+});
+
+class _CheckpointBlocked implements Exception {
+  const _CheckpointBlocked(this.message);
+  final String message;
+}
+
+class _SyncCheckpointFile {
+  _SyncCheckpointFile(this.file, this.bytes);
+  final File file;
+  final List<int> bytes;
+  static final accountPattern = RegExp(r'^[a-f0-9]{64}$');
+  static final devicePattern = RegExp(r'^[a-f0-9-]{36}$');
+  static final _versionPrefix = RegExp(
+    r'^\s*\{\s*"version"\s*:\s*(\d+)\s*[,}]',
+  );
+  static final _accountPrefix = RegExp(
+    r'^\s*\{\s*"version"\s*:\s*1\s*,\s*"account"\s*:\s*"([a-f0-9]{64})"\s*[,}]',
+  );
+
+  late final String _text = utf8.decode(bytes, allowMalformed: true);
+  late final Map<String, dynamic>? data = _readData();
+  late final List<Map<String, dynamic>> _documents = [
+    ?_decodeMap(data?['document']),
+    if (data?['pending'] case final Map<String, dynamic> pending)
+      ?_decodeMap(pending['document']),
+  ];
+  late final Set<String> accounts = {
+    if (data?['account'] case final String account)
+      if (accountPattern.hasMatch(account)) account,
+    ?_accountPrefix.firstMatch(_text)?.group(1),
+    for (final doc in _documents)
+      if (doc['format'] == 'NAKU-Account-Sync' && doc['version'] == 1)
+        if (doc['account'] case final String account)
+          if (accountPattern.hasMatch(account)) account,
+  };
+
+  Object? get _version =>
+      data?['version'] ??
+      int.tryParse(_versionPrefix.firstMatch(_text)?.group(1) ?? '');
+  bool get supported => _version == 1;
+  bool provesAccount(String account) => supported && accounts.contains(account);
+
+  Map<String, dynamic>? _readData() {
+    try {
+      return _decodeMap(utf8.decode(bytes));
+    } on FormatException {
+      return null;
+    }
+  }
+
+  static Map<String, dynamic>? _decodeMap(Object? input) {
+    if (input is! String) return null;
+    try {
+      final parsed = jsonDecode(input);
+      return parsed is Map<String, dynamic> ? parsed : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
+  void checkVersion() {
+    final version = _version;
+    if (version != null && version != 1 ||
+        _documents.any(
+          (doc) =>
+              doc['format'] == 'NAKU-Account-Sync' &&
+              doc['version'] != null &&
+              doc['version'] != 1,
+        )) {
+      throw const _CheckpointBlocked('本机同步记录版本不兼容，请升级播放器');
+    }
+  }
+
+  void checkAccount(String expected) {
+    if (accounts.any((value) => value != expected)) {
+      throw const _CheckpointBlocked('当前片库已绑定另一个 NAS 账号，已暂停同步以避免混入数据');
+    }
+  }
+
+  static Future<_SyncCheckpointFile?> read(File file) async {
+    try {
+      return _SyncCheckpointFile(file, await file.readAsBytes());
+    } on FileSystemException catch (error) {
+      final code = error.osError?.errorCode;
+      if (code == 2 || (Platform.isWindows && code == 3)) return null;
+      rethrow;
+    }
+  }
+
+  Future<void> backup() async {
+    final digest = sha256.convert(bytes);
+    final path = File('${file.path}.recovery-$digest.bak');
+    // The original remains in place until the backup has been flushed. An
+    // interrupted backup write can be repeated from the still-intact file.
+    if (await path.exists()) {
+      final saved = await path.readAsBytes();
+      if (sha256.convert(saved) == digest) return;
+    }
+    await path.writeAsBytes(bytes, flush: true);
   }
 }

@@ -513,9 +513,23 @@ void main() {
       expect(sync.status, '全部历史和收藏已同步至 NAS');
     },
   );
+  Future<bool> preservesCheckpoint(File file, String bytes) async {
+    await for (final entry in file.parent.list()) {
+      if (entry is File &&
+          entry.path.startsWith('${file.path}.recovery-') &&
+          entry.path.endsWith('.bak') &&
+          await entry.readAsString() == bytes) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   test(
-    'unreadable sync state survives login and retry until its same-account pending revision can be restored',
+    'damaged checkpoint replays separately validated pending bytes only after NAS pull',
     () async {
+      await GStorage.histories.clear();
+      await GStorage.collectibles.clear();
       final store = CinemaStore(
         file: File('${root.path}/read-recovery-library.json'),
         defaults: [],
@@ -533,54 +547,253 @@ void main() {
       await sync.bind(account);
       await settled(sync);
       sync.dispose();
-      final saved = await file.readAsString();
-      final original = jsonDecode(saved) as Map;
-      expect(original['pending'], isNotNull);
+      final original = jsonDecode(await file.readAsString()) as Map;
+      final pending = original['pending'] as Map;
       final damaged = jsonEncode({...original, 'document': '{'});
       await file.writeAsString(damaged, flush: true);
-      sync = CinemaNASSync(store, client: cloud, file: file);
-      final before = cloud.pushes;
-      await sync.bind(account);
-      await settled(sync);
-      expect(await file.readAsString(), damaged);
-      await sync.syncNow();
-      expect(await file.readAsString(), damaged);
-      expect(cloud.pushes, before);
-      expect(sync.account, isNull);
-      expect(sync.canSyncNow, isTrue);
-      await file.writeAsString(saved, flush: true);
+      final operations = <String>[];
+      final api = CinemaNASClient(
+        invoke: (method, args) {
+          operations.add(method);
+          return cloud.call(method, args);
+        },
+      );
+      sync = CinemaNASSync(store, client: api, file: file);
       await sync.bind('b' * 64);
       await settled(sync);
-      await sync.syncNow();
-      expect(sync.status, contains('另一个'));
-      expect(cloud.pushes, before);
-      expect(await file.readAsString(), saved);
+      expect(operations, isEmpty);
+      expect(await file.readAsString(), damaged);
       await sync.bind(account);
       await settled(sync);
+      await sync.syncNow();
       expect(sync.status, '全部历史和收藏已同步至 NAS');
+      expect(operations.first, 'syncPull');
       expect(cloud.revisions, hasLength(1));
-      expect(cloud.pushes, before + 1);
+      expect(await preservesCheckpoint(file, damaged), isTrue);
       final recovered = jsonDecode(await file.readAsString()) as Map;
       expect(recovered['device'], original['device']);
-      expect(recovered['sequence'], original['sequence']);
+      expect(recovered['sequence'], pending['sequence']);
       expect(recovered['pending'], isNull);
-      sync.dispose();
-      await file.writeAsString(
-        jsonEncode({
-          ...original,
-          'pending': {'document': 42},
-        }),
-        flush: true,
+      expect(store.favorites.single.key, movie.key);
+    },
+  );
+
+  test(
+    'truncated v1 for this account rebuilds a new writer and merges cloud and local work',
+    () async {
+      await GStorage.histories.clear();
+      await GStorage.collectibles.clear();
+      final store = CinemaStore(
+        file: File('${root.path}/recover-trunc-library.json'),
+        defaults: [],
       );
-      sync = CinemaNASSync(store, client: cloud, file: file);
+      await store.load();
+      await store.toggleFavorite(movie);
+      final file = File('${root.path}/recover-trunc-state.json');
+      final cloud = Cloud();
+      final remote = CinemaNASSyncState(account, deviceB)
+        ..observe({'cf:${other.key}': other.toJson()});
+      cloud.revisions['$deviceB-1'] = {
+        'device': deviceB,
+        'sequence': 1,
+        'document': remote.encode(),
+      };
+      const damaged =
+          '{"version":1,"account":"$account","device":"$deviceA","document":"{';
+      await file.writeAsString(damaged, flush: true);
+      var networkAvailable = false;
+      final requests = <String>[];
+      final api = CinemaNASClient(
+        invoke: (method, args) {
+          requests.add(method);
+          cloud.fail = !networkAvailable;
+          return cloud.call(method, args);
+        },
+      );
+      var sync = CinemaNASSync(store, client: api, file: file);
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
       await sync.bind(account);
       await settled(sync);
-      expect(sync.canSyncNow, isTrue);
-      expect(sync.account, isNull);
-      await file.writeAsString(saved, flush: true);
+      expect(requests, everyElement('syncPull'));
+      expect(store.favorites.single.key, movie.key);
+      expect(cloud.pushes, 0);
+      // A power cut or reboot before the NAS is available must not lose
+      // the recovery marker or permit an upload before its first full pull.
+      sync.dispose();
+      sync = CinemaNASSync(store, client: api, file: file);
+      await sync.bind(account);
+      await settled(sync);
+      expect(requests, everyElement('syncPull'));
+      expect(cloud.pushes, 0);
+      networkAvailable = true;
       await sync.syncNow();
       expect(sync.status, '全部历史和收藏已同步至 NAS');
-      expect(cloud.revisions, hasLength(1));
+      expect(
+        store.favorites.map((t) => t.key),
+        unorderedEquals([movie.key, other.key]),
+      );
+      expect(await preservesCheckpoint(file, damaged), isTrue);
+      final restored = jsonDecode(await file.readAsString()) as Map;
+      expect(restored['device'], isNot(deviceA));
+      final emitted = jsonDecode(restored['document'] as String) as Map;
+      expect(
+        (emitted['entries'] as Map).values.every((e) => e['deleted'] == false),
+        isTrue,
+      );
+    },
+  );
+
+  test(
+    'a broken baseline cannot create deletions or resurrect an existing cloud tombstone',
+    () async {
+      await GStorage.histories.clear();
+      await GStorage.collectibles.clear();
+      final store = CinemaStore(
+        file: File('${root.path}/repair-baseline-library.json'),
+        defaults: [],
+      );
+      await store.load();
+      await store.toggleFavorite(movie);
+      final file = File('${root.path}/repair-baseline-state.json');
+      final old = CinemaNASSyncState(account, deviceA)
+        ..observe({'cf:${movie.key}': movie.toJson()});
+      final remote = CinemaNASSyncState(account, deviceB)
+        ..observe({'cf:${movie.key}': movie.toJson()})
+        ..observe({}, now: 100);
+      final cloud = Cloud();
+      cloud.revisions['$deviceB-1'] = {'document': remote.encode()};
+      final damaged = jsonEncode({
+        'version': 1,
+        'account': account,
+        'device': deviceA,
+        'sequence': 1,
+        'document': old.encode(),
+        'baseline': 42,
+        'enabled': false,
+        'initialized': true,
+        'pullRevision': 'stale-version',
+        'pullSnapshots': ['c' * 32],
+        'lastSuccess': 1700000000,
+      });
+      await file.writeAsString(damaged, flush: true);
+      final requests = <Map<String, dynamic>>[];
+      final api = CinemaNASClient(
+        invoke: (method, args) {
+          if (method == 'syncPull') requests.add(Map.of(args!));
+          return cloud.call(method, args);
+        },
+      );
+      final sync = CinemaNASSync(store, client: api, file: file);
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
+      await sync.bind(account);
+      expect(sync.enabled, isFalse);
+      expect(cloud.pushes, 0);
+      await sync.syncNow();
+      expect(requests.first['revision'], isNull);
+      expect(requests.first['snapshots'], isEmpty);
+      expect(store.favorites, isEmpty);
+      for (final saved in cloud.revisions.values) {
+        final text = saved['document'] as String;
+        final decoded = old.decode(text);
+        expect(decoded['cf:${movie.key}']?['deleted'], isTrue);
+      }
+      expect(await preservesCheckpoint(file, damaged), isTrue);
+    },
+  );
+
+  test(
+    'unknown-version checkpoint is left untouched even when a temporary v1 has the current account',
+    () async {
+      final store = CinemaStore(
+        file: File('${root.path}/repair-future-library.json'),
+        defaults: [],
+      );
+      final file = File('${root.path}/repair-future-state.json');
+      const future = '{"version":2,"account":"$account"}';
+      await file.writeAsString(future, flush: true);
+      final doc = CinemaNASSyncState(account, deviceA);
+      await File('${file.path}.tmp').writeAsString(
+        jsonEncode({
+          'version': 1,
+          'account': account,
+          'device': deviceA,
+          'sequence': 0,
+          'document': doc.encode(),
+          'baseline': {},
+          'initialized': true,
+        }),
+      );
+      var calls = 0;
+      final client = CinemaNASClient(
+        invoke: (_, _) async {
+          calls++;
+          return {};
+        },
+      );
+      final sync = CinemaNASSync(store, client: client, file: file);
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
+      await sync.bind(account);
+      await sync.syncNow();
+      expect(calls, 0);
+      expect(await file.readAsString(), future);
+    },
+  );
+  test(
+    'an intact same-account atomic temp checkpoint can recover an unreadable primary',
+    () async {
+      await GStorage.histories.clear();
+      await GStorage.collectibles.clear();
+      final store = CinemaStore(
+        file: File('${root.path}/repair-temp-library.json'),
+        defaults: [],
+      );
+      final file = File('${root.path}/repair-temp-state.json');
+      const damaged = '{"version":1,"account":';
+      await file.writeAsString(damaged, flush: true);
+      final doc = CinemaNASSyncState(account, deviceA);
+      await File('${file.path}.tmp').writeAsString(
+        jsonEncode({
+          'version': 1,
+          'account': account,
+          'device': deviceA,
+          'sequence': 7,
+          'document': doc.encode(),
+          'baseline': {},
+          'initialized': true,
+          'enabled': false,
+        }),
+      );
+      final cloud = Cloud();
+      final sync = CinemaNASSync(store, client: cloud, file: file);
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
+      await sync.bind('b' * 64);
+      await sync.syncNow();
+      expect(cloud.pushes, 0);
+      expect(await file.readAsString(), damaged);
+      await sync.bind(account);
+      await sync.syncNow();
+      expect(sync.status, '全部历史和收藏已同步至 NAS');
+      expect(sync.enabled, isFalse);
+      final restored = jsonDecode(await file.readAsString()) as Map;
+      expect(restored['device'], deviceA);
+      expect(restored['sequence'], 7);
+      expect(await preservesCheckpoint(file, damaged), isTrue);
     },
   );
   test('restart retries the exact unacknowledged immutable revision', () async {
