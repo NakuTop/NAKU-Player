@@ -1,5 +1,62 @@
 [
   {
+    "tag_name": "android-tv-v3.2.42+170",
+    "name": "NAKU Android TV 3.2.42",
+    "body": "修复安卓 TV 登录 NAS 后，历史和收藏同步失败的问题。文件读取沿用账号登录的鉴权方式；同步中断后可用遥控器点「立即同步」重试，关闭自动同步也可单次同步。电视显示同步中、失败环节和结果。保留已保存账号、观看记录及待上传的修改。\n",
+    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v3.2.42%2B170",
+    "published_at": "2026-11-30T10:13:06Z",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "NAKU-TV-3.2.42-Android-universal.apk",
+        "state": "uploaded",
+        "size": 166154890,
+        "digest": "sha256:0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a",
+        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.42%2B170/NAKU-TV-3.2.42-Android-universal.apk",
+        "build": 170,
+        "deltas": [
+          {
+            "name": "NAKU-TV-169-170.gdiff.gz",
+            "state": "uploaded",
+            "size": 26881842,
+            "digest": "sha256:5796c1a26dad2c334681053f30bf1ae0d15c4775cb5883067e5f80ddbedaed39",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.42%2B170/NAKU-TV-169-170.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.41",
+            "base_build": 169,
+            "base_sha256": "734d59ac5cca63d130995c5fc766299041dd963511502e7eb0186ad047864844",
+            "target_sha256": "0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a"
+          },
+          {
+            "name": "NAKU-TV-168-170.gdiff.gz",
+            "state": "uploaded",
+            "size": 29154225,
+            "digest": "sha256:3827140d86e66871d0f0af00ad5e4330501eb1216e4bcb801f5c7d9ecbe7b976",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.42%2B170/NAKU-TV-168-170.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.40",
+            "base_build": 168,
+            "base_sha256": "13b5c79bc4ce9c087b31e7a0a858b7cd4e3312cec7aaa87bed965bf99160497a",
+            "target_sha256": "0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a"
+          },
+          {
+            "name": "NAKU-TV-167-170.gdiff.gz",
+            "state": "uploaded",
+            "size": 29154232,
+            "digest": "sha256:3a608cf2e9534cbe61bd398c706fcd2c3cd85698c6a08cda83d9e86deb3c8a68",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.42%2B170/NAKU-TV-167-170.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.39",
+            "base_build": 167,
+            "base_sha256": "7bc92984f7833f4eefc0242a7858c3078f4a5e329bb2d5631e88b30a4373bd9b",
+            "target_sha256": "0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a"
+          }
+        ]
+      }
+    ]
+  },
+  {
     "tag_name": "android-tv-v3.2.41+169",
     "name": "NAKU Android TV 3.2.41",
     "body": "搜索结果补充新片源时保留作品和遥控器焦点。片源检测区分目录、播放清单、视频分片和首帧，历史续播与手机投屏支持刷新过期线路。安卓 TV 显示原画起播阶段及播放诊断。\n",
@@ -417,63 +474,6 @@
             "base_build": 155,
             "base_sha256": "e37596002f4e92ad14c4f0d0b7227eb2b581c5cec4977abad4fa710953c7116d",
             "target_sha256": "460db4e68913886bdb3f49f7064a2abdead06f0945ceb8480e610c8db12b85f1"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "tag_name": "android-tv-v3.2.29+157",
-    "name": "NAKU Android TV 3.2.29",
-    "body": "综艺搜索按季聚合，同一季保留各片源和加更版。修复海报加载失败，并将片库列表改为每批最多展示 40 部。\n",
-    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v3.2.29%2B157",
-    "published_at": "2026-11-26T09:38:20Z",
-    "draft": false,
-    "prerelease": false,
-    "assets": [
-      {
-        "name": "NAKU-TV-3.2.29-Android-universal.apk",
-        "state": "uploaded",
-        "size": 165881900,
-        "digest": "sha256:4f26056e2bcad6da720d42ba0f5707efea83c3a03edb6f16efbcf6ebfc74747d",
-        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.29%2B157/NAKU-TV-3.2.29-Android-universal.apk",
-        "build": 157,
-        "deltas": [
-          {
-            "name": "NAKU-TV-156-157.gdiff.gz",
-            "state": "uploaded",
-            "size": 26607603,
-            "digest": "sha256:0fc7fe692283eb41fd84f2a1f344f46ed6de6161161db0829d26bc4304f43cb7",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.29%2B157/NAKU-TV-156-157.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.28",
-            "base_build": 156,
-            "base_sha256": "0eb31376b78281e87a919f8d542a2e0338ac945262c8d22e21bdb63a5b2743cf",
-            "target_sha256": "4f26056e2bcad6da720d42ba0f5707efea83c3a03edb6f16efbcf6ebfc74747d"
-          },
-          {
-            "name": "NAKU-TV-155-157.gdiff.gz",
-            "state": "uploaded",
-            "size": 26607609,
-            "digest": "sha256:5258cbf3a2419f3ce7a0686d0319175a051cce7f33801d696a2eeb652822a9ed",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.29%2B157/NAKU-TV-155-157.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.27",
-            "base_build": 155,
-            "base_sha256": "e37596002f4e92ad14c4f0d0b7227eb2b581c5cec4977abad4fa710953c7116d",
-            "target_sha256": "4f26056e2bcad6da720d42ba0f5707efea83c3a03edb6f16efbcf6ebfc74747d"
-          },
-          {
-            "name": "NAKU-TV-154-157.gdiff.gz",
-            "state": "uploaded",
-            "size": 26637414,
-            "digest": "sha256:ba68b624bf883c2bd6873affba74d8e628edcdb950d0e793636bced2e7811d62",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.29%2B157/NAKU-TV-154-157.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.26",
-            "base_build": 154,
-            "base_sha256": "e1dc30a3bf4477484644566f23ae970458139d694713e1764eaaba6ee4efbfa6",
-            "target_sha256": "4f26056e2bcad6da720d42ba0f5707efea83c3a03edb6f16efbcf6ebfc74747d"
           }
         ]
       }
