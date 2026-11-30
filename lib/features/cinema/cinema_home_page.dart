@@ -3484,9 +3484,25 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                             child: const Text('NAS 账号与连接'),
                           ),
                           if (_nasSync != null)
-                            OutlinedButton(
-                              onPressed: () => _nasSync!.sync(),
-                              child: const Text('立即同步'),
+                            ListenableBuilder(
+                              listenable: _nasSync!,
+                              builder: (_, _) {
+                                final sync = _nasSync!;
+                                return OutlinedButton.icon(
+                                  onPressed: sync.canSyncNow
+                                      ? sync.syncNow
+                                      : null,
+                                  icon: sync.busy
+                                      ? const SizedBox.square(
+                                          dimension: 16,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Icon(Icons.sync),
+                                  label: Text(sync.busy ? '正在同步…' : '立即同步'),
+                                );
+                              },
                             ),
                         ],
                       ),

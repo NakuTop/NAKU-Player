@@ -25,9 +25,11 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   Map<String, dynamic>? _pending;
   String _published = '';
   int _sequence = 0;
-  bool _closed = false, _running = false, _paused = false, _enabled = true;
+  bool _closed = false, _paused = false, _enabled = true;
+  Completer<void>? _flight;
   bool _observing = false, _flushQueued = false;
-  bool _captureNeedsSave = false;
+  bool _captureNeedsSave = false, _readFailed = false, _checkpointSeen = false;
+  String? _boundNamespace;
   Timer? _timer, _debounce;
   String? _pullRevision;
   List<String> _pullSnapshots = const [];
@@ -36,7 +38,11 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   String status = '登录 NAS 后可同步全部历史与收藏';
   String? path;
   DateTime? lastSuccess;
-  bool get busy => _running;
+  bool get busy => _flight != null;
+  bool get canSyncNow =>
+      !_closed &&
+      ((!_paused && _state != null) ||
+          (_readFailed && _boundNamespace != null));
   bool get paused => _paused;
   bool get enabled => _enabled;
   String? get account => _state?.account;
@@ -65,32 +71,14 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         '${(await getApplicationSupportDirectory()).path}/cinema/nas-sync-v1.json',
       );
       if (await _file!.exists()) {
+        _checkpointSeen = true;
         final raw =
             jsonDecode(await _file!.readAsString()) as Map<String, dynamic>;
-        if (raw['version'] != 1 ||
-            raw['account'] is! String ||
-            raw['device'] is! String) {
-          throw const FormatException('本地同步状态无效');
-        }
-        _state = CinemaNASSyncState(raw['account'], raw['device']);
-        _state!.merge(_state!.decode(raw['document'] as String));
-        _state!.baseline = Map<String, dynamic>.from(raw['baseline'] as Map);
-        _state!.initialized = raw['initialized'] != false;
-        _pending = raw['pending'] == null
-            ? null
-            : Map<String, dynamic>.from(raw['pending']);
-        _sequence = raw['sequence'] as int;
-        _published = raw['published'] as String? ?? '';
-        _enabled = raw['enabled'] != false;
-        final revision = raw['pullRevision'];
-        final snapshots = _snapshotTokens(raw['pullSnapshots']);
-        if (revision is String && revision.length <= 128 && snapshots != null) {
-          _pullRevision = revision;
-          _pullSnapshots = snapshots;
-        }
-        if (raw['lastSuccess'] is String) {
-          lastSuccess = DateTime.tryParse(raw['lastSuccess']);
-        }
+        _restoreState(raw);
+      } else if (_checkpointSeen) {
+        // An existing checkpoint became unreadable. Only its successful
+        // recovery can authorize another upload with this device identity.
+        throw const FormatException('等待恢复本机同步记录');
       }
       if (_closed) return;
       store.addListener(_changed);
@@ -107,12 +95,65 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       WidgetsBinding.instance.addObserver(this);
       _observing = true;
       _schedulePoll(WidgetsBinding.instance.lifecycleState);
-      if (_state != null) unawaited(sync());
+      _readFailed = false;
+      if (_state != null && _boundNamespace == null) unawaited(sync());
     } catch (_) {
+      _readFailed = true;
+      _starting = null;
       _paused = true;
       status = '同步状态读取失败，已保留本地资料，请检查后重试';
       _notify();
     }
+  }
+
+  void _restoreState(Map<String, dynamic> raw) {
+    final account = raw['account'],
+        device = raw['device'],
+        sequence = raw['sequence'];
+    if (raw['version'] != 1 ||
+        account is! String ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(account) ||
+        device is! String ||
+        !RegExp(r'^[a-f0-9-]{36}$').hasMatch(device) ||
+        sequence is! int ||
+        sequence < 0 ||
+        sequence >= 1000000000000) {
+      throw const FormatException('本机同步记录无效');
+    }
+    final restored = CinemaNASSyncState(account, device);
+    restored.merge(restored.decode(raw['document'] as String));
+    final baseline = Map<String, dynamic>.from(raw['baseline'] as Map);
+    for (final entry in baseline.entries) {
+      CinemaNASSyncState.validateRecord(entry.key, entry.value);
+    }
+    restored.baseline = baseline;
+    restored.initialized = raw['initialized'] != false;
+    final pending = raw['pending'] as Map<String, dynamic>?;
+    if (pending != null) {
+      if (pending['sequence'] != sequence ||
+          sequence < 1 ||
+          pending['document'] is! String) {
+        throw const FormatException('本机待上传记录无效');
+      }
+      restored.decode(pending['document'] as String);
+    }
+    final published = raw['published'] as String? ?? '';
+    final enabled = raw['enabled'] != false;
+    final revision = raw['pullRevision'];
+    final snapshots = _snapshotTokens(raw['pullSnapshots']);
+    final last = raw['lastSuccess'] as String?;
+    // Publish the checkpoint only after every persisted field has been read.
+    _state = restored;
+    _pending = pending;
+    _sequence = sequence;
+    _published = published;
+    _enabled = enabled;
+    if (!enabled) status = '自动同步已关闭，可立即同步';
+    if (revision is String && revision.length <= 128 && snapshots != null) {
+      _pullRevision = revision;
+      _pullSnapshots = snapshots;
+    }
+    lastSuccess = last == null ? null : DateTime.tryParse(last);
   }
 
   void _schedulePoll(AppLifecycleState? lifecycle) {
@@ -142,16 +183,15 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> bind(String namespace) async {
-    await start();
     if (_closed || !RegExp(r'^[a-f0-9]{64}$').hasMatch(namespace)) return;
+    _boundNamespace = namespace;
+    await start();
+    if (_closed || _boundNamespace != namespace || _readFailed) return;
     if (_state != null && _state!.account != namespace) {
       _paused = true;
       status = '当前片库已绑定另一个 NAS 账号，已暂停同步以避免混入数据';
       _notify();
       return;
-    }
-    if (_paused && _state == null) {
-      return; // Corrupt state is never overwritten.
     }
     _state ??= CinemaNASSyncState(
       namespace,
@@ -163,6 +203,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void pause() {
+    _boundNamespace = null;
     _paused = true;
     status = '已退出 NAS，自动同步暂停；本地资料已保留';
     _debounce?.cancel();
@@ -190,7 +231,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
     }
     _debounce = Timer(const Duration(seconds: 1), () {
       _debounce = null;
-      if (_running) {
+      if (busy) {
         _flushQueued = true;
       } else {
         unawaited(sync());
@@ -281,15 +322,34 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
     return skipped;
   }
 
-  Future<void> sync() async {
-    if (_closed || _running || _paused || !_enabled || _state == null) return;
-    _running = true;
+  Future<void> sync() => _sync(manual: false);
+
+  /// A single user-initiated round never changes the automatic sync setting.
+  Future<void> syncNow() async {
+    final namespace = _boundNamespace;
+    if (_readFailed && namespace != null) {
+      status = '正在重新读取本机同步记录…';
+      _notify();
+      await bind(namespace);
+    }
+    await _sync(manual: true);
+  }
+
+  Future<void> _sync({required bool manual}) async {
+    if (_closed || _paused || _state == null || (!manual && !_enabled)) return;
+    final inFlight = _flight;
+    if (inFlight != null) return inFlight.future;
+    final completed = _flight = Completer<void>();
     status = '正在同步全部历史和收藏…';
     _notify();
     final state = _state!;
     bool active() =>
-        !_closed && !_paused && _enabled && identical(state, _state);
+        !_closed &&
+        !_paused &&
+        (manual || _enabled) &&
+        identical(state, _state);
     var succeeded = false;
+    var stage = '读取本机记录';
     try {
       final initialized = state.initialized;
       final localChanged = state.observe(await _capture());
@@ -299,16 +359,21 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         _captureNeedsSave = false;
       }
       if (!active()) return;
-      if (_pending != null) await _pushPending(state);
+      if (_pending != null) {
+        stage = '上传待同步记录';
+        await _pushPending(state);
+      }
       if (!active()) return;
       var needsPublication =
           state.entries.isNotEmpty && state.encode() != _published;
+      stage = '读取 NAS 同步文件';
       final remote = await client.call('syncPull', {
         'namespace': state.account,
         if (_pullRevision != null) 'revision': _pullRevision,
         'snapshots': _pullSnapshots,
       });
       if (!active()) return;
+      stage = '校验 NAS 同步文件';
       final revision = remote['revision'];
       final unchanged = remote['notModified'] == true;
       var snapshots = _pullSnapshots;
@@ -340,6 +405,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         final incoming = documents
             .map((v) => state.decode(v as String))
             .toList();
+        stage = '合并本机记录';
         needsPublication = state.observe(await _capture()) || needsPublication;
         for (final document in incoming) {
           state.merge(document);
@@ -367,15 +433,16 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       final document = state.encode();
       final needsPush = document != _published;
       if (needsPush) {
+        stage = '上传本机记录';
         _sequence++;
         _pending = {'sequence': _sequence, 'document': document};
         await _save();
         await _pushPending(state);
       }
       if (!active()) return;
-      path = remote['path'] as String?;
+      stage = '保存同步进度';
+      final previousSuccess = lastSuccess;
       lastSuccess = DateTime.now();
-      status = '全部历史和收藏已同步至 NAS';
       final previousRevision = _pullRevision;
       final previousSnapshots = _pullSnapshots;
       _pullRevision = revision is String && revision.length <= 128
@@ -387,23 +454,26 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       } catch (_) {
         _pullRevision = previousRevision;
         _pullSnapshots = previousSnapshots;
+        lastSuccess = previousSuccess;
         rethrow;
       }
+      if (!active()) return;
+      path = remote['path'] as String?;
+      status = '全部历史和收藏已同步至 NAS';
       _retryPollAfter = null;
       succeeded = true;
     } catch (error) {
       if (active()) {
         _retryPollAfter = DateTime.now().add(const Duration(seconds: 30));
         status = error is FormatException
-            ? '同步数据校验失败，本地资料已保留'
-            : error is PlatformException
-            ? '待同步：${error.message ?? '请检查 NAS 连接或文件权限'}'
-            : '待同步：请检查 NAS 连接，本地资料已保留';
+            ? '同步数据校验失败（$stage），本地资料已保留'
+            : '待同步：$stage失败${error is PlatformException && error.message != null ? ' · ${error.message}' : ''}';
       }
     } finally {
       final again = _flushQueued;
       _flushQueued = false;
-      _running = false;
+      _flight = null;
+      completed.complete();
       _notify();
       if (succeeded && again) _changed();
     }

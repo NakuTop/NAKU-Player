@@ -96,8 +96,7 @@ class CinemaAndroidNAS {
         try {
           value = await _handle(method, arguments ?? {});
         } on PlatformException catch (error) {
-          if (error.code != 'nas_expired' ||
-              expected.isEmpty ||
+          if (expected.isEmpty ||
               {
                 'qrCreate',
                 'qrPoll',
@@ -108,7 +107,8 @@ class CinemaAndroidNAS {
                 'forget',
                 'savedLogin',
                 'currentSession',
-              }.contains(method)) {
+              }.contains(method) ||
+              !await _requiresSessionRestore(error, method)) {
             rethrow;
           }
           await _restore();
@@ -131,6 +131,27 @@ class CinemaAndroidNAS {
       }
     });
     return completed.future;
+  }
+
+  Future<bool> _requiresSessionRestore(
+    PlatformException error,
+    String method,
+  ) async {
+    if (error.code == 'nas_expired') return true;
+    if (error.code != 'nas_forbidden' ||
+        (method != 'syncPull' && method != 'syncPush')) {
+      return false;
+    }
+    // Some UGOS file endpoints use 403 for both a denied file and an
+    // expired login. Check the same session before retrying a write.
+    try {
+      final account = await _api('v1/user/current/user');
+      if (account['username'] != _username) _fail();
+      return false;
+    } on PlatformException catch (probe) {
+      if (probe.code == 'nas_expired') return true;
+      rethrow;
+    }
   }
 
   Never _fail([String message = 'NAS 资源或账号身份不匹配，请重新登录。']) =>
@@ -190,6 +211,7 @@ class CinemaAndroidNAS {
     dynamic body,
     Map<String, String> headers = const {},
     int limit = 8388608,
+    bool fileAccess = false,
     Duration timeout = const Duration(seconds: 30),
   }) async {
     final request = await _http.openUrl(method, url).timeout(timeout);
@@ -206,9 +228,7 @@ class CinemaAndroidNAS {
     final response = await request.close().timeout(timeout);
     if (response.statusCode != 200 && response.statusCode != 206) {
       await response.drain<void>();
-      if ([401, 403].contains(response.statusCode)) {
-        throw PlatformException(code: 'nas_expired', message: 'NAS 会话失效或权限不足。');
-      }
+      _checkAccess(response.statusCode, fileAccess: fileAccess);
       _fail('NAS 网络请求未成功（${response.statusCode}）。');
     }
     final bytes = <int>[];
@@ -225,11 +245,21 @@ class CinemaAndroidNAS {
 
   Map<String, dynamic> _decode(List<int> bytes) =>
       _map(jsonDecode(utf8.decode(bytes)));
-  void _check(Map<String, dynamic> object) {
-    final code = _int(object['code']);
-    if ([401, 403, 9902].contains(code)) {
-      throw PlatformException(code: 'nas_expired', message: 'NAS 会话失效或权限不足。');
+  void _checkAccess(int code, {required bool fileAccess}) {
+    if (fileAccess && code == 403) {
+      throw PlatformException(
+        code: 'nas_forbidden',
+        message: 'NAS 账号没有此目录或文件的访问权限。',
+      );
     }
+    if ([401, 403, 9902, 1010].contains(code)) {
+      throw PlatformException(code: 'nas_expired', message: 'NAS 会话已失效，请重新登录。');
+    }
+  }
+
+  void _check(Map<String, dynamic> object, {bool fileAccess = false}) {
+    final code = _int(object['code']);
+    _checkAccess(code, fileAccess: fileAccess);
     if (code != 200) {
       _fail(code == 1003 ? '账号或密码不正确。' : 'NAS 返回错误（$code）；请检查账号权限或验证要求。');
     }
@@ -770,10 +800,11 @@ class CinemaAndroidNAS {
         auth.url,
         headers: auth.headers,
         method: method,
+        fileAccess: true,
         body: body,
       )).bytes,
     );
-    _check(r);
+    _check(r, fileAccess: true);
     return r;
   }
 
@@ -968,12 +999,49 @@ class CinemaAndroidNAS {
     return path;
   }
 
-  Future<List<int>> _read(String path) async => (await _request(
-    Uri.parse('$_base/ugreen/v1/filemgr/downloadFile').replace(
-      queryParameters: {'paths': path, 'token': _token, 'coding': 'true'},
-    ),
-    headers: {'Range': 'bytes=0-8388607'},
-  )).bytes;
+  Future<List<int>> _read(String path) async {
+    final auth = await _authorized('v1/filemgr/downloadFile', {
+      'paths': path,
+      'coding': 'true',
+    });
+    final response = await _request(
+      auth.url,
+      headers: {...auth.headers, 'Range': 'bytes=0-8388607'},
+      fileAccess: true,
+    );
+    final bytes = response.bytes;
+    // UGOS can deliver an API error as HTTP 200 instead of file bytes.
+    // Our versioned snapshots/backups and pairing documents have no API envelope.
+    if (bytes.length <= 16384) {
+      Object? envelope;
+      try {
+        envelope = jsonDecode(utf8.decode(bytes));
+      } on FormatException {
+        // The archive reader owns file-format validation.
+      }
+      if (envelope is Map<String, dynamic> &&
+          envelope.containsKey('code') &&
+          (envelope.containsKey('msg') || envelope.containsKey('message')) &&
+          !envelope.containsKey('version') &&
+          !envelope.containsKey('format')) {
+        _check(envelope, fileAccess: true);
+        _fail('NAS 返回了操作结果，未返回文件内容。');
+      }
+    }
+    if (response.status == HttpStatus.partialContent) {
+      final range = RegExp(r'^bytes 0-(\d+)/(\d+)$', caseSensitive: false)
+          .firstMatch(
+            response.headers.value(HttpHeaders.contentRangeHeader) ?? '',
+          );
+      if (range == null ||
+          int.tryParse(range[1]!) != bytes.length - 1 ||
+          int.tryParse(range[2]!) != bytes.length) {
+        _fail('NAS 返回的同步文件不完整，请重试。');
+      }
+    }
+    return bytes;
+  }
+
   Future<void> _upload(String directory, String name, List<int> bytes) async {
     if (!RegExp(r'^[a-zA-Z0-9-]+\.json$').hasMatch(name) ||
         bytes.length > 8388608) {
@@ -1015,6 +1083,7 @@ class CinemaAndroidNAS {
           (await _request(
             auth.url,
             method: 'POST',
+            fileAccess: true,
             headers: {
               ...auth.headers,
               'Content-Type': 'multipart/form-data; boundary=$boundary',
@@ -1022,6 +1091,7 @@ class CinemaAndroidNAS {
             body: body,
           )).bytes,
         ),
+        fileAccess: true,
       );
     }
     if (base64Encode(await _read('$directory/$name')) != base64Encode(bytes)) {
