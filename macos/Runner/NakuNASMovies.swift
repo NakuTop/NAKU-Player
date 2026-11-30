@@ -1055,23 +1055,28 @@ actor NASMovieSession {
     func syncRead(path: String, expectedGeneration: Int? = nil) async throws -> Data {
         let attempt=generation
         guard expectedGeneration == nil || expectedGeneration == attempt else { throw NASMovieError.expired }
-        guard let base,!token.isEmpty else { throw NASMovieError.expired }
-        var u=URLComponents(url:base.appendingPathComponent("ugreen/v1/filemgr/downloadFile"),resolvingAgainstBaseURL:false)!
-        u.queryItems=[URLQueryItem(name:"paths",value:path),URLQueryItem(name:"token",value:token),URLQueryItem(name:"coding",value:"true")]
-        let (bytes,http)=try await send(u.url!,extra:["Range":"bytes=0-8388607"])
+        let (url,auth)=try fileAuthorization("v1/filemgr/downloadFile",parameters:["paths":path,"coding":"true"])
+        let (bytes,http)=try await send(url,extra:auth.merging(["Range":"bytes=0-8388607"]){_,range in range})
         guard attempt == generation else { throw NASMovieError.expired }
-        guard [200,206].contains(http.statusCode),bytes.count <= 8*1024*1024 else { throw NASMovieError.response }
+        guard [200,206].contains(http.statusCode) else {throw NASMovieError.login(http.statusCode)}
+        // UGOS may put an authentication failure in an HTTP 200 JSON envelope.
+        if bytes.count <= 16384,let envelope=try? json(bytes),
+           let code=Self.fileResultCode(envelope),envelope["msg"] != nil || envelope["message"] != nil,
+           envelope["version"] == nil,envelope["format"] == nil {
+            guard code == 200 else {throw NASMovieError.login(code)}
+            throw NASMovieError.response
+        }
+        if http.statusCode == 206 {
+            let range=http.value(forHTTPHeaderField:"Content-Range")?.lowercased()
+            guard !bytes.isEmpty,range == "bytes 0-\(bytes.count-1)/\(bytes.count)" else {throw NASMovieError.response}
+        }
         return bytes
     }
     func syncUpload(directory: String, name: String, bytes: Data) async throws {
         let attempt=generation
-        guard let base,!token.isEmpty,bytes.count <= 8*1024*1024,
+        guard bytes.count <= 8*1024*1024,
               name.range(of:"^[a-zA-Z0-9-]+\\.json$",options:.regularExpression) != nil else { throw NASMovieError.configuration }
-        var u=URLComponents(url:base.appendingPathComponent("ugreen/v1/filemgr/fileUpload"),resolvingAgainstBaseURL:false)!
-        var h=headers()
-        if authType == "header" { h["X-Ugreen-Token"]=try RSAEncryption.encrypt(token,publicKey:publicKey) }
-        else { u.queryItems=[URLQueryItem(name:"token",value:token)] }
-        h["X-Ugreen-Security-Key"]=Insecure.MD5.hash(data:Data(token.utf8)).map { String(format:"%02x",$0) }.joined()
+        let (url,h)=try fileAuthorization("v1/filemgr/fileUpload")
         let boundary="Naku"+UUID().uuidString.replacingOccurrences(of:"-",with:"")
         let uuid=UUID().uuidString
         func form(first: Bool, content: Data) -> Data {
@@ -1083,13 +1088,14 @@ actor NASMovieSession {
         }
         for first in [true,false] {
             guard attempt == generation else { throw NASMovieError.expired }
-            var req=URLRequest(url:u.url!);req.httpMethod="POST";req.httpBody=form(first:first,content:first ? Data():bytes)
+            var req=URLRequest(url:url);req.httpMethod="POST";req.httpBody=form(first:first,content:first ? Data():bytes)
             for (key,value) in h { req.setValue(value,forHTTPHeaderField:key) }
             req.setValue("multipart/form-data; boundary="+boundary,forHTTPHeaderField:"Content-Type")
             let (data,response)=try await session.data(for:req)
             guard attempt == generation else { throw NASMovieError.expired }
-            guard let http=response as? HTTPURLResponse,http.statusCode == 200,data.count <= 1024*1024 else { throw NASMovieError.response }
-            let result=try json(data),code=result["code"] as? Int ?? 0
+            guard let http=response as? HTTPURLResponse,data.count <= 1024*1024 else { throw NASMovieError.response }
+            guard http.statusCode == 200 else {throw NASMovieError.login(http.statusCode)}
+            let result=try json(data),code=Self.fileResultCode(result) ?? 0
             guard code == 200 else { throw NASMovieError.login(code) }
         }
         let readback=try await syncRead(path:directory+"/"+name)
@@ -1111,10 +1117,38 @@ actor NASMovieSession {
             throw error
         }
     }
-    func syncPull(expected: String, knownRevision: String? = nil, knownSnapshots: [String]? = nil) async throws -> [String:Any] {
+    // Retry the entire operation once for the same account. If an upload
+    // committed before its readback failed, the retry verifies the same file.
+    private func withSyncSession(expected: String, operation: () async throws -> [String:Any]) async throws -> [String:Any] {
         _ = try await ensure(expected:expected)
+        guard namespace == expected else {throw NASMovieError.configuration}
         let attempt=generation
-        guard namespace == expected else { throw NASMovieError.configuration }
+        do {
+            return try await operation()
+        } catch NASMovieError.login(let code) {
+            guard attempt == generation,namespace == expected else {throw NASMovieError.expired}
+            if code == 403,let current=base {
+                do {
+                    _ = try await api("v1/user/current/user",at:current,recoverSession:false)
+                    throw NASMovieError.login(403)
+                } catch NASMovieError.expired {
+                    guard attempt == generation,namespace == expected else {throw NASMovieError.expired}
+                }
+            } else if ![401,9902,1010].contains(code) {
+                throw NASMovieError.login(code)
+            }
+            _ = try await restore(automatically:true,expected:expected)
+            guard namespace == expected else {throw NASMovieError.configuration}
+            return try await operation()
+        }
+    }
+    func syncPull(expected: String, knownRevision: String? = nil, knownSnapshots: [String]? = nil) async throws -> [String:Any] {
+        try await withSyncSession(expected:expected) {
+            try await pullSyncFiles(expected:expected,knownRevision:knownRevision,knownSnapshots:knownSnapshots)
+        }
+    }
+    private func pullSyncFiles(expected: String, knownRevision: String?, knownSnapshots: [String]?) async throws -> [String:Any] {
+        let attempt=generation
         let (dir,files)=try await syncFiles()
         guard attempt == generation else { throw NASMovieError.expired }
         var latest=[String:(Int,String,[String:Any])]()
@@ -1170,9 +1204,12 @@ actor NASMovieSession {
         return result
     }
     func syncPush(expected: String, device: String, sequence: Int, document: String) async throws -> [String:Any] {
-        _ = try await ensure(expected:expected)
+        try await withSyncSession(expected:expected) {
+            try await pushSyncFile(device:device,sequence:sequence,document:document)
+        }
+    }
+    private func pushSyncFile(device: String, sequence: Int, document: String) async throws -> [String:Any] {
         let attempt=generation
-        guard namespace == expected else { throw NASMovieError.configuration }
         guard device.range(of:"^[a-f0-9-]{36}$",options:.regularExpression) != nil,sequence > 0,sequence < 1000000000000 else { throw NASMovieError.configuration }
         let (dir,files)=try await syncFiles()
         let name=device+"-"+String(format:"%012lld",Int64(sequence))+".json",bytes=Data(document.utf8)
@@ -1202,16 +1239,27 @@ actor NASMovieSession {
         }
     }
     // Ordinary file-manager endpoints use session auth, without movie AES wrapping.
-    func fileJSON(_ route: String, method: String = "GET", parameters: [String:String] = [:], body: [String:Any]? = nil) async throws -> [String:Any] {
+    private func fileAuthorization(_ route: String, parameters: [String:String] = [:]) throws -> (URL,[String:String]) {
         guard let base, !token.isEmpty else { throw NASMovieError.expired }
         var p=parameters, h=headers()
         h["X-Ugreen-Security-Key"]=Insecure.MD5.hash(data:Data(token.utf8)).map { String(format:"%02x",$0) }.joined()
         if authType == "header" { h["X-Ugreen-Token"]=try RSAEncryption.encrypt(token,publicKey:publicKey) } else { p["token"]=token }
         var u=URLComponents(url:base.appendingPathComponent("ugreen/"+route),resolvingAgainstBaseURL:false)!
         u.queryItems=p.map { URLQueryItem(name:$0.key,value:$0.value) }
-        let (bytes,http)=try await send(u.url!,method:method,body:body,extra:h)
-        let result=try json(bytes),code=result["code"] as? Int ?? http.statusCode
-        guard http.statusCode == 200,code == 200 else { throw NASMovieError.login(code) }
+        u.percentEncodedQuery=u.percentEncodedQuery?.replacingOccurrences(of:"+",with:"%2B")
+        return (u.url!,h)
+    }
+    private static func fileResultCode(_ response: [String:Any]) -> Int? {
+        if let code=response["code"] as? Int {return code}
+        if let code=response["code"] as? String {return Int(code)}
+        return nil
+    }
+    func fileJSON(_ route: String, method: String = "GET", parameters: [String:String] = [:], body: [String:Any]? = nil) async throws -> [String:Any] {
+        let (url,headers)=try fileAuthorization(route,parameters:parameters)
+        let (bytes,http)=try await send(url,method:method,body:body,extra:headers)
+        guard http.statusCode == 200 else {throw NASMovieError.login(http.statusCode)}
+        let result=try json(bytes),code=Self.fileResultCode(result) ?? http.statusCode
+        guard code == 200 else { throw NASMovieError.login(code) }
         return result
     }
     func restoreAt(address: String, expected: String, remember: Bool) async throws -> [String:Any] {
@@ -1482,7 +1530,7 @@ actor NASMovieSession {
             result = try json(AES.GCM.open(AES.GCM.SealedBox(combined:data),using:SymmetricKey(data:Data(key.utf8))))
         }
         let code=result["code"] as? Int ?? http.statusCode
-        if [401,9902].contains(code) {
+        if [401,9902,1010].contains(code) {
             // Restore the same saved account once; concurrent readers join the
             // shared restoration. Never replay a stale request into a new login.
             if recoverSession,target == nil,generation == attempt,

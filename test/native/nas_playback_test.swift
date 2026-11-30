@@ -39,6 +39,57 @@ final class PlaybackFixtureProtocol: URLProtocol {
     }
     override func stopLoading() {}
 }
+final class SyncFixtureProtocol: URLProtocol {
+    static let revision = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-000000000001.json"
+    static let document = "{\"version\":1,\"entries\":{}}"
+    static var headerAuth = true, uploaded = false, uploads = 0, identities = 0
+    static var errorOnRead: Int?, truncated = false
+    override class func canInit(with request: URLRequest) -> Bool {true}
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {request}
+    override func startLoading() {
+        let url = request.url!
+        let route = url.lastPathComponent
+        var body: Data?
+        var data: [String:Any] = [:], code = 200, status = 200
+        var headers: [String:String] = [:]
+        if url.path.contains("/filemgr/") {
+            let token = URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first{$0.name == "token"}?.value
+            let header = request.value(forHTTPHeaderField:"X-Ugreen-Token")
+            let allowed = Self.headerAuth ? (token == nil && header != nil) : token == "fixture+token"
+            if !allowed {code=1010}
+        }
+        if code == 200 {
+            switch route {
+            case "sn": data=["sn":"0123456789abcdef0123456789abcdef"]
+            case "user": Self.identities += 1; data=["username":"fixture-user","uid":42]
+            case "common": data=["common":["serial":"playback-fixture-serial"]]
+            case "getHomeShare": data=["path":"/home/fixture"]
+            case "getDirFileList":
+                var files = ["NakuPlayer","sync-v1",NASMovieSession.namespace(serial:"playback-fixture-serial",username:"fixture-user")]
+                if Self.uploaded {files.append(Self.revision)}
+                data=["files":files.map{["name":$0]}]
+            case "fileUpload":
+                Self.uploads += 1
+                if Self.uploads == 2 {Self.uploaded=true}
+            case "downloadFile":
+                if let error = Self.errorOnRead {code=error; Self.errorOnRead=nil}
+                else if !Self.uploaded {code=404}
+                else {
+                    body=Data(Self.document.utf8)
+                    status=206
+                    let length=body!.count
+                    headers["Content-Range"]="bytes 0-\(length-1)/\(Self.truncated ? length+1:length)"
+                }
+            default: fatalError("Unexpected sync fixture route")
+            }
+        }
+        let bytes=body ?? (try! JSONSerialization.data(withJSONObject:["code":code,"msg":"fixture","data":data]))
+        client!.urlProtocol(self,didReceive:HTTPURLResponse(url:url,statusCode:status,httpVersion:nil,headerFields:headers)!,cacheStoragePolicy:.notAllowed)
+        client!.urlProtocol(self,didLoad:bytes)
+        client!.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
 final class AutoRouteProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool {true}
     override class func canonicalRequest(for request: URLRequest) -> URLRequest {request}
@@ -143,6 +194,29 @@ final class AutoRouteProtocol: URLProtocol {
         let connection=try await client.connectionInfo(expected:ns)
         expect(connection["lanCandidates"] as? [String] == ["https://192.168.1.10:9443","http://192.168.1.10:9999"],"authenticated LAN discovery")
         do {_ = try await client.restoreAt(address:"http://8.8.8.8:9999",expected:ns,remember:true);fatalError("public HTTP restore accepted")}catch NASMovieError.configuration {}
+        let syncConfig=URLSessionConfiguration.ephemeral
+        syncConfig.protocolClasses=[SyncFixtureProtocol.self]
+        let qrSession=NASMovieSavedQR(address:"https://nas.invalid",token:"fixture+token",publicKey:pem,staticToken:"fixture+token",
+            authType:"header",username:"fixture-user",serial:"playback-fixture-serial",name:"Sync fixture",uid:42,ugk:false)
+        let syncClient=NASMovieSession(transport:URLSession(configuration:syncConfig),loadSavedLogin:{.qr(qrSession)})
+        _=try await syncClient.restore()
+        SyncFixtureProtocol.errorOnRead=1010
+        _=try await syncClient.syncPush(expected:ns,device:String(SyncFixtureProtocol.revision.prefix(36)),sequence:1,document:SyncFixtureProtocol.document)
+        expect(SyncFixtureProtocol.uploads == 2,"recover an expired readback without uploading an existing immutable revision again")
+        let pull=try await syncClient.syncPull(expected:ns)
+        expect(pull["documents"] as? [String] == [SyncFixtureProtocol.document],"header authorization must be used for file reads")
+        SyncFixtureProtocol.truncated=true
+        do {_ = try await syncClient.syncPull(expected:ns);fatalError("truncated snapshot accepted")}catch NASMovieError.response {}
+        SyncFixtureProtocol.truncated=false
+        SyncFixtureProtocol.errorOnRead=403
+        do {_ = try await syncClient.syncPull(expected:ns);fatalError("file access denial became a snapshot")}catch NASMovieError.login(403) {}
+        expect(await syncClient.currentSession()["namespace"] as? String == ns,"file denial must preserve the NAS login")
+        SyncFixtureProtocol.headerAuth=false
+        let urlClient=NASMovieSession(transport:URLSession(configuration:syncConfig))
+        _=try await urlClient.adoptQRPayload(["token":"fixture+token","public_key":pem,"uid":42],target:URL(string:"https://nas.invalid")!,expectedDeviceHint:"0123456789abcdef0123456789abcdef",remember:nil)
+        let oldStyle=try await urlClient.syncPull(expected:ns)
+        expect(oldStyle["documents"] as? [String] == [SyncFixtureProtocol.document],"URL-token NAS continues to read with the original token")
+        print("PASS sync header and URL auth, actual session recovery, immutable reads, and file failure classification")
         let options=try await client.playbackOptions(expected:ns,id:10,library:2,path:"/media/test.mkv")
         expect(options["durationMs"] as? Int==6509696,"NAS duration is milliseconds")
         expect((options["profiles"] as! [[String:Any]]).count==2,"only returned profiles")
