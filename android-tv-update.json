@@ -51,6 +51,42 @@
             "base_build": 168,
             "base_sha256": "13b5c79bc4ce9c087b31e7a0a858b7cd4e3312cec7aaa87bed965bf99160497a",
             "target_sha256": "217063653aa6830325721c31b4a64e85d44674e2c2fb69d7154c5159289c5855"
+          },
+          {
+            "name": "NAKU-TV-167-171.gdiff.gz",
+            "state": "uploaded",
+            "size": 29183645,
+            "digest": "sha256:1fdaf4717e6e7caaf3cd579a0837a04c8c473e963b376df43bb331030f66c655",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.43%2B171/NAKU-TV-167-171.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.39",
+            "base_build": 167,
+            "base_sha256": "7bc92984f7833f4eefc0242a7858c3078f4a5e329bb2d5631e88b30a4373bd9b",
+            "target_sha256": "217063653aa6830325721c31b4a64e85d44674e2c2fb69d7154c5159289c5855"
+          },
+          {
+            "name": "NAKU-TV-166-171.gdiff.gz",
+            "state": "uploaded",
+            "size": 29183631,
+            "digest": "sha256:3ac1dbdfa567ef70a3591eb5fa7fdc8d6b00650943692701adc6a1e3a15b76b0",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.43%2B171/NAKU-TV-166-171.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.38",
+            "base_build": 166,
+            "base_sha256": "a3f6ab9d28dcd50fb0f32e2fce652188916a73323c72b8ff7840aef31cf117f2",
+            "target_sha256": "217063653aa6830325721c31b4a64e85d44674e2c2fb69d7154c5159289c5855"
+          },
+          {
+            "name": "NAKU-TV-159-171.gdiff.gz",
+            "state": "uploaded",
+            "size": 29183640,
+            "digest": "sha256:7fce86cccd3aee0d81e710511b2f4cd944519b17772427ee5bf194ad040efb58",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.43%2B171/NAKU-TV-159-171.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.31",
+            "base_build": 159,
+            "base_sha256": "3b581b1d610ad9a8e316321367f7d8e4c284abc5117d863b529f22002cbd6671",
+            "target_sha256": "217063653aa6830325721c31b4a64e85d44674e2c2fb69d7154c5159289c5855"
           }
         ]
       }
