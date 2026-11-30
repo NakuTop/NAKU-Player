@@ -425,14 +425,24 @@ class CinemaExternalSubtitleOverlay extends StatelessWidget {
     super.key,
     required this.player,
     required this.appearance,
+    this.television = false,
+    this.controlsClearance = 0,
   });
   final Player player;
   final CinemaSubtitleAppearance appearance;
+  final bool television;
+  final double controlsClearance;
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<String>(
     valueListenable: cinemaExternalSubtitleState(player).text,
     builder: (context, text, _) => text.isEmpty
         ? const SizedBox.shrink()
+        : television
+        ? CinemaTVSubtitleText(
+            text: text,
+            appearance: appearance,
+            controlsClearance: controlsClearance,
+          )
         : IgnorePointer(
             child: Align(
               alignment: Alignment.bottomCenter,

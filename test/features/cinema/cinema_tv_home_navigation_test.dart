@@ -168,6 +168,39 @@ class _Repository extends CinemaRepository {
       : _movie;
 }
 
+class _ArchivedSourceRepository extends _Repository {
+  final late = Completer<CinemaPage>();
+  final searchedSources = <String>[];
+  final resumed = CinemaTitle.fromJson({
+    ..._series.toJson(),
+    'title': '${_series.title} 第二季',
+    'doubanId': '100018',
+    'routes': [
+      CinemaRoute(
+        name: '新线路',
+        episodes: [
+          _series.routes.single.episodes.last,
+          _series.routes.single.episodes.first,
+        ],
+      ).toJson(),
+    ],
+  });
+
+  @override
+  Future<CinemaPage> search(
+    CinemaSource source,
+    String keyword, {
+    int page = 1,
+  }) {
+    searchedSources.add(source.id);
+    return late.future;
+  }
+
+  @override
+  Future<CinemaTitle> detail(CinemaSource source, CinemaTitle title) async =>
+      title.key == resumed.key ? resumed : super.detail(source, title);
+}
+
 class _LatePosterRepository extends _Repository {
   static const prioritySource = CinemaSource(
     id: 'priority',
@@ -804,6 +837,146 @@ void main() {
       await tester.pumpAndSettle();
       expect(player?.initialOriginal?.edition.hash, 'a' * 40);
       expect(player?.qualityMode?.name, 'ultraHD');
+      await clean(tester);
+    },
+  );
+
+  testWidgets(
+    'TV recovers an archived second-season episode without forcing 4K or losing progress',
+    (tester) async {
+      final fixtures = _ArchivedSourceRepository();
+      repository = fixtures;
+      const disabled = CinemaSource(
+        id: 'disabled',
+        name: '关闭的源',
+        kind: CinemaSourceKind.maccms,
+        url: 'https://disabled.invalid/api',
+        enabled: false,
+      );
+      final retired = CinemaTitle.fromJson({
+        ..._series.toJson(),
+        'title': '${_series.title} 第2季',
+        'id': 'old-series',
+        'sourceId': 'retired-test-source',
+        'doubanId': '100018',
+        'originalReference': const CinemaOriginalReference(
+          season: 2,
+          episode: 2,
+          hash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        ).toJson(),
+      });
+      await tester.runAsync(() async {
+        await store.saveSource(disabled);
+        await store.recordProgress(
+          title: retired,
+          routeIndex: 0,
+          episodeIndex: 1,
+          positionSeconds: 47,
+          durationSeconds: 2400,
+          variants: [fixtures.resumed.copyWith(sourceId: disabled.id)],
+        );
+      });
+      CinemaPlayerPage? opened;
+      await mount(
+        tester,
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      await tester.tap(find.byKey(ValueKey('title-card:${retired.key}')));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(opened, isNull);
+      expect(find.byKey(const ValueKey('tv-static-detail')), findsOneWidget);
+      expect(find.text('已移除片源'), findsNothing);
+      fixtures.late.complete(
+        CinemaPage(
+          items: [
+            CinemaTitle.fromJson({
+              ...fixtures.resumed.toJson(),
+              'id': 'wrong-season',
+              'title': '${_series.title} 第一季',
+              'doubanId': '100017',
+            }),
+            fixtures.resumed,
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(fixtures.searchedSources, isNotEmpty);
+      expect(fixtures.searchedSources, everyElement(_source.id));
+      final preferred = find.byKey(
+        const ValueKey('cinema-detail-primary-play'),
+      );
+      await tester.ensureVisible(preferred);
+      await tester.tap(preferred);
+      await tester.pumpAndSettle();
+      expect(opened?.source.id, _source.id);
+      expect(opened?.title.doubanId, '100018');
+      expect(opened?.episodeIndex, 0);
+      expect(opened?.initialPositionSeconds, 47);
+      expect(opened?.initialOriginal, isNull);
+      await clean(tester);
+    },
+  );
+
+  testWidgets(
+    'TV archived favorite keeps searching for regular sources after finding Original',
+    (tester) async {
+      final fixtures = _ArchivedSourceRepository();
+      repository = fixtures;
+      final retired = _movie.copyWith(
+        sourceId: 'retired-movie-source',
+        id: 'old-movie',
+        doubanId: '100041',
+      );
+      await tester.runAsync(() async {
+        await store.toggleFavorite(_movie);
+        await store.toggleFavorite(retired);
+      });
+      CinemaPlayerPage? opened;
+      await mount(
+        tester,
+        originalSearch: CinemaOriginalSearch(
+          identity: (_) async => [],
+          get: (_) async => {
+            'hits': [],
+            'torrents': [
+              {
+                'name': '${_movie.title}.2026.2160p.WEB',
+                'infohash': 'b' * 40,
+                'size_bytes': 900000000,
+                'seeders': 5,
+              },
+            ],
+          },
+        ),
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('title-card:${retired.key}')));
+      await tester.pumpAndSettle();
+      expect(find.text('正在查找常规线路…'), findsOneWidget);
+      expect(find.text('4K 原画'), findsOneWidget);
+      expect(find.text('已移除片源'), findsNothing);
+      expect(opened, isNull);
+      fixtures.late.complete(CinemaPage(items: [_movie]));
+      await tester.pumpAndSettle();
+      expect(find.text('4K 原画'), findsOneWidget);
+      expect(
+        find.byKey(ValueKey('source-variant:${_movie.key}')),
+        findsOneWidget,
+      );
+      final regular = find.byKey(const ValueKey('cinema-detail-primary-play'));
+      await tester.ensureVisible(regular);
+      await tester.tap(regular);
+      await tester.pumpAndSettle();
+      expect(opened?.source.id, _source.id);
+      expect(opened?.initialOriginal, isNull);
       await clean(tester);
     },
   );

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -19,15 +21,99 @@ class CinemaSubtitleAppearance {
       bottom: number('bottom', 24, 0, 160),
     );
   }
+  static const tvSafeBottomFraction = .08;
+  static const tvDefaultTextFraction = .048;
   final double fontSize, bottom;
+
+  double get tvTextSizeFraction => tvDefaultTextFraction * fontSize / 32;
+
+  double tvBottomInset(double height, {double controlsClearance = 0}) {
+    final safe = height * tvSafeBottomFraction;
+    return math.max(safe + bottom - 24, math.max(safe, controlsClearance));
+  }
+
+  TextStyle tvTextStyle(double size) => TextStyle(
+    fontFamily: 'MI_Sans_Regular',
+    fontWeight: FontWeight.w500,
+    fontSize: size,
+    color: const Color(0xfffaf8f3),
+    height: 1.18,
+    shadows: const [
+      Shadow(color: Color(0xf2000000), blurRadius: 2.5),
+      Shadow(color: Color(0xd9000000), blurRadius: 3, offset: Offset(0, 1.4)),
+    ],
+  );
   Map<String, double> toJson() => {'fontSize': fontSize, 'bottom': bottom};
   SubtitleViewConfiguration get configuration => configurationFor();
-  SubtitleViewConfiguration configurationFor({bool visible = true}) =>
-      SubtitleViewConfiguration(
-        visible: visible,
-        style: const SubtitleViewConfiguration().style.copyWith(
-          fontSize: fontSize,
-        ),
-        padding: EdgeInsets.fromLTRB(16, 0, 16, bottom),
-      );
+  SubtitleViewConfiguration configurationFor({
+    bool visible = true,
+    bool television = false,
+  }) => SubtitleViewConfiguration(
+    visible: visible,
+    style: television
+        ? tvTextStyle(fontSize)
+        : const SubtitleViewConfiguration().style.copyWith(fontSize: fontSize),
+    padding: EdgeInsets.fromLTRB(16, 0, 16, bottom),
+  );
+}
+
+/// Text captions drawn by Flutter share the TV's scale and safe area across
+/// external subtitle files and the live subtitle overlay.
+class CinemaTVSubtitleText extends StatelessWidget {
+  const CinemaTVSubtitleText({
+    super.key,
+    required this.text,
+    required this.appearance,
+    this.controlsClearance = 0,
+  });
+  final String text;
+  final CinemaSubtitleAppearance appearance;
+  final double controlsClearance;
+
+  @override
+  Widget build(BuildContext context) {
+    if (text.isEmpty) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: LayoutBuilder(
+        builder: (context, bounds) {
+          final width = bounds.maxWidth * .91;
+          final height = bounds.maxHeight;
+          final bottom = appearance.tvBottomInset(
+            height,
+            controlsClearance: controlsClearance,
+          );
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: Padding(
+              padding: EdgeInsets.only(
+                bottom: bottom.clamp(0.0, height * .45).toDouble(),
+              ),
+              child: RepaintBoundary(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: width,
+                    maxHeight: height * .32,
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: width),
+                      child: Text(
+                        text,
+                        textAlign: TextAlign.center,
+                        softWrap: true,
+                        style: appearance.tvTextStyle(
+                          height * appearance.tvTextSizeFraction,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
 }

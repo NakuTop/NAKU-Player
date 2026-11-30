@@ -754,6 +754,46 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
     if (mounted) setState(() => _delay = value);
   });
 
+  static const _tvSubtitleSizes = [(26.0, '小'), (32.0, '标准'), (42.0, '大')];
+  static const _tvSubtitlePositions = [
+    (24.0, '标准'),
+    (72.0, '抬高'),
+    (120.0, '更高'),
+  ];
+
+  Future<void> _chooseTVSubtitleAppearance({required bool size}) async {
+    final current = size ? _appearance.fontSize : _appearance.bottom;
+    final options = size ? _tvSubtitleSizes : _tvSubtitlePositions;
+    final selected = await showCinemaTVPanel<double>(
+      context,
+      title: size ? '字幕大小' : '字幕位置',
+      builder: (context) => ListView(
+        padding: const EdgeInsets.fromLTRB(24, 4, 24, 24),
+        children: [
+          for (final (value, label) in options)
+            CinemaTVAuxiliaryAction(
+              label: label,
+              autofocus:
+                  value == current ||
+                  !options.any((entry) => entry.$1 == current) &&
+                      value == (size ? 32 : 24),
+              selected: value == current,
+              onPressed: () => Navigator.pop(context, value),
+            ),
+        ],
+      ),
+    );
+    if (selected == null || !mounted || current == selected) return;
+    await _act(() async {
+      final appearance = CinemaSubtitleAppearance(
+        fontSize: size ? selected : _appearance.fontSize,
+        bottom: size ? _appearance.bottom : selected,
+      );
+      await widget.store.setExtra('subtitleAppearance', appearance.toJson());
+      if (mounted) setState(() => _appearance = appearance);
+    });
+  }
+
   Widget _tvTracks(Tracks available, Track current, bool external) {
     final session = cinemaExternalSubtitleState(widget.player);
     final tracks = available.subtitle.where(
@@ -822,6 +862,32 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
                   ? null
                   : () => _act(() => _selectNativeSubtitle(track)),
             ),
+          CinemaTVAuxiliaryAction(
+            key: const ValueKey('tv-subtitle-size'),
+            label: '字幕大小',
+            subtitle:
+                _tvSubtitleSizes
+                    .where((entry) => entry.$1 == _appearance.fontSize)
+                    .map((entry) => entry.$2)
+                    .firstOrNull ??
+                '自定义',
+            onPressed: _busy
+                ? null
+                : () => _chooseTVSubtitleAppearance(size: true),
+          ),
+          CinemaTVAuxiliaryAction(
+            key: const ValueKey('tv-subtitle-position'),
+            label: '字幕位置',
+            subtitle:
+                _tvSubtitlePositions
+                    .where((entry) => entry.$1 == _appearance.bottom)
+                    .map((entry) => entry.$2)
+                    .firstOrNull ??
+                '自定义',
+            onPressed: _busy
+                ? null
+                : () => _chooseTVSubtitleAppearance(size: false),
+          ),
           if (external || widget.player.platform is NativePlayer) ...[
             const SizedBox(height: 16),
             Text(

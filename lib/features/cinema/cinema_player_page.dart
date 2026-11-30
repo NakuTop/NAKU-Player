@@ -28,6 +28,7 @@ import 'cinema_subtitle_appearance.dart';
 import 'cinema_online_subtitles.dart';
 import 'cinema_live_subtitles.dart';
 import 'cinema_tv_native_player.dart';
+import 'cinema_tv_audio_tracks.dart';
 import 'cinema_external_subtitles.dart';
 import 'cinema_season_subtitle_controller.dart';
 import 'cinema_mobile_playback_bar.dart';
@@ -760,6 +761,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   final _tvSourceFocus = FocusNode(debugLabel: 'TV sources');
   final _tvPlayFocus = FocusNode(debugLabel: 'TV play');
   final _tvEpisodeFocus = FocusNode(debugLabel: 'TV episodes');
+  final _tvAudioFocus = FocusNode(debugLabel: 'TV audio tracks');
   final _tvSubtitleFocus = FocusNode(debugLabel: 'TV subtitles');
   final _tvInfoFocus = FocusNode(debugLabel: 'TV playback info');
   final _tvDanmakuFocus = FocusNode(debugLabel: 'TV danmaku');
@@ -861,6 +863,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvPlayFocus,
       _tvSourceFocus,
       _tvEpisodeFocus,
+      _tvAudioFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
       _tvInfoFocus,
@@ -2516,6 +2519,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       candidate.logStage('open-start');
       if (candidate.player case final CinemaTVNativePlayer television) {
+        television.preferredAudioLanguage = cinemaTVPreferredAudioLanguage(
+          trackPreferences: widget.store.extras['trackPreferences'],
+          originalPlayback: original != null,
+          workLanguage: selectedTitle.language,
+        );
         television.mediaMimeType = mediaFormat == VideoSourceFormat.hls
             ? 'application/x-mpegURL'
             : null;
@@ -5249,6 +5257,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvPlayFocus,
       _tvSourceFocus,
       _tvEpisodeFocus,
+      _tvAudioFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
       _tvInfoFocus,
@@ -5733,6 +5742,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _tvPlayFocus,
         if ((_route?.episodes.length ?? 0) > 1) _tvEpisodeFocus,
         if (_canChooseSource) _tvSourceFocus,
+        _tvAudioFocus,
         _tvSubtitleFocus,
         _tvDanmakuFocus,
         if (playback.player is CinemaTVNativePlayer) _tvInfoFocus,
@@ -5829,6 +5839,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
               ],
 
+              OutlinedButton.icon(
+                key: const ValueKey('tv-audio-panel-entry'),
+                focusNode: _tvAudioFocus,
+                style: _tvButtonStyle(),
+                onPressed: () => _showTVAction(
+                  () => showCinemaTVAudioTracks(
+                    context,
+                    player: playback.player,
+                    store: widget.store,
+                    originalPlayback: _original != null,
+                    workLanguage: playback.title.language,
+                  ),
+                  _tvAudioFocus,
+                ),
+                icon: const Icon(Icons.audiotrack_outlined, size: 22),
+                label: const Text('音轨', style: TextStyle(fontSize: 17)),
+              ),
               OutlinedButton.icon(
                 focusNode: _tvSubtitleFocus,
                 style: _tvButtonStyle(),
@@ -6595,15 +6622,24 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                 playback.player,
                               ) ??
                               (playback.player is CinemaTVNativePlayer
-                                  ? CinemaTVNativeVideo(
-                                      key: ValueKey(playback),
-                                      player:
-                                          playback.player
-                                              as CinemaTVNativePlayer,
-                                      subtitleBottomInset: _tvControlsVisible
-                                          ? CinemaTVControlSurface
-                                                .subtitleClearance
-                                          : 0,
+                                  ? ListenableBuilder(
+                                      listenable: widget.store,
+                                      builder: (context, _) => CinemaTVNativeVideo(
+                                        key: ValueKey(playback),
+                                        player:
+                                            playback.player
+                                                as CinemaTVNativePlayer,
+                                        subtitleAppearance:
+                                            CinemaSubtitleAppearance.from(
+                                              widget
+                                                  .store
+                                                  .extras['subtitleAppearance'],
+                                            ),
+                                        subtitleBottomInset: _tvControlsVisible
+                                            ? CinemaTVControlSurface
+                                                  .subtitleClearance
+                                            : 0,
+                                      ),
                                     )
                                   : ListenableBuilder(
                                       listenable: Listenable.merge([
@@ -6642,6 +6678,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                                   .store
                                                   .extras['subtitleAppearance'],
                                             ).configurationFor(
+                                              television: NakuDevice.isTV,
                                               visible:
                                                   !cinemaExternalSubtitleState(
                                                     playback.player,
@@ -6688,18 +6725,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                             );
                             return CinemaExternalSubtitleOverlay(
                               player: playback.player,
-                              appearance: NakuDevice.isTV && _tvControlsVisible
-                                  ? CinemaSubtitleAppearance(
-                                      fontSize: appearance.fontSize,
-                                      bottom:
-                                          appearance.bottom <
-                                              CinemaTVControlSurface
-                                                  .subtitleClearance
-                                          ? CinemaTVControlSurface
-                                                .subtitleClearance
-                                          : appearance.bottom,
-                                    )
-                                  : appearance,
+                              appearance: appearance,
+                              television: NakuDevice.isTV,
+                              controlsClearance: _tvControlsVisible
+                                  ? CinemaTVControlSurface.subtitleClearance
+                                  : 0,
                             );
                           },
                         ),
@@ -6708,15 +6738,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       Positioned.fill(
                         child: CinemaDanmakuOverlay(controller: danmaku),
                       ),
-                    if (playback != null)
+                    if (playback != null && NakuDevice.isTV)
+                      Positioned.fill(
+                        child: ListenableBuilder(
+                          listenable: Listenable.merge([
+                            widget.store,
+                            playback.liveSubtitles,
+                          ]),
+                          builder: (context, _) => CinemaTVSubtitleText(
+                            text: playback.liveSubtitles.text,
+                            appearance: CinemaSubtitleAppearance.from(
+                              widget.store.extras['subtitleAppearance'],
+                            ),
+                            controlsClearance: _tvControlsVisible
+                                ? CinemaTVControlSurface.subtitleClearance
+                                : 0,
+                          ),
+                        ),
+                      ),
+                    if (playback != null && !NakuDevice.isTV)
                       Positioned(
                         left: 20,
                         right: 20,
-                        bottom: NakuDevice.isTV && _tvControlsVisible
-                            ? CinemaTVControlSurface.subtitleClearance
-                            : _pip
-                            ? 12
-                            : 74,
+                        bottom: _pip ? 12 : 74,
                         child: IgnorePointer(
                           child: ListenableBuilder(
                             listenable: playback.liveSubtitles,

@@ -2158,8 +2158,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       );
       return;
     }
-    if (resume != null &&
-        _findSource(title.sourceId) == null &&
+    final currentSource = _findSource(title.sourceId);
+    final restoreTVSources = NakuDevice.isTV && currentSource?.enabled != true;
+    if (!restoreTVSources &&
+        resume != null &&
+        currentSource == null &&
         title.originalReference != null &&
         title.sourceId != originalCatalogSource.id) {
       final selection = cinemaResumeSelection(title, resume);
@@ -2188,9 +2191,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         (widget.originalEngine ?? CinemaOriginalEngine.instance).available) {
       originalOnly = true;
     }
-    if (!originalOnly &&
-        (title.sourceId == 'douban-discovery' ||
-            _findSource(title.sourceId) == null)) {
+    if (!restoreTVSources &&
+        !originalOnly &&
+        (title.sourceId == 'douban-discovery' || currentSource == null)) {
       final cached = _resources.peek(title, _activeSources);
       final found = cached?.variants.isNotEmpty == true
           ? cached!.variants
@@ -2250,14 +2253,14 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       );
       return;
     }
-    final source = originalOnly
+    final source = originalOnly || restoreTVSources
         ? originalCatalogSource
-        : _findSource(title.sourceId);
+        : currentSource;
     if (source == null) {
       _toast('此片源已移除，请重新添加后播放。');
       return;
     }
-    if (resume != null) {
+    if (resume != null && !restoreTVSources) {
       // A history click resumes saved media, not the details page's first item.
       // Its saved catalogue already contains the exact episode. Do not hold
       // navigation behind a fresh API call; expired URLs refresh in the player.
@@ -2308,21 +2311,41 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         _toast('暂时无法刷新片源，请在详情中重试继续观看。');
       }
     }
+    // An archived provider is useful for identity and episode matching only.
+    // The TV detail can display it immediately while searching live providers.
+    final detailTitle = restoreTVSources
+        ? title.copyWith(sourceId: originalCatalogSource.id, routes: const [])
+        : title;
+    final historyEpisode = restoreTVSources && resume != null
+        ? _savedTVEpisode(resume)
+        : null;
+    final detailVariants = restoreTVSources
+        ? [
+            ...variants,
+            ...?resume?.variants,
+            ...?_resources.peek(title, _activeSources)?.variants,
+          ]
+        : variants;
     Widget buildDetails(BuildContext context) => _TitleDetails(
       mediaProbe: widget.detailMediaProbe,
       originalSearch: widget.originalSearch,
       originalEngine: widget.originalEngine,
       originalIdentity: resourceCard,
-      resolvedDetail: originalOnly,
+      resolvedDetail: originalOnly || restoreTVSources,
+      historyEpisode: historyEpisode,
       onQualityConfirmed: (tier) => _resources.confirmQuality(
         resourceCard ?? title,
         _activeSources,
         tier,
       ),
-      title: title,
+      title: detailTitle,
       source: source,
-      variants: variants
-          .where((v) => v.sourceId != 'douban-discovery')
+      variants: detailVariants
+          .where(
+            (v) =>
+                v.sourceId != originalCatalogSource.id &&
+                (!restoreTVSources || _findSource(v.sourceId)?.enabled == true),
+          )
           .toList(),
       ratingsRepository: widget.ratingsRepository,
       resolveRatingsTitle: _resolveTVRatingTitle,
@@ -2371,6 +2394,20 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               measuredQuality: quality,
               initialOriginal: original,
               initialOriginalLookup: originalLookup,
+              resumeHistory: restoreTVSources ? resume : null,
+              initialPositionSeconds:
+                  historyEpisode != null &&
+                      resume != null &&
+                      cinemaMatchPlaybackEpisode(
+                            current: historyEpisode,
+                            target: detail,
+                            routeIndex: road,
+                          ) ==
+                          episode &&
+                      (resume.durationSeconds <= 0 ||
+                          resume.positionSeconds < resume.durationSeconds - 8)
+                  ? resume.positionSeconds
+                  : null,
             );
           },
     );
@@ -2412,6 +2449,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (mounted) {
       setState(() {}); // Refresh poster summaries after rating edits.
     }
+  }
+
+  CinemaPlaybackCandidate? _savedTVEpisode(CinemaHistory history) {
+    final selection = cinemaResumeSelection(history.title, history);
+    if (selection == null) return null;
+    return CinemaPlaybackCandidate(
+      title: history.title,
+      source: originalCatalogSource,
+      routeIndex: selection.routeIndex,
+      episodeIndex: selection.episodeIndex,
+    );
   }
 
   Future<void> _openAnimeHistory(History history) async {
@@ -5851,6 +5899,7 @@ class _TitleDetails extends StatefulWidget {
     required this.onRecommendationSelected,
     this.resume,
     this.resolvedDetail = false,
+    this.historyEpisode,
     this.tvPoster,
     this.mediaProbe,
     this.onQualityConfirmed,
@@ -5873,6 +5922,7 @@ class _TitleDetails extends StatefulWidget {
   final CinemaRepository repository;
   final CinemaStore store;
   final CinemaHistory? resume;
+  final CinemaPlaybackCandidate? historyEpisode;
   final bool resolvedDetail;
   final ValueChanged<DoubanRecommendation> onRecommendationSelected;
   final void Function(
@@ -5903,9 +5953,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
     onMeasured: widget.repository.health?.observeProbe,
     preferFullHD:
         _compactQuality ||
-        (NakuDevice.isTV && widget.source.kind == CinemaSourceKind.maccms),
+        (NakuDevice.isTV && widget.source.id != cinemaNASSource.id),
     initialRoute: widget.resume?.routeIndex ?? 0,
     initialEpisode: widget.resume?.episodeIndex ?? 0,
+    historyEpisode: widget.historyEpisode,
   );
   OriginalLookup? _originalLookup;
   CinemaTitle? _originalAnchor;
@@ -5944,7 +5995,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _originalAnchor = episode == null ? null : t;
       _originalRoad = road;
       _originalEpisode = index;
-      _originalLabel = episode?.name ?? '第1集';
+      _originalLabel =
+          widget.historyEpisode?.episode.name ?? episode?.name ?? '第1集';
       final identity = widget.originalIdentity ?? widget.title;
       final subject = _originalSubject = identity.copyWith(
         aliases: {
@@ -5997,8 +6049,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
       !_discovering &&
       !_comparison.running &&
       _recommended == null &&
+      (!NakuDevice.isTV || _unmeasuredTVRoute == null) &&
       _originalAnchor != null &&
       _originalEngine.preferred(_originalLookup?.matches) != null;
+  CinemaPlaybackCandidate? get _unmeasuredTVRoute => _comparison.candidates
+      .where((c) => !_comparison.isUltraHD(c) && cinemaCandidateQuality(c) >= 0)
+      .firstOrNull;
+
   void _comparisonChanged() {
     if (!mounted || _disposing) return;
     if (widget.source.id == cinemaNASSource.id) return;
@@ -6376,7 +6433,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final source = widget.store.sources
         .where((s) => s.id == variant.sourceId)
         .firstOrNull;
-    if (source == null) return;
+    if (source?.enabled != true) return;
     setState(() {
       _detailGeneration++;
       _ratingTicket++;
@@ -6392,7 +6449,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _posterPalette = const [];
       _detachPoster();
       _selectedTitle = variant;
-      _selectedSource = source;
+      _selectedSource = source!;
       _road = 0;
       _routeChosen = false;
       _detail = automatic && variant.routes.isNotEmpty
@@ -6419,6 +6476,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   int _playSelectionTicket = 0;
 
   Future<void> _selectAndPlayVariant(CinemaTitle variant) async {
+    if (widget.store.sourceById(variant.sourceId)?.enabled != true) return;
     final ticket = ++_playSelectionTicket;
     _selectVariant(variant);
     final generation = _detailGeneration;
@@ -6434,16 +6492,31 @@ class _TitleDetailsState extends State<_TitleDetails> {
       final best = _comparison.forVariant(title);
       final measured =
           best != null && _comparison.results[best.key]?.ok == true;
+      final saved = widget.historyEpisode;
       final road = measured ? best.routeIndex : _preferredRoad(title);
-      if (road < 0) return;
-      _playCompared(
-        title,
-        source,
-        road,
-        measured ? best.episodeIndex : _preferredEpisode(title, road),
-        _variants,
-        true,
-      );
+      if (saved != null) {
+        for (final candidate in {
+          if (best != null) best.routeIndex,
+          if (road >= 0) road,
+          for (var i = 0; i < title.routes.length; i++) i,
+        }) {
+          final episode = cinemaMatchPlaybackEpisode(
+            current: saved,
+            target: title,
+            routeIndex: candidate,
+          );
+          if (episode != null) {
+            _playCompared(title, source, candidate, episode, _variants, true);
+            return;
+          }
+        }
+        KazumiDialog.showToast(context: context, message: '此片源暂未找到该集');
+      } else if (road >= 0) {
+        final episode = measured
+            ? best.episodeIndex
+            : _preferredEpisode(title, road);
+        _playCompared(title, source, road, episode, _variants, true);
+      }
     } catch (_) {
       // The detail FutureBuilder displays the loading error and retry action.
     }
@@ -6469,6 +6542,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         : null;
     if (regular == null &&
         snapshot.hasData &&
+        widget.historyEpisode == null &&
         title.sourceId != originalCatalogSource.id) {
       final road = _preferredRoad(title);
       if (road >= 0) {
@@ -6488,6 +6562,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
     }
     // A catalogue can return a playable stream even when its server refuses
     // the short media probe. Keep a real route available for a direct attempt.
+    if (NakuDevice.isTV &&
+        !_variantChosen &&
+        !_routeChosen &&
+        regular == null) {
+      regular = _unmeasuredTVRoute;
+    }
     if (_compactQuality &&
         regular == null &&
         streaming == null &&
@@ -6581,7 +6661,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
               : null,
           icon: const Icon(Icons.play_arrow_rounded, size: 25),
           label: Text(
-            tvResume != null
+            tvResume != null || widget.historyEpisode != null && playable
                 ? '继续观看'
                 : _compactQuality && original != null
                 ? '播放 4K'
@@ -7065,9 +7145,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
       final original = lookup == null
           ? null
           : _qualityOptions(title, snapshot, originalRequested: true).ultraHD;
+      final searching = _discovering || _comparison.running;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (widget.source.id == originalCatalogSource.id &&
+              _recommended == null &&
+              _unmeasuredTVRoute == null)
+            if (searching)
+              const Text('正在查找常规线路…')
+            else
+              TextButton(
+                onPressed: _retryQualityOptions,
+                child: const Text('重试常规线路'),
+              ),
           if (road >= 0 &&
               road < title.routes.length &&
               title.routes[road].episodes.length > 1)
@@ -7128,12 +7219,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
                       : null,
                 ),
               for (final variant in _variants)
-                ChoiceChip(
-                  key: ValueKey('source-variant:${variant.key}'),
-                  label: _variantLabel(variant),
-                  selected: variant.key == title.key,
-                  onSelected: (_) => _selectAndPlayVariant(variant),
-                ),
+                if (widget.store.sourceById(variant.sourceId)?.enabled == true)
+                  ChoiceChip(
+                    key: ValueKey('source-variant:${variant.key}'),
+                    label: _variantLabel(variant),
+                    selected: variant.key == title.key,
+                    onSelected: (_) => _selectAndPlayVariant(variant),
+                  ),
             ],
           ),
         ],

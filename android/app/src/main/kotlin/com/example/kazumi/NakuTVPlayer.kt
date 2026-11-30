@@ -3,6 +3,8 @@ package com.example.kazumi
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Handler
 import android.os.SystemClock
@@ -12,6 +14,7 @@ import android.util.Log
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.CaptioningManager
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -38,6 +41,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -132,10 +136,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 "seek" -> session.player.seekTo((call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0))
                 "volume" -> session.player.volume = (call.argument<Number>("value")?.toFloat() ?: 1f).coerceIn(0f, 1f)
                 "rate" -> session.player.setPlaybackSpeed((call.argument<Number>("value")?.toFloat() ?: 1f).coerceIn(.25f, 3f))
+                "audioPreference" -> session.setAudioPreference(call.argument<String>("language"))
                 "captionInset" -> {
                     val fraction = call.argument<Number>("fraction")?.toFloat() ?: .08f
+                    val size = call.argument<Number>("textSizeFraction")?.toFloat()
                     session.captionBottomFraction = if (fraction.isFinite()) fraction.coerceIn(.08f, .45f) else .08f
-                    surfaces[id]?.forEach { it.updateCaptionInset() }
+                    if (size != null && size.isFinite()) {
+                        session.captionTextFraction = size.coerceIn(.027f, .096f)
+                    }
+                    surfaces[id]?.forEach { it.updateCaptions() }
                 }
                 "track" -> session.selectTrack(call.argument<String>("type") ?: "", call.argument<String>("track") ?: "auto")
                 "dispose" -> {
@@ -196,6 +205,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
 
     private inner class Session(val id: Int) : Player.Listener, AnalyticsListener {
         var captionBottomFraction = .08f
+        var captionTextFraction = .048f
         var firstFrame = false
         var closed = false
         private var mediaEpoch = 0
@@ -310,6 +320,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             packets.invalidate()
             player.stop()
             player.clearMediaItems()
+            setAudioPreference(call.argument<String>("audioLanguage"), resetSelection = true)
             val item = MediaItem.Builder().setUri(uri)
             call.argument<String>("mimeType")?.let { item.setMimeType(it) }
             player.setMediaSource(factory.createMediaSource(item.build()))
@@ -461,12 +472,23 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                         "label" to format.label, "language" to format.language,
                         "codec" to format.sampleMimeType, "width" to format.width,
                         "height" to format.height, "channels" to format.channelCount,
+                        "supported" to group.isTrackSupported(i),
                         "selected" to group.isTrackSelected(i)))
                 }
             }
             trackRows = rows
             emit(mapOf("tracks" to rows))
         }
+        fun setAudioPreference(language: String?, resetSelection: Boolean = false) {
+            val builder = player.trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguage(language?.takeIf { it.matches(Regex("[a-z]{2}")) })
+            if (resetSelection) {
+                builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+            }
+            player.trackSelectionParameters = builder.build()
+        }
+
         fun selectTrack(type: String, id: String) {
             val trackType = when(type) {
                 "video" -> C.TRACK_TYPE_VIDEO
@@ -484,6 +506,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 require(group.type == trackType)
                 val index = pair[1].toInt()
                 require(index in 0 until group.length)
+                if (trackType == C.TRACK_TYPE_AUDIO) require(group.isTrackSupported(index))
                 builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
             }
             player.trackSelectionParameters = builder.build()
@@ -537,17 +560,56 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         init {
             check(view.videoSurfaceView is SurfaceView)
+            view.subtitleView?.apply {
+                val system = context.getSystemService(CaptioningManager::class.java)
+                if (system?.isEnabled == true) {
+                    setUserDefaultStyle()
+                } else {
+                    setStyle(CaptionStyleCompat(
+                        0xfffaf8f3.toInt(), Color.TRANSPARENT, Color.TRANSPARENT,
+                        CaptionStyleCompat.EDGE_TYPE_OUTLINE, 0xe6000000.toInt(),
+                        Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    ))
+                }
+                // Respect authored colors, emphasis and positioned/bitmap
+                // cues. The TV size applies uniformly to text captions.
+                setApplyEmbeddedFontSizes(false)
+                addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                    if (r - l != oldR - oldL || b - t != oldB - oldT) updateCaptions()
+                }
+            }
             surfaces.getOrPut(id) { mutableSetOf() }.add(this)
             ready = true
             attach()
         }
         fun visible(): Boolean = ready && attached && view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE
-        fun updateCaptionInset() {
-            view.subtitleView?.setBottomPaddingFraction(sessions[id]?.captionBottomFraction ?: .08f)
+        fun updateCaptions() {
+            val subtitle = view.subtitleView ?: return
+            val session = sessions[id]
+            val screenHeight = view.height
+            val cueHeight = subtitle.height
+            val requested = session?.captionBottomFraction ?: .08f
+            val fontScale = view.context.getSystemService(CaptioningManager::class.java)
+                ?.takeIf { it.isEnabled }?.fontScale ?: 1f
+            val textSize = (session?.captionTextFraction ?: .048f) * fontScale
+            if (screenHeight > 0 && cueHeight > 0) {
+                // The Media3 subtitle view is inside the fitted video frame.
+                // Only the bottom clearance beyond the letterbox overlaps it.
+                val letterbox = (screenHeight - cueHeight).coerceAtLeast(0) / 2f
+                subtitle.setBottomPaddingFraction(
+                    ((requested * screenHeight - letterbox) / cueHeight).coerceIn(.08f, .45f)
+                )
+                subtitle.setFractionalTextSize((textSize * screenHeight / cueHeight).coerceAtMost(.15f))
+            } else {
+                subtitle.setBottomPaddingFraction(requested)
+                subtitle.setFractionalTextSize(textSize)
+            }
+            val side = (subtitle.width * .045f).toInt()
+            if (subtitle.paddingLeft != side) subtitle.setPadding(side, 0, side, 0)
         }
         fun attach() {
             view.player = sessions[id]?.player
-            updateCaptionInset()
+            updateCaptions()
             sessions[id]?.emit(full = true)
             sessions[id]?.refreshTicker()
         }

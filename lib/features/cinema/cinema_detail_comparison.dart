@@ -1,4 +1,3 @@
-import 'cinema_seasons.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
@@ -28,7 +27,9 @@ class CinemaDetailComparison extends ChangeNotifier {
     this.preferFullHD = false,
     this.initialRoute = 0,
     this.initialEpisode = 0,
-  }) : catalogue = CinemaPlaybackCatalogue(
+    CinemaPlaybackCandidate? historyEpisode,
+  }) : _anchor = historyEpisode,
+       catalogue = CinemaPlaybackCatalogue(
          title: title,
          source: source,
          variants: variants,

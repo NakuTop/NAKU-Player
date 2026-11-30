@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
+import 'cinema_subtitle_appearance.dart';
 import 'cinema_subtitle_clock.dart';
 import 'cinema_tv_diagnostics.dart';
 
@@ -37,14 +38,25 @@ class CinemaTVNativePlayer extends PlatformPlayer
   final int id;
   final diagnostics = CinemaTVDiagnostics();
   String? mediaMimeType;
+  String? preferredAudioLanguage;
   Uri? httpProxy;
   final MethodChannel _channel;
   late final Future<void> _creation;
   late final StreamSubscription<dynamic> _subscription;
   final Completer<void> _firstFrame = Completer<void>();
   bool _disposed = false;
-  double _captionBottomFraction = .08;
+  double _captionBottomFraction = CinemaSubtitleAppearance.tvSafeBottomFraction;
+  double _captionTextFraction = CinemaSubtitleAppearance.tvDefaultTextFraction;
   List<Map<Object?, Object?>>? _lastTrackRows;
+  Set<String> _unsupportedAudioIds = const {};
+
+  bool supportsAudioTrack(AudioTrack track) =>
+      !_unsupportedAudioIds.contains(track.id);
+
+  Future<void> setPreferredAudioLanguage(String? language) async {
+    preferredAudioLanguage = language;
+    await _call('audioPreference', {'language': language});
+  }
 
   Future<void> get waitUntilFirstFrameRendered => _firstFrame.future;
   @override
@@ -70,12 +82,27 @@ class CinemaTVNativePlayer extends PlatformPlayer
     await _channel.invokeMethod<void>(method, {'id': id, ...args});
   }
 
-  /// Only changes SubtitleView placement; never resizes/reopens video output.
-  Future<void> setSubtitleBottomFraction(double fraction) async {
-    final value = fraction.isFinite ? fraction.clamp(.08, .45).toDouble() : .08;
-    if (_captionBottomFraction == value) return;
-    _captionBottomFraction = value;
-    await _call('captionInset', {'fraction': value});
+  /// Updates the native text overlay without reopening video output.
+  Future<void> setSubtitleBottomFraction(
+    double fraction, {
+    double? textSizeFraction,
+  }) async {
+    const safe = CinemaSubtitleAppearance.tvSafeBottomFraction;
+    final bottom = fraction.isFinite
+        ? fraction.clamp(safe, .45).toDouble()
+        : safe;
+    final textSize = textSizeFraction == null || !textSizeFraction.isFinite
+        ? _captionTextFraction
+        : textSizeFraction.clamp(.027, .096).toDouble();
+    if (_captionBottomFraction == bottom && _captionTextFraction == textSize) {
+      return;
+    }
+    _captionBottomFraction = bottom;
+    _captionTextFraction = textSize;
+    await _call('captionInset', {
+      'fraction': bottom,
+      'textSizeFraction': textSize,
+    });
   }
 
   void _event(dynamic raw) {
@@ -131,7 +158,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
           SubtitleTrack.auto(),
           SubtitleTrack.no(),
         ];
-        var selected = before.track;
+        var selected = before.track.copyWith(audio: AudioTrack.auto());
+        final unsupportedAudio = <String>{};
         for (final row in rows.whereType<Map>()) {
           final trackId = '${row['id']}';
           final label = row['label']?.toString();
@@ -159,6 +187,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
                 channelscount: row['channels'] as int?,
               );
               audio.add(track);
+              if (row['supported'] == false) unsupportedAudio.add(trackId);
               if (row['selected'] == true) {
                 selected = selected.copyWith(audio: track);
               }
@@ -172,6 +201,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
         }
         nextTracks = Tracks(video: video, audio: audio, subtitle: subtitle);
         nextTrack = selected;
+        _unsupportedAudioIds = unsupportedAudio;
         tracksChanged = true;
         _lastTrackRows = [
           for (final row in rows.whereType<Map>())
@@ -235,6 +265,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
     _lastTrackRows = null;
+    _unsupportedAudioIds = const {};
     final queue = playable is Playlist
         ? playable
         : Playlist([playable as Media]);
@@ -263,6 +294,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     await _call('open', {
       'url': url,
       'mimeType': mediaMimeType,
+      'audioLanguage': preferredAudioLanguage,
       'proxy': cinemaTVNativeProxyArguments(Uri.parse(url), httpProxy),
       'headers': media.httpHeaders ?? const <String, String>{},
       'positionMs': media.start?.inMilliseconds ?? 0,
@@ -400,21 +432,36 @@ class CinemaTVNativeVideo extends StatelessWidget {
     super.key,
     required this.player,
     this.subtitleBottomInset = 0,
+    this.subtitleAppearance = const CinemaSubtitleAppearance(),
   });
   final CinemaTVNativePlayer player;
   final double subtitleBottomInset;
+  final CinemaSubtitleAppearance subtitleAppearance;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, bounds) {
-      final fraction = bounds.maxHeight > 0 && bounds.maxHeight.isFinite
-          ? (subtitleBottomInset / bounds.maxHeight).clamp(.08, .45).toDouble()
-          : .08;
-      if (player._captionBottomFraction != fraction) {
+      const safe = CinemaSubtitleAppearance.tvSafeBottomFraction;
+      final height = bounds.maxHeight;
+      final fraction = height > 0 && height.isFinite
+          ? (subtitleAppearance.tvBottomInset(
+                      height,
+                      controlsClearance: subtitleBottomInset,
+                    ) /
+                    height)
+                .clamp(safe, .45)
+                .toDouble()
+          : safe;
+      final textSize = subtitleAppearance.tvTextSizeFraction;
+      if (player._captionBottomFraction != fraction ||
+          player._captionTextFraction != textSize) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (context.mounted) {
             unawaited(
               player
-                  .setSubtitleBottomFraction(fraction)
+                  .setSubtitleBottomFraction(
+                    fraction,
+                    textSizeFraction: textSize,
+                  )
                   .catchError((Object _) {}),
             );
           }

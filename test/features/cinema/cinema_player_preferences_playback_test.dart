@@ -4221,20 +4221,22 @@ void main() {
   );
   for (final size in [const Size(960, 540), const Size(1280, 720)]) {
     testWidgets(
-      'TV production controls stay compact and remote opens both panels at $size',
+      'TV production controls stay compact and remote opens the panels at $size',
       (tester) async {
         NakuDevice.isTV = true;
         addTearDown(() => NakuDevice.isTV = false);
         await mount(tester, {'autoPlay': true}, viewport: size);
         final surface = find.byType(CinemaTVControlSurface);
         expect(tester.getSize(surface).height, lessThan(160));
+        final overlay = tester.widget<CinemaExternalSubtitleOverlay>(
+          find.byType(CinemaExternalSubtitleOverlay),
+        );
+        expect(overlay.controlsClearance, CinemaTVControlSurface.subtitleClearance);
         expect(
-          tester
-              .widget<CinemaExternalSubtitleOverlay>(
-                find.byType(CinemaExternalSubtitleOverlay),
-              )
-              .appearance
-              .bottom,
+          overlay.appearance.tvBottomInset(
+            size.height,
+            controlsClearance: overlay.controlsClearance,
+          ),
           CinemaTVControlSurface.subtitleClearance,
         );
         expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV play');
@@ -4248,6 +4250,15 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV sources');
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV audio tracks');
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('tv-audio-auto')), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV audio tracks');
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pump();
         expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV subtitles');
@@ -4305,10 +4316,10 @@ void main() {
       addTearDown(() => NakuDevice.isTV = wasTV);
       await mount(tester, {'autoPlay': true}, initialPosition: 20);
       expect(CinemaTVPlaybackActivity.instance.isWatching, true);
-      expect(find.text('音轨'), findsNothing);
       expect(find.text('画质'), findsNothing);
       expect(find.text('选集 / 线路'), findsNothing);
       await tester.pump(const Duration(seconds: 6));
+      expect(find.text('音轨'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(backends.single.state.position, const Duration(seconds: 30));
