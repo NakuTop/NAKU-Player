@@ -1,79 +1,55 @@
 {
-  "tag_name": "3.2.42",
-  "name": "NAKU Android 手机版 3.2.42",
-  "body": "修复安卓手机版 登录 NAS 后，历史和收藏同步失败的问题。文件读取沿用账号登录的鉴权方式；同步中断后可点「立即同步」重试，关闭自动同步也可单次同步。页面显示同步中、失败环节和结果。保留已保存账号、观看记录及待上传的修改。\n",
-  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.42-android",
-  "published_at": "2026-11-30T10:59:35Z",
+  "tag_name": "3.2.45",
+  "name": "NAKU Android 手机版 3.2.45",
+  "body": "详情页固定播放按钮和线路状态，普通线路与原画独立匹配。返回时保留海报焦点与浏览位置。播放器的设置面板避开字幕和进度条，手机拖动时预览时间，电视可依照实际按钮位置移动焦点。起播、同步与下载显示对应阶段和重试入口。磨砂材质集中用于浮层，更新了海报反馈与原画光晕。\n",
+  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.45-android",
+  "published_at": "2026-12-01T04:02:56Z",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "NAKUPlayer-3.2.42-Android-Mobile.apk",
+      "name": "NAKUPlayer-3.2.45-Android-Mobile.apk",
       "state": "uploaded",
-      "size": 166154859,
-      "digest": "sha256:3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5",
-      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKUPlayer-3.2.42-Android-Mobile.apk",
-      "build": 170,
+      "size": 166277832,
+      "digest": "sha256:40c1f5562f11065465b5813f29b1c63f43783d9e4415d6ae442f1a4da32ca9c1",
+      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.45-android/NAKUPlayer-3.2.45-Android-Mobile.apk",
+      "build": 173,
       "deltas": [
         {
-          "name": "NAKU-Mobile-169-170.gdiff.gz",
+          "name": "NAKU-Mobile-170-173.gdiff.gz",
           "state": "uploaded",
-          "size": 26881676,
-          "digest": "sha256:97e2add75f361c970ef140d09e9b2a67ea42872e521732be1ef1cf91df0311a3",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKU-Mobile-169-170.gdiff.gz",
+          "size": 29310121,
+          "digest": "sha256:061d5a6ae71a1f78f5cd021fb338c880cecf699c3c2d75fa57a2b72a77e19f63",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.45-android/NAKU-Mobile-170-173.gdiff.gz",
+          "format": "gdiff4-gzip",
+          "base_version": "3.2.42",
+          "base_build": 170,
+          "base_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5",
+          "target_sha256": "40c1f5562f11065465b5813f29b1c63f43783d9e4415d6ae442f1a4da32ca9c1"
+        },
+        {
+          "name": "NAKU-Mobile-169-173.gdiff.gz",
+          "state": "uploaded",
+          "size": 29310127,
+          "digest": "sha256:4bd036440af32d412aca16f2ba3df96221fa3109f0aadb92efcca284da1ae8fa",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.45-android/NAKU-Mobile-169-173.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.41",
           "base_build": 169,
           "base_sha256": "fa3a7767fb59605c89365a1b08e1282213fe566d27973676169f50b45905a4b6",
-          "target_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5"
+          "target_sha256": "40c1f5562f11065465b5813f29b1c63f43783d9e4415d6ae442f1a4da32ca9c1"
         },
         {
-          "name": "NAKU-Mobile-168-170.gdiff.gz",
+          "name": "NAKU-Mobile-168-173.gdiff.gz",
           "state": "uploaded",
-          "size": 29154115,
-          "digest": "sha256:55b380d700ed4f721d996322569b126060f71958e052a514a75a047e8b862e36",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKU-Mobile-168-170.gdiff.gz",
+          "size": 29310494,
+          "digest": "sha256:e719a3c47bd35484ba8ad8756d3dc89aab3dacbbff39adccc7e44164ad884d69",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.45-android/NAKU-Mobile-168-173.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.40",
           "base_build": 168,
           "base_sha256": "e38f7695fcbbb497a9f30a58aa5ab8e5edd5bc2d9e73a1a37fbb4e462cbbc7f0",
-          "target_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5"
-        },
-        {
-          "name": "NAKU-Mobile-167-170.gdiff.gz",
-          "state": "uploaded",
-          "size": 29154123,
-          "digest": "sha256:f05037a26bab78051f49309cacd8fcb14488aec696c9f0e22d36e669323eaf9d",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKU-Mobile-167-170.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.39",
-          "base_build": 167,
-          "base_sha256": "d3f96b0b3fd771acdeae3997b1a0c0a8c681e7d4c034b1ba11738af399cb38cf",
-          "target_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5"
-        },
-        {
-          "name": "NAKU-Mobile-166-170.gdiff.gz",
-          "state": "uploaded",
-          "size": 29154121,
-          "digest": "sha256:677f63bed965d11cd9f80007cc5dc828b224ec33b958cb321e4c8cefa89238fb",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKU-Mobile-166-170.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.38",
-          "base_build": 166,
-          "base_sha256": "e0fb78759a4fa33c303790b5cf526085209db02922c2ad8c347c797681a045fc",
-          "target_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5"
-        },
-        {
-          "name": "NAKU-Mobile-159-170.gdiff.gz",
-          "state": "uploaded",
-          "size": 29154111,
-          "digest": "sha256:d7711f91ef63d696926c7552263b66dd49a315a85d6a58ac90707c6f1b788e55",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.42-android/NAKU-Mobile-159-170.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.31",
-          "base_build": 159,
-          "base_sha256": "2d6ac2bb451cd049d42d10b5694db4d6c0a7d5c843b7b0400715e70b604d4572",
-          "target_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5"
+          "target_sha256": "40c1f5562f11065465b5813f29b1c63f43783d9e4415d6ae442f1a4da32ca9c1"
         }
       ]
     }
