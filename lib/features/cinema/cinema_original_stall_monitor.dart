@@ -13,22 +13,32 @@ class CinemaOriginalStallMonitor {
   static const _continuousStarvation = Duration(seconds: 10);
   static const _spellMinimum = Duration(seconds: 2);
   static const _rollingWindow = Duration(seconds: 24);
-  static const _rollingStarvation = Duration(seconds: 7);
+  static const _rollingStarvation = Duration(seconds: 8);
+  static const _activeSpellMinimum = Duration(seconds: 4);
+  static const _starvationRecovery = Duration(seconds: 6);
   static const _healthyBuffer = Duration(seconds: 3);
+  static const _decoderSettle = Duration(seconds: 6);
   static const _frameWindow = Duration(seconds: 2);
+  static const _sustainedDecoderPressure = Duration(seconds: 8);
 
   ({DateTime time, Duration position, int? rendered, int? dropped})? _last;
-  DateTime? _starvingSince;
+  DateTime? _starvingSince, _healthySince, _decoderReadySince, _dropSince;
   final _spells = ListQueue<({DateTime start, DateTime end})>();
-  ({DateTime time, int rendered, int dropped})? _frameBaseline;
-  int _highDropWindows = 0;
+  ({DateTime time, Duration position, int rendered, int dropped})?
+  _frameBaseline;
 
   void reset() {
     _last = null;
     _starvingSince = null;
+    _healthySince = null;
     _spells.clear();
+    _resetDecoder();
+  }
+
+  void _resetDecoder() {
     _frameBaseline = null;
-    _highDropWindows = 0;
+    _decoderReadySince = null;
+    _dropSince = null;
   }
 
   OriginalStallReason? sample({
@@ -39,12 +49,20 @@ class CinemaOriginalStallMonitor {
     required Duration bufferedAhead,
     int? renderedFrames,
     int? droppedFrames,
+    double playbackRate = 1,
+    double? videoFrameRate,
   }) {
     if (!expectedPlaying) {
       reset();
       return null;
     }
 
+    final rate = playbackRate.isFinite && playbackRate > 0
+        ? playbackRate.clamp(.25, 4).toDouble()
+        : 1.0;
+    final wallBuffer = bufferedAhead.isNegative
+        ? bufferedAhead
+        : Duration(microseconds: (bufferedAhead.inMicroseconds / rate).round());
     var last = _last;
     if (last != null) {
       final elapsed = now.difference(last.time);
@@ -54,7 +72,7 @@ class CinemaOriginalStallMonitor {
       if (elapsed <= Duration.zero ||
           elapsed > _maxSampleGap ||
           movement.isNegative ||
-          movement > elapsed * 3 + const Duration(seconds: 1)) {
+          movement > elapsed * (rate + 1) + const Duration(seconds: 1)) {
         reset();
         last = null;
       }
@@ -66,36 +84,59 @@ class CinemaOriginalStallMonitor {
       dropped: droppedFrames,
     );
 
+    final previousRendered = last?.rendered;
+    final videoAdvanced =
+        previousRendered != null &&
+        previousRendered >= 0 &&
+        renderedFrames != null &&
+        renderedFrames > previousRendered;
     final noProgress =
-        last == null || position - last.position <= _minimalProgress;
+        !videoAdvanced &&
+        (last == null || position - last.position <= _minimalProgress);
     final starving =
         buffering &&
         noProgress &&
-        !bufferedAhead.isNegative &&
-        bufferedAhead <= _nearlyEmpty;
+        !wallBuffer.isNegative &&
+        wallBuffer <= _nearlyEmpty;
+    // A recovered stream earns a clean slate. Short gaps separated by sustained
+    // healthy playback are weaker evidence than persistent rebuffers.
+    if (!buffering && !noProgress && wallBuffer >= _healthyBuffer) {
+      final healthySince = _healthySince ??= now;
+      if (now.difference(healthySince) >= _starvationRecovery) _spells.clear();
+    } else {
+      _healthySince = null;
+    }
     if (_sampleStarvation(now, starving, last?.time)) {
       reset();
       return OriginalStallReason.starvation;
     }
 
     if (buffering ||
-        bufferedAhead < _healthyBuffer ||
+        wallBuffer < _healthyBuffer ||
+        // Intentional skips at fast playback rates can raise drop counters
+        // even when the decoder and source are still functioning normally.
+        rate > 1.25 ||
         renderedFrames == null ||
         droppedFrames == null ||
         renderedFrames < 0 ||
         droppedFrames < 0) {
-      _frameBaseline = null;
-      _highDropWindows = 0;
+      _resetDecoder();
       return null;
     }
-    final previousRendered = last?.rendered;
     final previousDropped = last?.dropped;
     if ((previousRendered != null && renderedFrames < previousRendered) ||
         (previousDropped != null && droppedFrames < previousDropped)) {
-      _frameBaseline = null;
-      _highDropWindows = 0;
+      _resetDecoder();
     }
-    if (_sampleDecoder(now, renderedFrames, droppedFrames)) {
+    final readySince = _decoderReadySince ??= now;
+    if (now.difference(readySince) < _decoderSettle) return null;
+    if (_sampleDecoder(
+      now,
+      position,
+      renderedFrames,
+      droppedFrames,
+      videoFrameRate,
+    )) {
       reset();
       return OriginalStallReason.decoder;
     }
@@ -124,7 +165,7 @@ class CinemaOriginalStallMonitor {
 
     final continuous = now.difference(start);
     if (continuous >= _continuousStarvation) return true;
-    if (continuous < _spellMinimum || _spells.isEmpty) return false;
+    if (continuous < _activeSpellMinimum || _spells.isEmpty) return false;
 
     var rolling = continuous;
     var spells = 1;
@@ -141,20 +182,45 @@ class CinemaOriginalStallMonitor {
     return spells >= 2 && rolling >= _rollingStarvation;
   }
 
-  bool _sampleDecoder(DateTime now, int rendered, int dropped) {
+  bool _sampleDecoder(
+    DateTime now,
+    Duration position,
+    int rendered,
+    int dropped,
+    double? videoFrameRate,
+  ) {
     final baseline = _frameBaseline;
     if (baseline != null && now.difference(baseline.time) < _frameWindow) {
       return false;
     }
-    _frameBaseline = (time: now, rendered: rendered, dropped: dropped);
+    _frameBaseline = (
+      time: now,
+      position: position,
+      rendered: rendered,
+      dropped: dropped,
+    );
     if (baseline == null) return false;
 
+    final shown = rendered - baseline.rendered;
     final lost = dropped - baseline.dropped;
-    final frames = rendered - baseline.rendered + lost;
-    // Require an appreciable stream in two adjacent windows. Three drops in
-    // 24 frames is the lowest sample that can be treated as decoder pressure.
-    final highLoss = frames >= 24 && lost * 8 >= frames;
-    _highDropWindows = highLoss ? _highDropWindows + 1 : 0;
-    return _highDropWindows >= 2;
+    final frames = shown + lost;
+    final playedSeconds =
+        (position - baseline.position).inMicroseconds / 1000000;
+    final expected =
+        videoFrameRate != null &&
+            videoFrameRate.isFinite &&
+            videoFrameRate >= 8 &&
+            videoFrameRate <= 120
+        ? playedSeconds * videoFrameRate
+        : 0.0;
+    // Cadence changes, keyframe catch-up and intermittent counter noise do
+    // not prove overload when the displayed frame rate is near the source.
+    final outputLagging = expected < 16 || shown < expected * .85;
+    if (frames < 24 || lost * 5 < frames || !outputLagging) {
+      _dropSince = null;
+      return false;
+    }
+    final dropSince = _dropSince ??= baseline.time;
+    return now.difference(dropSince) >= _sustainedDecoderPressure;
   }
 }

@@ -4,6 +4,7 @@ import 'cinema_original_match.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_playback_race.dart';
 import 'cinema_original_stall_monitor.dart';
+import 'cinema_original_startup_guard.dart';
 import 'cinema_original_search.dart';
 import 'cinema_downloads.dart' show cinemaSavedOriginalTitle;
 import 'cinema_video_metadata.dart';
@@ -2588,11 +2589,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             ? '正在恢复到 ${_time(Duration(seconds: offset))}'
             : '正在加载视频',
       );
-      final loadLimit = original == null
-          ? const Duration(seconds: 35)
-          : Duration(seconds: _originalLease?.hasPrimedMedia == true ? 30 : 22);
-      if (!showDeadline)
-        _loadTimer = Timer(loadLimit, () {
+      if (original == null && !showDeadline) {
+        _loadTimer = Timer(const Duration(seconds: 35), () {
           if (_isCurrent(generation) && !candidate.ready) {
             candidate.logStage('timeout(lastStage=${candidate.lastStage})');
             _fail(
@@ -2602,6 +2600,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             );
           }
         });
+      }
       if (Platform.isMacOS && widget.videoSurfaceBuilder == null) {
         // mpv starts in audio-only mode. Bind the texture before open even if
         // AppKit has suspended Flutter frames for a hidden window.
@@ -3630,6 +3629,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               !playback.completed &&
               playback.position <= at &&
               (!playback.ready || playback.player.state.buffering)) {
+            if (_original != null && !playback.firstFrameRendered) {
+              _observeOriginalStartup(playback);
+              final guard = playback.originalStartupGuard;
+              if (!_originalStartupVisible ||
+                  guard.foregroundSeconds < 12 ||
+                  guard.hasRecentProgress) {
+                return;
+              }
+            }
             playback.logStage('failed(kind=${kind.name})');
             _fail(
               generation,
@@ -3870,6 +3878,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.firstFrameTimer?.cancel();
+    playback.originalStartupTimer?.cancel();
+    if (_original != null) {
+      playback.fatalErrorTimer?.cancel();
+      playback.fatalErrorTimer = null;
+    }
     setState(() => playback.firstFrameRendered = true);
     if (playback.ready) _finishOriginalStartup(playback);
     _recordFirstFrame(playback);
@@ -3889,6 +3902,30 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.logStage('first-frame-rendered');
   }
 
+  void _observeOriginalStartup(_CinemaPlayback playback) {
+    final read = _originalLease?.readActivity;
+    final player = playback.player;
+    playback.originalStartupGuard.observe(
+      deliveredBytes: read?.bytes,
+      readIdle: read?.idle,
+      decoderInputs: player is CinemaTVNativePlayer
+          ? player.diagnostics.queuedVideoInputs
+          : null,
+      videoTrackReady: playback.width > 0 && playback.height > 0,
+    );
+  }
+
+  bool get _originalStartupVisible =>
+      !_backgroundPaused &&
+      !_windowControls.hidden &&
+      !_windowControls.blocksPlayback &&
+      !_tvSheetOpen &&
+      !const {
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+        AppLifecycleState.detached,
+      }.contains(_presentationLifecycle);
+
   void _watchOriginalDecode(
     _CinemaPlayback playback,
     OriginalSelection original,
@@ -3896,9 +3933,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.originalAttempt = _originalAttempts[original.edition.hash];
     playback.originalDecodeClock = Stopwatch()..start();
     _logOriginalDecode(playback, 'starting');
-    if (_originalRace == null) return;
-    var foregroundSeconds = 0;
-    playback.originalBackupWatch = Timer.periodic(const Duration(seconds: 1), (
+    final guard = playback.originalStartupGuard;
+    playback.originalStartupTimer = Timer.periodic(const Duration(seconds: 1), (
       timer,
     ) {
       if (!_isCurrent(playback.generation) ||
@@ -3907,33 +3943,36 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         timer.cancel();
         return;
       }
-      if (_backgroundPaused ||
-          _windowControls.hidden ||
-          _windowControls.blocksPlayback ||
-          _tvSheetOpen) {
-        return;
-      }
-      foregroundSeconds++;
-      if (_originalRace?.hasPreparedBackup != true) return;
+      final foreground = _originalStartupVisible;
+      if (foreground) _observeOriginalStartup(playback);
+      final decision = guard.tick(
+        foreground: foreground,
+        backupReady: _originalRace?.hasPreparedBackup == true,
+        primed: _originalLease?.hasPrimedMedia == true,
+      );
+      if (decision == null) return;
+      timer.cancel();
       final read = _originalLease?.readActivity;
       final waitingForData =
+          decision == CinemaOriginalStartupTimeout.noProgress &&
           read != null &&
           read.pending > 0 &&
-          read.idle >= const Duration(seconds: 5);
-      final stalled =
-          waitingForData ||
-          !playback.ready &&
-              (read == null || read.idle >= const Duration(seconds: 5));
-      if ((stalled && foregroundSeconds >= 12) || foregroundSeconds >= 20) {
-        timer.cancel();
-        _fail(
-          playback.generation,
-          waitingForData ? '原画分段读取停滞，正在切换备用原画。' : '原画未显示首帧，正在切换备用原画。',
-          failure: waitingForData
-              ? CinemaPlaybackFailure.transientNetwork
-              : CinemaPlaybackFailure.decoder,
-        );
-      }
+          (read.bytes == 0 || read.idle >= const Duration(seconds: 5));
+      _logOriginal(
+        playback.originalAttempt ?? 0,
+        'decode',
+        'status=startup-timeout reason=${decision.name} '
+        'foregroundSeconds=${guard.foregroundSeconds}',
+      );
+      _fail(
+        playback.generation,
+        waitingForData
+            ? '原画一直等不到后续数据，正在查找同集其他版本。'
+            : '原画未显示首帧，正在查找同集其他版本。',
+        failure: waitingForData
+            ? CinemaPlaybackFailure.transientNetwork
+            : CinemaPlaybackFailure.decoder,
+      );
     });
   }
 
@@ -4013,7 +4052,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _finishOriginalStartup(_CinemaPlayback playback) {
     if (_original == null) return;
     _logOriginalDecode(playback, 'first-frame');
-    playback.originalBackupWatch?.cancel();
+    playback.originalStartupTimer?.cancel();
     _closeOriginalRace();
   }
 
@@ -4074,14 +4113,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (playback.firstFrameRendered) _finishOriginalStartup(playback);
     _syncPauseCache(playback);
-    if ((_usesMacCinemaLayout ||
-            NakuDevice.isTV ||
-            Platform.isAndroid && original != null) &&
+    if (original == null &&
+        (_usesMacCinemaLayout || NakuDevice.isTV) &&
         widget.videoSurfaceBuilder == null &&
         !playback.firstFrameRendered) {
-      playback.firstFrameTimeout = original == null
-          ? Duration(seconds: _hasShowAlternative(_selection) ? 12 : 30)
-          : Duration(seconds: _originalLease?.hasPrimedMedia == true ? 38 : 30);
+      playback.firstFrameTimeout =
+          Duration(seconds: _hasShowAlternative(_selection) ? 12 : 30);
       _syncFirstFrameTimeout(playback);
     }
     playback.bufferMonitor.start();
@@ -4153,6 +4190,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             bufferedAhead: ahead,
             renderedFrames: diagnostics?.totalRendered,
             droppedFrames: diagnostics?.totalDropped,
+            playbackRate: state.rate,
+            videoFrameRate: diagnostics?.fps,
           );
           if (reason != null) {
             final starved = reason == OriginalStallReason.starvation;
@@ -8262,7 +8301,8 @@ class _CinemaPlayback {
   Stopwatch? firstFrameWatch;
   int? originalAttempt;
   Stopwatch? originalDecodeClock;
-  Timer? originalBackupWatch;
+  final originalStartupGuard = CinemaOriginalStartupGuard();
+  Timer? originalStartupTimer;
   bool warmedNext = false;
   CancelToken? nextWarmup;
 
@@ -8283,7 +8323,7 @@ class _CinemaPlayback {
   Future<void> _dispose() async {
     pauseCache?.close();
     firstFrameTimer?.cancel();
-    originalBackupWatch?.cancel();
+    originalStartupTimer?.cancel();
     // Reading player also initializes its route binding if creation was lazy.
     final disposingPlayer = player;
     await homepodAudioRoute.dispose();

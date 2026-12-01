@@ -15,6 +15,8 @@ void main() {
     double ahead = 6,
     int? rendered,
     int? dropped,
+    double rate = 1,
+    double? fps,
   }) => monitor.sample(
     now: epoch.add(Duration(seconds: second)),
     position: Duration(seconds: position),
@@ -23,6 +25,8 @@ void main() {
     bufferedAhead: Duration(milliseconds: (ahead * 1000).round()),
     renderedFrames: rendered,
     droppedFrames: dropped,
+    playbackRate: rate,
+    videoFrameRate: fps,
   );
 
   test('classifies ten seconds of continuously empty buffer while playing', () {
@@ -36,19 +40,38 @@ void main() {
     expect(sample(11, buffering: true, ahead: 0), isNull);
   });
 
-  test('separate starvation spells add up during the rolling window', () {
-    for (var t = 0; t <= 3; t++) {
+  test('recent recurrent starvation requires a sustained present spell', () {
+    for (var t = 0; t <= 4; t++) {
       expect(sample(t, buffering: true, ahead: 0.5), isNull);
     }
-    expect(sample(4, position: 1), isNull);
-    for (var t = 5; t < 9; t++) {
+    expect(sample(5, position: 1), isNull);
+    for (var t = 6; t < 10; t++) {
       expect(sample(t, position: 1, buffering: true, ahead: 1), isNull);
     }
     expect(
-      sample(9, position: 1, buffering: true, ahead: 1),
+      sample(10, position: 1, buffering: true, ahead: 1),
       OriginalStallReason.starvation,
     );
   });
+
+  test(
+    'stable playback clears a recent stall instead of adding unrelated gaps',
+    () {
+      for (var t = 0; t <= 4; t++) {
+        expect(sample(t, buffering: true, ahead: 0), isNull);
+      }
+      for (var t = 5; t <= 11; t++) {
+        expect(sample(t, position: t - 4), isNull);
+      }
+      for (var t = 12; t <= 20; t++) {
+        expect(sample(t, position: 7, buffering: true, ahead: 0), isNull);
+      }
+      expect(
+        sample(22, position: 7, buffering: true, ahead: 0),
+        OriginalStallReason.starvation,
+      );
+    },
+  );
 
   test('a finished early spell ages out of the rolling window', () {
     for (var t = 0; t <= 3; t++) {
@@ -68,6 +91,19 @@ void main() {
     }
   });
 
+  test('rendered frames confirm progress during delayed position updates', () {
+    for (var t = 0; t <= 12; t += 2) {
+      expect(sample(t, buffering: true, ahead: 0, rendered: 24 * t), isNull);
+    }
+    for (var t = 14; t < 24; t += 2) {
+      expect(sample(t, buffering: true, ahead: 0, rendered: 288), isNull);
+    }
+    expect(
+      sample(24, buffering: true, ahead: 0, rendered: 288),
+      OriginalStallReason.starvation,
+    );
+  });
+
   test('healthy or unavailable buffer does not qualify as starvation', () {
     for (final ahead in [4.0, -1.0]) {
       monitor.reset();
@@ -77,16 +113,76 @@ void main() {
     }
   });
 
-  test('two healthy-buffer windows with high frame loss signal decoding', () {
-    expect(sample(0, rendered: 0, dropped: 0), isNull);
-    expect(sample(1, position: 1, rendered: 20, dropped: 4), isNull);
-    expect(sample(2, position: 2, rendered: 40, dropped: 8), isNull);
-    expect(sample(3, position: 3, rendered: 59, dropped: 13), isNull);
-    expect(
-      sample(4, position: 4, rendered: 78, dropped: 18),
-      OriginalStallReason.decoder,
-    );
+  test('startup and a brief decoder spike do not interrupt moving video', () {
+    for (var t = 0; t <= 20; t += 2) {
+      // The first two seconds are deliberately rough, and another brief
+      // loss streak follows. Neither persists after the render cadence settles.
+      final dropped = switch (t) {
+        0 => 0,
+        <= 6 => 9 * t,
+        <= 10 => 54 + 8 * (t - 6),
+        _ => 86,
+      };
+      expect(
+        sample(
+          t,
+          position: t,
+          rendered: 24 * t - dropped,
+          dropped: dropped,
+          fps: 24,
+        ),
+        isNull,
+        reason: 't=$t',
+      );
+    }
   });
+
+  test(
+    'healthy buffer and sustained, corroborated frame loss trigger decoding',
+    () {
+      for (var t = 0; t < 14; t += 2) {
+        expect(
+          sample(t, position: t, rendered: 15 * t, dropped: 9 * t, fps: 24),
+          isNull,
+          reason: 't=$t',
+        );
+      }
+      expect(
+        sample(14, position: 14, rendered: 210, dropped: 126, fps: 24),
+        OriginalStallReason.decoder,
+      );
+      expect(
+        sample(16, position: 16, rendered: 240, dropped: 144, fps: 24),
+        isNull,
+      );
+    },
+  );
+
+  test(
+    'healthy visible cadence and intentional fast playback suppress drop noise',
+    () {
+      for (var t = 0; t <= 18; t += 2) {
+        expect(
+          sample(t, position: t, rendered: 23 * t, dropped: 12 * t, fps: 24),
+          isNull,
+        );
+      }
+      monitor.reset();
+      for (var t = 0; t <= 18; t += 2) {
+        expect(
+          sample(
+            t,
+            position: 2 * t,
+            rendered: 26 * t,
+            dropped: 22 * t,
+            rate: 2,
+            fps: 24,
+          ),
+          isNull,
+        );
+      }
+    },
+  );
 
   test('sparse dropped frames and unavailable counters do not trigger', () {
     expect(sample(0, rendered: 0, dropped: 0), isNull);
@@ -97,22 +193,43 @@ void main() {
     expect(sample(10, position: 10, rendered: 85, dropped: 40), isNull);
   });
 
-  test('a low buffer or decoder counter reset ends a frame loss streak', () {
-    expect(sample(0, rendered: 100, dropped: 10), isNull);
-    expect(sample(2, position: 2, rendered: 140, dropped: 20), isNull);
-    expect(
-      sample(3, position: 3, ahead: 1.5, rendered: 160, dropped: 30),
-      isNull,
-    );
-    expect(sample(4, position: 4, rendered: 180, dropped: 50), isNull);
-    expect(sample(6, position: 6, rendered: 220, dropped: 60), isNull);
-    expect(sample(7, position: 7, rendered: 0, dropped: 0), isNull);
-    expect(sample(9, position: 9, rendered: 36, dropped: 12), isNull);
-    expect(
-      sample(11, position: 11, rendered: 72, dropped: 24),
-      OriginalStallReason.decoder,
-    );
-  });
+  test(
+    'a low buffer or a reset decoder counter requires a new settle window',
+    () {
+      for (var t = 0; t <= 12; t += 2) {
+        expect(
+          sample(t, position: t, rendered: 120 + 15 * t, dropped: 9 * t),
+          isNull,
+        );
+      }
+      expect(
+        sample(14, position: 14, ahead: 1.5, rendered: 330, dropped: 126),
+        isNull,
+      );
+      for (var t = 16; t <= 26; t += 2) {
+        expect(
+          sample(t, position: t, rendered: 120 + 15 * t, dropped: 9 * t),
+          isNull,
+        );
+      }
+      expect(sample(28, position: 28, rendered: 0, dropped: 0), isNull);
+      for (var t = 30; t < 42; t += 2) {
+        expect(
+          sample(
+            t,
+            position: t,
+            rendered: 15 * (t - 28),
+            dropped: 9 * (t - 28),
+          ),
+          isNull,
+        );
+      }
+      expect(
+        sample(42, position: 42, rendered: 210, dropped: 126),
+        OriginalStallReason.decoder,
+      );
+    },
+  );
 
   test('pause, seek and a background-sized sampling gap clear evidence', () {
     for (var t = 0; t <= 7; t++) {

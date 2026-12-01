@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
+import 'package:kazumi/features/cinema/cinema_original_stream_view.dart';
 import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
 import 'package:kazumi/features/cinema/cinema_nas_media.dart';
@@ -97,6 +98,7 @@ class _OriginalFixture extends CinemaOriginalEngine {
   final Set<String> failHashes;
   final bool failAll;
   Completer<void>? openGate;
+  OriginalReadActivity? Function(String)? activity;
   final attempts = <String>[], released = <String>[];
   @override
   bool get available => true;
@@ -115,15 +117,29 @@ class _OriginalFixture extends CinemaOriginalEngine {
     if (failHashes.contains(edition.hash) || failAll) {
       throw const FormatException('此版本暂时无法连接');
     }
-    return OriginalStream(
+    return _OriginalFixtureStream(
       Uri.parse('http://127.0.0.1:7777/video'),
       {},
       const OriginalFile(3, 'episode.mkv', 100),
       () async {
         released.add(edition.hash);
       },
+      () => activity?.call(edition.hash),
     );
   }
+}
+
+class _OriginalFixtureStream extends OriginalStream {
+  _OriginalFixtureStream(
+    Uri originalUrl,
+    Map<String, String> headers,
+    OriginalFile file,
+    Future<void> Function() release,
+    this.activity,
+  ) : super(originalUrl, headers, file, release);
+  final OriginalReadActivity? Function() activity;
+  @override
+  OriginalReadActivity? get readActivity => activity();
 }
 
 class _OriginalIndexFixture extends CinemaOriginalSearch {
@@ -2077,7 +2093,7 @@ void main() {
   for (final firstStalls in [false, true]) {
     testWidgets(
       firstStalls
-          ? 'a no-frame original uses the already prepared backup at 12 seconds'
+          ? 'a stagnant original uses the prepared backup after confirmation'
           : 'metadata alone does not release the backup before a rendered frame',
       (tester) async {
         await enableMacSources(tester);
@@ -2146,6 +2162,68 @@ void main() {
       },
     );
   }
+
+  testWidgets('an original receiving video survives the old deadlines', (
+    tester,
+  ) async {
+    await enableMacSources(tester);
+    OriginalEdition edition(String hash, int seeds) => OriginalEdition(
+      hash: hash,
+      name: 'Fixture.S01E01.2160p',
+      seeds: seeds,
+      size: 1000,
+      pack: false,
+      magnet: '',
+    );
+    final first = edition('a' * 40, 20), backup = edition('b' * 40, 10);
+    final matches = OriginalMatches(
+      OriginalWork(names: [_title.title], years: {}, season: 1, episode: 1),
+      [first, backup],
+    );
+    var count = 0;
+    final engine = _OriginalFixture(failHashes: {})
+      ..activity = (hash) => hash != first.hash ? null : (
+        requests: 2,
+        bytes: count,
+        pending: 1,
+        idle: const Duration(milliseconds: 87),
+      );
+    final frame = Completer<void>();
+    await mount(
+      tester,
+      {},
+      stallFirst: true,
+      initialOriginal: (matches: matches, edition: first),
+      originalEngine: engine,
+      originalSearch: _OriginalIndexFixture(matches),
+      originalFrameSignal: (_) => frame.future,
+      playerFactory: (config) {
+        final backend = _Backend(
+          config,
+          videoWidth: 3840,
+          videoHeight: 2160,
+          emitVideo: false,
+        );
+        backends.add(backend);
+        return _Player(backend);
+      },
+    );
+    for (var i = 0; i < 27; i++) {
+      count += 180 * 1024;
+      await tester.pump(const Duration(seconds: 1));
+    }
+    expect(engine.attempts, [first.hash, backup.hash]);
+    expect(backends, hasLength(1));
+    expect(engine.released, isEmpty);
+    backends.single.emitVideoDimensions();
+    frame.complete();
+    await tester.pump();
+    expect(engine.released, [backup.hash]);
+    expect(backends, hasLength(1));
+    await unmount(tester);
+    expect(engine.released, [backup.hash, first.hash]);
+    debugDefaultTargetPlatformOverride = null;
+  });
 
   testWidgets('late same-episode version is tried before the ordinary route', (
     tester,
