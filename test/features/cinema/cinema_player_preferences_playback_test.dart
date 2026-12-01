@@ -1763,7 +1763,8 @@ void main() {
           },
         );
         await tester.pumpAndSettle();
-        expect(engine.attempts, exhaust ? hashes : hashes.take(5).toList());
+        // The sixth edition is the retained parallel reserve in the success case.
+        expect(engine.attempts, hashes);
         expect(
           backends.where(
             (b) => b.opened?.uri.startsWith('http://127.') ?? false,
@@ -2230,7 +2231,7 @@ void main() {
   });
 
   testWidgets(
-    '4K prefers the best subtitled swarm and hedges a slow start with a subtitled alternate',
+    '4K starts the best subtitled swarms in parallel before opening a decoder',
     (tester) async {
       await enableMacSources(tester);
       OriginalEdition edition(String hash, int seeds, bool chinese) =>
@@ -2276,10 +2277,9 @@ void main() {
           return _Player(backend);
         },
       );
-      await tester.pump(const Duration(seconds: 1));
-      expect(engine.attempts, ['best']);
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump();
       expect(engine.attempts, ['best', 'lower']);
+      expect(backends, isEmpty);
       expect(probe.calls, isEmpty);
       engine.openGate!.complete();
       await tester.pumpAndSettle();

@@ -3,6 +3,7 @@ import 'cinema_movie_versions.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_playback_race.dart';
+import 'cinema_original_stall_monitor.dart';
 import 'cinema_original_search.dart';
 import 'cinema_downloads.dart' show cinemaSavedOriginalTitle;
 import 'cinema_video_metadata.dart';
@@ -532,6 +533,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               compatibility: television?.originalCompatibility,
             ),
       firstExclusive: pinned,
+      hedgeDelay: Duration.zero,
+      comparisonWindow: const Duration(milliseconds: 550),
       nextCandidate: (attempted) => _chooseOriginal(
         _originalLookup?.matches ?? _selectionOriginals ?? first.matches,
         attempted: attempted,
@@ -556,6 +559,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             selection,
             budget: const Duration(seconds: 25),
             progressGrace: const Duration(seconds: 8),
+            measurePayload:
+                (!pinned || first.edition.hash != hash) &&
+                (selection.matches.editions.length > 1 ||
+                    _originalLookup?.done == false),
             cancel: cancel,
             acceptsVideo: pinned && first.edition.hash == hash
                 ? null
@@ -584,6 +591,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               _publishOriginalWarmPhase();
             },
           );
+          final sample = ready.stream.startup;
+          if (sample != null) {
+            final throughput = originalStartupMbps(sample)?.toStringAsFixed(1);
+            final headroom = originalStartupHeadroom(
+              sample,
+            )?.toStringAsFixed(2);
+            _logOriginal(
+              attempt,
+              'video-read',
+              'status=sample bytes=${sample.mediaBytes} '
+                  'readMs=${sample.readTime.inMilliseconds} '
+                  'readyMs=${sample.readyTime.inMilliseconds} '
+                  'throughputMbps=${throughput ?? '-'} headroom=${headroom ?? '-'}',
+            );
+          }
           return ready.stream;
         } catch (error) {
           if (!cancel.isCancelled && identical(_originalRace, race)) {
@@ -1293,6 +1315,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final playback = _playback;
       if (playback == null || !playback.ready) return;
       playback.watchdog.reset();
+      playback.originalStall.reset();
       if ((playback.position - position).inMilliseconds.abs() > 1500) {
         _cancelTVBackground('同步播放正在定位进度', reset: true);
         playback.danmaku?.prepareForSeek();
@@ -2302,6 +2325,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         forwardRate: _preferences.longPressRate,
         onSeek: () {
           candidate.watchdog.reset();
+          candidate.originalStall.reset();
           candidate.danmaku?.prepareForSeek();
         },
         canResume: () =>
@@ -4097,22 +4121,70 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       'video-ready(width=${playback.width},height=${playback.height})',
     );
     _loadTimer?.cancel();
-    playback.watchdogTimer = Timer.periodic(const Duration(seconds: 3), (_) {
-      if (!_isCurrent(generation) || _error != null) return;
-      final state = playback.player.state;
-      if (playback.watchdog.sample(
-        now: DateTime.now(),
-        position: playback.position,
-        playing: state.playing,
-        completed: playback.completed,
-      )) {
-        _fail(
-          generation,
-          '视频已连续 30 秒没有播放进展，请重试或更换线路。',
-          failure: CinemaPlaybackFailure.transientNetwork,
-        );
-      }
-    });
+    playback.watchdogTimer = Timer.periodic(
+      Duration(seconds: original == null ? 3 : 2),
+      (_) {
+        if (!_isCurrent(generation) || _error != null) return;
+        final state = playback.player.state;
+        if (original != null) {
+          if (!playback.firstFrameRendered ||
+              playback.completed ||
+              _backgroundPaused ||
+              _windowControls.blocksPlayback ||
+              _tvSheetOpen) {
+            playback.originalStall.reset();
+            return;
+          }
+          final diagnostics = switch (playback.player) {
+            CinemaTVNativePlayer native => native.diagnostics,
+            _ => null,
+          };
+          final buffered = diagnostics?.aheadMs;
+          final ahead = buffered == null
+              ? state.buffer - playback.position
+              : Duration(milliseconds: buffered);
+          final reason = playback.originalStall.sample(
+            now: DateTime.now(),
+            position: playback.position,
+            expectedPlaying:
+                state.playing ||
+                (diagnostics != null && state.buffering && _pendingPlayIntent),
+            buffering: state.buffering,
+            bufferedAhead: ahead,
+            renderedFrames: diagnostics?.totalRendered,
+            droppedFrames: diagnostics?.totalDropped,
+          );
+          if (reason != null) {
+            final starved = reason == OriginalStallReason.starvation;
+            _logOriginal(
+              playback.originalAttempt ?? 0,
+              starved ? 'video-read' : 'decode',
+              'status=playback-stall reason=${reason.name} aheadMs=${ahead.inMilliseconds}',
+            );
+            _fail(
+              generation,
+              starved ? '原画持续缓冲，正在查找同集其他版本。' : '原画持续掉帧，正在查找同集其他版本。',
+              failure: starved
+                  ? CinemaPlaybackFailure.transientNetwork
+                  : CinemaPlaybackFailure.decoder,
+            );
+            return;
+          }
+        }
+        if (playback.watchdog.sample(
+          now: DateTime.now(),
+          position: playback.position,
+          playing: state.playing,
+          completed: playback.completed,
+        )) {
+          _fail(
+            generation,
+            '视频已连续 30 秒没有播放进展，请重试或更换线路。',
+            failure: CinemaPlaybackFailure.transientNetwork,
+          );
+        }
+      },
+    );
     setState(() => _loading = false);
     _scheduleTVControlsHide();
     if (NakuDevice.isTV) {
@@ -5299,6 +5371,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _backgroundPaused = false;
       playback.manualPlaybackRevision++;
       final intendedPlaying = !playback.player.state.playing;
+      playback.originalStall.reset();
       if (NakuDevice.isTV) _pendingPlayIntent = intendedPlaying;
       await playback.player.playOrPause();
       if (identical(playback, _playback)) {
@@ -7406,6 +7479,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.watchdog.reset();
+    playback.originalStall.reset();
     _cancelTVBackground('用户正在定位播放进度', reset: true);
     playback.danmaku?.prepareForSeek();
     unawaited(
@@ -8168,6 +8242,7 @@ class _CinemaPlayback {
   final subscriptions = <StreamSubscription<dynamic>>[];
   Timer? fatalErrorTimer;
   final watchdog = CinemaPlaybackWatchdog();
+  final originalStall = CinemaOriginalStallMonitor();
   Timer? watchdogTimer;
   Duration position = Duration.zero;
   Duration duration = Duration.zero;

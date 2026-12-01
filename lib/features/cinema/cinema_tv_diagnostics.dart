@@ -10,7 +10,7 @@ class CinemaTVDiagnostics extends ChangeNotifier {
   bool _bufferRanLow = false;
   String status = '等待读取播放信息';
   String recent = '';
-  int? aheadMs, drops;
+  int? aheadMs, drops, totalRendered, totalDropped;
   bool decoderActive = false;
   int queuedVideoInputs = 0;
   double? fps, hz, outputFps;
@@ -33,6 +33,8 @@ class CinemaTVDiagnostics extends ChangeNotifier {
     final gap = now - _time;
     final decoder = raw['decoder'] as int?, count = raw['dropped'] as int?;
     final rendered = raw['rendered'] as int?;
+    totalRendered = rendered;
+    totalDropped = count;
     final reset = _segment != segment || gap > 4500;
     final changed = reset || phase != _phase;
     if (reset ||

@@ -33,30 +33,37 @@ class _WarmupFixture {
     );
   }
 
-  OriginalPlaybackRace race({bool exclusive = false, String? alternate}) =>
-      OriginalPlaybackRace(
-        first: _selection(available.first),
-        alternate: alternate != null ? _selection(alternate) : null,
-        firstExclusive: exclusive,
-        nextCandidate: (attempted) {
-          final next = available
-              .where((hash) => !attempted.contains(hash))
-              .firstOrNull;
-          return next == null ? null : _selection(next);
-        },
-        prepare: (selection, token) {
-          final hash = selection.edition.hash;
-          if (started.containsKey(hash)) {
-            throw StateError('Started the same version twice: $hash');
-          }
-          started[hash] = token;
-          return (pending[hash] = Completer<OriginalStream>()).future;
-        },
-        onBackupReady: () => backups++,
-        onFailure: (selection, _) => failed.add(selection.edition.hash),
-      );
+  OriginalPlaybackRace race({
+    bool exclusive = false,
+    String? alternate,
+    bool compare = false,
+  }) => OriginalPlaybackRace(
+    first: _selection(available.first),
+    alternate: alternate != null ? _selection(alternate) : null,
+    firstExclusive: exclusive,
+    hedgeDelay: compare ? Duration.zero : const Duration(seconds: 2),
+    comparisonWindow: compare
+        ? const Duration(milliseconds: 550)
+        : Duration.zero,
+    nextCandidate: (attempted) {
+      final next = available
+          .where((hash) => !attempted.contains(hash))
+          .firstOrNull;
+      return next == null ? null : _selection(next);
+    },
+    prepare: (selection, token) {
+      final hash = selection.edition.hash;
+      if (started.containsKey(hash)) {
+        throw StateError('Started the same version twice: $hash');
+      }
+      started[hash] = token;
+      return (pending[hash] = Completer<OriginalStream>()).future;
+    },
+    onBackupReady: () => backups++,
+    onFailure: (selection, _) => failed.add(selection.edition.hash),
+  );
 
-  void succeed(String hash) {
+  void succeed(String hash, {OriginalStartupEvidence? sample}) {
     pending
         .remove(hash)!
         .complete(
@@ -65,6 +72,7 @@ class _WarmupFixture {
             const {},
             const OriginalFile(1, 'Film.mkv', 65536),
             () async => closed.add(hash),
+            startup: sample,
           ),
         );
   }
@@ -75,6 +83,67 @@ class _WarmupFixture {
 }
 
 void main() {
+  testWidgets(
+    'slightly later 4K with sustained headroom beats the early dribble',
+    (tester) async {
+      final fixture = _WarmupFixture(['header-first', 'media-fast']);
+      final race = fixture.race(compare: true);
+      final result = race.take();
+      expect(fixture.started.keys, ['header-first', 'media-fast']);
+      fixture.succeed(
+        'header-first',
+        sample: (
+          confirmed4K: true,
+          mediaBytes: 128 << 10,
+          readTime: const Duration(milliseconds: 700),
+          readyTime: const Duration(milliseconds: 900),
+          mediaMbps: 12,
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+      fixture.succeed(
+        'media-fast',
+        sample: (
+          confirmed4K: true,
+          mediaBytes: 768 << 10,
+          readTime: const Duration(milliseconds: 210),
+          readyTime: const Duration(milliseconds: 1100),
+          mediaMbps: 12,
+        ),
+      );
+      await tester.pump();
+      final best = (await result)!;
+      expect(best.selection.edition.hash, 'media-fast');
+      expect(race.hasPreparedBackup, isTrue);
+      race.close();
+      await best.stream.close();
+    },
+  );
+
+  testWidgets(
+    'slow standby never holds the first original past comparison window',
+    (tester) async {
+      final fixture = _WarmupFixture(['ready', 'stalled']);
+      final race = fixture.race(compare: true);
+      var done = false;
+      final choice = race.take().then((selection) {
+        done = true;
+        return selection;
+      });
+      fixture.succeed('ready');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 549));
+      expect(done, isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      final selected = (await choice)!;
+      expect(selected.selection.edition.hash, 'ready');
+      expect(fixture.started['stalled']!.isCancelled, isFalse);
+      race.close();
+      fixture.fail('stalled');
+      await selected.stream.close();
+    },
+  );
+
   testWidgets('keeps a ready backup until the caller confirms first frame', (
     tester,
   ) async {

@@ -50,8 +50,9 @@ CinemaVideoMetadata? cinemaVideoMetadata(
 Iterable<({int id, int start, int end})> _ebmlChildren(
   Uint8List bytes,
   int start,
-  int end,
-) sync* {
+  int end, {
+  bool includeClusterHeader = false,
+}) sync* {
   int cursor = 0;
   int vint(int end, {required bool id}) {
     if (cursor >= end || bytes[cursor] == 0) throw const FormatException();
@@ -80,6 +81,10 @@ Iterable<({int id, int start, int end})> _ebmlChildren(
         size = vint(end, id: false),
         content = cursor;
     if (id == 0x18538067 && (size < 0 || size > end - content)) {
+      yield (id: id, start: content, end: end);
+      return;
+    }
+    if (id == 0x1f43b675 && includeClusterHeader) {
       yield (id: id, start: content, end: end);
       return;
     }
@@ -164,6 +169,107 @@ List<({int start, int end})> cinemaMatroskaStartupRanges(
     return [];
   }
   return ranges;
+}
+
+typedef CinemaOriginalPayload = ({int offset, Duration? duration, bool mp4});
+
+/// A structurally located media payload. Header and attachment bytes alone
+/// cannot establish the delivery rate of a 4K video.
+CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
+  if (prefix.length < 12 || fileLength < prefix.length) return null;
+  final data = ByteData.sublistView(prefix);
+  Duration? mediaDuration(double seconds) =>
+      seconds.isFinite && seconds >= 1 && seconds <= 24 * 3600
+      ? Duration(microseconds: (seconds * 1000000).round())
+      : null;
+  try {
+    if (data.getUint32(0) == 0x1a45dfa3) {
+      final segment = _ebmlChildren(
+        prefix,
+        0,
+        prefix.length,
+      ).where((element) => element.id == 0x18538067).firstOrNull;
+      if (segment == null) return null;
+      Duration? duration;
+      for (final child in _ebmlChildren(
+        prefix,
+        segment.start,
+        segment.end,
+        includeClusterHeader: true,
+      )) {
+        if (child.id == 0x1f43b675) {
+          return (offset: child.start, duration: duration, mp4: false);
+        }
+        if (child.id != 0x1549a966) continue;
+        double? ticks;
+        var nanoseconds = 1000000;
+        for (final field in _ebmlChildren(prefix, child.start, child.end)) {
+          final length = field.end - field.start;
+          if (field.id == 0x4489) {
+            ticks = switch (length) {
+              4 => data.getFloat32(field.start),
+              8 => data.getFloat64(field.start),
+              _ => null,
+            };
+          } else if (field.id == 0x2ad7b1 && length > 0 && length <= 4) {
+            nanoseconds = 0;
+            for (var i = field.start; i < field.end; i++) {
+              nanoseconds = (nanoseconds << 8) | prefix[i];
+            }
+          }
+        }
+        if (ticks != null) duration = mediaDuration(ticks * nanoseconds / 1e9);
+      }
+      // Large attachments can hide the Cluster while Info is already present.
+      return (offset: -1, duration: duration, mp4: false);
+    }
+    if (data.getUint32(4) != 0x66747970) return null;
+    int? payload;
+    Duration? duration;
+    for (var at = 0; at + 8 <= prefix.length;) {
+      final type = data.getUint32(at + 4);
+      var size = data.getUint32(at);
+      var header = 8;
+      if (size == 1) {
+        if (at + 16 > prefix.length) break;
+        size = data.getUint64(at + 8);
+        header = 16;
+      } else if (size == 0) {
+        size = fileLength - at;
+      }
+      if (size < header || size > fileLength - at) break;
+      if (type == 0x6d646174 && size > header) payload ??= at + header;
+      final end = at + size;
+      if (end > prefix.length) break;
+      if (type == 0x6d6f6f76) {
+        for (var pos = at + header; pos + 8 <= end;) {
+          final length = data.getUint32(pos);
+          if (length < 8 || length > end - pos) break;
+          if (data.getUint32(pos + 4) == 0x6d766864 && length >= 28) {
+            final version = prefix[pos + 8];
+            if (version == 0 || version == 1 && length >= 40) {
+              final scaleAt = pos + (version == 1 ? 28 : 20);
+              final scale = data.getUint32(scaleAt);
+              final ticks = version == 1
+                  ? data.getUint64(scaleAt + 4)
+                  : data.getUint32(scaleAt + 4);
+              if (scale > 0) duration = mediaDuration(ticks / scale);
+            }
+            break;
+          }
+          pos += length;
+        }
+      }
+      at = end;
+    }
+    return payload == null
+        ? null
+        : (offset: payload, duration: duration, mp4: true);
+  } on FormatException {
+    return null;
+  } on RangeError {
+    return null;
+  }
 }
 
 /// Read the first enabled video track from the Tracks header.

@@ -59,7 +59,9 @@ Future<void> configureLocalOriginalPlayback(NativePlayer player) async {
   // The engine has primed a contiguous range. Present a first frame while
   // read-ahead continues; normal underrun buffering resumes during playback.
   await player.setProperty('cache-pause-initial', 'no');
-  await player.setProperty('cache-pause-wait', '1');
+  // Refill a little further after a real underrun to avoid rapid stall/resume
+  // cycles. The separate initial policy still starts at the first frame.
+  await player.setProperty('cache-pause-wait', '2');
   await player.setProperty('slang', 'zh-Hans,zh-CN,zh,chi,zho,zh-Hant,zh-TW');
 }
 

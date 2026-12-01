@@ -11,6 +11,50 @@ typedef PreparedOriginal = ({
   OriginalStream stream,
 });
 
+double? originalStartupMbps(OriginalStartupEvidence? sample) =>
+    sample != null &&
+        sample.mediaBytes >= 64 << 10 &&
+        sample.readTime.inMicroseconds > 0
+    ? sample.mediaBytes * 8 / sample.readTime.inMicroseconds
+    : null;
+
+double? originalStartupHeadroom(OriginalStartupEvidence? sample) {
+  final rate = originalStartupMbps(sample);
+  final required = sample?.mediaMbps;
+  return rate == null || required == null || required <= 0
+      ? null
+      : rate / required;
+}
+
+bool preferOriginalStartup(
+  OriginalStartupEvidence? challenger,
+  OriginalStartupEvidence? incumbent,
+) {
+  if (challenger == null) return false;
+  if (incumbent == null) return challenger.confirmed4K;
+  if (challenger.confirmed4K != incumbent.confirmed4K) {
+    return challenger.confirmed4K;
+  }
+  final rate = originalStartupMbps(challenger);
+  final currentRate = originalStartupMbps(incumbent);
+  final room = originalStartupHeadroom(challenger);
+  final currentRoom = originalStartupHeadroom(incumbent);
+  if (room != null && currentRoom != null) {
+    final safe = room >= 1.3, currentSafe = currentRoom >= 1.3;
+    if (safe != currentSafe) return safe;
+    if (!safe && room != currentRoom) return room > currentRoom;
+  }
+  if (rate == null || currentRate == null) return rate != null;
+  if (room == null || currentRoom == null) {
+    if (rate >= currentRate * 1.25) return true;
+    if (currentRate >= rate * 1.25) return false;
+  }
+  if (challenger.readyTime != incumbent.readyTime) {
+    return challenger.readyTime < incumbent.readyTime;
+  }
+  return rate > currentRate;
+}
+
 /// Keeps one alternate stream warm alongside the stream handed to the player.
 class OriginalPlaybackRace {
   OriginalPlaybackRace({
@@ -20,6 +64,7 @@ class OriginalPlaybackRace {
     required Future<OriginalStream> Function(OriginalSelection, CancelToken)
     prepare,
     Duration hedgeDelay = const Duration(seconds: 2),
+    Duration comparisonWindow = Duration.zero,
     bool firstExclusive = false,
     void Function()? onBackupReady,
     void Function(OriginalSelection, Object)? onFailure,
@@ -28,6 +73,7 @@ class OriginalPlaybackRace {
        _nextCandidate = nextCandidate,
        _prepare = prepare,
        _hedgeDelay = hedgeDelay,
+       _comparisonWindow = comparisonWindow,
        _firstExclusive = firstExclusive,
        _onBackupReady = onBackupReady,
        _onFailure = onFailure;
@@ -37,7 +83,7 @@ class OriginalPlaybackRace {
   final OriginalSelection? Function(Set<String> attempted) _nextCandidate;
   final Future<OriginalStream> Function(OriginalSelection, CancelToken)
   _prepare;
-  final Duration _hedgeDelay;
+  final Duration _hedgeDelay, _comparisonWindow;
   final bool _firstExclusive;
   final void Function()? _onBackupReady;
   final void Function(OriginalSelection, Object)? _onFailure;
@@ -46,7 +92,8 @@ class OriginalPlaybackRace {
   final _pending = <String, CancelToken>{};
   final _ready = Queue<PreparedOriginal>();
   Completer<PreparedOriginal?>? _taker;
-  Timer? _hedge;
+  Timer? _hedge, _comparison;
+  bool _comparisonFinished = false;
   bool _started = false;
   bool _closed = false;
   bool _hasSelection = false;
@@ -71,10 +118,14 @@ class OriginalPlaybackRace {
     if (!_started) {
       _started = true;
       if (!_firstExclusive) {
-        _hedge = Timer(_hedgeDelay, () {
+        if (_hedgeDelay <= Duration.zero) {
           _allowsHedge = true;
-          _advance();
-        });
+        } else {
+          _hedge = Timer(_hedgeDelay, () {
+            _allowsHedge = true;
+            _advance();
+          });
+        }
       }
       _start(_first);
     }
@@ -93,6 +144,7 @@ class OriginalPlaybackRace {
     if (_closed) return;
     _closed = true;
     _hedge?.cancel();
+    _comparison?.cancel();
     final request = _taker;
     _taker = null;
     request?.complete(null);
@@ -108,10 +160,35 @@ class OriginalPlaybackRace {
   void _advance() {
     if (_closed) return;
     if (_ready.isNotEmpty && _taker != null) {
+      if (!_firstExclusive &&
+          !_comparisonFinished &&
+          _comparisonWindow > Duration.zero &&
+          _ready.length == 1 &&
+          _pending.isNotEmpty) {
+        _comparison ??= Timer(_comparisonWindow, () {
+          _comparisonFinished = true;
+          _advance();
+        });
+        return;
+      }
+      _comparison?.cancel();
+      _comparisonFinished = true;
       final request = _taker!;
       _taker = null;
       _hasSelection = true;
-      request.complete(_ready.removeFirst());
+      var choice = _ready.first;
+      if (!_firstExclusive) {
+        for (final version in _ready.skip(1)) {
+          if (preferOriginalStartup(
+            version.stream.startup,
+            choice.stream.startup,
+          )) {
+            choice = version;
+          }
+        }
+      }
+      _ready.remove(choice);
+      request.complete(choice);
       if (_firstExclusive) _allowsHedge = true;
     }
     final limit = _allowsHedge ? 2 : 1;

@@ -31,8 +31,27 @@ enum OriginalStartupPhase {
   openingVideo,
 }
 
+typedef OriginalStartupEvidence = ({
+  bool confirmed4K,
+  int mediaBytes,
+  Duration readTime,
+  Duration readyTime,
+  double? mediaMbps,
+});
+
 class OriginalStream {
-  OriginalStream(this.originalUrl, this.headers, this.file, this._release);
+  OriginalStream(
+    this.originalUrl,
+    this.headers,
+    this.file,
+    this._release, {
+    OriginalStartupEvidence? startup,
+  }) : _startup = startup;
+  OriginalStartupEvidence? _startup;
+  OriginalStartupEvidence? get startup => _startup;
+  ({int bytes, Duration elapsed})? _startupSample;
+  Duration? _duration;
+  bool _measurePayload = false;
   final Uri originalUrl;
   CinemaOriginalStreamView? _view;
   Uri get url => _view?.url ?? originalUrl;
@@ -405,6 +424,7 @@ class CinemaOriginalEngine {
     Duration hedge = const Duration(seconds: 2),
     Duration progressGrace = Duration.zero,
     Duration budget = const Duration(seconds: 18),
+    bool measurePayload = false,
     bool Function(CinemaVideoMetadata)? acceptsVideo,
     void Function(OriginalSelection)? onFailure,
     void Function()? onFirstBytes,
@@ -476,6 +496,7 @@ class CinemaOriginalEngine {
           receivedPayload = true;
           onFirstBytes?.call();
         };
+        lease._measurePayload = measurePayload;
         final video = await readOriginalHead(
           lease,
           token,
@@ -488,6 +509,18 @@ class CinemaOriginalEngine {
             throw const FormatException('本机无法播放此版本的实测格式');
           }
         }
+        final duration = lease._duration;
+        final sample = lease._startupSample;
+        lease._startup = (
+          confirmed4K:
+              video != null && (video.width >= 3840 || video.height >= 2160),
+          mediaBytes: sample?.bytes ?? 0,
+          readTime: sample?.elapsed ?? Duration.zero,
+          readyTime: clock.elapsed,
+          mediaMbps: duration == null
+              ? null
+              : lease.file.length * 8 / duration.inMicroseconds,
+        );
         stageFor(choice, OriginalStartupPhase.openingVideo);
         keep = true;
         result.complete((selection: choice, stream: lease));
@@ -551,6 +584,7 @@ class CinemaOriginalEngine {
     if (cancel.isCancelled || remaining <= Duration.zero) {
       throw const FormatException('原画首段等待结束');
     }
+    final readClock = Stopwatch()..start();
     final client = HttpClient()..findProxy = (_) => 'DIRECT';
     final timer = Timer(remaining, () => client.close(force: true));
     unawaited(cancel.whenCancel.then((_) => client.close(force: true)));
@@ -632,6 +666,10 @@ class CinemaOriginalEngine {
       final leading = layout, first = cluster;
       final prefix = Uint8List.sublistView(head, 0, used);
       final metadata = cinemaVideoMetadata(prefix);
+      final payload = stream._measurePayload
+          ? cinemaOriginalPayload(leading?.header ?? prefix, stream.file.length)
+          : null;
+      stream._duration = payload?.duration;
       final mkv =
           used >= 4 &&
           head[0] == 0x1a &&
@@ -640,9 +678,20 @@ class CinemaOriginalEngine {
           head[3] == 0xa3;
       final primed =
           leading != null && first != null && cinemaMkvStartsWithMedia(first);
+      final mp4 = payload?.mp4 == true && metadata != null;
+      final offset = primed ? leading.end : payload?.offset;
+      final sampleRoom =
+          remaining - readClock.elapsed - const Duration(milliseconds: 100);
+      final sampleMedia =
+          stream._measurePayload &&
+          offset != null &&
+          offset >= 0 &&
+          metadata != null &&
+          (metadata.width >= 3840 || metadata.height >= 2160) &&
+          sampleRoom >= const Duration(milliseconds: 120);
       if (!cancel.isCancelled &&
           !stream._closed &&
-          (primed || (leading == null && mkv && metadata != null))) {
+          (primed || (leading == null && mkv && metadata != null) || mp4)) {
         final view = await CinemaOriginalStreamView.open(
           stream.originalUrl,
           stream.file.length,
@@ -653,6 +702,8 @@ class CinemaOriginalEngine {
             else
               0: prefix,
           },
+          mp4: mp4,
+          deferIndexes: sampleMedia,
           indexSpans: cinemaMatroskaStartupRanges(
             leading?.header ?? prefix,
             stream.file.length,
@@ -663,6 +714,14 @@ class CinemaOriginalEngine {
           await view.close();
         } else {
           stream._view = view;
+          if (sampleMedia) {
+            const limit = Duration(milliseconds: 800);
+            stream._startupSample = await view.warmPlayback(
+              start: offset,
+              length: 768 << 10,
+              timeout: sampleRoom < limit ? sampleRoom : limit,
+            );
+          }
         }
       }
       return metadata;
