@@ -262,4 +262,81 @@ void main() {
       expect(cinemaHlsVariants(selected, base).single.codec, 'AVC');
     },
   );
+
+  group('measured Full HD HLS pin', () {
+    final base = Uri.parse('https://example.invalid/title/master.m3u8');
+    const master = '''#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="中文",URI="audio/index.m3u8"
+#EXT-X-STREAM-INF:BANDWIDTH=7000000,RESOLUTION=1920x1080,AUDIO="audio"
+advertised/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="audio"
+measured/index.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,AUDIO="audio"
+720/index.m3u8
+''';
+    final child = base.resolve('measured/index.m3u8');
+    const nested = '''#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=5000000
+clip.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+preview.m3u8
+''';
+    final leaf = child.resolve('clip.m3u8');
+    final measured = CinemaMediaProbeResult(
+      ok: true,
+      elapsedMs: 50,
+      width: 1920,
+      height: 1080,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+      hlsVariants: [child, leaf],
+    );
+
+    test('keeps only the measured path at each level and retains audio', () {
+      final pinned = cinemaPinMeasuredFullHDHls(master, base, measured);
+      expect(cinemaHlsVariants(pinned, base).single.uri, child);
+      expect(pinned, contains('URI="audio/index.m3u8"'));
+      expect(pinned, contains('AUDIO="audio"'));
+
+      final pinnedNested = cinemaPinMeasuredFullHDHls(nested, child, measured);
+      expect(cinemaHlsVariants(pinnedNested, child).single.uri, leaf);
+    });
+
+    test(
+      'does not replace a missing measured child with an advertised one',
+      () {
+        final changed = master.replaceFirst(
+          'measured/index.m3u8',
+          'new/index.m3u8',
+        );
+        expect(
+          () => cinemaPinMeasuredFullHDHls(changed, base, measured),
+          throwsFormatException,
+        );
+      },
+    );
+
+    test('rejects any master that lacks a confirmed Full HD result', () {
+      final unconfirmed = CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 80,
+        width: 1920,
+        height: 1080,
+        qualityEvidence: CinemaQualityEvidence.manifest,
+        hlsVariants: [child],
+      );
+      expect(
+        () => cinemaPinMeasuredFullHDHls(master, base, unconfirmed),
+        throwsFormatException,
+      );
+      expect(
+        () => cinemaPinMeasuredFullHDHls(master, base, null),
+        throwsFormatException,
+      );
+    });
+
+    test('leaves a segment playlist unchanged', () {
+      const segments = '#EXTM3U\n#EXTINF:6,\nsegment.ts\n#EXT-X-ENDLIST\n';
+      expect(cinemaPinMeasuredFullHDHls(segments, leaf, null), segments);
+    });
+  });
 }

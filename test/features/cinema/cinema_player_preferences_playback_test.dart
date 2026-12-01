@@ -619,6 +619,7 @@ void main() {
     OriginalSelection? initialOriginal,
     CinemaOriginalEngine? originalEngine,
     CinemaOriginalSearch? originalSearch,
+    Future<void> Function(Player)? originalFrameSignal,
     CinemaRepository? repository,
     CinemaMediaProbe? probe,
     CinemaMediaCache? cache,
@@ -671,6 +672,7 @@ void main() {
       initialOriginal: initialOriginal,
       originalEngine: originalEngine,
       originalSearch: originalSearch,
+      originalFrameSignal: originalFrameSignal,
       backgroundPlaybackClock: backgroundClock,
       mediaProbe: probe,
       mediaCache: cache,
@@ -770,6 +772,20 @@ void main() {
       await tester.pumpAndSettle();
     }
     expect(tester.takeException(), isNull);
+  }
+
+  _Probe fullHDProbe() {
+    final probe = _Probe()
+      ..immediate = (_) => const CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 20,
+        mbps: 20,
+        width: 1920,
+        height: 1080,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+    addTearDown(() => probe.transport.dio.close(force: true));
+    return probe;
   }
 
   Future<void> unmount(WidgetTester tester) async {
@@ -1669,10 +1685,15 @@ void main() {
         autoBest: true,
         manualRouteSelection: manual,
         initialOriginal: (matches: matches, edition: first),
+        probe: fullHDProbe(),
         originalEngine: engine,
         originalSearch: _OriginalIndexFixture(matches),
         playerFactory: (c) {
-          final b = _Backend(c, videoWidth: 3840, videoHeight: 2160);
+          final b = _Backend(
+            c,
+            videoWidth: manual ? 1920 : 3840,
+            videoHeight: manual ? 1080 : 2160,
+          );
           backends.add(b);
           return _Player(b);
         },
@@ -1729,9 +1750,14 @@ void main() {
           manualRouteSelection: true,
           initialOriginal: (matches: all, edition: all.editions.first),
           originalSearch: _OriginalIndexFixture(all),
+          probe: fullHDProbe(),
           originalEngine: engine,
           playerFactory: (c) {
-            final b = _Backend(c, videoWidth: 3840, videoHeight: 2160);
+            final b = _Backend(
+              c,
+              videoWidth: exhaust ? 1920 : 3840,
+              videoHeight: exhaust ? 1080 : 2160,
+            );
             backends.add(b);
             return _Player(b);
           },
@@ -1810,8 +1836,19 @@ void main() {
         variants: [normal],
         initialOriginal: (matches: matches, edition: edition),
         originalSearch: _OriginalIndexFixture(matches),
+        probe: fullHDProbe(),
         originalEngine: engine,
+        playerFactory: (config) {
+          final backend = _Backend(
+            config,
+            videoWidth: 1920,
+            videoHeight: 1080,
+          );
+          backends.add(backend);
+          return _Player(backend);
+        },
       );
+      await tester.pumpAndSettle();
       expect(engine.attempts, [edition.hash]);
       expect(backends.last.opened?.uri, 'https://a.invalid/2.mp4');
       expect(backends.last.opened?.start, const Duration(seconds: 88));
@@ -1995,6 +2032,120 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     },
   );
+  testWidgets('original recovery does not automatically start measured 720p', (
+    tester,
+  ) async {
+    await enableMacSources(tester);
+    const edition = OriginalEdition(
+      hash: 'original',
+      name: '2160p',
+      size: 1000,
+      seeds: 3,
+      pack: false,
+      magnet: '',
+    );
+    final matches = OriginalMatches(
+      OriginalWork(names: [_title.title], years: {}, season: 1, episode: 1),
+      [edition],
+    );
+    final probe = _Probe()
+      ..immediate = (_) => const CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 10,
+        mbps: 200,
+        width: 1280,
+        height: 720,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(
+      tester,
+      {},
+      initialOriginal: (matches: matches, edition: edition),
+      originalSearch: _OriginalIndexFixture(matches),
+      originalEngine: _OriginalFixture(failAll: true),
+      probe: probe,
+    );
+    await tester.pumpAndSettle();
+    expect(backends, isEmpty);
+    expect(find.textContaining('暂未找到同集可播放的实测 1080p'), findsWidgets);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  for (final firstStalls in [false, true]) {
+    testWidgets(
+      firstStalls
+          ? 'a no-frame original uses the already prepared backup at 12 seconds'
+          : 'metadata alone does not release the backup before a rendered frame',
+      (tester) async {
+        await enableMacSources(tester);
+        OriginalEdition edition(String hash, int seeds) => OriginalEdition(
+          hash: hash,
+          name: 'Fixture.S01E01.2160p',
+          seeds: seeds,
+          size: 1000,
+          pack: false,
+          magnet: '',
+        );
+        final main = edition('a' * 40, 20);
+        final backup = edition('b' * 40, 10);
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: [_title.title],
+            years: {},
+            season: 1,
+            episode: 1,
+          ),
+          [main, backup],
+        );
+        final engine = _OriginalFixture(failHashes: {});
+        final frames = <Player, Completer<void>>{};
+        await mount(
+          tester,
+          {},
+          stallFirst: true,
+          initialOriginal: (matches: matches, edition: main),
+          originalEngine: engine,
+          originalSearch: _OriginalIndexFixture(matches),
+          originalFrameSignal: (player) => frames[player]!.future,
+          initialPosition: 47,
+          playerFactory: (config) {
+            final backend = _Backend(
+              config,
+              videoWidth: 3840,
+              videoHeight: 2160,
+              emitVideo: !firstStalls || backends.isNotEmpty,
+            );
+            backends.add(backend);
+            final player = _Player(backend);
+            frames[player] = Completer();
+            return player;
+          },
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 3));
+        expect(backends, hasLength(1));
+        expect(engine.attempts, [main.hash, backup.hash]);
+        expect(engine.released, isEmpty);
+        if (firstStalls) {
+          await tester.pump(const Duration(seconds: 10));
+          await tester.pump();
+          expect(backends, hasLength(2));
+          expect(engine.attempts, [main.hash, backup.hash]);
+          expect(engine.released, [main.hash]);
+          expect(backends.last.opened?.start, const Duration(seconds: 47));
+        }
+        frames.values.last.complete();
+        await tester.pump();
+        expect(engine.released, [firstStalls ? main.hash : backup.hash]);
+        await unmount(tester);
+        expect(engine.released, unorderedEquals([main.hash, backup.hash]));
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+
   testWidgets('late same-episode version is tried before the ordinary route', (
     tester,
   ) async {

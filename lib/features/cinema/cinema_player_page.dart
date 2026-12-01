@@ -2,6 +2,7 @@ import 'cinema_player_inspector.dart';
 import 'cinema_movie_versions.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_engine.dart';
+import 'cinema_original_playback_race.dart';
 import 'cinema_original_search.dart';
 import 'cinema_downloads.dart' show cinemaSavedOriginalTitle;
 import 'cinema_video_metadata.dart';
@@ -280,6 +281,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.initialOriginalLookup,
     this.originalEngine,
     this.originalSearch,
+    this.originalFrameSignal,
     this.measuredQuality,
     this.posterImage,
     this.backgroundPlaybackClock,
@@ -317,6 +319,8 @@ class CinemaPlayerPage extends StatefulWidget {
   final CinemaOriginalEngine? originalEngine;
   @visibleForTesting
   final CinemaOriginalSearch? originalSearch;
+  @visibleForTesting
+  final Future<void> Function(Player)? originalFrameSignal;
   final CinemaMediaProbeResult? measuredQuality;
   @visibleForTesting
   final ImageProvider? posterImage;
@@ -386,25 +390,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   late CinemaPlaybackQuality? _qualityMode = widget.qualityMode;
   OriginalLookup? _originalLookup;
   OriginalStream? _originalLease;
-  CancelToken? _originalCancel;
+  OriginalPlaybackRace? _originalRace;
+  bool _requireMeasuredFullHD = false;
   final _triedOriginals = <String>{};
-  final _originalConnectionTime = Stopwatch();
-  static const _originalConnectionBudget = Duration(seconds: 36);
-  Duration get _originalTimeLeft =>
-      _originalConnectionBudget - _originalConnectionTime.elapsed;
-  Duration _originalTimeout(Duration limit, {bool decoding = false}) {
-    if (!_originalConnectionTime.isRunning) return limit;
-    final primed = decoding && _originalLease?.hasPrimedMedia == true;
-    final grace = primed ? const Duration(seconds: 8) : Duration.zero;
-    return originalStartupTimeout(_originalTimeLeft + grace, limit + grace,
-        decoding: decoding);
-  }
+  final _originalAttempts = <String, int>{};
+  int _nextOriginalAttempt = 0;
+  final _originalWarmPhases = <String, OriginalStartupPhase>{};
 
   final _refusedRoutes = <String>{};
   CancelToken? _recoveryProbe;
 
   void _originalChanged() {
     if (!mounted || _closing) return;
+    _originalRace?.refreshCandidates();
     final matches = _originalLookup?.matches;
     setState(() {
       if (_title.sourceId == originalCatalogSource.id &&
@@ -422,6 +420,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !_closing &&
         current != null &&
         _originalLookup != null &&
+        _originalRace == null &&
         _originalLookup!.matches == null) {
       setState(() => _lookupOriginal(current));
     }
@@ -433,10 +432,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }) {
     _originalLookup?.removeListener(_originalChanged);
     _originalLookup = null;
-    _originalConnectionTime
-      ..stop()
-      ..reset();
+    _closeOriginalRace();
     _triedOriginals.clear();
+    _originalAttempts.clear();
     if (widget.offlinePaths != null ||
         anchor.source.id == cinemaNASSource.id ||
         !_originalEngine.available) {
@@ -451,14 +449,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           ..addListener(_originalChanged);
   }
 
-  OriginalSelection? _chooseOriginal(OriginalMatches? matches) =>
-      _originalEngine.preferred(
-        matches,
-        excluding: _triedOriginals,
-        compatibility: NakuDevice.isTV
-            ? CinemaTVMediaEnvironment.instance.originalCompatibility
-            : null,
-      );
+  OriginalSelection? _chooseOriginal(
+    OriginalMatches? matches, {
+    Set<String> attempted = const {},
+  }) => _originalEngine.preferred(
+    matches,
+    excluding: {..._triedOriginals, ...attempted},
+    compatibility: NakuDevice.isTV
+        ? CinemaTVMediaEnvironment.instance.originalCompatibility
+        : null,
+  );
 
   OriginalSelection? _nextOriginal() =>
       _chooseOriginal(_originalLookup?.matches ?? _selectionOriginals);
@@ -481,12 +481,151 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
-  void _closeOriginal() {
-    _originalCancel?.cancel('播放选择已变化');
-    _originalCancel = null;
+  void _closeOriginalRace() {
+    _originalRace?.close();
+    _originalRace = null;
+    _originalWarmPhases.clear();
+  }
+
+  void _closeOriginal({bool keepRace = false}) {
+    if (!keepRace) _closeOriginalRace();
     final stream = _originalLease;
     _originalLease = null;
     if (stream != null) unawaited(stream.close());
+  }
+
+  void _logOriginal(int attempt, String stage, String details) {
+    KazumiLogger().i(
+      'Cinema original attempt=$attempt stage=$stage $details',
+      forceLog: true,
+    );
+  }
+
+  void _publishOriginalWarmPhase() {
+    if (!mounted ||
+        _closing ||
+        !_loading ||
+        _originalLease != null ||
+        _originalWarmPhases.isEmpty) {
+      return;
+    }
+    final phase = _originalWarmPhases.values.reduce(
+      (a, b) => a.index >= b.index ? a : b,
+    );
+    final stage = (generation: _generation, phase: phase);
+    if (_originalStartup != stage) setState(() => _originalStartup = stage);
+  }
+
+  OriginalPlaybackRace _startOriginalRace(OriginalSelection first) {
+    final pinned = _pinnedOriginalVersion;
+    final television = NakuDevice.isTV
+        ? CinemaTVMediaEnvironment.instance
+        : null;
+    late final OriginalPlaybackRace race;
+    race = OriginalPlaybackRace(
+      first: first,
+      alternate: pinned
+          ? null
+          : _originalEngine.alternate(
+              first,
+              excluding: _triedOriginals,
+              compatibility: television?.originalCompatibility,
+            ),
+      firstExclusive: pinned,
+      nextCandidate: (attempted) => _chooseOriginal(
+        _originalLookup?.matches ?? _selectionOriginals ?? first.matches,
+        attempted: attempted,
+      ),
+      prepare: (selection, cancel) async {
+        final attempt = ++_nextOriginalAttempt;
+        final hash = selection.edition.hash;
+        _originalAttempts[hash] = attempt;
+        final clock = Stopwatch()..start();
+        var phase = OriginalStartupPhase.startingEngine;
+        var phaseStarted = Duration.zero;
+        String stageName(OriginalStartupPhase value) => switch (value) {
+          OriginalStartupPhase.startingEngine => 'engine',
+          OriginalStartupPhase.findingNodes => 'nodes',
+          OriginalStartupPhase.requestingVideo => 'video-read',
+          OriginalStartupPhase.readingVideo => 'video-read',
+          OriginalStartupPhase.openingVideo => 'video-read',
+        };
+        _logOriginal(attempt, 'engine', 'status=starting');
+        try {
+          final ready = await _originalEngine.openPlayable(
+            selection,
+            budget: const Duration(seconds: 25),
+            progressGrace: const Duration(seconds: 8),
+            cancel: cancel,
+            acceptsVideo: pinned && first.edition.hash == hash
+                ? null
+                : (v) =>
+                      (v.width >= 3840 || v.height >= 2160) &&
+                      (television?.supportsOriginalVideo(v) ?? true),
+            onStage: (next) {
+              if (!identical(_originalRace, race) || cancel.isCancelled) return;
+              final now = clock.elapsed;
+              final ms = (now - phaseStarted).inMilliseconds;
+              if (next == OriginalStartupPhase.findingNodes) {
+                _logOriginal(attempt, 'engine', 'status=ready ms=$ms');
+                phaseStarted = now;
+                _logOriginal(attempt, 'nodes', 'status=waiting');
+              } else if (next == OriginalStartupPhase.requestingVideo) {
+                _logOriginal(attempt, 'nodes', 'status=file-list ms=$ms');
+                phaseStarted = now;
+                _logOriginal(attempt, 'video-read', 'status=waiting');
+              } else if (next == OriginalStartupPhase.readingVideo) {
+                _logOriginal(attempt, 'video-read', 'status=first-byte ms=$ms');
+              } else if (next == OriginalStartupPhase.openingVideo) {
+                _logOriginal(attempt, 'video-read', 'status=head-ready ms=$ms');
+              }
+              phase = next;
+              _originalWarmPhases[hash] = next;
+              _publishOriginalWarmPhase();
+            },
+          );
+          return ready.stream;
+        } catch (error) {
+          if (!cancel.isCancelled && identical(_originalRace, race)) {
+            _logOriginal(
+              attempt,
+              stageName(phase),
+              'status=failed ms=${(clock.elapsed - phaseStarted).inMilliseconds}',
+            );
+          }
+          rethrow;
+        } finally {
+          if (identical(_originalRace, race)) {
+            _originalWarmPhases.remove(hash);
+            _publishOriginalWarmPhase();
+          }
+        }
+      },
+      onFailure: (selection, _) => _triedOriginals.add(selection.edition.hash),
+    );
+    return _originalRace = race;
+  }
+
+  Future<PreparedOriginal?> _takePreparedOriginal(
+    OriginalPlaybackRace race,
+    int generation,
+  ) async {
+    while (_isCurrent(generation) && identical(_originalRace, race)) {
+      final ready = await race.take();
+      if (ready != null) return ready;
+      final lookup = _originalLookup;
+      if (!_isCurrent(generation) ||
+          !identical(_originalRace, race) ||
+          lookup == null ||
+          lookup.done) {
+        return null;
+      }
+      final next = await lookup.nextAvailable(
+        (matches) => _chooseOriginal(matches, attempted: race.attempted),
+      );
+      if (next == null) return null;
+    }
+    return null;
   }
 
   bool _probingAutomatic = false;
@@ -941,7 +1080,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     } finally {
       _tvSheetOpen = false;
       if (mounted && !_closing) {
-        _pendingPlayIntent = _playback?.player.state.playing ?? false;
+        if (_tvDeferredFailure == null && !_loading) {
+          _pendingPlayIntent = _playback?.player.state.playing ?? false;
+        }
         setState(() => _tvControlsVisible = true);
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted && !_closing && !_loading) {
@@ -1829,6 +1970,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     bool? playWhenReady,
     String? selectionNotice,
     OriginalSelection? original,
+    PreparedOriginal? preparedOriginal,
   }) async {
     final requested = title ?? _title;
     final matching = original?.matches ?? _originalLookup?.matches;
@@ -1856,9 +1998,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : NakuDevice.isTV && initial
             ? true
             : _preferences.autoPlay);
-    if (_closing || selectedTitle.routes.isEmpty) return;
+    if (_closing || selectedTitle.routes.isEmpty) {
+      await preparedOriginal?.stream.close();
+      return;
+    }
     _recoveryProbe?.cancel('播放选择已变化');
-    _closeOriginal();
+    _closeOriginal(keepRace: preparedOriginal != null);
+    _originalLease = preparedOriginal?.stream;
     _original = original;
     if (original != null) {
       _automaticProbePending = false;
@@ -1900,20 +2046,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       old.subtitles?.close();
       _volume = old.player.state.volume;
       unawaited(_persistProgress(old));
-      final disposal = old.dispose();
-      if (old.player is CinemaTVNativePlayer) {
-        final previous = _tvDecoderRetirement;
-        _tvDecoderRetirement = () async {
-          try {
-            await previous;
-            await disposal;
-          } catch (_) {
-            // A failed old decoder must not retain ownership of the next one.
-          }
-        }();
-      } else {
-        unawaited(disposal);
-      }
+      _retirePlayer(old);
     }
     setState(() {
       _title = selectedTitle;
@@ -1960,6 +2093,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _recovery.reset();
       _attempts = CinemaFailoverAttempts();
       _detailAttempts.clear();
+      _requireMeasuredFullHD = false;
       _failoverAnchor = selection;
     }
     if (original == null) _attempts.claim(selection);
@@ -2027,79 +2161,41 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ? '正在尝试原画 $attempt/$count · ${request.edition.label}'
               : '正在连接原画 · ${request.edition.label}',
         );
-        final cancel = _originalCancel = CancelToken();
-        if (NakuDevice.isTV) {
-          await CinemaTVMediaEnvironment.instance.refresh();
-        }
-        if (!_isCurrent(generation) || cancel.isCancelled) return;
-        _originalConnectionTime.start();
-        final remaining = _originalTimeLeft;
-        if (remaining <= Duration.zero) {
-          throw const FormatException('原画节点暂未就绪');
-        }
-        final compatible = NakuDevice.isTV
-            ? CinemaTVMediaEnvironment.instance.originalCompatibility
-            : null;
-        final matches = _originalLookup?.matches ?? request.matches;
-        if (!_pinnedOriginalVersion) {
-          final best = _originalEngine.preferred(
-            matches,
-            excluding: _triedOriginals,
-            compatibility: compatible,
-          );
-          if (best == null) throw const FormatException('本机没有匹配的原画解码格式');
-          request = best;
-        }
-        final backup = _pinnedOriginalVersion
-            ? null
-            : _originalEngine.alternate(
-                request,
-                excluding: _triedOriginals,
-                compatibility: compatible,
-              );
-        final ready = await _originalEngine.openPlayable(
-          request,
-          alternate: backup,
-          acceptsVideo: _pinnedOriginalVersion
-              ? null
-              : (v) =>
-                    (v.width >= 3840 || v.height >= 2160) &&
-                    (!NakuDevice.isTV ||
-                        CinemaTVMediaEnvironment.instance.supportsOriginalVideo(
-                          v,
-                        )),
-          budget: originalStartupTimeout(
-            remaining,
-            const Duration(seconds: 25),
-          ),
-          progressGrace:
-              originalStartupTimeout(remaining, const Duration(seconds: 33)) -
-              originalStartupTimeout(remaining, const Duration(seconds: 25)),
-          cancel: cancel,
-          onFailure: (s) {
-            if (_isCurrent(generation)) _triedOriginals.add(s.edition.hash);
-          },
-          onStage: (phase) {
-            if (_isCurrent(generation) &&
-                !cancel.isCancelled &&
-                _originalStartup != (generation: generation, phase: phase)) {
-              setState(() => _originalStartup = (
-                generation: generation,
-                phase: phase,
-              ));
+        var ready = preparedOriginal;
+        if (ready == null) {
+          if (NakuDevice.isTV) {
+            await CinemaTVMediaEnvironment.instance.refresh();
+          }
+          if (!_isCurrent(generation)) return;
+          final matches = _originalLookup?.matches ?? request.matches;
+          if (!_pinnedOriginalVersion) {
+            final best = _chooseOriginal(matches);
+            if (best == null) {
+              throw const FormatException('本机没有匹配的原画解码格式');
             }
-          },
-        );
+            request = best;
+          }
+          final race = _startOriginalRace(request);
+          ready = await _takePreparedOriginal(race, generation);
+          if (!_isCurrent(generation)) {
+            await ready?.stream.close();
+            return;
+          }
+          if (ready == null) {
+            throw race.lastFailure ?? const FormatException('原画版本未能连接');
+          }
+        }
+        if (ready.selection.edition.hash != request.edition.hash) {
+          _pinnedOriginalVersion = false;
+        }
         request = ready.selection;
         final stream = ready.stream;
-        if (_isCurrent(generation)) {
-          _original = request;
-          original = request;
-        }
-        if (!_isCurrent(generation) || cancel.isCancelled) {
-          await stream.close();
-          return;
-        }
+        _original = request;
+        original = request;
+        _originalStartup = (
+          generation: generation,
+          phase: OriginalStartupPhase.openingVideo,
+        );
         _triedOriginals.add(request.edition.hash);
         selectedTitle = originalLibraryTitle(
           selectedTitle,
@@ -2194,6 +2290,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _preferences,
         widget.createPlayer,
         originalPlayback: originalPlayback,
+        useMpvOriginalFrameSignal:
+            original != null &&
+            Platform.isAndroid &&
+            !NakuDevice.isTV &&
+            widget.createPlayer == null,
       );
       candidate.keyboardTransport = CinemaKeyboardTransport(
         player: candidate.player,
@@ -2330,6 +2431,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             mediaHeaders,
           );
           final measured = widget.measuredQuality;
+          final strictFullHD = _requireMeasuredFullHD;
+          final confirmedVariant = _probeResults[selection.key];
           final mode = _manualRouteSelection ? null : _qualityMode;
           final preferredVariants =
               Platform.isMacOS &&
@@ -2344,7 +2447,26 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             detectAds: Platform.isMacOS,
             titleKey: _preferences.privateMode ? null : candidate.title.key,
             backgroundPrefetchAllowed: !NakuDevice.isTV,
-            manifestPolicy: NakuDevice.isTV
+            manifestPolicy: strictFullHD
+                ? (text, base) async {
+                    try {
+                      return cinemaPinMeasuredFullHDHls(
+                        text,
+                        base,
+                        confirmedVariant,
+                      );
+                    } on FormatException catch (error) {
+                      if (_isCurrent(generation)) {
+                        _fail(
+                          generation,
+                          error.message.toString(),
+                          failure: CinemaPlaybackFailure.format,
+                        );
+                      }
+                      rethrow;
+                    }
+                  }
+                : NakuDevice.isTV
                 ? (text, base) => _tvHlsPolicies.putIfAbsent(
                     '$base\n$text',
                     () => _chooseTVHlsManifest(
@@ -2417,8 +2539,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             mediaUrl = cached.url;
             mediaHeaders = const {};
             mediaFormat = VideoSourceFormat.hls;
+          } else if (strictFullHD &&
+              confirmedVariant?.hlsVariants.isNotEmpty == true) {
+            throw const FormatException('无法打开实测 1080p 档位');
           }
         } catch (_) {
+          if (_requireMeasuredFullHD &&
+              _probeResults[selection.key]?.hlsVariants.isNotEmpty == true) {
+            rethrow;
+          }
           /* Original URL remains usable if cache setup fails. */
         }
       }
@@ -2428,6 +2557,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!_isCurrent(generation)) return;
       }
       candidate.logStage('player-created');
+      if (original != null) _watchOriginalDecode(candidate, original);
       _listenTo(candidate, generation);
       setState(
         () => _phase = offset > 0
@@ -2436,7 +2566,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
       final loadLimit = original == null
           ? const Duration(seconds: 35)
-          : _originalTimeout(const Duration(seconds: 22), decoding: true);
+          : Duration(seconds: _originalLease?.hasPrimedMedia == true ? 30 : 22);
       if (!showDeadline)
         _loadTimer = Timer(loadLimit, () {
           if (_isCurrent(generation) && !candidate.ready) {
@@ -2477,6 +2607,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!_isCurrent(generation)) return;
         if (original != null) {
           await configureLocalOriginalPlayback(native);
+          if (candidate.useMpvOriginalFrameSignal) {
+            await native.setProperty('video-latency-hacks', 'no');
+          }
         } else if (NakuDevice.isTV && nas) {
           await native.setProperty('http-proxy', '');
         }
@@ -2657,6 +2790,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   bool _downgradeTVHLS(CinemaPlaybackFailure failure) {
     if (!NakuDevice.isTV ||
+        _requireMeasuredFullHD ||
         _tvSheetOpen ||
         _usesNASPlayback ||
         _tvHlsLastVariant == null ||
@@ -2693,6 +2827,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     int generation,
   ) async {
     if (!NakuDevice.isTV ||
+        _requireMeasuredFullHD ||
         !_tvBackgroundAllowed(playback) ||
         _tvSheetOpen ||
         _usesNASPlayback ||
@@ -3485,7 +3620,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
 
     playback.subscriptions.addAll([
-      playback.player.stream.log.listen((event) => observeFailure(event.text)),
+      playback.player.stream.log.listen((event) {
+        if (playback.useMpvOriginalFrameSignal &&
+            event.text.trim() == 'first video frame after restart shown') {
+          _handleFirstFrame(playback);
+        }
+        observeFailure(event.text);
+      }),
       playback.player.stream.position.listen((position) {
         if (!current()) return;
         if (position > playback.position &&
@@ -3663,9 +3804,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }
 
   void _observeNativeFirstFrame(_CinemaPlayback playback) {
-    if (playback.firstFrameObserved) return;
+    if (playback.firstFrameObserved || playback.useMpvOriginalFrameSignal) {
+      return;
+    }
     playback.firstFrameObserved = true;
-    if (widget.videoSurfaceBuilder != null &&
+    final testFrame = _original == null ? null : widget.originalFrameSignal;
+    if (testFrame == null &&
+        widget.videoSurfaceBuilder != null &&
         !(widget.castHandoff && playback.player is CinemaTVNativePlayer)) {
       // An injected surface has no texture. For cast receipts Media3's
       // independent frame event is still required, even with a test surface.
@@ -3673,32 +3818,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     unawaited(
-      (playback.player is CinemaTVNativePlayer
-              ? (playback.player as CinemaTVNativePlayer)
-                    .waitUntilFirstFrameRendered
-              : playback.controller.waitUntilFirstFrameRendered)
+      (testFrame?.call(playback.player) ??
+              (playback.player is CinemaTVNativePlayer
+                  ? (playback.player as CinemaTVNativePlayer)
+                        .waitUntilFirstFrameRendered
+                  : playback.controller.waitUntilFirstFrameRendered))
           .then<void>(
             (_) {
-              if (!_isCurrent(playback.generation) ||
-                  !identical(_playback, playback)) {
-                return;
-              }
-              playback.firstFrameTimer?.cancel();
-              setState(() => playback.firstFrameRendered = true);
-              if (_original != null && playback.ready) _finishOriginalStartup();
-              _recordFirstFrame(playback);
-              if (widget.castHandoff && NakuDevice.isTV) {
-                final sent = CinemaPlaybackCandidate(
-                  title: widget.title, source: widget.source,
-                  routeIndex: widget.routeIndex, episodeIndex: widget.episodeIndex,
-                );
-                final target = cinemaRefreshedRoute(sent, playback.title);
-                if (target?.routeIndex == playback.routeIndex &&
-                    target?.episodeIndex == playback.episodeIndex) {
-                  CinemaLanCast.instance.frames.presented(widget.title);
-                }
-              }
-              playback.logStage('first-frame-rendered');
+              _handleFirstFrame(playback);
             },
             onError: (Object error, StackTrace _) {
               if (_isCurrent(playback.generation) &&
@@ -3709,6 +3836,105 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               }
             },
           ),
+    );
+  }
+
+  void _handleFirstFrame(_CinemaPlayback playback) {
+    if (!_isCurrent(playback.generation) ||
+        !identical(_playback, playback) ||
+        playback.firstFrameRendered) {
+      return;
+    }
+    playback.firstFrameTimer?.cancel();
+    setState(() => playback.firstFrameRendered = true);
+    if (playback.ready) _finishOriginalStartup(playback);
+    _recordFirstFrame(playback);
+    if (widget.castHandoff && NakuDevice.isTV) {
+      final sent = CinemaPlaybackCandidate(
+        title: widget.title,
+        source: widget.source,
+        routeIndex: widget.routeIndex,
+        episodeIndex: widget.episodeIndex,
+      );
+      final target = cinemaRefreshedRoute(sent, playback.title);
+      if (target?.routeIndex == playback.routeIndex &&
+          target?.episodeIndex == playback.episodeIndex) {
+        CinemaLanCast.instance.frames.presented(widget.title);
+      }
+    }
+    playback.logStage('first-frame-rendered');
+  }
+
+  void _watchOriginalDecode(
+    _CinemaPlayback playback,
+    OriginalSelection original,
+  ) {
+    playback.originalAttempt = _originalAttempts[original.edition.hash];
+    playback.originalDecodeClock = Stopwatch()..start();
+    _logOriginalDecode(playback, 'starting');
+    if (_originalRace == null) return;
+    var foregroundSeconds = 0;
+    playback.originalBackupWatch = Timer.periodic(const Duration(seconds: 1), (
+      timer,
+    ) {
+      if (!_isCurrent(playback.generation) ||
+          !identical(_playback, playback) ||
+          playback.firstFrameRendered) {
+        timer.cancel();
+        return;
+      }
+      if (_backgroundPaused ||
+          _windowControls.hidden ||
+          _windowControls.blocksPlayback ||
+          _tvSheetOpen) {
+        return;
+      }
+      foregroundSeconds++;
+      if (_originalRace?.hasPreparedBackup != true) return;
+      final read = _originalLease?.readActivity;
+      final waitingForData =
+          read != null &&
+          read.pending > 0 &&
+          read.idle >= const Duration(seconds: 5);
+      final stalled =
+          waitingForData ||
+          !playback.ready &&
+              (read == null || read.idle >= const Duration(seconds: 5));
+      if ((stalled && foregroundSeconds >= 12) || foregroundSeconds >= 20) {
+        timer.cancel();
+        _fail(
+          playback.generation,
+          waitingForData ? '原画分段读取停滞，正在切换备用原画。' : '原画未显示首帧，正在切换备用原画。',
+          failure: waitingForData
+              ? CinemaPlaybackFailure.transientNetwork
+              : CinemaPlaybackFailure.decoder,
+        );
+      }
+    });
+  }
+
+  void _logOriginalDecode(
+    _CinemaPlayback playback,
+    String status, {
+    CinemaPlaybackFailure? failure,
+  }) {
+    final attempt = playback.originalAttempt;
+    final clock = playback.originalDecodeClock;
+    if (attempt == null || clock == null) return;
+    final read = _originalLease?.readActivity;
+    if (read != null && status != 'starting') {
+      _logOriginal(
+        attempt,
+        'video-read',
+        'status=$status requests=${read.requests} bytes=${read.bytes} '
+            'pending=${read.pending} idleMs=${read.idle.inMilliseconds}',
+      );
+    }
+    _logOriginal(
+      attempt,
+      'decode',
+      'status=$status ms=${clock.elapsedMilliseconds}'
+          '${failure == null ? '' : ' reason=${failure.name}'}',
     );
   }
 
@@ -3760,10 +3986,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (playback != null) _syncPauseCache(playback);
   }
 
-  void _finishOriginalStartup() {
-    _originalConnectionTime
-      ..stop()
-      ..reset();
+  void _finishOriginalStartup(_CinemaPlayback playback) {
+    if (_original == null) return;
+    _logOriginalDecode(playback, 'first-frame');
+    playback.originalBackupWatch?.cancel();
+    _closeOriginalRace();
   }
 
   void _syncFirstFrameTimeout(_CinemaPlayback playback) {
@@ -3806,13 +4033,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _fail(generation, '此版本实测低于 4K。', failure: CinemaPlaybackFailure.format);
         return;
       }
+    } else if (_requireMeasuredFullHD &&
+        (playback.width >= 3840 ||
+            playback.height < 1080 ||
+            playback.height >= 2160)) {
+      _fail(
+        generation,
+        '实际画质与实测 1080p 不符，正在查找同集线路。',
+        failure: CinemaPlaybackFailure.format,
+      );
+      return;
     }
     playback.ready = true;
-    if (original == null ||
-        playback.firstFrameRendered ||
-        widget.videoSurfaceBuilder != null) {
-      _finishOriginalStartup();
+    if (original != null && !playback.firstFrameRendered) {
+      _logOriginalDecode(playback, 'video-track-ready');
     }
+    if (playback.firstFrameRendered) _finishOriginalStartup(playback);
     _syncPauseCache(playback);
     if ((_usesMacCinemaLayout ||
             NakuDevice.isTV ||
@@ -3821,7 +4057,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !playback.firstFrameRendered) {
       playback.firstFrameTimeout = original == null
           ? Duration(seconds: _hasShowAlternative(_selection) ? 12 : 30)
-          : _originalTimeout(const Duration(seconds: 30), decoding: true);
+          : Duration(seconds: _originalLease?.hasPrimedMedia == true ? 38 : 30);
       _syncFirstFrameTimeout(playback);
     }
     playback.bufferMonitor.start();
@@ -3965,6 +4201,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
     }
     if (_original != null) {
+      final playback = _playback;
+      if (playback != null && !playback.firstFrameRendered) {
+        _logOriginalDecode(playback, 'failed', failure: failure);
+      }
       unawaited(_advanceAfterFailure(message));
       return;
     }
@@ -3983,6 +4223,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     if (!NakuDevice.isTV &&
+        !_requireMeasuredFullHD &&
         _playback?.cacheSession != null &&
         failure != CinemaPlaybackFailure.accessDenied &&
         failure != CinemaPlaybackFailure.unavailable &&
@@ -4048,8 +4289,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     unawaited(_advanceAfterFailure(message));
   }
 
-  void _releasePlayback() {
-    _closeOriginal();
+  void _releasePlayback({bool keepOriginalRace = false}) {
+    _closeOriginal(keepRace: keepOriginalRace);
     _cancelTVBackground('当前播放已释放', reset: true);
     _stopEntranceSound();
     _recoveryTimer?.cancel();
@@ -4062,8 +4303,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (old != null) {
       _volume = old.player.state.volume;
       unawaited(_persistProgress(old));
-      unawaited(old.dispose());
+      _retirePlayer(old);
     }
+  }
+
+  void _retirePlayer(_CinemaPlayback old) {
+    final disposal = old.dispose();
+    if (old.player is! CinemaTVNativePlayer) {
+      unawaited(disposal);
+      return;
+    }
+    final previous = _tvDecoderRetirement;
+    _tvDecoderRetirement = () async {
+      try {
+        await previous;
+        await disposal;
+      } catch (_) {
+        // A failed old decoder must not retain ownership of the next one.
+      }
+    }();
   }
 
   bool _allowsOrdinaryFallback(CinemaPlaybackCandidate candidate) =>
@@ -4101,9 +4359,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     CinemaPlaybackCandidate? best() => cinemaBestRegularCandidate(
       options(),
       results: measured,
-      supported: NakuDevice.isTV
-          ? CinemaTVMediaEnvironment.instance.supports
-          : null,
+      supported: (result) =>
+          (!_requireMeasuredFullHD || result.confirmedQualityTier == 1080) &&
+          (!NakuDevice.isTV ||
+              CinemaTVMediaEnvironment.instance.supports(result)),
     );
     try {
       while (_isCurrent(generation) &&
@@ -4203,7 +4462,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final generation = ++_generation;
     final anchor = _failoverAnchor;
     final position = _positionForEpisode(_routeIndex, _episodeIndex);
-    _releasePlayback();
+    final race = !explicit && failedOriginal ? _originalRace : null;
+    _releasePlayback(keepOriginalRace: race != null);
     setState(() {
       _loading = true;
       _error = null;
@@ -4233,20 +4493,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           return;
         }
       }
-      final canTryOriginal =
-          _originalConnectionTime.elapsed < _originalConnectionBudget;
-      var next = recovering4K && canTryOriginal ? _nextOriginal() : null;
-      if (failedOriginal &&
-          canTryOriginal &&
-          next == null &&
-          _originalLookup != null) {
-        next = await _originalLookup!.nextAvailable(
-          _chooseOriginal,
-          budget: _originalTimeLeft,
-        );
+      PreparedOriginal? prepared;
+      OriginalSelection? nextOriginal;
+      if (recovering4K) {
+        if (race != null) {
+          _publishOriginalWarmPhase();
+          prepared = await _takePreparedOriginal(race, generation);
+          if (!_isCurrent(generation)) {
+            await prepared?.stream.close();
+            return;
+          }
+          nextOriginal = prepared?.selection;
+        } else {
+          nextOriginal = _nextOriginal();
+          final lookup = _originalLookup;
+          if (nextOriginal == null && lookup != null) {
+            nextOriginal = await lookup.nextAvailable(_chooseOriginal);
+          }
+          if (!_isCurrent(generation)) return;
+        }
       }
-      if (!_isCurrent(generation)) return;
-      if (next != null) {
+      if (nextOriginal != null) {
         _pinnedOriginalVersion = false;
         await _playEpisode(
           anchor.routeIndex,
@@ -4255,12 +4522,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           source: anchor.source,
           resumeAt: position,
           automatic: true,
-          original: next,
+          original: nextOriginal,
+          preparedOriginal: prepared,
+          playWhenReady: _pendingPlayIntent,
           selectionNotice: '正在尝试同集的其他原画版本',
         );
         return;
       }
+      _closeOriginalRace();
       if (recovering4K) {
+        _requireMeasuredFullHD = failedOriginal;
         _qualityMode = CinemaPlaybackQuality.fullHD;
         _discovering ??= _discoverRoutes();
         _manualRouteSelection = false;
@@ -4279,6 +4550,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           return;
         }
       }
+    }
+    if (!explicit && _requireMeasuredFullHD && _isCurrent(generation)) {
+      setState(() {
+        _loading = false;
+        _error = '$message\n暂未找到同集可播放的实测 1080p 线路，可重试或手动选源。';
+      });
+      return;
     }
     while (_isCurrent(generation) && anchor != null && !_attempts.exhausted) {
       final next = await _catalogue.firstMatching(
@@ -7491,9 +7769,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   ),
                   onTap: () {
                     _triedOriginals.clear();
-                    _originalConnectionTime
-                      ..stop()
-                      ..reset();
+                    _originalAttempts.clear();
                     _pinnedOriginalVersion = true;
                     _manualRouteSelection = true;
                     _automaticProbePending = false;
@@ -7740,8 +8016,10 @@ class _CinemaPlayback {
     this.preferences,
     this.createPlayer, {
     required this.originalPlayback,
+    required this.useMpvOriginalFrameSignal,
   });
   final bool originalPlayback;
+  final bool useMpvOriginalFrameSignal;
   final CinemaTitle title;
   final int routeIndex;
   final int episodeIndex;
@@ -7754,6 +8032,7 @@ class _CinemaPlayback {
   Player _createPlayer() {
     final config = preferences.configurationFor(
       originalPlayback: originalPlayback,
+      verboseFrameSignal: useMpvOriginalFrameSignal,
     );
     final created =
         createPlayer?.call(config) ??
@@ -7906,6 +8185,9 @@ class _CinemaPlayback {
   CinemaPauseCachePolicy? pauseCache;
   CinemaNASPlaybackSession? nasSession;
   Stopwatch? firstFrameWatch;
+  int? originalAttempt;
+  Stopwatch? originalDecodeClock;
+  Timer? originalBackupWatch;
   bool warmedNext = false;
   CancelToken? nextWarmup;
 
@@ -7926,6 +8208,7 @@ class _CinemaPlayback {
   Future<void> _dispose() async {
     pauseCache?.close();
     firstFrameTimer?.cancel();
+    originalBackupWatch?.cancel();
     // Reading player also initializes its route binding if creation was lazy.
     final disposingPlayer = player;
     await homepodAudioRoute.dispose();

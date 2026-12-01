@@ -5,6 +5,13 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'cinema_video_metadata.dart';
 
+typedef OriginalReadActivity = ({
+  int requests,
+  int bytes,
+  int pending,
+  Duration idle,
+});
+
 /// Seekable loopback view of one immutable file. Only the startup blocks are
 /// held in memory. Reads outside them go to the original engine by byte range.
 class CinemaOriginalStreamView {
@@ -25,6 +32,19 @@ class CinemaOriginalStreamView {
   final _clients = <HttpClient>{};
   final _indexReads = <({int start, int end}), Future<Uint8List?>>{};
   bool _closed = false;
+  final _playbackReads = Stopwatch()..start();
+  int _readRequests = 0;
+  int _readBytes = 0;
+  int _pendingReads = 0;
+  Duration _lastReadProgress = Duration.zero;
+
+  OriginalReadActivity get readActivity => (
+    requests: _readRequests,
+    bytes: _readBytes,
+    pending: _pendingReads,
+    idle: _playbackReads.elapsed - _lastReadProgress,
+  );
+
   static final _zeros = Uint8List(64 << 10);
 
   static Future<CinemaOriginalStreamView> open(
@@ -217,13 +237,27 @@ class CinemaOriginalStreamView {
           'Range',
           'bytes=$original-${original + until - pos - 1}',
         );
-        final rsp = await req.close();
-        if (rsp.statusCode != 206 ||
-            rsp.headers.value('content-range') !=
-                'bytes $original-${original + until - pos - 1}/$_length') {
-          throw const HttpException('原画分段响应无效');
+        _readRequests++;
+        if (_pendingReads++ == 0) {
+          _lastReadProgress = _playbackReads.elapsed;
         }
-        await response.addStream(rsp);
+        try {
+          final rsp = await req.close();
+          if (rsp.statusCode != 206 ||
+              rsp.headers.value('content-range') !=
+                  'bytes $original-${original + until - pos - 1}/$_length') {
+            throw const HttpException('原画分段响应无效');
+          }
+          await response.addStream(
+            rsp.map((chunk) {
+              _readBytes += chunk.length;
+              _lastReadProgress = _playbackReads.elapsed;
+              return chunk;
+            }),
+          );
+        } finally {
+          _pendingReads--;
+        }
         pos = until;
       }
     } catch (_) {

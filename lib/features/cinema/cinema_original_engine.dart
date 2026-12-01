@@ -37,6 +37,7 @@ class OriginalStream {
   CinemaOriginalStreamView? _view;
   Uri get url => _view?.url ?? originalUrl;
   bool get hasPrimedMedia => _view != null;
+  OriginalReadActivity? get readActivity => _view?.readActivity;
   final Map<String, String> headers;
   final OriginalFile file;
   final Future<void> Function() _release;
@@ -442,6 +443,7 @@ class CinemaOriginalEngine {
       active[choice.edition.hash] = stage;
       report();
     }
+
     void fail(Object error) {
       if (!result.isCompleted) result.completeError(error);
     }

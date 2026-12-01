@@ -1,0 +1,186 @@
+import 'dart:async';
+import 'dart:collection';
+
+import 'package:dio/dio.dart' show CancelToken;
+
+import 'cinema_original_engine.dart';
+import 'cinema_original_match.dart';
+
+typedef PreparedOriginal = ({
+  OriginalSelection selection,
+  OriginalStream stream,
+});
+
+/// Keeps one alternate stream warm alongside the stream handed to the player.
+class OriginalPlaybackRace {
+  OriginalPlaybackRace({
+    required OriginalSelection first,
+    OriginalSelection? alternate,
+    required OriginalSelection? Function(Set<String> attempted) nextCandidate,
+    required Future<OriginalStream> Function(OriginalSelection, CancelToken)
+    prepare,
+    Duration hedgeDelay = const Duration(seconds: 2),
+    bool firstExclusive = false,
+    void Function()? onBackupReady,
+    void Function(OriginalSelection, Object)? onFailure,
+  }) : _first = first,
+       _alternate = alternate,
+       _nextCandidate = nextCandidate,
+       _prepare = prepare,
+       _hedgeDelay = hedgeDelay,
+       _firstExclusive = firstExclusive,
+       _onBackupReady = onBackupReady,
+       _onFailure = onFailure;
+
+  final OriginalSelection _first;
+  OriginalSelection? _alternate;
+  final OriginalSelection? Function(Set<String> attempted) _nextCandidate;
+  final Future<OriginalStream> Function(OriginalSelection, CancelToken)
+  _prepare;
+  final Duration _hedgeDelay;
+  final bool _firstExclusive;
+  final void Function()? _onBackupReady;
+  final void Function(OriginalSelection, Object)? _onFailure;
+
+  final _attempted = <String>{};
+  final _pending = <String, CancelToken>{};
+  final _ready = Queue<PreparedOriginal>();
+  Completer<PreparedOriginal?>? _taker;
+  Timer? _hedge;
+  bool _started = false;
+  bool _closed = false;
+  bool _hasSelection = false;
+  bool _allowsHedge = false;
+  bool _reportedBackup = false;
+  Object? _lastFailure;
+
+  Set<String> get attempted => Set.unmodifiable(_attempted);
+  bool get hasPreparedBackup => _ready.isNotEmpty;
+  Object? get lastFailure => _lastFailure;
+
+  /// Transfers ownership of the first ready lease. Call again after releasing
+  /// the previous selection to reuse a prepared or still-preparing alternate.
+  Future<PreparedOriginal?> take() {
+    if (_closed) return Future.value();
+    if (_taker != null) throw StateError('Original selection already pending');
+    if (_hasSelection) {
+      _hasSelection = false;
+      _allowsHedge = true;
+    }
+    final request = _taker = Completer<PreparedOriginal?>();
+    if (!_started) {
+      _started = true;
+      if (!_firstExclusive) {
+        _hedge = Timer(_hedgeDelay, () {
+          _allowsHedge = true;
+          _advance();
+        });
+      }
+      _start(_first);
+    }
+    _advance();
+    return request.future;
+  }
+
+  /// A lookup can add eligible versions while the main stream is opening.
+  void refreshCandidates() {
+    if (_started) _advance();
+  }
+
+  /// Cancels pending preparation and releases any lease still owned here.
+  /// The player owns the lease previously returned by [take].
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _hedge?.cancel();
+    final request = _taker;
+    _taker = null;
+    request?.complete(null);
+    for (final token in _pending.values) {
+      token.cancel('原画换线结束');
+    }
+    _pending.clear();
+    while (_ready.isNotEmpty) {
+      unawaited(_release(_ready.removeFirst().stream));
+    }
+  }
+
+  void _advance() {
+    if (_closed) return;
+    if (_ready.isNotEmpty && _taker != null) {
+      final request = _taker!;
+      _taker = null;
+      _hasSelection = true;
+      request.complete(_ready.removeFirst());
+      if (_firstExclusive) _allowsHedge = true;
+    }
+    final limit = _allowsHedge ? 2 : 1;
+    // After exhaustion, let the caller observe newly matched versions before
+    // claiming them. The next take starts their preparation.
+    while (!_closed &&
+        (_hasSelection || _taker != null) &&
+        _pending.length + _ready.length + (_hasSelection ? 1 : 0) < limit) {
+      final alternate = _alternate;
+      _alternate = null;
+      final selection =
+          alternate != null && !_attempted.contains(alternate.edition.hash)
+          ? alternate
+          : _nextCandidate(attempted);
+      if (selection == null || _attempted.contains(selection.edition.hash)) {
+        break;
+      }
+      _start(selection);
+    }
+    if (_pending.isEmpty && _taker != null) {
+      final request = _taker!;
+      _taker = null;
+      request.complete(null);
+    }
+    final backup = _hasSelection && hasPreparedBackup;
+    final becameReady = backup && !_reportedBackup;
+    _reportedBackup = backup;
+    if (becameReady) _onBackupReady?.call();
+  }
+
+  void _start(OriginalSelection selection) {
+    final hash = selection.edition.hash;
+    final token = _pending[hash] = CancelToken();
+    _attempted.add(hash);
+    unawaited(_prepareSelection(selection, token));
+  }
+
+  Future<void> _prepareSelection(
+    OriginalSelection selection,
+    CancelToken token,
+  ) async {
+    OriginalStream stream;
+    try {
+      stream = await Future.sync(() => _prepare(selection, token));
+    } catch (error) {
+      if (_closed) return;
+      _pending.remove(selection.edition.hash);
+      _lastFailure = error;
+      if (_firstExclusive && selection.edition.hash == _first.edition.hash) {
+        _allowsHedge = true;
+      }
+      _onFailure?.call(selection, error);
+      _advance();
+      return;
+    }
+    if (_closed) {
+      await _release(stream);
+      return;
+    }
+    _pending.remove(selection.edition.hash);
+    _ready.add((selection: selection, stream: stream));
+    _advance();
+  }
+
+  Future<void> _release(OriginalStream stream) async {
+    try {
+      await stream.close();
+    } catch (_) {
+      // Releasing an unused alternate cannot invalidate the selected stream.
+    }
+  }
+}

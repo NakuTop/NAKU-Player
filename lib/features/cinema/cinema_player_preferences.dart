@@ -175,14 +175,17 @@ class CinemaPlayerPreferences {
 
   PlayerConfiguration get playerConfiguration => configurationFor();
 
-  PlayerConfiguration configurationFor({bool originalPlayback = false}) =>
-      PlayerConfiguration(
-        libass: originalPlayback,
-        title: 'NAKU播放器',
-        osc: false,
-        bufferSize: bufferSize,
-        adBlocker: forceAdBlocker,
-      );
+  PlayerConfiguration configurationFor({
+    bool originalPlayback = false,
+    bool verboseFrameSignal = false,
+  }) => PlayerConfiguration(
+    libass: originalPlayback,
+    logLevel: verboseFrameSignal ? MPVLogLevel.v : MPVLogLevel.error,
+    title: 'NAKU播放器',
+    osc: false,
+    bufferSize: bufferSize,
+    adBlocker: forceAdBlocker,
+  );
 
   VideoControllerConfiguration get videoConfiguration =>
       VideoControllerConfiguration(

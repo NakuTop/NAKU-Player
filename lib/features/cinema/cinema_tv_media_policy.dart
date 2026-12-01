@@ -283,3 +283,21 @@ String cinemaTVSelectHlsVariant(String manifest, Uri base, Uri selected) {
       if (!remove.contains(i)) lines[i],
   ].join('\n');
 }
+
+/// Reuse the probed video path while keeping its HLS rendition groups.
+String cinemaPinMeasuredFullHDHls(
+  String text,
+  Uri base,
+  CinemaMediaProbeResult? measured,
+) {
+  final variants = cinemaHlsVariants(text, base);
+  if (variants.isEmpty) return text;
+  if (measured != null && measured.confirmedQualityTier == 1080) {
+    for (final uri in measured.hlsVariants) {
+      if (variants.any((variant) => variant.uri == uri)) {
+        return cinemaTVSelectHlsVariant(text, base, uri);
+      }
+    }
+  }
+  throw const FormatException('此清单已找不到实测 1080p 档位');
+}
