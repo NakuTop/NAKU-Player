@@ -1305,7 +1305,7 @@ void main() {
       isNull,
     );
     repository.emptyRoutes = false;
-    final retry = find.descendant(of: qualities, matching: find.text('重试'));
+    final retry = find.byKey(const ValueKey('cinema-detail-retry-sources'));
     await tester.ensureVisible(retry);
     await tester.tap(retry);
     await tester.pumpAndSettle();

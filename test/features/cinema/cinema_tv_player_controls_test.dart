@@ -4,6 +4,72 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_tv_player_controls.dart';
 
 void main() {
+  testWidgets('D-pad follows wrapped rows and restores the previous action', (
+    tester,
+  ) async {
+    final timeline = FocusNode();
+    final actions = List.generate(4, (_) => FocusNode());
+    addTearDown(timeline.dispose);
+    for (final node in actions) {
+      addTearDown(node.dispose);
+    }
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 260,
+            child: CinemaTVControlNavigation(
+              timeline: timeline,
+              actions: actions,
+              onActivity: () {},
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextButton(
+                    focusNode: timeline,
+                    onPressed: () {},
+                    child: const Text('Timeline'),
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      for (var i = 0; i < actions.length; i++)
+                        SizedBox(
+                          width: 120,
+                          child: TextButton(
+                            focusNode: actions[i],
+                            onPressed: () {},
+                            child: Text('Action $i'),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    actions[1].requestFocus();
+    await tester.pump();
+    Future<void> arrow(LogicalKeyboardKey key, FocusNode expected) async {
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, expected);
+    }
+
+    await arrow(LogicalKeyboardKey.arrowRight, actions[1]);
+    await arrow(LogicalKeyboardKey.arrowDown, actions[3]);
+    await arrow(LogicalKeyboardKey.arrowLeft, actions[2]);
+    await arrow(LogicalKeyboardKey.arrowUp, actions[0]);
+    await arrow(LogicalKeyboardKey.arrowUp, timeline);
+    await arrow(LogicalKeyboardKey.arrowDown, actions[0]);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   test('no preview until duration is known; holding at the end stays idle', () {
     final preview = CinemaTVSeekPreview();
     var changes = 0;

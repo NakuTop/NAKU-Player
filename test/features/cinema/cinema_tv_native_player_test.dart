@@ -60,6 +60,17 @@ void main() {
       await subscription.cancel();
     },
   );
+  test('native caption panel clearance changes and resets without reopen', () async {
+    await player.open(Media('https://fixture.invalid/movie.mkv'));
+    calls.clear();
+    await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
+    await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
+    await player.setSubtitleBottomFraction(.08);
+    expect(calls.map((c) => c.method), ['captionInset', 'captionInset']);
+    expect(calls.map((c) => c.arguments['rightInsetFraction']), [.4, 0]);
+    expect(player.state.playing, true);
+  });
+
   test(
     'offline downloads reach Media3 as file URIs with literal reserved characters',
     () async {

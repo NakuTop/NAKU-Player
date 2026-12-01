@@ -47,6 +47,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   bool _disposed = false;
   double _captionBottomFraction = CinemaSubtitleAppearance.tvSafeBottomFraction;
   double _captionTextFraction = CinemaSubtitleAppearance.tvDefaultTextFraction;
+  double _captionRightFraction = 0;
   List<Map<Object?, Object?>>? _lastTrackRows;
   Set<String> _unsupportedAudioIds = const {};
 
@@ -86,6 +87,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   Future<void> setSubtitleBottomFraction(
     double fraction, {
     double? textSizeFraction,
+    double rightInsetFraction = 0,
   }) async {
     const safe = CinemaSubtitleAppearance.tvSafeBottomFraction;
     final bottom = fraction.isFinite
@@ -94,14 +96,21 @@ class CinemaTVNativePlayer extends PlatformPlayer
     final textSize = textSizeFraction == null || !textSizeFraction.isFinite
         ? _captionTextFraction
         : textSizeFraction.clamp(.027, .096).toDouble();
-    if (_captionBottomFraction == bottom && _captionTextFraction == textSize) {
+    final right = rightInsetFraction.isFinite
+        ? rightInsetFraction.clamp(0.0, .9).toDouble()
+        : 0.0;
+    if (_captionBottomFraction == bottom &&
+        _captionTextFraction == textSize &&
+        _captionRightFraction == right) {
       return;
     }
     _captionBottomFraction = bottom;
     _captionTextFraction = textSize;
+    _captionRightFraction = right;
     await _call('captionInset', {
       'fraction': bottom,
       'textSizeFraction': textSize,
+      'rightInsetFraction': right,
     });
   }
 
@@ -432,10 +441,12 @@ class CinemaTVNativeVideo extends StatelessWidget {
     super.key,
     required this.player,
     this.subtitleBottomInset = 0,
+    this.subtitleRightInset = 0,
     this.subtitleAppearance = const CinemaSubtitleAppearance(),
   });
   final CinemaTVNativePlayer player;
   final double subtitleBottomInset;
+  final double subtitleRightInset;
   final CinemaSubtitleAppearance subtitleAppearance;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -452,8 +463,13 @@ class CinemaTVNativeVideo extends StatelessWidget {
                 .toDouble()
           : safe;
       final textSize = subtitleAppearance.tvTextSizeFraction;
+      final width = bounds.maxWidth;
+      final right = width > 0 && width.isFinite
+          ? (subtitleRightInset / width).clamp(0.0, .9).toDouble()
+          : 0.0;
       if (player._captionBottomFraction != fraction ||
-          player._captionTextFraction != textSize) {
+          player._captionTextFraction != textSize ||
+          player._captionRightFraction != right) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (context.mounted) {
             unawaited(
@@ -461,6 +477,7 @@ class CinemaTVNativeVideo extends StatelessWidget {
                   .setSubtitleBottomFraction(
                     fraction,
                     textSizeFraction: textSize,
+                    rightInsetFraction: right,
                   )
                   .catchError((Object _) {}),
             );

@@ -197,7 +197,9 @@ class CinemaPlayerEntranceState extends State<CinemaPlayerEntrance>
     if (oldWidget.loadStage != widget.loadStage) _retargetLamp();
     if (!_allowed) {
       _cancel();
-    } else if (_phase == _EntrancePhase.waiting && widget.ready) {
+    } else if ((_phase == _EntrancePhase.waiting ||
+            (_phase == _EntrancePhase.closing && !oldWidget.ready)) &&
+        widget.ready) {
       _light();
     } else if (_phase == _EntrancePhase.lighting && !widget.ready) {
       _notifyCancel();
@@ -575,7 +577,6 @@ class _EntrancePainter extends CustomPainter {
     // the ambient exposure. Separate timed ignition/cone/curtain segments made
     // this feel like three animations even after the first frame was ready.
     final energy = _smooth(0, 1, progress);
-    final globalRelease = energy * energy;
     final illumination = 1 - math.pow(1 - energy, 1.7).toDouble();
     final bounds = Offset.zero & size;
     final origin = Offset(size.width * .5, size.height * .065);
@@ -585,7 +586,8 @@ class _EntrancePainter extends CustomPainter {
     // sweeps down the screen, and the bottom receives less direct light.
     // Paint the elliptical exposure directly. The former full-window
     // saveLayer + dstOut pass allocated an offscreen surface every frame.
-    final shade = 1 - globalRelease;
+    // Picture exposure leads the light's tail once a real first frame exists.
+    final shade = 1 - _smooth(0, .56, progress);
     final fieldTransform = Matrix4.diagonal3Values(
       size.width * .76,
       size.height * 1.22,

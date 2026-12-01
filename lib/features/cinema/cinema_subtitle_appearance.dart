@@ -48,12 +48,13 @@ class CinemaSubtitleAppearance {
   SubtitleViewConfiguration configurationFor({
     bool visible = true,
     bool television = false,
+    EdgeInsets? insets,
   }) => SubtitleViewConfiguration(
     visible: visible,
     style: television
         ? tvTextStyle(fontSize)
         : const SubtitleViewConfiguration().style.copyWith(fontSize: fontSize),
-    padding: EdgeInsets.fromLTRB(16, 0, 16, bottom),
+    padding: insets ?? EdgeInsets.fromLTRB(16, 0, 16, bottom),
   );
 }
 

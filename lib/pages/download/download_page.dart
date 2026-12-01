@@ -406,9 +406,9 @@ class _DownloadPageState extends State<DownloadPage> {
             : formatBytes(episode.totalBytes);
         return '$progress · $detail${speed > 0 ? ' · ${formatSpeed(speed)}' : ''}';
       case DownloadStatus.failed:
-        return episode.errorMessage.isEmpty
-            ? '下载失败，请重试或更换来源'
-            : episode.errorMessage;
+        final reason = episode.errorMessage.trim();
+        if (reason.isEmpty) return '下载失败';
+        return reason.contains('下载失败') ? reason : '下载失败 · $reason';
       case DownloadStatus.paused:
         return '已暂停 · ${(episode.progressPercent * 100).toStringAsFixed(0)}%'
             '${episode.errorMessage.isEmpty ? '' : ' · ${episode.errorMessage}'}';

@@ -3,6 +3,23 @@ import 'package:flutter/material.dart';
 import 'cinema_theme.dart';
 import 'cinema_tv_motion.dart';
 
+const _panelMargin = 24.0;
+
+double _panelWidth(double available, double maximum) => math.min(
+  maximum,
+  math.min(
+    500,
+    math.min(
+      math.max(360, available * .42),
+      math.max(0, available - _panelMargin * 2),
+    ),
+  ),
+);
+
+/// Keep player captions in the unobstructed part of the picture.
+double cinemaTVPanelRightClearance(double available) =>
+    _panelWidth(available, 620) + _panelMargin;
+
 /// A remote-first modal: no drag handle, no hidden hover actions, and focus
 /// remains visible when a result list scrolls.
 Future<T?> showCinemaTVPanel<T>(
@@ -14,6 +31,7 @@ Future<T?> showCinemaTVPanel<T>(
   context: context,
   useRootNavigator: false,
   requestFocus: true,
+  barrierColor: const Color(0x26000000),
   animationStyle: MediaQuery.disableAnimationsOf(context)
       ? AnimationStyle.noAnimation
       : const AnimationStyle(
@@ -26,20 +44,18 @@ Future<T?> showCinemaTVPanel<T>(
     return Dialog(
       backgroundColor: Colors.transparent,
       alignment: Alignment.centerRight,
-      insetPadding: const EdgeInsets.all(24),
+      insetPadding: const EdgeInsets.all(_panelMargin),
       child: SizedBox(
-        width: math.min(
-          width,
-          math.min(
-            500,
-            math.min(
-              math.max(360, media.size.width * .42),
-              math.max(280, media.size.width - 48),
-            ),
-          ),
-        ),
+        width: _panelWidth(media.size.width, width),
         height: math.max(180, media.size.height - media.viewInsets.bottom - 48),
-        child: CinemaGlass(
+        child: Material(
+          key: const ValueKey('cinema-tv-panel-surface'),
+          color: const Color(0xff191a1e),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(22),
+            side: const BorderSide(color: Color(0x29ffffff)),
+          ),
+          clipBehavior: Clip.antiAlias,
           child: FocusTraversalGroup(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -64,6 +80,7 @@ Future<T?> showCinemaTVPanel<T>(
                     ],
                   ),
                 ),
+                const Divider(height: 1),
                 Expanded(child: Builder(builder: builder)),
               ],
             ),
@@ -83,12 +100,14 @@ class CinemaTVAuxiliaryAction extends StatelessWidget {
     this.autofocus = false,
     this.focusNode,
     this.selected = false,
+    this.onFocused,
   });
   final String label;
   final String? subtitle;
   final VoidCallback? onPressed;
   final bool autofocus, selected;
   final FocusNode? focusNode;
+  final VoidCallback? onFocused;
 
   @override
   Widget build(BuildContext context) => Padding(
@@ -98,6 +117,7 @@ class CinemaTVAuxiliaryAction extends StatelessWidget {
       skipTraversal: true,
       onFocusChange: (focused) {
         if (focused) {
+          onFocused?.call();
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (context.mounted) {
               Scrollable.ensureVisible(

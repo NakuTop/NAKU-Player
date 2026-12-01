@@ -314,16 +314,30 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('账号与统一同步设置'), findsOneWidget);
     expect(find.byType(SwitchListTile), findsNothing);
-    await tester.pumpWidget(MaterialApp(home: SyncSettingsPage(sync: sync)));
+    tester.view.physicalSize = const Size(360, 720);
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(
+            context,
+          ).copyWith(textScaler: const TextScaler.linear(1.7)),
+          child: child!,
+        ),
+        home: SyncSettingsPage(sync: sync),
+      ),
+    );
     await tester.pumpAndSettle();
-    expect(find.text('自动同步全部历史和收藏'), findsOneWidget);
-    expect(find.text('全部历史和收藏已同步至 NAS'), findsOneWidget, reason: sync.status);
+    expect(find.text('自动同步历史与收藏'), findsOneWidget);
+    expect(find.text('已同步 · 刚刚'), findsOneWidget, reason: sync.status);
+    final primary = find.byKey(const ValueKey('nas-sync-now'));
+    expect(tester.widget<FilledButton>(primary).enabled, isTrue);
+    expect(find.widgetWithText(TextButton, '管理 NAS 账号'), findsOneWidget);
     await tester.tap(find.byType(SwitchListTile));
     await tester.pumpAndSettle();
     expect(sync.enabled, isFalse);
     for (final offline in [true, false]) {
       cloud.fail = offline;
-      await tester.tap(find.text('立即同步'));
+      await tester.tap(primary);
       await tester.pump();
       expect(find.text('正在同步…'), findsOneWidget);
       for (var i = 0; i < 100 && sync.busy; i++) {
@@ -334,7 +348,14 @@ void main() {
       }
       expect(sync.busy, isFalse);
       await tester.pumpAndSettle();
-      expect(find.text(sync.status), findsOneWidget);
+      expect(find.text(offline ? '同步失败' : '已同步 · 刚刚'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: primary,
+          matching: find.text(offline ? '重试' : '立即同步'),
+        ),
+        findsOneWidget,
+      );
       expect(sync.status, offline ? contains('待同步') : '全部历史和收藏已同步至 NAS');
       expect(sync.enabled, isFalse);
     }

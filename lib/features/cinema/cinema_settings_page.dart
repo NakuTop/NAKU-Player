@@ -281,6 +281,7 @@ class CinemaSettingsPage extends StatelessWidget {
             width: width,
             child: CinemaGlass(
               key: const ValueKey('cinema-settings-matte'),
+              blur: false,
               interactive: false,
               radius: 24,
               padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:kazumi/features/cinema/cinema_mobile_gestures.dart';
 import 'package:kazumi/features/cinema/cinema_mobile_video_controls.dart';
 import 'package:kazumi/features/cinema/cinema_mobile_playback_bar.dart';
 
@@ -11,6 +12,11 @@ class _Backend extends PlatformPlayer {
       duration: const Duration(minutes: 30),
       position: const Duration(minutes: 2),
     );
+  }
+
+  void reportPlaying(bool playing) {
+    state = state.copyWith(playing: playing);
+    playingController.add(playing);
   }
 }
 
@@ -87,11 +93,21 @@ void main() {
         await tester.tap(find.byTooltip('暂停'));
         expect(calls, ['sources', 'danmaku', 'pause']);
         expect(find.text('1920 × 1080'), findsOneWidget);
-        await tester.drag(
-          find.byKey(const ValueKey('mobile-video-seek')),
-          const Offset(80, 0),
+        final seek = find.byKey(const ValueKey('mobile-video-seek'));
+        final seekRect = tester.getRect(seek);
+        expect(seekRect.height, CinemaMobileVideoControls.seekTouchHeight);
+        final drag = await tester.startGesture(
+          Offset(seekRect.center.dx, seekRect.top + 4),
         );
+        await drag.moveBy(const Offset(80, 0));
         await tester.pump();
+        final preview = find.byKey(const ValueKey('mobile-video-seek-preview'));
+        expect(preview, findsOneWidget);
+        expect(tester.getCenter(preview).dy, lessThan(seekRect.center.dy));
+        expect(sought, isNull);
+        await drag.up();
+        await tester.pump();
+        expect(preview, findsNothing);
         expect(sought, isNotNull);
         expect(sought!, greaterThan(const Duration(minutes: 2)));
         await tester.pump(const Duration(seconds: 5));
@@ -104,8 +120,7 @@ void main() {
         );
         await tester.pump();
         expect(find.byKey(const ValueKey('mobile-video-seek')), findsNothing);
-        backend.state = backend.state.copyWith(playing: false);
-        backend.playingController.add(false);
+        backend.reportPlaying(false);
         await tester.pumpAndSettle();
         await tester.pump(const Duration(seconds: 6));
         expect(find.byKey(const ValueKey('mobile-video-seek')), findsOneWidget);
@@ -121,4 +136,106 @@ void main() {
       },
     );
   }
+
+  testWidgets('large text keeps essential controls visible on a narrow phone', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(textScaler: TextScaler.linear(2)),
+          child: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 236,
+                child: CinemaMobilePlaybackBar(
+                  playing: false,
+                  fullscreen: false,
+                  position: '15:58',
+                  duration: '1:30:22',
+                  resolution: '3840 × 2160',
+                  onPlay: () => calls.add('play'),
+                  onQuality: () => calls.add('quality'),
+                  onTracks: () => calls.add('tracks'),
+                  onFullscreen: () => calls.add('fullscreen'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('2160p'), findsOneWidget);
+    await tester.tap(find.byTooltip('播放'));
+    await tester.tap(find.byTooltip('全屏'));
+    await tester.tap(find.byTooltip('更多播放操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('字幕与音轨'));
+    await tester.pumpAndSettle();
+    expect(calls, ['play', 'fullscreen', 'tracks']);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'hidden controls give the short video surface its gestures back',
+    (tester) async {
+      final backend = _Backend();
+      final player = _Player(backend);
+      final toggle = ValueNotifier(0);
+      final controls = GlobalKey<CinemaMobileVideoControlsState>();
+      var toggles = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topLeft,
+              child: SizedBox(
+                width: 288,
+                height: 162,
+                child: CinemaMobileGestures(
+                  isOverControl: (point) =>
+                      controls.currentState?.containsControl(point) ?? false,
+                  onTap: () {},
+                  onTogglePlayback: () => toggles++,
+                  onSeek: (_) {},
+                  onHoldStart: () => false,
+                  onHoldEnd: () {},
+                  child: CinemaMobileVideoControls(
+                    key: controls,
+                    player: player,
+                    toggle: toggle,
+                    onSeek: (_) {},
+                    topBar: const [SizedBox(width: 44)],
+                    bottomBar: const [SizedBox(height: 60)],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      final seek = find.byKey(const ValueKey('mobile-video-seek'));
+      final controlPoint = tester.getCenter(seek);
+      expect(controls.currentState!.containsControl(controlPoint), isTrue);
+      await tester.tapAt(controlPoint);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tapAt(controlPoint);
+      expect(toggles, 0);
+
+      toggle.value++;
+      await tester.pumpAndSettle();
+      expect(controls.currentState!.containsControl(controlPoint), isFalse);
+      await tester.tapAt(controlPoint);
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tapAt(controlPoint);
+      expect(toggles, 1);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 100));
+      toggle.dispose();
+      await backend.dispose();
+    },
+  );
 }

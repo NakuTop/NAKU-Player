@@ -860,16 +860,26 @@ void main() {
       );
       expect(find.byType(CinemaMobilePlaybackBar), findsOneWidget);
       await tester.tap(find.byTooltip('播放工具'));
+      // The synthetic video uses raw rows instead of the real mobile control
+      // hit regions, so its mock toolbar waits through the double-tap window.
+      await tester.pump(const Duration(milliseconds: 350));
       await tester.pumpAndSettle();
-      expect(find.text('在线搜索字幕'), findsWidgets);
-      await tester.tap(find.text('在线搜索字幕').last);
+      final tools = find.ancestor(
+        of: find.text('播放工具'),
+        matching: find.byType(BottomSheet),
+      );
+      final open = find.descendant(
+        of: tools,
+        matching: find.text('在线搜索字幕'),
+      );
+      expect(open, findsOneWidget);
+      await tester.tap(open);
       await tester.pumpAndSettle();
       expect(find.text('片名或 IMDb ID'), findsOneWidget);
       expect(backends.single.state.playing, isFalse);
       final pauses = backends.single.pauses;
-      Navigator.of(
-        tester.element(find.byType(CinemaOnlineSubtitlesPanel)),
-      ).pop();
+      expect(tools, findsNothing);
+      await tester.tapAt(const Offset(24, 24));
       await tester.pumpAndSettle();
       expect(find.byType(CinemaOnlineSubtitlesPanel), findsNothing);
       expect(backends.single.state.playing, isFalse);
@@ -3253,8 +3263,8 @@ void main() {
         isEmpty,
       );
       expect(find.byType(CircularProgressIndicator), findsNothing);
-      expect(find.text('正在加载视频'), findsNothing);
-      expect(find.text('正在等待视频首帧'), findsNothing);
+      final loadStatus = find.byKey(const ValueKey('cinema-startup-status'));
+      expect(tester.widget<Text>(loadStatus).data, '正在加载视频');
       expect(find.text('启用视频直连并重试'), findsNothing);
       expect(find.text('取消'), findsNothing);
       expect(find.byTooltip('取消加载').hitTestable(), findsOneWidget);
@@ -3282,6 +3292,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
       expect(entrance.debugPhase, 'lighting');
+      expect(find.byKey(const ValueKey('cinema-startup-status')), findsNothing);
       expect(
         soundCalls.where((c) => c.method == 'playCinemaStartupSound'),
         hasLength(1),
@@ -4265,6 +4276,18 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.select);
         await tester.pumpAndSettle();
         expect(find.byType(CinemaTracksPanel), findsOneWidget);
+        expect(surface, findsNothing);
+        final panel = find.byKey(const ValueKey('cinema-tv-panel-surface'));
+        expect(tester.widget<Material>(panel).color?.a, 1);
+        final whileOpen = find.byType(CinemaExternalSubtitleOverlay);
+        expect(
+          tester.getRect(whileOpen).right,
+          lessThanOrEqualTo(tester.getRect(panel).left),
+        );
+        expect(
+          tester.widget<CinemaExternalSubtitleOverlay>(whileOpen).controlsClearance,
+          0,
+        );
         expect(
           tester.getSize(find.byType(CinemaTracksPanel)).width,
           lessThanOrEqualTo(size.width * .42),
@@ -4277,6 +4300,8 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         await tester.pumpAndSettle();
         expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV subtitles');
+        expect(surface, findsOneWidget);
+        expect(tester.getRect(whileOpen).right, size.width);
         expect(backends.single.state.playing, true);
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pump();

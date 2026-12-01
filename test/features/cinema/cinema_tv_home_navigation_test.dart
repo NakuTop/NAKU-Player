@@ -981,6 +981,99 @@ void main() {
     },
   );
 
+  for (final (tab, id, providerTitle) in [
+    ('home', '100001', _movie),
+    ('series', '100002', _series),
+    ('variety', '100004', _variety),
+  ]) {
+    testWidgets('TV recent popular $tab rechecks its real playback source', (
+      tester,
+    ) async {
+      final fixtures = _ArchivedSourceRepository();
+      repository = fixtures;
+      CinemaPlayerPage? opened;
+      await mount(
+        tester,
+        originalSearch: CinemaOriginalSearch(
+          identity: (_) async => [],
+          get: (_) async => {
+            'hits': <Object>[],
+            'torrents': [
+              if (tab == 'home')
+                {
+                  'name': '${_movie.title}.2026.2160p.WEB',
+                  'infohash': 'd' * 40,
+                  'size_bytes': 900000000,
+                  'seeders': 5,
+                },
+            ],
+          },
+        ),
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      if (tab != 'home') {
+        await tester.tap(find.byKey(ValueKey('tv-nav-$tab')));
+        await tester.pumpAndSettle();
+      }
+      final card = find.byKey(ValueKey('title-card:douban-discovery::$id'));
+      await tester.ensureVisible(card);
+      final posterFocus = tester.widget<InkWell>(card).focusNode!;
+      await tester.tap(card);
+      await tester.pumpAndSettle();
+      expect(find.text('已移除片源'), findsNothing);
+      expect(find.byKey(const ValueKey('tv-static-detail')), findsOneWidget);
+      expect(find.text('正在查找常规线路…'), findsOneWidget);
+      final primary = find.byKey(const ValueKey('cinema-detail-primary-play'));
+      final beforeSources = tester.getTopLeft(primary);
+      expect(tester.widget<FilledButton>(primary).onPressed, isNull);
+      if (tab == 'home') {
+        final original = find.byKey(const ValueKey('tv-detail-original'));
+        expect(original, findsOneWidget);
+        expect(
+          (tester.widget<ActionChip>(original).label as Text).data,
+          '4K 原画',
+        );
+      }
+      fixtures.late.complete(CinemaPage(items: [providerTitle]));
+      await tester.pumpAndSettle();
+
+      expect(fixtures.searchedSources, isNotEmpty);
+      expect(fixtures.searchedSources, everyElement(_source.id));
+      expect(find.text(_source.name), findsOneWidget);
+      expect(find.text('已移除片源'), findsNothing);
+      expect(tester.getTopLeft(primary), beforeSources);
+      expect(tester.widget<FilledButton>(primary).onPressed, isNotNull);
+      if (tab == 'home') {
+        final original = find.byKey(const ValueKey('tv-detail-original'));
+        expect(original, findsOneWidget);
+        expect(
+          (tester.widget<ActionChip>(original).label as Text).data,
+          '4K 原画',
+        );
+      }
+      if (tab == 'home') {
+        final details = tester.element(
+          find.byKey(const ValueKey('tv-static-detail')),
+        );
+        Navigator.of(details).pop();
+        await tester.pumpAndSettle();
+        expect(posterFocus.hasPrimaryFocus, isTrue);
+        await tester.tap(card);
+        await tester.pumpAndSettle();
+      }
+      await tester.ensureVisible(primary);
+      await tester.tap(primary);
+      await tester.pumpAndSettle();
+      expect(opened?.source.id, _source.id);
+      expect(opened?.title.id, providerTitle.id);
+      expect(opened?.initialOriginal, isNull);
+      await clean(tester);
+    });
+  }
+
   testWidgets('TV starts with poster rails and keeps the quiet detail layout', (
     tester,
   ) async {

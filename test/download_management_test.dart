@@ -125,7 +125,9 @@ void main() {
       await mount(tester, controller);
       expect(find.byType(DownloadRecordCard), findsOneWidget);
       expect(find.byType(DownloadEpisodeTile), findsNWidgets(3));
-      expect(find.textContaining('解析结果重复'), findsOneWidget);
+      expect(find.text('下载失败 · 解析结果重复，请重试或更换来源'), findsOneWidget);
+      expect(find.text('已暂停 · 42%'), findsOneWidget);
+      expect(find.byTooltip('重试'), findsOneWidget);
       await snapshot(tester, '下载管理-跨源归组');
       await tester.tap(find.text('批量管理'));
       await tester.tap(find.text('已暂停'));

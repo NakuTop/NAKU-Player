@@ -3,7 +3,7 @@ import 'package:flutter/services.dart';
 import 'cinema_theme.dart';
 import 'cinema_tv_motion.dart';
 
-/// A two-row remote path, independent of spacing and native video surfaces.
+/// Remote arrows follow the rendered action rows, including controls that wrap.
 class CinemaTVControlNavigation extends StatefulWidget {
   const CinemaTVControlNavigation({
     super.key,
@@ -21,7 +21,52 @@ class CinemaTVControlNavigation extends StatefulWidget {
 }
 
 class _TVControlNavigationState extends State<CinemaTVControlNavigation> {
-  int _lastAction = 0;
+  FocusNode? _lastAction;
+
+  FocusNode? _verticalTarget(
+    List<FocusNode> nodes,
+    FocusNode current, {
+    required bool down,
+  }) {
+    final center = current.rect.center;
+    FocusNode? best;
+    var bestRow = double.infinity;
+    var bestColumn = double.infinity;
+    for (final node in nodes) {
+      final to = node.rect.center;
+      final row = (to.dy - center.dy) * (down ? 1 : -1);
+      final column = (to.dx - center.dx).abs();
+      if (row <= 1) continue;
+      if (row < bestRow - 1 ||
+          (row - bestRow).abs() <= 1 && column < bestColumn) {
+        best = node;
+        bestRow = row;
+        bestColumn = column;
+      }
+    }
+    return best;
+  }
+
+  FocusNode? _horizontalTarget(
+    List<FocusNode> nodes,
+    FocusNode current, {
+    required bool right,
+  }) {
+    final center = current.rect.center;
+    FocusNode? best;
+    var bestDistance = double.infinity;
+    for (final node in nodes) {
+      final to = node.rect.center;
+      if ((to.dy - center.dy).abs() > 1) continue;
+      final distance = (to.dx - center.dx) * (right ? 1 : -1);
+      if (distance > 1 && distance < bestDistance) {
+        best = node;
+        bestDistance = distance;
+      }
+    }
+    return best;
+  }
+
   @override
   Widget build(BuildContext context) => FocusTraversalGroup(
     child: Focus(
@@ -32,31 +77,39 @@ class _TVControlNavigationState extends State<CinemaTVControlNavigation> {
           return KeyEventResult.ignored;
         }
         widget.onActivity();
-        final nodes = widget.actions.where((n) => n.canRequestFocus).toList();
+        final nodes = widget.actions
+            .where((n) => n.canRequestFocus && n.context?.mounted == true)
+            .toList();
         if (nodes.isEmpty) return KeyEventResult.ignored;
         final index = nodes.indexWhere((node) => node.hasFocus),
             key = event.logicalKey;
         if (widget.timeline.hasFocus) {
           if (key == LogicalKeyboardKey.arrowDown) {
-            nodes[_lastAction.clamp(0, nodes.length - 1)].requestFocus();
+            (nodes.contains(_lastAction) ? _lastAction! : nodes.first)
+                .requestFocus();
             return KeyEventResult.handled;
           }
           return KeyEventResult.ignored;
         }
         if (index < 0) return KeyEventResult.ignored;
-        _lastAction = index;
+        final current = nodes[index];
+        _lastAction = current;
         if (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight) {
-          _lastAction = (index + (key == LogicalKeyboardKey.arrowLeft ? -1 : 1))
-              .clamp(0, nodes.length - 1);
-          nodes[_lastAction].requestFocus();
+          _horizontalTarget(
+            nodes,
+            current,
+            right: key == LogicalKeyboardKey.arrowRight,
+          )?.requestFocus();
           return KeyEventResult.handled;
         }
-        if (key == LogicalKeyboardKey.arrowUp) {
-          widget.timeline.requestFocus();
+        if (key == LogicalKeyboardKey.arrowUp ||
+            key == LogicalKeyboardKey.arrowDown) {
+          final down = key == LogicalKeyboardKey.arrowDown;
+          final target = _verticalTarget(nodes, current, down: down);
+          (target ?? (down ? null : widget.timeline))?.requestFocus();
           return KeyEventResult.handled;
         }
-        if (key == LogicalKeyboardKey.arrowDown) return KeyEventResult.handled;
         if (event is KeyDownEvent &&
             (key == LogicalKeyboardKey.gameButtonA ||
                 key == LogicalKeyboardKey.numpadEnter)) {
@@ -332,69 +385,50 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
       }
       return KeyEventResult.ignored;
     },
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        const Text(
-          '选集',
-          style: TextStyle(fontSize: 25, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 8),
-        const Text(
-          '片源自动优选，切换集数后重新匹配字幕与弹幕',
-          style: TextStyle(fontSize: 16, color: CinemaTheme.muted),
-        ),
-        const SizedBox(height: 20),
-        Expanded(
-          child: ListView.builder(
-            controller: scroll,
-            itemExtent: 66,
-            itemCount: widget.labels.length,
-            itemBuilder: (_, i) => Padding(
-              padding: const EdgeInsets.fromLTRB(5, 4, 5, 4),
-              child: OutlinedButton(
-                focusNode: nodes[i],
-                autofocus: i == selected,
-                onFocusChange: (focus) {
-                  if (focus) selected = i;
-                },
-                onPressed: () => widget.onSelected(i),
-                style: ButtonStyle(
-                  side: WidgetStateProperty.resolveWith(
-                    (states) => BorderSide(
-                      color: states.contains(WidgetState.focused)
-                          ? Colors.white
-                          : i == widget.current
-                          ? CinemaTheme.copper
-                          : CinemaTheme.border,
-                      width: states.contains(WidgetState.focused) ? 2 : 1,
-                    ),
-                  ),
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(19, 8, 19, 12),
+      child: ListView.builder(
+        controller: scroll,
+        itemExtent: 66,
+        itemCount: widget.labels.length,
+        itemBuilder: (_, i) => Padding(
+          padding: const EdgeInsets.fromLTRB(5, 4, 5, 4),
+          child: OutlinedButton(
+            focusNode: nodes[i],
+            autofocus: i == selected,
+            onFocusChange: (focus) {
+              if (focus) selected = i;
+            },
+            onPressed: () => widget.onSelected(i),
+            style: ButtonStyle(
+              side: WidgetStateProperty.resolveWith(
+                (states) => BorderSide(
+                  color: states.contains(WidgetState.focused)
+                      ? Colors.white
+                      : i == widget.current
+                      ? CinemaTheme.copper
+                      : CinemaTheme.border,
+                  width: states.contains(WidgetState.focused) ? 2 : 1,
                 ),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    widget.labels[i],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 19,
-                      color: i == widget.current
-                          ? CinemaTheme.copper
-                          : CinemaTheme.text,
-                    ),
-                  ),
+              ),
+            ),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                widget.labels[i],
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 19,
+                  color: i == widget.current
+                      ? CinemaTheme.copper
+                      : CinemaTheme.text,
                 ),
               ),
             ),
           ),
         ),
-        const SizedBox(height: 12),
-        const Text(
-          '返回键关闭',
-          style: TextStyle(color: CinemaTheme.muted, fontSize: 15),
-        ),
-      ],
+      ),
     ),
   );
 }

@@ -48,6 +48,13 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   bool get paused => _paused;
   bool get enabled => _enabled;
   String? get account => _state?.account;
+  bool get accountConnected =>
+      _boundNamespace != null || (_state != null && !_paused);
+  bool get needsAttention =>
+      _readFailed ||
+      (_boundNamespace != null && _paused) ||
+      (_retryPollAfter != null && accountConnected);
+
   final _equal = const DeepCollectionEqualityForSync();
   Future<void>? _starting;
   Future<void> _saveTail = Future.value();

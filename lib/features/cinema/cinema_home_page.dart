@@ -2080,6 +2080,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     bool keepBrowseRoute = false,
     CinemaTitle? resourceCard,
     bool originalOnly = false,
+    Offset? presentationOrigin,
   }) async {
     if (NakuDevice.isTV &&
         title.sourceId == cinemaNASSource.id &&
@@ -2217,6 +2218,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           keepBrowseRoute: keepBrowseRoute,
           resourceCard: resourceCard ?? title,
           originalOnly: true,
+          presentationOrigin: presentationOrigin,
         );
         return;
       }
@@ -2250,6 +2252,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         resourceCard: resourceCard ?? title,
         variants: available,
         keepBrowseRoute: keepBrowseRoute,
+        presentationOrigin: presentationOrigin,
       );
       return;
     }
@@ -2422,19 +2425,40 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         ),
       );
     } else if (Platform.isMacOS && MediaQuery.sizeOf(context).width >= 900) {
-      await showDialog<void>(
+      final motion =
+          !MediaQuery.disableAnimationsOf(context) &&
+          !CinemaAppearanceScope.of(context).reduceMotion;
+      final barrierLabel = MaterialLocalizations.of(
+        context,
+      ).modalBarrierDismissLabel;
+      Widget dialog(BuildContext context) => Dialog(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+        clipBehavior: Clip.antiAlias,
+        child: SizedBox(width: 1320, child: buildDetails(context)),
+      );
+      await showGeneralDialog<void>(
         context: context,
         barrierColor: const Color(0x22000000),
-        builder: (context) => Dialog(
-          backgroundColor: Colors.transparent,
-          surfaceTintColor: Colors.transparent,
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 28,
-            vertical: 24,
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: SizedBox(width: 1320, child: buildDetails(context)),
-        ),
+        barrierDismissible: true,
+        barrierLabel: barrierLabel,
+        transitionDuration: Duration(milliseconds: motion ? 210 : 0),
+        pageBuilder: (context, _, _) => dialog(context),
+        transitionBuilder: (context, animation, _, child) {
+          if (!motion) return child;
+          final size = MediaQuery.sizeOf(context);
+          final center = size.center(Offset.zero);
+          final origin = presentationOrigin ?? center;
+          final t = Curves.easeOutCubic.transform(animation.value);
+          return Opacity(
+            opacity: t,
+            child: Transform.translate(
+              offset: (origin - center) * (.09 * (1 - t)),
+              child: Transform.scale(scale: .97 + .03 * t, child: child),
+            ),
+          );
+        },
       );
     } else {
       await showModalBottomSheet<void>(
@@ -3198,8 +3222,15 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             padding: EdgeInsets.fromLTRB(_tvGutter, 6, _tvGutter, 18),
             scrollDirection: Axis.horizontal,
             itemCount: titles.length,
+            findItemIndexCallback: (key) {
+              final index = titles.indexWhere(
+                (title) => ValueKey(title.key) == key,
+              );
+              return index < 0 ? null : index;
+            },
             separatorBuilder: (_, _) => const SizedBox(width: 24),
             itemBuilder: (_, i) => SizedBox(
+              key: ValueKey(titles[i].key),
               width: width,
               child: _titleCard(
                 titles[i],
@@ -3242,8 +3273,47 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         if (titles.isNotEmpty)
           SliverToBoxAdapter(child: _tvRail('为你推荐', titles)),
         if (_loading && titles.isEmpty)
-          const SliverFillRemaining(
-            child: Center(child: CircularProgressIndicator()),
+          SliverToBoxAdapter(
+            child: Semantics(
+              liveRegion: true,
+              label: '正在加载推荐',
+              child: ExcludeSemantics(
+                child: Padding(
+                  padding: EdgeInsets.fromLTRB(_tvGutter, 24, _tvGutter, 30),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        '为你推荐',
+                        style: TextStyle(
+                          fontSize: 25,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      Row(
+                        children: [
+                          for (var i = 0; i < _tvColumns; i++) ...[
+                            if (i > 0) const SizedBox(width: 24),
+                            Expanded(
+                              child: AspectRatio(
+                                aspectRatio: 2 / 3,
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF202024),
+                                    borderRadius: BorderRadius.circular(9),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         if (titles.isEmpty && !_loading)
           SliverFillRemaining(
@@ -5225,11 +5295,18 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         _findSource(title.sourceId)?.name ?? title.category,
     ].where((s) => s.isNotEmpty).join(' · ');
     return CinemaTVFocus(
-      child: InkWell(
-        key: _searching ? null : ValueKey('title-card:${title.key}'),
-        hoverColor: desktop ? Colors.transparent : null,
-        onTap: onOpen ?? () => _openTitle(title, variants: variants),
-        borderRadius: BorderRadius.circular(10),
+      child: _CinemaPosterLink(
+        linkKey: _searching ? null : ValueKey('title-card:${title.key}'),
+        quietHover: desktop,
+        onOpen: (origin) {
+          if (onOpen != null) {
+            onOpen();
+          } else {
+            unawaited(
+              _openTitle(title, variants: variants, presentationOrigin: origin),
+            );
+          }
+        },
         child: KeyedSubtree(
           key: _searching ? ValueKey('title-card:${title.key}') : null,
           child: KeyedSubtree(
@@ -5885,6 +5962,70 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 }
 
+/// Retain the card as the route's focused child when going into a detail.
+/// The navigator restores its focus scope even when detail hands off to video.
+class _CinemaPosterLink extends StatefulWidget {
+  const _CinemaPosterLink({
+    required this.linkKey,
+    required this.onOpen,
+    required this.quietHover,
+    required this.child,
+  });
+
+  final ValueChanged<Offset?> onOpen;
+  final Key? linkKey;
+  final bool quietHover;
+  final Widget child;
+
+  @override
+  State<_CinemaPosterLink> createState() => _CinemaPosterLinkState();
+}
+
+class _CinemaPosterLinkState extends State<_CinemaPosterLink> {
+  final _focus = FocusNode(debugLabel: 'Cinema poster');
+  bool _pressed = false;
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => InkWell(
+    key: widget.linkKey,
+    focusNode: _focus,
+    hoverColor: widget.quietHover ? Colors.transparent : null,
+    onTap: () {
+      // Commit the route's last focused child before a pointer tap pushes it.
+      if (NakuDevice.isTV || Platform.isMacOS) {
+        _focus.requestFocus();
+        FocusManager.instance.applyFocusChangesIfNeeded();
+      }
+      final box = context.findRenderObject();
+      final origin = box is RenderBox && box.hasSize
+          ? box.localToGlobal(box.size.center(Offset.zero))
+          : null;
+      widget.onOpen(origin);
+    },
+    onHighlightChanged: Platform.isAndroid && !NakuDevice.isTV
+        ? (pressed) => setState(() => _pressed = pressed)
+        : null,
+    borderRadius: BorderRadius.circular(10),
+    child: AnimatedScale(
+      scale:
+          _pressed &&
+              !MediaQuery.disableAnimationsOf(context) &&
+              !CinemaAppearanceScope.of(context).reduceMotion
+          ? .985
+          : 1,
+      duration: const Duration(milliseconds: 110),
+      curve: Curves.easeOutCubic,
+      child: widget.child,
+    ),
+  );
+}
+
 class _TitleDetails extends StatefulWidget {
   const _TitleDetails({
     required this.title,
@@ -6171,6 +6312,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   ImageStream? _posterStream;
   ImageStreamListener? _posterListener;
   ImageProvider<Object>? _posterProvider;
+  bool _posterDecoded = false;
   List<Color> _posterPalette = const [];
   String? _posterIdentity;
   CancelToken? _artworkCancel;
@@ -6179,6 +6321,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   bool _ratingsTerminal = false, _presentationReady = false, _disposing = false;
   bool _scoresTerminal = false, _informationTerminal = false;
   CinemaTitle? _ratingsTitle;
+  CinemaTitle? _artworkTitle;
   int _detailGeneration = 0, _ratingTicket = 0, _posterTicket = 0;
   @override
   void initState() {
@@ -6266,7 +6409,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _onArtworkIdentityChanged() {
     if (!mounted || _disposing) return;
-    final title = _ratingsTitle ?? _selectedTitle;
+    final title = _artworkTitle ?? _ratingsTitle ?? _selectedTitle;
     final identity =
         _artworkRatings.peek(title)?.identity ?? const RatingIdentity();
     if (CinemaDetailArtworkRepository.identityKey(title, identity) !=
@@ -6291,8 +6434,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
     _posterFailed = false;
     _posterLimited = false;
     _presentationReady = false;
-    _posterProvider = null;
-    _posterPalette = const [];
+    // Keep a decoded image during an identity upgrade or backend refresh.
+    final previousImage = _posterDecoded ? _posterProvider : null;
+    _posterProvider = previousImage;
     final cancel = _artworkCancel = CancelToken();
     bool current() => mounted && !_disposing && ticket == _posterTicket;
     (widget.artworkRepository ?? CinemaDetailArtworkRepository.instance)
@@ -6306,12 +6450,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
         .then(
           (artwork) {
             if (!current()) return;
-            _attachPoster(title, artwork, ticket);
+            _attachPoster(title, artwork, ticket, previousImage: previousImage);
             if (current()) setState(() {});
           },
           onError: (Object error, StackTrace stack) {
             if (!current()) return;
-            _attachPoster(title, const CinemaDetailArtwork(url: ''), ticket);
+            _attachPoster(
+              title,
+              const CinemaDetailArtwork(url: ''),
+              ticket,
+              previousImage: previousImage,
+            );
             if (current()) setState(() {});
           },
         );
@@ -6322,6 +6471,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaDetailArtwork artwork,
     int ticket, {
     bool fallback = false,
+    ImageProvider<Object>? previousImage,
   }) {
     _detachPoster();
     final existingPoster = [
@@ -6337,19 +6487,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
           CinemaDetailArtwork(url: url),
           ticket,
           fallback: true,
+          previousImage: previousImage,
         );
         return;
       }
     }
     if (artwork.url.isEmpty) {
-      _posterProvider = null;
+      _posterProvider = previousImage;
       _posterTerminal = true;
       _posterLimited = true;
       return;
     }
     // The file's original dimensions were checked before selecting HD. Fit
     // preserves them and caps decode memory; it never manufactures pixels.
-    _posterProvider = ResizeImage(
+    final provider = ResizeImage(
       CachedNetworkImageProvider(
         artwork.url,
         cacheManager: ProxyAwareImageCacheManager.cinemaInstance,
@@ -6359,7 +6510,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       height: NakuDevice.isTV ? 720 : 2400,
       policy: ResizeImagePolicy.fit,
     );
-    final stream = _posterStream = _posterProvider!.resolve(
+    _posterProvider = previousImage ?? provider;
+    final stream = _posterStream = provider.resolve(
       createLocalImageConfiguration(context),
     );
     void terminal({required bool failed}) {
@@ -6373,13 +6525,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
           CinemaDetailArtwork(url: existingPoster),
           ticket,
           fallback: true,
+          previousImage: previousImage,
         );
         if (!_attachingPoster) setState(() {});
         return;
       }
       _posterTerminal = true;
-      _posterFailed = failed;
-      _posterLimited = !failed && (fallback || !artwork.highResolution);
+      _posterProvider = failed ? previousImage : provider;
+      _posterDecoded = _posterProvider != null;
+      _posterFailed = failed && previousImage == null;
+      _posterLimited =
+          !_posterFailed && (failed || fallback || !artwork.highResolution);
       _detachPoster();
       if (!_attachingPoster) setState(() {});
     }
@@ -6442,12 +6598,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _scoresTerminal = false;
       _informationTerminal = false;
       _presentationReady = false;
-      _posterTicket++;
-      _artworkCancel?.cancel('Selected source changed');
-      _posterIdentity = null;
-      _posterProvider = null;
-      _posterPalette = const [];
-      _detachPoster();
       _selectedTitle = variant;
       _selectedSource = source!;
       _road = 0;
@@ -6619,7 +6769,16 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   Widget _actions(CinemaTitle title, AsyncSnapshot<CinemaTitle> snapshot) {
     final options = _qualityOptions(title, snapshot);
-    final original = options.regular == null ? options.ultraHD : null;
+    final waitingForRegular =
+        options.regular == null &&
+        widget.source.id != cinemaNASSource.id &&
+        widget.store.enabledSources.any(
+          (s) => s.kind == CinemaSourceKind.maccms,
+        ) &&
+        !_hdReady(snapshot);
+    final original = options.regular == null && !waitingForRegular
+        ? options.ultraHD
+        : null;
     final target = options.regular ?? original?.route;
     final playable = target != null;
     title = target?.title ?? title;
@@ -6629,7 +6788,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final tvResume = NakuDevice.isTV && saved != null && playable
         ? cinemaResumeSelection(title, saved)
         : null;
-    return Wrap(
+    final actions = Wrap(
       spacing: 10,
       runSpacing: 10,
       crossAxisAlignment: WrapCrossAlignment.center,
@@ -6661,7 +6820,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
               : null,
           icon: const Icon(Icons.play_arrow_rounded, size: 25),
           label: Text(
-            tvResume != null || widget.historyEpisode != null && playable
+            tvResume != null ||
+                    saved != null &&
+                        (NakuDevice.isTV || widget.historyEpisode != null)
                 ? '继续观看'
                 : _compactQuality && original != null
                 ? '播放 4K'
@@ -6769,6 +6930,69 @@ class _TitleDetailsState extends State<_TitleDetails> {
           ),
       ],
     );
+    if (widget.source.id == cinemaNASSource.id) return actions;
+    final result = target == null ? null : _comparison.results[target.key];
+    final tier = result?.confirmedQualityTier ?? 0;
+    final failed =
+        _discoveryFailed ||
+        snapshot.hasError ||
+        _comparison.catalogue.errors.isNotEmpty;
+    final status = switch ((target, original, waitingForRegular)) {
+      (_, final original?, _) when original.selection != null => '原画线路',
+      (_, _?, _) when tier <= 0 => '超高清线路',
+      (final route?, _, _) => [
+        if (tier > 0) '实测 ${_qualityLabel(tier)}',
+        if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
+      ].join(' · '),
+      (_, _, true) => '正在查找常规线路…',
+      _ when !_uhdReady(snapshot) => '正在匹配原画…',
+      _
+          when !widget.store.enabledSources.any(
+            (s) => s.kind == CinemaSourceKind.maccms,
+          ) =>
+        '尚未启用常规片源',
+      _ when failed => '部分线路读取失败',
+      _ => '暂未找到可播放线路',
+    };
+    final canRetry =
+        !waitingForRegular &&
+        _catalogueSettled(snapshot) &&
+        (target == null && _uhdReady(snapshot) ||
+            options.regular == null && failed);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        actions,
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 10,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                status,
+                key: const ValueKey('cinema-detail-play-status'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: CinemaTheme.muted,
+                  fontSize: NakuDevice.isTV ? 15 : 12,
+                  height: 1.4,
+                ),
+              ),
+            ),
+            if (canRetry)
+              TextButton(
+                key: const ValueKey('cinema-detail-retry-sources'),
+                onPressed: _retryQualityOptions,
+                child: const Text('重试线路'),
+              ),
+          ],
+        ),
+      ],
+    );
   }
 
   String _qualityLabel(int tier) => switch (tier) {
@@ -6825,7 +7049,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
               style: TextButton.styleFrom(
                 minimumSize: const Size(92, 40),
                 padding: const EdgeInsets.symmetric(horizontal: 14),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                tapTargetSize: Platform.isAndroid
+                    ? MaterialTapTargetSize.padded
+                    : MaterialTapTargetSize.shrinkWrap,
                 foregroundColor: highlighted ? Colors.white : CinemaTheme.text,
                 disabledForegroundColor: CinemaTheme.muted.withValues(
                   alpha: .62,
@@ -6844,16 +7070,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   context,
                 ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (highlighted) ...[
-                    const Icon(Icons.check_rounded, size: 15),
-                    const SizedBox(width: 6),
-                  ],
-                  Text(label),
-                ],
-              ),
+              child: Text(label),
             ),
           ),
         ),
@@ -6990,8 +7207,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   qualityMode: CinemaPlaybackQuality.ultraHD,
                 ),
         ),
-        if (regular == null && original == null && hdReady && uhdReady)
-          TextButton(onPressed: _retryQualityOptions, child: const Text('重试')),
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),
@@ -7145,20 +7360,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
       final original = lookup == null
           ? null
           : _qualityOptions(title, snapshot, originalRequested: true).ultraHD;
-      final searching = _discovering || _comparison.running;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (widget.source.id == originalCatalogSource.id &&
-              _recommended == null &&
-              _unmeasuredTVRoute == null)
-            if (searching)
-              const Text('正在查找常规线路…')
-            else
-              TextButton(
-                onPressed: _retryQualityOptions,
-                child: const Text('重试常规线路'),
-              ),
           if (road >= 0 &&
               road < title.routes.length &&
               title.routes[road].episodes.length > 1)
@@ -7636,7 +7840,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
       final height = constraints.hasBoundedHeight
           ? constraints.maxHeight
           : MediaQuery.sizeOf(context).height * .88;
-      final hasArtwork = _posterProvider != null && !_posterFailed;
+      final hasArtwork =
+          !_posterFailed &&
+          (_posterProvider != null ||
+              !_posterTerminal &&
+                  (_artworkTitle?.poster.isNotEmpty == true ||
+                      _artworkTitle?.landscapePoster.isNotEmpty == true));
       // Leave the composition quiet above the information, while reserving a
       // title and playback action on short windows rather than an empty screen.
       final latestStart = (height - 220).clamp(60.0, 440.0);
@@ -7676,7 +7885,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           const SizedBox(height: 26),
           CinemaNeonRegion(
             key: const ValueKey('cinema-detail-actions-region'),
-            ready: snapshot.connectionState == ConnectionState.done,
+            ready: true,
             child: _actions(title, snapshot),
           ),
           const SizedBox(height: 20),
@@ -7839,12 +8048,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
                       ),
                     ),
                     const SizedBox(height: 20),
-                    Wrap(
-                      spacing: 16,
-                      runSpacing: 10,
-                      crossAxisAlignment: WrapCrossAlignment.center,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         _actions(title, snapshot),
+                        const SizedBox(height: 10),
                         _sourceControls(title, snapshot),
                       ],
                     ),
@@ -7891,10 +8099,23 @@ class _TitleDetailsState extends State<_TitleDetails> {
     child: SizedBox(
       height: MediaQuery.sizeOf(context).height * (NakuDevice.isTV ? 1 : .88),
       child: FutureBuilder<CinemaTitle>(
-        key: ValueKey(_selectedTitle.key),
         future: _detail,
         initialData: _selectedTitle.routes.isNotEmpty ? _selectedTitle : null,
-        builder: (context, snapshot) {
+        builder: (context, latest) {
+          // FutureBuilder keeps the prior result while the next source loads.
+          // Preserve the page elements without presenting a prior route as new.
+          final snapshot =
+              latest.connectionState != ConnectionState.done &&
+                  (latest.hasError || latest.data?.key != _selectedTitle.key)
+              ? _selectedTitle.routes.isEmpty
+                    ? const AsyncSnapshot<CinemaTitle>.nothing().inState(
+                        latest.connectionState,
+                      )
+                    : AsyncSnapshot<CinemaTitle>.withData(
+                        latest.connectionState,
+                        _selectedTitle,
+                      )
+              : latest;
           // Keep rating identity widgets stable across tab, hover and source
           // discovery updates; merging metadata otherwise makes a new object
           // on every build and restarts independent ratings requests.
@@ -7910,6 +8131,14 @@ class _TitleDetailsState extends State<_TitleDetails> {
           final title = snapshot.data == null
               ? _selectedTitle
               : _resolvedTitle!;
+          final artworkTitle = _artworkTitle;
+          if (artworkTitle == null ||
+              artworkTitle.key == title.key ||
+              _posterProvider == null &&
+                  artworkTitle.poster.isEmpty &&
+                  artworkTitle.landscapePoster.isEmpty) {
+            _artworkTitle = title;
+          }
           if (!identical(_ratingsTitle, title)) {
             _ratingsTitle = title;
             _ratingTicket++;
@@ -7918,7 +8147,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             _informationTerminal = false;
           }
           if (NakuDevice.isTV) return _tvDetail(title, snapshot);
-          _watchPoster(title);
+          _watchPoster(_artworkTitle!);
           final generation = _detailGeneration;
           final ratingTicket = _ratingTicket;
           final sourceTerminal =

@@ -45,85 +45,20 @@ class SyncSettingsPage extends StatelessWidget {
       }
     }
 
-    Widget content() => SyncPageBody(
+    Widget content(BuildContext context) => SyncPageBody(
       children: [
-        const SyncPageIntro(
-          icon: Icons.cloud_sync_outlined,
-          title: '统一同步历史与收藏',
-          description: '使用同一个 NAS 账号保存电影、剧集、动漫和 NAS 影片的观看进度与收藏。',
-        ),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text('NAS 账号', style: Theme.of(context).textTheme.titleLarge),
-                const SizedBox(height: 12),
-                Text(account?.status ?? '从主界面连接 NAS 账号后启用统一同步。'),
-                const SizedBox(height: 12),
-                if (account != null)
-                  SwitchListTile.adaptive(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('自动同步全部历史和收藏'),
-                    subtitle: const Text('包含电影、剧集、动漫和 NAS；离线继续本地保存，恢复连接后重试。'),
-                    value: account.enabled,
-                    onChanged: account.busy || account.account == null
-                        ? null
-                        : (value) => unawaited(account.setEnabled(value)),
-                  ),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: connect,
-                      icon: const Icon(Icons.dns_outlined),
-                      label: Text(
-                        account?.account == null ? '登录 NAS 账号' : '管理 NAS 账号',
-                      ),
-                    ),
-                    if (account != null)
-                      OutlinedButton.icon(
-                        onPressed: account.canSyncNow ? account.syncNow : null,
-                        icon: account.busy
-                            ? const SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : const Icon(Icons.sync),
-                        label: Text(account.busy ? '正在同步…' : '立即同步'),
-                      ),
-                  ],
-                ),
-                if (account?.lastSuccess != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 12),
-                    child: Text(
-                      '上次成功同步：${account!.lastSuccess!.toLocal().toString().split('.').first}',
-                    ),
-                  ),
-                const SizedBox(height: 12),
-                const Text('同步不包含账号密码和下载视频文件。其他客户端接入 Naku 同步协议后，可使用同账号共享记录。'),
-              ],
-            ),
-          ),
-        ),
+        _accountCard(context, account, connect),
         Card(
           child: ListTile(
             leading: const Icon(Icons.backup_outlined),
-            title: const Text('完整片库备份与迁移'),
-            subtitle: const Text('手动导出或恢复片库、片源与设置；下载视频文件需单独复制。'),
+            title: const Text('片库备份与迁移'),
+            subtitle: const Text('导出或恢复片库、片源与设置'),
             trailing: const Icon(Icons.chevron_right),
             onTap: backup,
           ),
         ),
         ExpansionTile(
           title: const Text('其他动漫同步服务'),
-          subtitle: const Text('保留已有 Bangumi 和 WebDAV 配置，按需使用。'),
           children: [
             ListTile(
               title: const Text('Bangumi 追番状态'),
@@ -142,11 +77,157 @@ class SyncSettingsPage extends StatelessWidget {
     return SettingsDetailScaffold(
       title: const Text('同步与备份'),
       body: account == null
-          ? content()
+          ? Builder(builder: content)
           : ListenableBuilder(
               listenable: account,
-              builder: (_, _) => content(),
+              builder: (context, _) => content(context),
             ),
     );
+  }
+
+  Widget _accountCard(
+    BuildContext context,
+    CinemaNASSync? account,
+    VoidCallback connect,
+  ) {
+    final theme = Theme.of(context);
+    final connected = account?.accountConnected == true;
+    final syncing = account?.busy == true;
+    final failed = account?.needsAttention == true;
+    final canSync = account?.canSyncNow == true;
+    final lastSuccess = account?.lastSuccess;
+    final status = switch ((syncing, failed, connected, lastSuccess)) {
+      (true, _, _, _) => '正在同步…',
+      (_, true, _, _) => '同步失败',
+      (_, _, false, _) => '登录 NAS 后同步',
+      (_, _, true, final DateTime time) =>
+        '已同步 · ${_lastSyncTime(context, time)}',
+      _ => '已连接 · 等待首次同步',
+    };
+    final statusColor = failed && !syncing
+        ? theme.colorScheme.error
+        : theme.colorScheme.onSurfaceVariant;
+    return Card(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text('观看记录与收藏', style: theme.textTheme.titleLarge),
+                const SizedBox(height: 8),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    status,
+                    key: const ValueKey('nas-sync-status'),
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: statusColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                Wrap(
+                  spacing: 12,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (account != null && connected && (canSync || syncing))
+                      FilledButton.icon(
+                        key: const ValueKey('nas-sync-now'),
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(120, 44),
+                        ),
+                        onPressed: canSync && !syncing ? account.syncNow : null,
+                        icon:
+                            syncing && !MediaQuery.disableAnimationsOf(context)
+                            ? const SizedBox.square(
+                                dimension: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.sync_rounded),
+                        label: Text(failed && !syncing ? '重试' : '立即同步'),
+                      ),
+                    if (connected && (canSync || syncing))
+                      TextButton(
+                        onPressed: connect,
+                        child: const Text('管理 NAS 账号'),
+                      )
+                    else
+                      FilledButton.icon(
+                        onPressed: connect,
+                        icon: const Icon(Icons.dns_outlined),
+                        label: Text(connected ? '管理 NAS 账号' : '登录 NAS 账号'),
+                      ),
+                  ],
+                ),
+                if (account != null && connected) ...[
+                  const SizedBox(height: 12),
+                  const Divider(),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('自动同步历史与收藏'),
+                    value: account.enabled,
+                    onChanged:
+                        syncing || account.account == null || account.paused
+                        ? null
+                        : (value) => unawaited(account.setEnabled(value)),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (account != null && (connected || failed))
+            ExpansionTile(
+              title: const Text('同步详情'),
+              tilePadding: const EdgeInsets.symmetric(horizontal: 20),
+              childrenPadding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+              expandedCrossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (failed)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      account.status,
+                      style: TextStyle(color: statusColor),
+                    ),
+                  ),
+                if (lastSuccess != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      '上次成功同步 · ${_lastSyncTime(context, lastSuccess, relative: false)}',
+                    ),
+                  ),
+                const Text('收藏与观看进度会在同一 NAS 账号下共享。下载的视频保存在当前设备。'),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _lastSyncTime(
+    BuildContext context,
+    DateTime time, {
+    bool relative = true,
+  }) {
+    final now = DateTime.now(), local = time.toLocal();
+    final elapsed = now.difference(local);
+    if (relative &&
+        !elapsed.isNegative &&
+        elapsed < const Duration(minutes: 1)) {
+      return '刚刚';
+    }
+    final l10n = MaterialLocalizations.of(context);
+    final clock = l10n.formatTimeOfDay(
+      TimeOfDay.fromDateTime(local),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    if (DateUtils.isSameDay(now, local)) return clock;
+    return '${l10n.formatCompactDate(local)} $clock';
   }
 }

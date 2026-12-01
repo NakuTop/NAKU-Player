@@ -607,6 +607,22 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('a first frame arriving during closing reveals only once', (
+    tester,
+  ) async {
+    await mount(tester);
+    final surface = state(tester);
+    await tester.pump(const Duration(milliseconds: 150));
+    expect(surface.debugPhase, 'closing');
+    ready = true;
+    await tester.pumpWidget(host());
+    expect(surface.debugPhase, 'lighting');
+    expect(reveals, 1);
+    await tester.pump(const Duration(milliseconds: 1600));
+    expect(surface.debugPhase, 'complete');
+    expect(reveals, 1);
+  });
+
   testWidgets('waiting breathes brightness only and leaves media builds idle', (
     tester,
   ) async {

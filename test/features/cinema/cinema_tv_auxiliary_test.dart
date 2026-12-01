@@ -140,6 +140,33 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
   }
 
+  testWidgets('TV subtitle size previews focus before saving a choice', (
+    tester,
+  ) async {
+    await size(tester);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CinemaTheme.data,
+        home: Scaffold(body: CinemaTracksPanel(player: player, store: store)),
+      ),
+    );
+    final sizeEntry = find.byKey(const ValueKey('tv-subtitle-size'));
+    await tester.ensureVisible(sizeEntry);
+    await tester.tap(sizeEntry);
+    await tester.pumpAndSettle();
+    final preview = find.byKey(const ValueKey('tv-caption-preview'));
+    final initial = tester.widget<Text>(preview).style!.fontSize!;
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(preview).style!.fontSize, greaterThan(initial));
+    expect(store.extras['subtitleAppearance'], isNull);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(preview, findsNothing);
+    expect(store.extras['subtitleAppearance'], isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets(
     'TV nested subtitle input suspends player keys and stays below Home Display',
     (tester) async {

@@ -98,7 +98,7 @@ class _OriginalGlow extends StatefulWidget {
   State<_OriginalGlow> createState() => _OriginalGlowState();
 }
 
-const _lightInset = EdgeInsets.symmetric(horizontal: 29, vertical: 22);
+const _lightInset = EdgeInsets.symmetric(horizontal: 34, vertical: 27);
 
 class _OriginalGlowState extends State<_OriginalGlow>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
@@ -252,12 +252,11 @@ class _OriginalLight extends CustomPainter {
         base.saturation > .13 && base.lightness > .10 && base.lightness < .94
         ? base.hue
         : swatches.firstOrNull?.hue ?? 198.0;
-    final warm = hue < 72 || hue > 336;
-    double low = warm ? -42 : -30, high = warm ? 29 : 56;
+    var low = -19.0, high = 27.0;
     for (final swatch in swatches) {
       final difference = (swatch.hue - hue + 540) % 360 - 180;
-      if (difference < low) low = difference.clamp(-46, low);
-      if (difference > high) high = difference.clamp(high, warm ? 42 : 64);
+      if (difference < low) low = difference.clamp(-32, low);
+      if (difference > high) high = difference.clamp(high, 37);
     }
     Color tint(double offset, double saturation, double lightness) =>
         HSLColor.fromAHSL(
@@ -266,7 +265,7 @@ class _OriginalLight extends CustomPainter {
           saturation,
           lightness,
         ).toColor();
-    return [tint(low, .57, .67), tint(0, .51, .76), tint(high, .52, .72)];
+    return [tint(low, .49, .67), tint(0, .46, .75), tint(high, .48, .69)];
   }
 
   @override

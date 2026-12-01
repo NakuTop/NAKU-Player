@@ -144,6 +144,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     if (size != null && size.isFinite()) {
                         session.captionTextFraction = size.coerceIn(.027f, .096f)
                     }
+                    val right = call.argument<Number>("rightInsetFraction")?.toFloat()
+                    if (right != null && right.isFinite()) {
+                        session.captionRightFraction = right.coerceIn(0f, .9f)
+                    }
                     surfaces[id]?.forEach { it.updateCaptions() }
                 }
                 "track" -> session.selectTrack(call.argument<String>("type") ?: "", call.argument<String>("track") ?: "auto")
@@ -206,6 +210,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     private inner class Session(val id: Int) : Player.Listener, AnalyticsListener {
         var captionBottomFraction = .08f
         var captionTextFraction = .048f
+        var captionRightFraction = 0f
         var firstFrame = false
         var closed = false
         private var mediaEpoch = 0
@@ -604,8 +609,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 subtitle.setBottomPaddingFraction(requested)
                 subtitle.setFractionalTextSize(textSize)
             }
-            val side = (subtitle.width * .045f).toInt()
-            if (subtitle.paddingLeft != side) subtitle.setPadding(side, 0, side, 0)
+            val cueWidth = subtitle.width
+            val side = (cueWidth * .045f).toInt()
+            val pillarbox = (view.width - cueWidth).coerceAtLeast(0) / 2f
+            val overlay = ((session?.captionRightFraction ?: 0f) * view.width - pillarbox)
+                .coerceAtLeast(0f).toInt()
+            val paddingRight = (side + overlay).coerceAtMost((cueWidth * .96f).toInt())
+            if (subtitle.paddingLeft != side || subtitle.paddingRight != paddingRight) {
+                subtitle.setPadding(side, 0, paddingRight, 0)
+            }
         }
         fun attach() {
             view.player = sessions[id]?.player

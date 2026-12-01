@@ -15,6 +15,7 @@ class CinemaMobileGestures extends StatefulWidget {
     required this.onHoldEnd,
     this.holdLabel = '2×',
     this.controlsInsets = EdgeInsets.zero,
+    this.isOverControl,
   });
   final Widget child;
   final VoidCallback onTap, onTogglePlayback, onHoldEnd;
@@ -22,6 +23,7 @@ class CinemaMobileGestures extends StatefulWidget {
   final bool Function() onHoldStart;
   final String holdLabel;
   final EdgeInsets controlsInsets;
+  final bool Function(Offset globalPosition)? isOverControl;
   @override
   State<CinemaMobileGestures> createState() => _CinemaMobileGesturesState();
 }
@@ -39,6 +41,7 @@ class _CinemaMobileGesturesState extends State<CinemaMobileGestures>
   }
 
   bool _allowed(Offset position) {
+    if (widget.isOverControl?.call(position) == true) return false;
     final box = context.findRenderObject();
     if (box is! RenderBox || !box.hasSize) return false;
     final point = box.globalToLocal(position);

@@ -73,8 +73,8 @@ Future<void> showCinemaTracksSheet(
         ),
       )
     : showCinemaPlayerPanel<void>(
-      context: context,
-      title: '音轨与字幕',
+        context: context,
+        title: '音轨与字幕',
         isScrollControlled: true,
         constraints: const BoxConstraints(maxWidth: 680),
         backgroundColor: CinemaTheme.panelDataFor(
@@ -764,23 +764,36 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
   Future<void> _chooseTVSubtitleAppearance({required bool size}) async {
     final current = size ? _appearance.fontSize : _appearance.bottom;
     final options = size ? _tvSubtitleSizes : _tvSubtitlePositions;
+    var preview = current;
     final selected = await showCinemaTVPanel<double>(
       context,
       title: size ? '字幕大小' : '字幕位置',
-      builder: (context) => ListView(
-        padding: const EdgeInsets.fromLTRB(24, 4, 24, 24),
-        children: [
-          for (final (value, label) in options)
-            CinemaTVAuxiliaryAction(
-              label: label,
-              autofocus:
-                  value == current ||
-                  !options.any((entry) => entry.$1 == current) &&
-                      value == (size ? 32 : 24),
-              selected: value == current,
-              onPressed: () => Navigator.pop(context, value),
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => ListView(
+          padding: const EdgeInsets.fromLTRB(24, 10, 24, 24),
+          children: [
+            _tvAppearancePreview(
+              CinemaSubtitleAppearance(
+                fontSize: size ? preview : _appearance.fontSize,
+                bottom: size ? _appearance.bottom : preview,
+              ),
             ),
-        ],
+            const SizedBox(height: 8),
+            for (final (value, label) in options)
+              CinemaTVAuxiliaryAction(
+                label: label,
+                autofocus:
+                    value == current ||
+                    !options.any((entry) => entry.$1 == current) &&
+                        value == (size ? 32 : 24),
+                selected: value == current,
+                onFocused: () {
+                  if (preview != value) update(() => preview = value);
+                },
+                onPressed: () => Navigator.pop(context, value),
+              ),
+          ],
+        ),
       ),
     );
     if (selected == null || !mounted || current == selected) return;
@@ -793,6 +806,32 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
       if (mounted) setState(() => _appearance = appearance);
     });
   }
+
+  Widget _tvAppearancePreview(CinemaSubtitleAppearance appearance) =>
+      ExcludeSemantics(
+        child: Container(
+          height: 116,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xff38424b), Color(0xff171a1f)],
+            ),
+          ),
+          alignment: Alignment.bottomCenter,
+          padding: EdgeInsets.only(
+            bottom: (11 + (appearance.bottom - 24) * .3).clamp(6.0, 58.0),
+          ),
+          child: Text(
+            '字幕预览',
+            key: const ValueKey('tv-caption-preview'),
+            style: appearance.tvTextStyle(
+              (appearance.fontSize * .64).clamp(13.0, 34.0),
+            ),
+          ),
+        ),
+      );
 
   Widget _tvTracks(Tracks available, Track current, bool external) {
     final session = cinemaExternalSubtitleState(widget.player);
@@ -952,28 +991,28 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
           if (NakuDevice.isTV) return _tvTracks(available, current, external);
           return Column(
             children: [
-if (Theme.of(context).platform != TargetPlatform.macOS)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(24, 16, 12, 12),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        '字幕与音轨',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.w600,
+              if (Theme.of(context).platform != TargetPlatform.macOS)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 16, 12, 12),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '字幕与音轨',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w600,
+                          ),
                         ),
                       ),
-                    ),
-                    IconButton(
-                      tooltip: '完成',
-                      onPressed: () => Navigator.maybePop(context),
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
+                      IconButton(
+                        tooltip: '完成',
+                        onPressed: () => Navigator.maybePop(context),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 24),
                 child: SizedBox(

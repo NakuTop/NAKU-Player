@@ -84,18 +84,19 @@ class _CinemaResourceBadgeState extends State<CinemaResourceBadge> {
                         : value.confirmedQualityTier >= 2160
                         ? '4K'
                         : '有片源',
-                  CinemaResourceState.missing => '暂无片源',
-                  CinemaResourceState.incomplete => '待确认',
+                  CinemaResourceState.missing => '暂未匹配',
+                  CinemaResourceState.incomplete => '尚未查完',
                   CinemaResourceState.noSources => '未启用片源',
                 }
               : value.label;
           if (label.isEmpty) return const SizedBox.shrink();
           return Tooltip(
-            message: value.state == CinemaResourceState.found
-                ? '已找到带播放线路的片源；实际画质和播放情况以打开后的检测为准'
-                : value.state == CinemaResourceState.incomplete
-                ? '部分片源超时或不可用，暂时无法确定是否有资源；点击影片可重试'
-                : '检查已启用片源 ${value.checked}/${value.total}；暂未找到不代表影片永远没有资源',
+            message: switch (value.state) {
+              CinemaResourceState.found => '打开详情查看播放线路',
+              CinemaResourceState.incomplete => '部分片源未响应',
+              CinemaResourceState.noSources => '前往设置启用片源',
+              _ => '已查询 ${value.checked}/${value.total} 个片源',
+            },
             child: Container(
               key: ValueKey('resource-${value.state.name}'),
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
