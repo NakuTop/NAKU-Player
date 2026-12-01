@@ -20,6 +20,34 @@ String cinemaIdentityTypography(String value) => value
     .replaceAll('　', ' ')
     .replaceAll(RegExp(r'[\u200b-\u200f\ufeff]'), '');
 
+// Ignore provider separators in a comparison, but keep a boundary between
+// digits so titles such as “11.2” and “112” cannot collapse into one work.
+final _titleSeparators = RegExp(
+  r'(?<=\p{Nd})([\p{P}\p{Z}\s~∼−⋅⋯]+)(?=\p{Nd})|[\p{P}\p{Z}\s~∼−⋅⋯]+',
+  unicode: true,
+);
+final _outerTitleSeparators = RegExp(
+  r'^[\p{P}\p{Z}\s~∼−⋅⋯]+|[\p{P}\p{Z}\s~∼−⋅⋯]+$',
+  unicode: true,
+);
+
+String _trimTitleSeparators(String value) =>
+    value.replaceAll(_outerTitleSeparators, '');
+
+final _titleSpace = RegExp(r'[\p{Z}\s]+', unicode: true);
+final _titleDash = RegExp(r'[\p{Pd}−]', unicode: true);
+
+String cinemaPunctuationKey(String value) => cinemaIdentityTypography(value)
+    .toLowerCase()
+    .replaceAllMapped(_titleSeparators, (match) {
+      final numberSeparator = match[1];
+      if (numberSeparator == null) return '';
+      final normalized = numberSeparator
+          .replaceAll(_titleSpace, '')
+          .replaceAll(_titleDash, '-');
+      return normalized.isEmpty ? ' ' : normalized;
+    });
+
 String cinemaMediaBaseTitle(String title) {
   title = cinemaIdentityTypography(title);
   var name = title
@@ -44,8 +72,9 @@ typedef CinemaSeasonName = ({String work, int number});
 const _seasonDigits = '零一二三四五六七八九';
 final _seasonAtEnd = RegExp(
   r'(?:第\s*)?([0-9０-９一二两兩三四五六七八九十]+)\s*季$'
-  r'|(?:[\s:：_–—-]+|(?<=[\u3400-\u9fff]))(?:season\s*|s)([0-9０-９]+)$',
+  r'|(?:[\s\p{P}]+|(?<=[\u3400-\u9fff]))(?:season\s*|s)([0-9０-９]+)$',
   caseSensitive: false,
+  unicode: true,
 );
 
 int? cinemaSeasonNumber(String value) {
@@ -77,14 +106,11 @@ String cinemaChineseSeasonNumber(int number) {
 /// Only an explicit season label changes identity. Bare sequel numbers and
 /// the name of an unsplit series remain distinct.
 CinemaSeasonName? cinemaSeasonName(String value) {
-  final name = cinemaMediaBaseTitle(value);
+  final name = _trimTitleSeparators(cinemaMediaBaseTitle(value));
   final match = _seasonAtEnd.firstMatch(name);
   if (match == null) return null;
   final number = cinemaSeasonNumber(match[1] ?? match[2]!);
-  final work = name
-      .substring(0, match.start)
-      .replaceFirst(RegExp(r'[\s,:：，_–—-]+$'), '')
-      .trim();
+  final work = _trimTitleSeparators(name.substring(0, match.start));
   return number == null || work.isEmpty ? null : (work: work, number: number);
 }
 
@@ -99,7 +125,7 @@ String cinemaSeasonTitleKey(String value) {
           return number == null ? match[0]! : '第$number季';
         })
       : '${season.work}第${season.number}季';
-  return canonical.toLowerCase().replaceAll(RegExp(r'[\s:：]+'), '');
+  return cinemaPunctuationKey(canonical);
 }
 
 bool cinemaMatchesSeason(String title, CinemaSeasonName query) {
@@ -183,18 +209,18 @@ String cinemaCleanWorkTitle(String title, String releaseYear) {
 }
 
 final _hanSeparator = RegExp(
-  r'(?<=[\u3400-\u9fff])\s*[,:;!?。、·・…—-]+\s*(?=[\u3400-\u9fff])',
+  r'(?<=[\u3400-\u9fff])[\p{P}\p{Z}\s~∼−⋅⋯]+(?=[\u3400-\u9fff])',
+  unicode: true,
 );
+final _titleTokens = RegExp(r'[\p{L}\p{M}\p{N}]+', unicode: true);
+final _hanAtEnd = RegExp(r'[\u3400-\u9fff]$');
 
-String cinemaWorkTitleKey(String title, String year) =>
-    cinemaSeasonTitleKey(
-          cinemaCleanWorkTitle(
-            title.replaceFirst(RegExp(r'[（(](?:完整版|未删减版)[）)]$'), ''),
-            year,
-          ),
-        )
-        .replaceAll(_hanSeparator, '')
-        .replaceAll(RegExp(r'(?<=[\u3400-\u9fff])[!?…。]+$'), '');
+String cinemaWorkTitleKey(String title, String year) => cinemaSeasonTitleKey(
+  cinemaCleanWorkTitle(
+    title.replaceFirst(RegExp(r'[（(](?:完整版|未删减版)[）)]$'), ''),
+    year,
+  ),
+);
 
 // Some catalogues append the premiere year to the name but use the local
 // release year in vod_year. Only an identified film can use this extra key.
@@ -211,18 +237,32 @@ String cinemaRegionalTitle(String title, String year) {
   return cinemaCleanWorkTitle(title, embedded);
 }
 
-/// Literal catalogues can miss an entire CJK title when the user omits an
-/// unguessable punctuation mark. Fragments retrieve candidates only.
+/// Literal catalogues may miss a title when their spelling inserts separators.
+/// Fragments only retrieve candidates. The caller verifies the entire work.
 Iterable<String> cinemaWorkSearchFragments(String query) sync* {
-  final name = cinemaIdentityTypography(query).trim();
-  final parts = name.split(_hanSeparator);
-  if (parts.length > 1) {
-    final fragments = parts.where((p) => p.length >= 2).toSet().toList()
-      ..sort((a, b) => b.length.compareTo(a.length));
-    yield* fragments.take(2);
-  } else if (RegExp(r'^[\u3400-\u9fff]{5,40}$').hasMatch(name)) {
-    final size = ((name.length + 1) ~/ 2).clamp(3, 6);
-    yield* {name.substring(0, size), name.substring(name.length - size)};
+  final name = _trimTitleSeparators(cinemaIdentityTypography(query));
+  final tokens =
+      _titleTokens
+          .allMatches(name)
+          .map((match) => match[0]!)
+          .where((value) => value.length >= 2 && value != name)
+          .toSet()
+          .toList()
+        ..sort((a, b) => b.length.compareTo(a.length));
+  if (tokens.isNotEmpty) {
+    yield* tokens.take(2);
+  } else if (RegExp(r'^[\p{L}\p{M}]{5,40}$', unicode: true).hasMatch(name)) {
+    // Queries that omit the separator entirely still have a literal prefix or
+    // suffix in most catalogues (e.g. SpiderMan / Spider-Man).
+    final characters = name.runes.toList();
+    final prefixSize = ((characters.length + 1) ~/ 2).clamp(3, 6);
+    // Some feeds split both halves with spaces. Keep a short CJK suffix as
+    // the second probe, and still require the full canonical title on return.
+    final suffixSize = _hanAtEnd.hasMatch(name) ? 3 : prefixSize;
+    yield* {
+      String.fromCharCodes(characters.take(prefixSize)),
+      String.fromCharCodes(characters.skip(characters.length - suffixSize)),
+    };
   }
 }
 
@@ -251,7 +291,7 @@ String cinemaGroupedWorkTitleKey(String title, String year) =>
 bool cinemaSameSearchTitle(String first, String second, String year) {
   final a = cinemaGroupedWorkTitleKey(first, year);
   final b = cinemaGroupedWorkTitleKey(second, year);
-  return a == b ||
+  return (a.isNotEmpty && a == b) ||
       (cinemaIsEdgerunnersTitle(first, year) &&
           _edgerunnersShortKeys.contains(b));
 }
@@ -270,7 +310,7 @@ List<String> cinemaWorkSearchQueries(String value) {
       : cinemaCleanWorkTitle(normalized, year);
   final equivalent = {
     original,
-    if (year == null) plain.replaceAll(_hanSeparator, ''),
+    if (year == null) _trimTitleSeparators(plain).replaceAll(_hanSeparator, ''),
     plain,
     plain.replaceAll(':', '：'),
     normalized,

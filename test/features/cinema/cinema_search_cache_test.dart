@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kazumi/features/cinema/cinema_grouping.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 
@@ -67,6 +68,89 @@ CinemaRepository _repository(_Adapter adapter, {DateTime Function()? now}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test(
+    'literal MacCMS replies join punctuated anime across sources and exclude another arc',
+    () async {
+      final sources = [
+        _source,
+        CinemaSource(
+          id: 'punctuated',
+          name: '标点源',
+          kind: CinemaSourceKind.maccms,
+          url: 'https://punctuated.invalid/api.php/provide/vod',
+        ),
+        CinemaSource(
+          id: 'spaced',
+          name: '空格源',
+          kind: CinemaSourceKind.maccms,
+          url: 'https://spaced.invalid/api.php/provide/vod',
+        ),
+      ];
+      final adapter = _Adapter((options, _) {
+        final query = options.uri.queryParameters['wd']!;
+        final dashed = options.uri.host == 'punctuated.invalid';
+        final title = switch (options.uri.host) {
+          'punctuated.invalid' => '死神千年血战篇-相克谭-',
+          'spaced.invalid' => '死神 千年血战篇 相克谭',
+          _ => '死神千年血战篇相克谭',
+        };
+        return ResponseBody.fromString(
+          jsonEncode({
+            'code': 1,
+            'pagecount': 1,
+            'list': [
+              if (title.contains(query)) ...[
+                {
+                  'vod_id': 42,
+                  'vod_name': title,
+                  'vod_year': '2024',
+                  'type_name': dashed ? '日韩动漫' : '日本动漫',
+                  'vod_play_from': '正片',
+                  'vod_play_url':
+                      '第1集\$https://${options.uri.host}/episode.m3u8',
+                },
+                if (dashed)
+                  {
+                    'vod_id': 43,
+                    'vod_name': '死神千年血战篇-诀别谭-',
+                    'vod_year': '2024',
+                    'type_name': '日本动漫',
+                  },
+              ],
+            ],
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        );
+      });
+      final repo = _repository(adapter);
+      for (final query in ['死神千年血战篇相克谭', '《死神千年血战篇-相克谭-》']) {
+        final results = await Future.wait(
+          sources.map((s) => repo.search(s, query)),
+        );
+        final group = groupCinemaTitles(
+          results.expand((result) => result.items),
+        ).single;
+        expect(
+          group.variants.map((item) => item.sourceId),
+          sources.map((s) => s.id),
+        );
+        expect(group.variants.map((item) => item.title), [
+          '死神千年血战篇相克谭',
+          '死神千年血战篇-相克谭-',
+          '死神 千年血战篇 相克谭',
+        ]);
+        expect(
+          group.variants
+              .map((item) => item.routes.single.episodes.single.url)
+              .toSet(),
+          hasLength(3),
+        );
+      }
+    },
+  );
   test(
     'an incomplete category index still finds older exact films on the oldest search page',
     () async {

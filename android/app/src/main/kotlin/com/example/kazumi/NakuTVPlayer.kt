@@ -20,6 +20,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -382,7 +383,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 state == Player.STATE_BUFFERING, state == Player.STATE_ENDED,
                 firstFrame, size.width, size.height)
             val replayError = if (full) (compatibilityError ?: player.playerError?.let {
-                "Android TV 播放错误（${it.errorCode}）"
+                playbackError(it)
             })?.let { mapOf("error" to it) } ?: emptyMap() else emptyMap()
             val metadata = if (full) mapOf("tracks" to trackRows, "cues" to cues) + replayError + extra else extra
             val diagnostics = sampleDiagnostics(full)
@@ -433,8 +434,16 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         override fun onVideoSizeChanged(videoSize: VideoSize) { emit() }
         override fun onRenderedFirstFrame() { firstFrame = true; emit() }
+        private fun playbackError(error: PlaybackException): String {
+            val status = generateSequence(error.cause) { it.cause }.take(8)
+                .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
+                .firstOrNull()?.responseCode
+            val message = "Android TV 播放错误（${error.errorCode}）"
+            return if (status == null) message else "$message HTTP $status"
+        }
+
         override fun onPlayerError(error: PlaybackException) {
-            emit(mapOf("error" to "Android TV 播放错误（${error.errorCode}）"))
+            emit(mapOf("error" to playbackError(error)))
         }
         override fun onCues(cueGroup: CueGroup) {
             cues = cueGroup.cues.mapNotNull { it.text?.toString() }

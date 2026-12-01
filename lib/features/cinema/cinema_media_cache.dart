@@ -435,7 +435,11 @@ class CinemaMediaCache extends ChangeNotifier {
     r'\.(?:key|m3u8|vtt|srt|ass)$',
     caseSensitive: false,
   ).hasMatch(uri.path);
-  Future<File?> _fetch(CinemaCacheSession session, _Segment segment) async {
+  Future<File?> _fetch(
+    CinemaCacheSession session,
+    _Segment segment, {
+    int byteLimit = 32 * 1024 * 1024,
+  }) async {
     final key = _key(segment.uri, session.headers, segment.range);
     final cached = await _cached(key, session);
     if (cached != null) return cached;
@@ -455,7 +459,7 @@ class CinemaMediaCache extends ChangeNotifier {
           session.headers,
           cancel: token,
           range: segment.range,
-          limit: 32 * 1024 * 1024,
+          limit: byteLimit,
         );
         final bounds = RegExp(
           r'^bytes=(\d+)-(\d+)$',
@@ -898,7 +902,12 @@ class CinemaMediaCache extends ChangeNotifier {
     return out.join('\n');
   }
 
-  Future<void> _prefetch(CinemaCacheSession session, {int? seconds}) async {
+  Future<void> _prefetch(
+    CinemaCacheSession session, {
+    int? seconds,
+    int? maxSegments,
+    int? byteLimit,
+  }) async {
     if (session.prefetching ||
         _background > 0 ||
         session.closed ||
@@ -915,6 +924,8 @@ class CinemaMediaCache extends ChangeNotifier {
     session.prefetching = true;
     try {
       final startPosition = session.position;
+      var segments = 0;
+      var remainingBytes = byteLimit;
       for (final playlist in session._playlists.values.toList()) {
         for (final segment in playlist) {
           if (session.closed ||
@@ -936,7 +947,17 @@ class CinemaMediaCache extends ChangeNotifier {
           // has a pending request. Pausing remains eligible for prefetch.
           if (_foreground > 0) return;
           if ((session.position - startPosition).abs() > 30) return;
-          await _fetch(session, segment);
+          if (maxSegments != null && segments >= maxSegments) return;
+          final remaining = remainingBytes;
+          if (remaining != null && remaining <= 0) return;
+          final file = remaining == null
+              ? await _fetch(session, segment)
+              : await _fetch(session, segment, byteLimit: remaining);
+          segments++;
+          if (remaining != null) {
+            if (file == null) return;
+            remainingBytes = remaining - await file.length();
+          }
         }
       }
     } finally {
@@ -950,35 +971,65 @@ class CinemaMediaCache extends ChangeNotifier {
     Map<String, String> headers, {
     CancelToken? cancel,
     String? titleKey,
+    ({int width, int height})? playingSize,
   }) async {
     if (!preferences.enabled || preferences.nextSeconds == 0) return;
     final opened = await open(url, headers, titleKey: titleKey);
     if (opened == null) return;
     final session = opened.session;
-    if (cancel != null) {
-      unawaited(cancel.whenCancel.then((_) => session.close()));
-    }
+    session._timer?.cancel();
+    final token = cancel ?? CancelToken();
+    unawaited(token.whenCancel.then((_) => session.close()));
+    final deadline = Timer(
+      const Duration(seconds: 6),
+      () => token.cancel('下一集预热已到时限'),
+    );
     try {
       var uri = Uri.parse(url);
       for (var i = 0; i < 4; i++) {
-        if (cancel?.isCancelled == true || _foreground > 0) return;
-        final document = await transport.document(uri, headers, cancel: cancel);
+        if (token.isCancelled || _foreground > 0 || _background > 0) return;
+        // Foreground reads can preempt even the next episode's manifest.
+        session._token = token;
+        _background++;
+        late final ({String text, Uri uri}) document;
+        try {
+          document = await transport.document(uri, headers, cancel: token);
+        } finally {
+          _background--;
+          if (identical(session._token, token)) session._token = null;
+        }
         uri = document.uri;
         final text = document.text;
         if (!text.trimLeft().startsWith('#EXTM3U')) return;
         final variants = cinemaHlsVariants(text, uri);
         if (variants.isNotEmpty) {
-          uri = variants.reduce((a, b) => a.bitrate > b.bitrate ? a : b).uri;
+          final matching = variants
+              .where(
+                (candidate) =>
+                    playingSize != null &&
+                    candidate.width == playingSize.width &&
+                    candidate.height == playingSize.height,
+              )
+              .singleOrNull;
+          if (matching == null) return;
+          uri = matching.uri;
           continue;
         }
         _rewrite(session, uri, text);
-        await _prefetch(session, seconds: preferences.nextSeconds);
+        await _prefetch(
+          session,
+          seconds: preferences.nextSeconds,
+          maxSegments: 2,
+          byteLimit: 16 * 1024 * 1024,
+        );
         return;
       }
     } catch (_) {
       /* Warmup failure cannot interrupt current playback. */
     } finally {
+      deadline.cancel();
       await session.close();
+      if (!token.isCancelled && cancel == null) token.cancel();
     }
   }
 

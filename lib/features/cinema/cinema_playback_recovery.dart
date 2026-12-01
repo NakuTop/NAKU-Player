@@ -23,7 +23,7 @@ CinemaPlaybackFailure cinemaPlaybackFailure(String message) {
     return CinemaPlaybackFailure.unavailable;
   }
   if (RegExp(
-    r'connection (?:reset|refused|timed out)|timed? ?out|timeout|temporarily unavailable|network is unreachable|HTTP (?:error )?5\d\d|server returned 5\d\d|failed to open (?:segment|key)|unable to open resource',
+    r'connection (?:reset|refused|timed out)|timed? ?out|timeout|temporarily unavailable|network is unreachable|(?:HTTP (?:error )?|server returned )(?:408|429|5\d\d)|failed to open (?:segment|key)|unable to open resource',
     caseSensitive: false,
   ).hasMatch(message)) {
     return CinemaPlaybackFailure.transientNetwork;
@@ -43,6 +43,24 @@ CinemaPlaybackFailure cinemaPlaybackFailure(String message) {
   return CinemaPlaybackFailure.unknown;
 }
 
+CinemaPlaybackFailure cinemaMedia3Failure(int? code, {int? httpStatus}) {
+  if (httpStatus != null && httpStatus >= 400) {
+    return cinemaPlaybackFailure('HTTP error $httpStatus');
+  }
+  return switch (code ?? -1) {
+    2005 => CinemaPlaybackFailure.unavailable,
+    2006 || 2007 => CinemaPlaybackFailure.accessDenied,
+    2003 ||
+    2008 ||
+    4004 ||
+    4005 ||
+    >= 3000 && < 4000 => CinemaPlaybackFailure.format,
+    >= 4001 && <= 4006 => CinemaPlaybackFailure.decoder,
+    >= 2000 && <= 2004 => CinemaPlaybackFailure.transientNetwork,
+    _ => CinemaPlaybackFailure.unknown,
+  };
+}
+
 CinemaPlaybackFailure cinemaPlaybackException(Object error) {
   if (error is DioException) {
     final status = error.response?.statusCode;
@@ -51,7 +69,9 @@ CinemaPlaybackFailure cinemaPlaybackException(Object error) {
       return CinemaPlaybackFailure.accessDenied;
     }
     if ([404, 410].contains(status)) return CinemaPlaybackFailure.unavailable;
-    if (status != null && status >= 500 ||
+    if (status == 408 ||
+        status == 429 ||
+        status != null && status >= 500 ||
         [
           DioExceptionType.connectionTimeout,
           DioExceptionType.receiveTimeout,
@@ -72,17 +92,28 @@ class CinemaPlaybackRecovery {
   final DateTime Function() _now;
   final _healthy = <String, ({DateTime since, DateTime last})>{};
   final _attempts = <String, ({int count, DateTime at})>{};
-  Duration? retry(String key, CinemaPlaybackFailure failure) {
-    if (failure != CinemaPlaybackFailure.transientNetwork) return null;
+  Duration? retry(
+    String key,
+    CinemaPlaybackFailure failure, {
+    int networkAttempts = 2,
+    bool restartDecoder = false,
+  }) {
+    final limit = switch (failure) {
+      CinemaPlaybackFailure.transientNetwork => networkAttempts,
+      CinemaPlaybackFailure.decoder when restartDecoder => 1,
+      _ => 0,
+    };
     final previous = _attempts[key];
     final count = previous?.count ?? 0;
-    if (count >= 2) return null;
+    if (count >= limit) return null;
     _healthy.remove(key);
     _attempts[key] = (count: count + 1, at: _now());
     while (_attempts.length > 64) {
       _attempts.remove(_attempts.keys.first);
     }
-    return Duration(milliseconds: count == 0 ? 500 : 1500);
+    return failure == CinemaPlaybackFailure.decoder
+        ? Duration.zero
+        : Duration(milliseconds: count == 0 ? 500 : 1500);
   }
 
   void progress(String key) {

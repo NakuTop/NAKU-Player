@@ -557,6 +557,9 @@ class CinemaHistory {
             'year': v.year,
             'category': v.category,
             'doubanId': v.doubanId,
+            if (v.imdbId.isNotEmpty) 'imdbId': v.imdbId,
+            if (v.rottenTomatoesId.isNotEmpty)
+              'rottenTomatoesId': v.rottenTomatoesId,
           },
       ],
     'routeIndex': routeIndex,
@@ -565,26 +568,40 @@ class CinemaHistory {
     'durationSeconds': durationSeconds,
     'updatedAt': updatedAt.toIso8601String(),
   };
-  factory CinemaHistory.fromJson(Map<String, dynamic> json) => CinemaHistory(
-    title: CinemaTitle.fromJson(
+  factory CinemaHistory.fromJson(
+    Map<String, dynamic> json, {
+    Iterable<CinemaTitle> recoveredVariants = const [],
+  }) {
+    final title = CinemaTitle.fromJson(
       Map<String, dynamic>.from(json['title'] as Map),
-    ),
-    variants: [
-      if (json['variants'] case final List rows)
-        for (final row in rows.whereType<Map>().take(32))
-          if (row['sourceId'] is String &&
-              row['id'] is String &&
-              row['title'] is String)
-            CinemaTitle.fromJson(Map<String, dynamic>.from(row)),
-    ],
-    routeIndex: intValue(json['routeIndex']),
-    episodeIndex: intValue(json['episodeIndex']),
-    positionSeconds: intValue(json['positionSeconds']),
-    durationSeconds: intValue(json['durationSeconds']),
-    updatedAt:
-        DateTime.tryParse(textValue(json['updatedAt'])) ??
-        DateTime.fromMillisecondsSinceEpoch(0),
-  );
+    );
+    final variants = <String, CinemaTitle>{};
+    if (json['variants'] case final List rows) {
+      for (final row in rows.whereType<Map>().take(32)) {
+        if (row['sourceId'] is String &&
+            row['id'] is String &&
+            row['title'] is String) {
+          final variant = CinemaTitle.fromJson(Map<String, dynamic>.from(row));
+          variants.putIfAbsent(variant.key, () => variant);
+        }
+      }
+    }
+    for (final variant in recoveredVariants) {
+      variants.putIfAbsent(variant.key, () => variant);
+    }
+    variants.remove(title.key);
+    return CinemaHistory(
+      title: title,
+      variants: variants.values.take(32).toList(),
+      routeIndex: intValue(json['routeIndex']),
+      episodeIndex: intValue(json['episodeIndex']),
+      positionSeconds: intValue(json['positionSeconds']),
+      durationSeconds: intValue(json['durationSeconds']),
+      updatedAt:
+          DateTime.tryParse(textValue(json['updatedAt'])) ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+    );
+  }
 }
 
 Uri requireHttpUrl(String value) {

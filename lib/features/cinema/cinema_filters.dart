@@ -4,9 +4,7 @@ import 'cinema_models.dart';
 import 'cinema_seasons.dart';
 import 'cinema_theme.dart';
 
-String cinemaSearchKey(String value) => cinemaIdentityTypography(
-  value,
-).toLowerCase().replaceAll(RegExp(r'[\s·・,、/。:;!?\-_.()…—]'), '');
+String cinemaSearchKey(String value) => cinemaPunctuationKey(value);
 
 bool cinemaMatchesKeyword(CinemaTitle title, String keyword) {
   final season = cinemaSeasonName(keyword);

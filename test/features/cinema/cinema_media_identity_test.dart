@@ -5,6 +5,44 @@ import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_seasons.dart';
 
 void main() {
+  test(
+    'title punctuation folds without erasing names, number boundaries or seasons',
+    () {
+      const title = '死神千年血战篇相克谭';
+      final key = cinemaWorkTitleKey(title, '2024');
+      for (final decorated in [
+        '死神千年血战篇-相克谭-',
+        '《死神 千年血战篇，〈相克谭〉》',
+        '【死神】千年血战篇＿相克谭。',
+        '死神千年血战篇～相克谭…',
+        '死神千年血战篇・相克谭',
+      ]) {
+        expect(cinemaWorkTitleKey(decorated, '2024'), key, reason: decorated);
+      }
+      expect(
+        cinemaWorkTitleKey('Spider－Man：No Way Home!', ''),
+        'spidermannowayhome',
+      );
+      expect(cinemaWorkTitleKey('《西部世界》第十二季！', ''), '西部世界第12季');
+      expect(cinemaWorkTitleKey('Westworld [Season 2]', ''), 'westworld第2季');
+      expect(
+        cinemaWorkTitleKey('11.2', ''),
+        isNot(cinemaWorkTitleKey('112', '')),
+      );
+      expect(
+        cinemaWorkTitleKey('11.2', ''),
+        isNot(cinemaWorkTitleKey('11–2', '')),
+      );
+      expect(cinemaWorkTitleKey('11–2', ''), cinemaWorkTitleKey('１１－２', ''));
+      expect(
+        cinemaWorkTitleKey('明日－下篇', ''),
+        isNot(cinemaWorkTitleKey('明日·上篇', '')),
+      );
+      expect(cinemaWorkTitleKey('死神千年血战篇－诀别谭－', '2024'), isNot(key));
+      expect(cinemaSameSearchTitle('！！', '……', ''), isFalse);
+    },
+  );
+
   test('variety season aliases retain the actual season number', () {
     final season = cinemaSeasonName('假日现场第二季')!;
     CinemaTitle show(String title) => CinemaTitle.fromJson({

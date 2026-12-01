@@ -146,6 +146,57 @@ void main() {
       Map<String, dynamic>.from(jsonDecode(await file.readAsString()) as Map);
 
   test(
+    'stored punctuation variants keep one favorite and newest progress with both source IDs',
+    () async {
+      final a = _title(
+        'a',
+        name: '死神千年血战篇相克谭',
+        year: '2024',
+        category: '日本动漫',
+        douban: '',
+      );
+      final b = _title(
+        'b',
+        name: '《死神千年血战篇-相克谭-》',
+        year: '2024',
+        category: '日本动漫',
+        douban: '',
+      );
+      final other = _title(
+        'b',
+        id: '43',
+        name: '死神千年血战篇-诀别谭-',
+        year: '2024',
+        category: '日本动漫',
+        douban: '',
+      );
+      await write(
+        favorites: [a.toJson(), b.toJson(), other.toJson()],
+        history: [
+          _history(a, 1, 20),
+          _history(b, 2, 95),
+          _history(other, 1, 12),
+        ],
+      );
+      final library = store();
+      await library.load();
+      expect(library.favorites, hasLength(2));
+      expect(library.history, hasLength(2));
+      final history = library.historyForWork(a)!;
+      expect(history.title.key, b.key);
+      expect(history.positionSeconds, 95);
+      expect(library.historyFor(a), isNull);
+      expect(history.variants.single.key, a.key);
+      expect(history.variants.single.routes, isEmpty);
+      expect(library.isFavorite(b), isTrue);
+      expect(library.historyCacheKeys, containsAll([a.key, b.key, other.key]));
+      final reopened = store();
+      await reopened.load();
+      expect(reopened.historyForWork(a)?.variants.single.key, a.key);
+    },
+  );
+
+  test(
     'year and edition duplicates retain latest progress, original records and exact backup',
     () async {
       final a = _title('a', name: '验收电影：黎明', year: '2026', douban: ''),

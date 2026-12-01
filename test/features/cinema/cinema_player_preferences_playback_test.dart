@@ -441,6 +441,7 @@ class _Cache extends CinemaMediaCache {
     Map<String, String> headers, {
     CancelToken? cancel,
     String? titleKey,
+    ({int width, int height})? playingSize,
   }) {
     final request = _Warmup(url, cancel!);
     warmups.add(request);
@@ -3893,33 +3894,50 @@ void main() {
     },
   );
 
+  Future<void> advanceStablePlayback(
+    WidgetTester tester,
+    _Backend backend,
+    int from,
+  ) async {
+    for (var position = from; position <= from + 9; position++) {
+      await tester.pump(const Duration(seconds: 1));
+      await backend.seek(Duration(seconds: position));
+      await tester.pump();
+    }
+  }
+
   testWidgets(
     'buffering cancels next-episode traffic and stable playback can retry',
     (tester) async {
       final cache = _Cache();
       addTearDown(cache.finish);
-      await mount(tester, {}, cache: cache);
+      final start = tester.binding.clock.now();
+      await mount(
+        tester,
+        {},
+        cache: cache,
+        backgroundClock: () => tester.binding.clock.now().difference(start),
+      );
       final backend = backends.single;
       backend.reportBuffer(const Duration(seconds: 30));
       await backend.seek(const Duration(seconds: 20));
       await tester.pump();
       expect(cache.warmups, isEmpty, reason: 'Playback needs buffer headroom.');
 
-      backend.reportBuffer(const Duration(seconds: 60));
-      await backend.seek(const Duration(seconds: 21));
-      await tester.pump();
+      backend.reportBuffer(const Duration(seconds: 65));
+      await advanceStablePlayback(tester, backend, 21);
       expect(cache.warmups.single.url, 'https://fixture.invalid/2.mp4');
       final first = cache.warmups.single;
       backend.reportBuffering(true);
       await tester.pump();
       expect(first.cancel.isCancelled, isTrue);
 
-      await backend.seek(const Duration(seconds: 22));
+      await backend.seek(const Duration(seconds: 31));
       await tester.pump();
       expect(cache.warmups, hasLength(1));
       backend.reportBuffering(false);
-      await backend.seek(const Duration(seconds: 23));
-      await tester.pump();
+      backend.reportBuffer(const Duration(seconds: 75));
+      await advanceStablePlayback(tester, backend, 32);
       expect(cache.warmups, hasLength(2));
       final resumed = cache.warmups.last;
       expect(resumed.cancel.isCancelled, isFalse);
@@ -3927,7 +3945,7 @@ void main() {
       // Cancellation can finish late. It must not clear the resumed request.
       first.finished.complete();
       await tester.pump();
-      await backend.seek(const Duration(seconds: 24));
+      await backend.seek(const Duration(seconds: 42));
       await tester.pump();
       expect(cache.warmups, hasLength(2));
       await unmount(tester);
@@ -4066,19 +4084,23 @@ void main() {
     (tester) async {
       final cache = _Cache();
       addTearDown(cache.finish);
-      await mount(tester, {}, cache: cache);
+      final start = tester.binding.clock.now();
+      await mount(
+        tester,
+        {},
+        cache: cache,
+        backgroundClock: () => tester.binding.clock.now().difference(start),
+      );
       final backend = backends.single;
-      backend.reportBuffer(const Duration(seconds: 60));
-      await backend.seek(const Duration(seconds: 21));
-      await tester.pump();
+      backend.reportBuffer(const Duration(seconds: 65));
+      await advanceStablePlayback(tester, backend, 21);
       final first = cache.warmups.single;
       await tester.sendKeyEvent(LogicalKeyboardKey.digit2);
       await tester.pump();
       expect(backend.state.rate, 2);
       expect(first.cancel.isCancelled, isTrue);
-      backend.reportBuffer(const Duration(seconds: 80));
-      await backend.seek(const Duration(seconds: 22));
-      await tester.pump();
+      backend.reportBuffer(const Duration(seconds: 110));
+      await advanceStablePlayback(tester, backend, 31);
       expect(cache.warmups, hasLength(2));
       expect(cache.warmups.last.cancel.isCancelled, isFalse);
       first.finished.complete();
@@ -4107,10 +4129,16 @@ void main() {
           ),
         ],
       );
-      await mount(tester, {}, cache: cache, selectedTitle: title);
-      backends.single.reportBuffer(const Duration(seconds: 60));
-      await backends.single.seek(const Duration(seconds: 20));
-      await tester.pump();
+      final start = tester.binding.clock.now();
+      await mount(
+        tester,
+        {},
+        cache: cache,
+        selectedTitle: title,
+        backgroundClock: () => tester.binding.clock.now().difference(start),
+      );
+      backends.single.reportBuffer(const Duration(seconds: 65));
+      await advanceStablePlayback(tester, backends.single, 20);
       final old = cache.warmups.single;
       await tester.sendKeyEvent(LogicalKeyboardKey.keyN);
       await tester.pumpAndSettle();
@@ -4118,15 +4146,14 @@ void main() {
       expect(old.cancel.isCancelled, isTrue);
       expect(backends.last.opened!.uri, 'https://fixture.invalid/2.mp4');
 
-      backends.last.reportBuffer(const Duration(seconds: 60));
-      await backends.last.seek(const Duration(seconds: 20));
-      await tester.pump();
+      backends.last.reportBuffer(const Duration(seconds: 65));
+      await advanceStablePlayback(tester, backends.last, 20);
       expect(cache.warmups, hasLength(2));
       final current = cache.warmups.last;
       expect(current.url, 'https://fixture.invalid/3.mp4');
       old.finished.complete();
       await tester.pump();
-      await backends.last.seek(const Duration(seconds: 21));
+      await backends.last.seek(const Duration(seconds: 30));
       await tester.pump();
       expect(cache.warmups, hasLength(2));
       expect(current.cancel.isCancelled, isFalse);

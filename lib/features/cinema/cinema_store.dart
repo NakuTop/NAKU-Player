@@ -214,7 +214,14 @@ class CinemaStore extends ChangeNotifier {
           _favoriteDocuments[title.key] = map;
         }
         for (final map in compactHistory) {
-          final item = CinemaHistory.fromJson(map);
+          final item = CinemaHistory.fromJson(
+            map,
+            // Historical variants retain the IDs needed to refresh a detail.
+            // Old URLs and progress coordinates still belong to their source.
+            recoveredVariants: _mergedEntries(map).map(
+              (entry) => _recordTitle(entry, history: true),
+            ),
+          );
           _history.add(item);
           _historyDocuments[item.title.key] = map;
         }
@@ -903,6 +910,8 @@ String _identitySignature(CinemaTitle title) => jsonEncode([
   title.year,
   title.category,
   title.doubanId,
+  title.imdbId,
+  title.rottenTomatoesId,
 ]);
 
 CinemaTitle _recordTitle(
@@ -921,6 +930,8 @@ CinemaTitle _recordTitle(
       'year',
       'category',
       'doubanId',
+      'imdbId',
+      'rottenTomatoesId',
     ])
       key: title[key],
   });

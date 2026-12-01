@@ -183,9 +183,7 @@ List<CinemaTitleGroup> groupCinemaTitles(
         cinemaIsSeasonProjection(b) ? 1 : 0,
       );
       if (projection != 0) return projection;
-      final identity = (b.doubanId.trim().isNotEmpty ? 1 : 0).compareTo(
-        a.doubanId.trim().isNotEmpty ? 1 : 0,
-      );
+      final identity = _identityStrength(b).compareTo(_identityStrength(a));
       if (identity != 0) return identity;
       final year = (_year(b.year, _kind(b.category)) != null ? 1 : 0).compareTo(
         _year(a.year, _kind(a.category)) != null ? 1 : 0,
@@ -210,11 +208,9 @@ List<CinemaTitleGroup> groupCinemaTitles(
         .toSet()
         .where((group) => group.accepts(candidate))
         .toList();
-    final exactIdMatches = candidate.doubanId.isEmpty
-        ? const <_Group>[]
-        : possible
-              .where((group) => group.doubanId == candidate.doubanId)
-              .toList();
+    final exactIdMatches = possible
+        .where((group) => group.sharesExternalId(candidate))
+        .toList();
     final matches = exactIdMatches.isNotEmpty ? exactIdMatches : possible;
     if (matches.length == 1) {
       matches.single.add(candidate);
@@ -352,11 +348,20 @@ Map<String, String> _varietySeasonNames(Iterable<CinemaTitle> titles) {
   return names;
 }
 
+int _identityStrength(CinemaTitle title) =>
+    (title.doubanId.trim().isNotEmpty ? 4 : 0) +
+    (title.imdbId.trim().isNotEmpty ? 2 : 0) +
+    (title.rottenTomatoesId.trim().isNotEmpty ? 1 : 0);
+
 class _Candidate {
   _Candidate(this.title, [String? identityName])
     : season = cinemaSeasonName(identityName ?? title.title)?.number,
       name = cinemaGroupedWorkTitleKey(identityName ?? title.title, title.year),
       doubanId = cinemaIsSeasonProjection(title) ? '' : title.doubanId.trim(),
+      imdbId = cinemaIsSeasonProjection(title) ? '' : title.imdbId.trim(),
+      rottenId = cinemaIsSeasonProjection(title)
+          ? ''
+          : title.rottenTomatoesId.trim(),
       kind = _entryKind(title),
       year = cinemaIsSeasonProjection(title)
           ? null
@@ -372,7 +377,7 @@ class _Candidate {
   late final aliases = cinemaTitleAliases(
     title.aliases,
   ).map((alias) => cinemaGroupedWorkTitleKey(alias, title.year)).toSet();
-  final String doubanId;
+  final String doubanId, imdbId, rottenId;
   final _Kind kind;
   final int? year;
   late final regionalName = kind == _Kind.movie && doubanId.isNotEmpty
@@ -388,25 +393,34 @@ class _Group {
     : season = candidate.season,
       name = candidate.name,
       doubanId = candidate.doubanId,
+      imdbId = candidate.imdbId,
+      rottenId = candidate.rottenId,
       kind = candidate.kind,
       year = candidate.year,
       variants = [candidate.title];
 
   final int? season;
   final String name;
-  String doubanId;
+  String doubanId, imdbId, rottenId;
   _Kind kind;
   int? year;
   final List<CinemaTitle> variants;
+
+  bool sharesExternalId(_Candidate candidate) =>
+      (doubanId.isNotEmpty && doubanId == candidate.doubanId) ||
+      (imdbId.isNotEmpty && imdbId == candidate.imdbId) ||
+      (rottenId.isNotEmpty && rottenId == candidate.rottenId);
 
   bool accepts(_Candidate candidate) {
     if (candidate.title.isDirectMedia || variants.first.isDirectMedia) {
       return candidate.title.key == variants.first.key;
     }
 
-    if (doubanId.isNotEmpty &&
-        candidate.doubanId.isNotEmpty &&
-        doubanId != candidate.doubanId) {
+    bool conflicts(String first, String second) =>
+        first.isNotEmpty && second.isNotEmpty && first != second;
+    if (conflicts(doubanId, candidate.doubanId) ||
+        conflicts(imdbId, candidate.imdbId) ||
+        conflicts(rottenId, candidate.rottenId)) {
       return false;
     }
     if (year != null && candidate.year != null && year != candidate.year) {
@@ -522,7 +536,7 @@ class _Group {
                     candidate.name,
               ));
     }
-    if (doubanId.isNotEmpty && doubanId == candidate.doubanId) return true;
+    if (sharesExternalId(candidate)) return true;
     if (exactSeason &&
         (kind == _Kind.series ||
             kind == _Kind.anime ||
@@ -544,6 +558,8 @@ class _Group {
   void add(_Candidate candidate) {
     variants.add(candidate.title);
     if (doubanId.isEmpty) doubanId = candidate.doubanId;
+    if (imdbId.isEmpty) imdbId = candidate.imdbId;
+    if (rottenId.isEmpty) rottenId = candidate.rottenId;
     year ??= candidate.year;
     if (kind == _Kind.unknown) kind = candidate.kind;
   }

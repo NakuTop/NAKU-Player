@@ -102,11 +102,16 @@ void main() {
       expect(primary.doubanId, isEmpty);
     },
   );
-  test('conflicting provider IDs prevent shared metadata', () {
+  test('conflicting provider IDs keep works and metadata separate', () {
     final primary = title('p', source: 'maccms-feifan', imdb: 'tt1111111');
     final extra = title('e', douban: '1234567', imdb: 'tt2222222', score: 8.2);
-    final group = groupCinemaTitles([primary, extra]).single;
-    expect(group.catalogTitle, same(primary));
+    final groups = groupCinemaTitles([primary, extra]);
+    expect(groups.map((group) => group.variants), [
+      [primary],
+      [extra],
+    ]);
+    expect(groups.first.catalogTitle, same(primary));
+    expect(groups.last.catalogTitle, same(extra));
   });
   test(
     'unknown identity or conflicting transcription does not supply a score',

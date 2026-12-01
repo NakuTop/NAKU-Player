@@ -94,6 +94,58 @@ void main() {
       );
     },
   );
+  test(
+    'native renderer recovery distinguishes incompatible formats and HTTP denial',
+    () {
+      final recovery = CinemaPlaybackRecovery();
+      expect(cinemaMedia3Failure(4004), CinemaPlaybackFailure.format);
+      expect(cinemaMedia3Failure(4005), CinemaPlaybackFailure.format);
+      expect(
+        cinemaMedia3Failure(2004, httpStatus: 403),
+        CinemaPlaybackFailure.accessDenied,
+      );
+      expect(
+        cinemaMedia3Failure(2004, httpStatus: 410),
+        CinemaPlaybackFailure.unavailable,
+      );
+      expect(
+        cinemaMedia3Failure(2004, httpStatus: 429),
+        CinemaPlaybackFailure.transientNetwork,
+      );
+      expect(
+        recovery.retry(
+          'original',
+          cinemaMedia3Failure(4006),
+          restartDecoder: true,
+        ),
+        Duration.zero,
+      );
+      expect(
+        recovery.retry(
+          'original',
+          cinemaMedia3Failure(4006),
+          restartDecoder: true,
+        ),
+        isNull,
+      );
+      expect(
+        recovery.retry(
+          'unsupported',
+          cinemaMedia3Failure(4005),
+          restartDecoder: true,
+        ),
+        isNull,
+      );
+      expect(
+        recovery.retry('jitter', cinemaMedia3Failure(2002), networkAttempts: 1),
+        const Duration(milliseconds: 500),
+      );
+      expect(
+        recovery.retry('jitter', cinemaMedia3Failure(2002), networkAttempts: 1),
+        isNull,
+      );
+    },
+  );
   test('a brief reopen or an idle seek cannot replenish the retry budget', () {
     var now = DateTime.utc(2026);
     final recovery = CinemaPlaybackRecovery(now: () => now);

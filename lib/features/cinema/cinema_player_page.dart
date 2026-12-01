@@ -740,6 +740,31 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _tvBackgroundTokens.isEmpty;
   }
 
+  void _syncDesktopAndMobilePrefetch(_CinemaPlayback playback) {
+    if (NakuDevice.isTV || !identical(_playback, playback)) return;
+    final session = playback.cacheSession;
+    if (_original != null || widget.offlinePaths != null) return;
+    final state = playback.player.state;
+    final permitted = playback.warmupPolicy.update(
+      now: _tvBackgroundNow,
+      position: playback.position,
+      bufferedUntil: state.buffer,
+      ready: playback.ready && playback.firstFrameRendered && !_loading,
+      playing: state.playing,
+      buffering: state.buffering,
+      foreground: _originalStartupVisible,
+      interacting: _probingRoutes || playback.pauseCache?.conserving == true,
+      completed: playback.completed,
+      rate: _rate,
+    );
+    session?.backgroundPrefetchAllowed = permitted;
+    if (!permitted) {
+      playback.cancelNextWarmup('当前播放优先，暂停下一集预热');
+    } else if (playback.position.inSeconds > 15 && !playback.warmedNext) {
+      unawaited(_warmNext(playback, playback.generation));
+    }
+  }
+
   void _ownOptionalProbe(CancelToken token) {
     _probeTokens.add(token);
     if (NakuDevice.isTV) {
@@ -2471,7 +2496,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             hls: mediaFormat == VideoSourceFormat.hls,
             detectAds: Platform.isMacOS,
             titleKey: _preferences.privateMode ? null : candidate.title.key,
-            backgroundPrefetchAllowed: !NakuDevice.isTV,
+            backgroundPrefetchAllowed: false,
             manifestPolicy: strictFullHD
                 ? (text, base) async {
                     try {
@@ -2651,8 +2676,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               if (!_isCurrent(generation) || !identical(_playback, candidate)) {
                 return;
               }
-              candidate.cacheSession?.backgroundPrefetchAllowed = !conserving;
-              if (conserving) candidate.cancelNextWarmup('长时间暂停，减少后台预取');
+              if (conserving) {
+                candidate.cacheSession?.backgroundPrefetchAllowed = false;
+                candidate.cancelNextWarmup('长时间暂停，减少后台预取');
+              }
+              _syncDesktopAndMobilePrefetch(candidate);
               for (final name in ['cache-secs', 'demuxer-readahead-secs']) {
                 if (!_isCurrent(generation) ||
                     !identical(_playback, candidate) ||
@@ -3667,9 +3695,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           setState(() => _playbackNotice = null);
         }
         if (position > playback.position &&
+            playback.firstFrameRendered &&
             !playback.player.state.buffering &&
             _selection != null) {
-          _recovery.progress(_selection!.key);
+          _recovery.progress(_currentRecoveryKey(_selection!));
           if (_recoveryTimer != null) {
             _recoveryTimer?.cancel();
             _recoveryTimer = null;
@@ -3707,13 +3736,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
         if (NakuDevice.isTV) {
           _syncTVBackground(playback, generation);
-        } else if (!playback.warmedNext &&
-            playback.ready &&
-            position.inSeconds > 15 &&
-            CinemaPlaybackBufferPolicy(
-              _rate,
-            ).mayWarmNext(position, playback.player.state.buffer)) {
-          unawaited(_warmNext(playback, generation));
+        } else {
+          _syncDesktopAndMobilePrefetch(playback);
         }
       }),
       playback.player.stream.buffering.listen((value) {
@@ -3726,6 +3750,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           rate: _rate,
         );
         if (value) _tvNASHealthySince = null;
+        _syncDesktopAndMobilePrefetch(playback);
         _syncTVBackground(playback, generation);
         _syncTVActivity();
       }),
@@ -3734,6 +3759,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!current()) return;
         playback.watchdog.reset();
         _syncPauseCache(playback);
+        _syncDesktopAndMobilePrefetch(playback);
         _syncTVActivity();
         if (NakuDevice.isTV) {
           if (!playing) {
@@ -3755,8 +3781,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
       }),
       playback.player.stream.buffer.listen((_) {
-        if (current() && NakuDevice.isTV) {
+        if (!current()) return;
+        if (NakuDevice.isTV) {
           _syncTVBackground(playback, generation);
+        } else {
+          _syncDesktopAndMobilePrefetch(playback);
         }
       }),
       playback.player.stream.volume.listen((volume) {
@@ -3805,16 +3834,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final code = int.tryParse(
             RegExp(r'（(\d+)）').firstMatch(message)?[1] ?? '',
           );
+          final status = int.tryParse(
+            RegExp(r'HTTP (\d{3})').firstMatch(message)?[1] ?? '',
+          );
           _fail(
             generation,
             '当前视频无法在电视上正常解码或连接，正在检查可用播放方式。',
-            failure: code != null && code >= 4000 && code < 5000
-                ? CinemaPlaybackFailure.decoder
-                : code != null && code >= 3000 && code < 4000
-                ? CinemaPlaybackFailure.format
-                : code != null && code >= 2000 && code < 3000
-                ? CinemaPlaybackFailure.transientNetwork
-                : CinemaPlaybackFailure.unknown,
+            failure: cinemaMedia3Failure(code, httpStatus: status),
           );
           return;
         }
@@ -4144,7 +4170,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               _qualityMode != CinemaPlaybackQuality.ultraHD) {
             unawaited(_probeCurrent(playback, generation));
           }
-          if (!playback.warmedNext) unawaited(_warmNext(playback, generation));
         }
       });
     }
@@ -4206,6 +4231,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               failure: starved
                   ? CinemaPlaybackFailure.transientNetwork
                   : CinemaPlaybackFailure.decoder,
+              recoverCurrent: false,
             );
             return;
           }
@@ -4220,6 +4246,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             generation,
             '视频已连续 30 秒没有播放进展，请重试或更换线路。',
             failure: CinemaPlaybackFailure.transientNetwork,
+            recoverCurrent: original == null,
           );
         }
       },
@@ -4278,6 +4305,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     int generation,
     String message, {
     CinemaPlaybackFailure failure = CinemaPlaybackFailure.unknown,
+    bool recoverCurrent = true,
   }) {
     if (!_isCurrent(generation) ||
         _recoveryTimer != null || _refreshingAddressGeneration == generation) return;
@@ -4316,6 +4344,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (playback != null && !playback.firstFrameRendered) {
         _logOriginalDecode(playback, 'failed', failure: failure);
       }
+      if (recoverCurrent &&
+          playback?.firstFrameRendered == true &&
+          selection != null &&
+          _scheduleCurrentRecovery(selection, generation, failure)) {
+        return;
+      }
       unawaited(_advanceAfterFailure(message));
       return;
     }
@@ -4323,6 +4357,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         failure != CinemaPlaybackFailure.decoder &&
         failure != CinemaPlaybackFailure.format) {
       unawaited(_reopenSavedAfterFailure(selection!, generation, message, failure));
+      return;
+    }
+    if (failure == CinemaPlaybackFailure.format &&
+        (_downgradeTVHLS(failure) || _downgradeTVNAS(generation, failure))) {
       return;
     }
     if ((_playback?.ready != true ||
@@ -4338,6 +4376,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _playback?.cacheSession != null &&
         failure != CinemaPlaybackFailure.accessDenied &&
         failure != CinemaPlaybackFailure.unavailable &&
+        failure != CinemaPlaybackFailure.decoder &&
+        failure != CinemaPlaybackFailure.format &&
         selection != null &&
         _cacheBypass.add(selection.key)) {
       unawaited(
@@ -4350,39 +4390,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
       return;
     }
-    final delay = selection == null || widget.offlinePaths != null
-        ? null
-        : _recovery.retry(selection.key, failure);
-    if (delay != null) {
-      final at = _positionForEpisode(_routeIndex, _episodeIndex);
-      final playback = _playback;
-      if (playback?.ready == true &&
-          !(NakuDevice.isTV && playback!.player is CinemaTVNativePlayer)) {
-        if (!NakuDevice.isTV || !playback!.player.state.buffering) {
-          _pendingPlayIntent = playback!.player.state.playing;
-        }
-      }
-      // Media3 enters IDLE and reports playing=false on a terminal error.
-      // The explicit user play/pause intent, rather than IDLE, owns recovery.
-      setState(() {
-        _loading = true;
-        _phase = '网络连接中断，${delay.inMilliseconds / 1000} 秒后重试当前集';
-        if (!_backgroundMacRouting) _playbackNotice = _phase;
-      });
-      _recoveryTimer = Timer(delay, () {
-        _recoveryTimer = null;
-        if (!_isCurrent(generation)) return;
-        unawaited(
-          _playEpisode(
-            _routeIndex,
-            _episodeIndex,
-            resumeAt: at,
-            automatic: true,
-            playWhenReady:
-                _pendingPlayIntent && !_windowControls.blocksPlayback,
-          ),
-        );
-      });
+    if (recoverCurrent &&
+        selection != null &&
+        _scheduleCurrentRecovery(selection, generation, failure)) {
       return;
     }
     if (_downgradeTVHLS(failure) || _downgradeTVNAS(generation, failure)) {
@@ -4398,6 +4408,57 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
     }
     unawaited(_advanceAfterFailure(message));
+  }
+
+  String _currentRecoveryKey(CinemaPlaybackCandidate selection) {
+    final original = _original;
+    return original == null
+        ? selection.key
+        : 'original:${original.edition.hash}:${selection.key}';
+  }
+
+  bool _scheduleCurrentRecovery(
+    CinemaPlaybackCandidate selection,
+    int generation,
+    CinemaPlaybackFailure failure,
+  ) {
+    if (widget.offlinePaths != null) return false;
+    final playback = _playback;
+    final original = _original;
+    final delay = _recovery.retry(
+      _currentRecoveryKey(selection),
+      failure,
+      networkAttempts: original == null ? 2 : 1,
+      restartDecoder: playback?.player is CinemaTVNativePlayer,
+    );
+    if (delay == null) return false;
+    final at = _positionForEpisode(_routeIndex, _episodeIndex);
+    if (playback?.ready == true && playback!.player is! CinemaTVNativePlayer) {
+      _pendingPlayIntent = playback.player.state.playing;
+    }
+    final phase = failure == CinemaPlaybackFailure.decoder
+        ? '正在恢复当前视频解码'
+        : '网络连接中断，${delay.inMilliseconds / 1000} 秒后重试当前集';
+    setState(() {
+      _loading = true;
+      _phase = phase;
+      if (!_backgroundMacRouting) _playbackNotice = phase;
+    });
+    _recoveryTimer = Timer(delay, () {
+      _recoveryTimer = null;
+      if (!_isCurrent(generation)) return;
+      unawaited(
+        _playEpisode(
+          _routeIndex,
+          _episodeIndex,
+          resumeAt: at,
+          automatic: true,
+          original: original,
+          playWhenReady: _pendingPlayIntent && !_windowControls.blocksPlayback,
+        ),
+      );
+    });
+    return true;
   }
 
   void _releasePlayback({bool keepOriginalRace = false}) {
@@ -4868,6 +4929,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (NakuDevice.isTV && !_tvBackgroundAllowed(playback)) return;
     if (_probingRoutes ||
         !_isCurrent(generation) ||
+        !playback.firstFrameRendered ||
         playback.warmedNext ||
         widget.offlinePaths != null ||
         _route == null ||
@@ -4892,6 +4954,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _source.headers,
         cancel: token,
         titleKey: _preferences.privateMode ? null : playback.title.key,
+        playingSize: (width: playback.width, height: playback.height),
       );
     } finally {
       _releaseOptionalProbe(token);
@@ -5541,6 +5604,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _presentationLifecycle = state;
     final video = _playback;
     if (Platform.isMacOS && video != null) _syncFirstFrameTimeout(video);
+    if (video != null) _syncDesktopAndMobilePrefetch(video);
     if (state != AppLifecycleState.resumed) {
       unawaited(_playback?.mobileHold?.release());
       _stopEntranceSound();
@@ -5572,6 +5636,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (!mounted || _closing) return;
     final video = _playback;
     if (Platform.isMacOS && video != null) _syncFirstFrameTimeout(video);
+    if (video != null) _syncDesktopAndMobilePrefetch(video);
     if (!hidden) {
       _backgroundPaused = false;
       final playback = _playback;
@@ -7520,6 +7585,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.watchdog.reset();
     playback.originalStall.reset();
     _cancelTVBackground('用户正在定位播放进度', reset: true);
+    playback.warmupPolicy.reset();
+    playback.cacheSession?.backgroundPrefetchAllowed = false;
+    playback.cancelNextWarmup('用户正在定位播放进度');
     playback.danmaku?.prepareForSeek();
     unawaited(
       playback.player.seek(
@@ -8303,6 +8371,9 @@ class _CinemaPlayback {
   Stopwatch? originalDecodeClock;
   final originalStartupGuard = CinemaOriginalStartupGuard();
   Timer? originalStartupTimer;
+  final warmupPolicy = CinemaTVBackgroundPolicy(
+    minimumReserve: const Duration(seconds: 20),
+  );
   bool warmedNext = false;
   CancelToken? nextWarmup;
 

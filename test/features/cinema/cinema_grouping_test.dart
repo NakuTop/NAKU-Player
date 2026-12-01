@@ -19,6 +19,37 @@ CinemaTitle _title(
 );
 
 void main() {
+  test(
+    'provider punctuation joins anime rows while editions and conflicting IDs stay distinct',
+    () {
+      CinemaTitle anime(String id, String name) => _title(
+        id,
+        source: 'feed-$id',
+        name: name,
+        year: '2024',
+        category: '日本动漫',
+      );
+      final entries = [
+        anime('a', '死神千年血战篇相克谭').copyWith(imdbId: 'tt100001'),
+        anime('b', '死神千年血战篇-相克谭-'),
+        anime('c', '《死神 千年血战篇：相克谭》'),
+        anime('other', '死神千年血战篇（诀别谭）'),
+        anime('conflict', '死神千年血战篇／相克谭').copyWith(imdbId: 'tt100002'),
+      ];
+      final grouped = groupCinemaTitles(entries.take(4));
+      expect(grouped.map((group) => group.variants.length), [3, 1]);
+      expect(grouped.first.variants, entries.take(3));
+      expect(
+        groupCinemaTitles(entries).every(
+          (group) =>
+              !group.variants.contains(entries.first) ||
+              !group.variants.contains(entries.last),
+        ),
+        isTrue,
+      );
+    },
+  );
+
   test('an explicit alias cannot relabel bare titles of another season', () {
     CinemaTitle show(
       String id,
