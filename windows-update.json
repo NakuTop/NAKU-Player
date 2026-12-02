@@ -1,21 +1,16 @@
 {
-  "name": "NAKU 播放器 Windows 3.2.50",
-  "body": "优化视频分片转发、字幕定位和后台片源解析。",
-  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.50-windows",
-  "published_at": "2026-12-02T10:47:06Z",
-  "tag_name": "3.2.50",
+  "tag_name": "3.2.55",
+  "name": "NAKU 播放器 Windows 3.2.55",
+  "body": "- 增加量子影视的 HLS 片源，并改进老剧的年份、单集与整季原画搜索。\n- 详情页并发读取真实视频样本，按实测分辨率展示画质。\n- 从官方 Windows 3.2.50 安装版可直接差分升级。差分校验已安装文件，更新内容写入原安装目录，保留用户数据。此差分的基线为 3.2.50。\n- 安装包和便携包为 Windows x64。Windows CI 已用正式 3.2.50 复测差分安装、逐文件校验和启动。\n",
+  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.55-windows",
+  "published_at": "2026-12-02T15:31:46Z",
   "assets": [
     {
-      "name": "NAKUPlayer-3.2.50-Windows-x64-portable.zip",
-      "size": 190649836,
-      "digest": "sha256:f10874b2d234c6787744f260b31cdc069061a0a5a37c1b07e61f4e0feb57f15d",
-      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-windows/NAKUPlayer-3.2.50-Windows-x64-portable.zip"
-    },
-    {
-      "name": "NAKUPlayer-3.2.50-Windows-x64-Setup.exe",
-      "size": 173168747,
-      "digest": "sha256:c7ffb33faca279c16aca2814a7a5bdd101bb6f0f130ca23bca48702f35b4b0dc",
-      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-windows/NAKUPlayer-3.2.50-Windows-x64-Setup.exe"
+      "name": "NAKUPlayer-3.2.55-Windows-x64-from-3.2.50-Delta-Setup.exe",
+      "size": 9658405,
+      "digest": "sha256:cc60dc5df88141f743e8bbbad0e8758b89eb3ef95af73968ac8317709ba14aa4",
+      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.55-windows/NAKUPlayer-3.2.55-Windows-x64-from-3.2.50-Delta-Setup.exe",
+      "delta_from": "3.2.50"
     }
   ]
 }
