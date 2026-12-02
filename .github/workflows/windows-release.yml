@@ -1,6 +1,11 @@
 name: Windows release build
 on:
   workflow_dispatch:
+    inputs:
+      delta-from:
+        description: Verify and package a differential update from this published Windows version
+        type: string
+        default: ''
   push:
     branches: [codex/macos-3.1.0]
     paths:
@@ -47,7 +52,7 @@ jobs:
       - name: Resolve dependencies
         run: flutter pub get
       - name: Shared playback and library regressions
-        run: flutter test --no-pub test/windows_update_asset_test.dart test/features/cinema/windows_playback_policy_test.dart test/features/cinema/cinema_aggregated_search_test.dart test/features/cinema/cinema_library_identity_test.dart test/features/cinema/cinema_multi_source_danmaku_test.dart test/features/cinema/cinema_movie_versions_test.dart test/features/cinema/cinema_offline_danmaku_test.dart test/features/cinema/cinema_source_priority_test.dart test/features/cinema/cinema_playback_candidates_test.dart test/features/cinema/cinema_detail_comparison_test.dart test/features/cinema/cinema_home_display_authorization_test.dart test/features/cinema/cinema_home_display_snapshot_test.dart test/features/cinema/cinema_android_nas_test.dart test/features/cinema/cinema_nas_sync_test.dart
+        run: flutter test --no-pub test/windows_update_asset_test.dart test/features/cinema/windows_playback_policy_test.dart test/features/cinema/cinema_aggregated_search_test.dart test/features/cinema/cinema_library_identity_test.dart test/features/cinema/cinema_multi_source_danmaku_test.dart test/features/cinema/cinema_movie_versions_test.dart test/features/cinema/cinema_offline_danmaku_test.dart test/features/cinema/cinema_source_priority_test.dart test/features/cinema/cinema_playback_candidates_test.dart test/features/cinema/cinema_detail_comparison_test.dart test/features/cinema/cinema_home_display_authorization_test.dart test/features/cinema/cinema_home_display_snapshot_test.dart test/features/cinema/cinema_android_nas_test.dart test/features/cinema/cinema_nas_sync_test.dart test/features/cinema/cinema_source_upgrade_test.dart test/features/cinema/cinema_original_media_test.dart test/features/cinema/cinema_original_dated_search_test.dart
       - name: Build installer with bundled runtime
         shell: pwsh
         run: ./scripts/build_windows_installer.ps1
@@ -62,7 +67,6 @@ jobs:
           $required = @('flutter_windows.dll','data/icudtl.dat','ai-runtime/whisper-server.exe','ai-runtime/ggml-base.bin')
           foreach ($name in $required) { if (!(Test-Path "build/windows/x64/runner/Release/$name")) { throw "Missing runtime $name" } }
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath "dist/windows/NAKUPlayer-$($version.Groups[1].Value)-Windows-x64-portable.zip"
-          Get-ChildItem dist/windows -File | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content -Encoding utf8 dist/windows/SHA256SUMS
       - name: Smoke test silent install and application startup
         shell: pwsh
         run: |
@@ -85,6 +89,17 @@ jobs:
           } finally {
             if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
           }
+      - name: Build and test differential installer against the published previous version
+        if: inputs.delta-from != ''
+        shell: pwsh
+        env:
+          DELTA_FROM: ${{ inputs.delta-from }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/test_windows_delta.ps1 -BaseVersion $env:DELTA_FROM
+      - name: Record release artifact SHA-256
+        shell: pwsh
+        run: |
+          Get-ChildItem dist/windows -File | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content -Encoding utf8 dist/windows/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: NAKUPlayer-Windows-x64
