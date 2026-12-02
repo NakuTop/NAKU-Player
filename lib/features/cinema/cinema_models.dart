@@ -144,17 +144,26 @@ class CinemaSource {
 }
 
 class CinemaEpisode {
-  const CinemaEpisode({required this.name, required this.url});
+  const CinemaEpisode({required this.name, required this.url, this.seasonEpisode});
   final String name;
   final String url;
+  /// Season-local coordinate for a provider label using series-wide numbering.
+  final int? seasonEpisode;
   bool get isDirect => RegExp(
     r'\.(m3u8|mp4|webm|mkv|mov|m4v|mpd)$',
     caseSensitive: false,
   ).hasMatch(Uri.tryParse(url)?.path ?? '');
-  Map<String, dynamic> toJson() => {'name': name, 'url': url};
+  Map<String, dynamic> toJson() => {
+    'name': name, 'url': url,
+    if (seasonEpisode != null) 'seasonEpisode': seasonEpisode,
+  };
   factory CinemaEpisode.fromJson(Map<String, dynamic> json) => CinemaEpisode(
     name: textValue(json['name']),
     url: requireHttpUrl(textValue(json['url'])).toString(),
+    seasonEpisode: switch (json['seasonEpisode']) {
+      final int number when number > 0 && number <= 9999 => number,
+      _ => null,
+    },
   );
 }
 

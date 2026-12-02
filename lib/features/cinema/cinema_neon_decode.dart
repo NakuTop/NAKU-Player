@@ -484,9 +484,18 @@ class _CinemaDecodeScope extends InheritedWidget {
 /// Rounded cells come from the subtree's original sampled colors. No screenshot,
 /// duplicated child, painted tile colors, lines, or decorative overlay is used.
 class CinemaNeonRegion extends StatefulWidget {
-  const CinemaNeonRegion({super.key, required this.ready, required this.child});
+  const CinemaNeonRegion({
+    super.key,
+    required this.ready,
+    required this.child,
+    this.intensity = 1,
+  }) : assert(intensity > 0 && intensity <= 1);
+
   final bool ready;
   final Widget child;
+
+  /// Attenuate the effect for small foreground content, such as pill labels.
+  final double intensity;
 
   @override
   CinemaNeonRegionState createState() => CinemaNeonRegionState();
@@ -533,8 +542,8 @@ class CinemaNeonRegionState extends State<CinemaNeonRegion> {
     if (!widget.ready) {
       return (
         filtered: true,
-        pixelSize: frame.pixelSize,
-        blurSigma: frame.blurSigma,
+        pixelSize: 1 + (frame.pixelSize - 1) * widget.intensity,
+        blurSigma: frame.blurSigma * widget.intensity,
       );
     }
     if (_readyAt == null) {
@@ -544,8 +553,8 @@ class CinemaNeonRegionState extends State<CinemaNeonRegion> {
     final ease = t * t * (3 - 2 * t);
     return (
       filtered: t < 1,
-      pixelSize: _readyPixel + (1 - _readyPixel) * ease,
-      blurSigma: _readyBlur * (1 - ease),
+      pixelSize: 1 + (_readyPixel - 1) * (1 - ease) * widget.intensity,
+      blurSigma: _readyBlur * (1 - ease) * widget.intensity,
     );
   }
 

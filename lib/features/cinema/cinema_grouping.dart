@@ -211,7 +211,11 @@ List<CinemaTitleGroup> groupCinemaTitles(
     final exactIdMatches = possible
         .where((group) => group.sharesExternalId(candidate))
         .toList();
-    final matches = exactIdMatches.isNotEmpty ? exactIdMatches : possible;
+    final compatible = exactIdMatches.isNotEmpty ? exactIdMatches : possible;
+    final dateMatches = compatible
+        .where((group) => group.sharesReleaseDay(candidate))
+        .toList();
+    final matches = dateMatches.isNotEmpty ? dateMatches : compatible;
     if (matches.length == 1) {
       matches.single.add(candidate);
       for (final key in lookup) {
@@ -265,10 +269,49 @@ Set<String> _credits(String value) => value
     )
     .toSet();
 
-_Kind _entryKind(CinemaTitle title) =>
-    title.sourceId == 'douban-discovery' && cinemaVarietyCategory(title.genres)
-    ? _Kind.variety
-    : _kind(title.category);
+final _featureLabel = RegExp(r'剧场版|劇場版|先行上映|先行剧场|先行劇場|总集篇|總集篇');
+final _previewBadge = RegExp(r'抢先版|搶先版|先行版');
+final _animationFilm = RegExp(r'动画(?:电影|片)|動畫(?:電影|片)|动漫电影|動漫電影');
+final _numberedEpisode = RegExp(
+  r'第\s*[0-9一二三四五六七八九十百]+\s*[集话話]|\bS\d+\s*E\d+\b|^\d{1,4}$',
+  caseSensitive: false,
+);
+final _releaseDay = RegExp(r'(?:19|20)\d{2}-\d{2}-\d{2}');
+
+bool _episodic(CinemaTitle title, int? season) =>
+    season != null ||
+    _numberedEpisode.hasMatch(title.remarks) ||
+    title.routes.any(
+      (route) =>
+          route.episodes
+              .where(
+                (episode) => _numberedEpisode.hasMatch(episode.name.trim()),
+              )
+              .take(2)
+              .length >
+          1,
+    );
+
+bool _standaloneFeature(CinemaTitle title) =>
+    _animationFilm.hasMatch(title.category) ||
+    _featureLabel.hasMatch(title.title) ||
+    _featureLabel.hasMatch(title.aliases);
+
+_Kind _entryKind(CinemaTitle title) {
+  final kind = _kind(title.category);
+  if (title.sourceId == 'douban-discovery') {
+    if (cinemaVarietyCategory(title.genres)) return _Kind.variety;
+    if (kind == _Kind.series && _kind(title.genres) == _Kind.anime) {
+      return _Kind.anime;
+    }
+  }
+  if (kind == _Kind.anime &&
+      _standaloneFeature(title) &&
+      !_episodic(title, cinemaSeasonName(title.title)?.number)) {
+    return _Kind.movie;
+  }
+  return kind;
+}
 
 String _editionBase(String name) =>
     name.replaceFirst(cinemaVarietyEdition, '').trim();
@@ -355,8 +398,9 @@ int _identityStrength(CinemaTitle title) =>
 
 class _Candidate {
   _Candidate(this.title, [String? identityName])
-    : season = cinemaSeasonName(identityName ?? title.title)?.number,
-      name = cinemaGroupedWorkTitleKey(identityName ?? title.title, title.year),
+    : workTitle =
+          identityName ??
+          cinemaProviderWorkTitle(title.title, title.year, title.category),
       doubanId = cinemaIsSeasonProjection(title) ? '' : title.doubanId.trim(),
       imdbId = cinemaIsSeasonProjection(title) ? '' : title.imdbId.trim(),
       rottenId = cinemaIsSeasonProjection(title)
@@ -372,11 +416,19 @@ class _Candidate {
                     : null);
 
   final CinemaTitle title;
-  final int? season;
-  final String name;
-  late final aliases = cinemaTitleAliases(
-    title.aliases,
-  ).map((alias) => cinemaGroupedWorkTitleKey(alias, title.year)).toSet();
+  final String workTitle;
+  late final season = cinemaSeasonName(workTitle)?.number;
+  late final name = cinemaGroupedWorkTitleKey(workTitle, title.year);
+  late final aliases = cinemaTitleAliases(title.aliases)
+      .map((alias) => cinemaGroupedWorkTitleKey(alias, title.year))
+      .where((key) => key.isNotEmpty)
+      .toSet();
+  late final episodic =
+      (kind == _Kind.anime || kind == _Kind.series) && _episodic(title, season);
+  late final feature = !episodic && _standaloneFeature(title);
+  late final releaseDay = cinemaIsSeasonProjection(title)
+      ? ''
+      : _releaseDay.firstMatch(title.releaseDateText)?[0] ?? '';
   final String doubanId, imdbId, rottenId;
   final _Kind kind;
   final int? year;
@@ -397,14 +449,24 @@ class _Group {
       rottenId = candidate.rottenId,
       kind = candidate.kind,
       year = candidate.year,
+      hasEpisodic = candidate.episodic,
+      hasFeature = candidate.feature,
+      names = {candidate.name},
+      aliases = {...candidate.aliases},
+      releaseDays = {if (candidate.releaseDay.isNotEmpty) candidate.releaseDay},
       variants = [candidate.title];
 
-  final int? season;
+  int? season;
   final String name;
   String doubanId, imdbId, rottenId;
   _Kind kind;
   int? year;
+  bool hasEpisodic, hasFeature;
+  final Set<String> names, aliases, releaseDays;
   final List<CinemaTitle> variants;
+
+  bool sharesReleaseDay(_Candidate candidate) =>
+      releaseDays.contains(candidate.releaseDay);
 
   bool sharesExternalId(_Candidate candidate) =>
       (doubanId.isNotEmpty && doubanId == candidate.doubanId) ||
@@ -423,12 +485,34 @@ class _Group {
         conflicts(rottenId, candidate.rottenId)) {
       return false;
     }
+    if ((season != null &&
+            candidate.season != null &&
+            season != candidate.season) ||
+        (hasEpisodic && candidate.feature) ||
+        (hasFeature && candidate.episodic)) {
+      return false;
+    }
+    final exactName =
+        candidate.name.isNotEmpty && names.contains(candidate.name);
+    final sameSubject = doubanId.isNotEmpty && doubanId == candidate.doubanId;
+    if (hasEpisodic &&
+        !candidate.episodic &&
+        _previewBadge.hasMatch(candidate.title.remarks) &&
+        !sameSubject &&
+        !sharesReleaseDay(candidate)) {
+      return false;
+    }
+    final sharedAlias = aliases.intersection(candidate.aliases);
+    final matchingNames =
+        exactName ||
+        aliases.contains(candidate.name) ||
+        names.any(candidate.aliases.contains);
     if (year != null && candidate.year != null && year != candidate.year) {
       if (kind == _Kind.variety &&
           candidate.kind == kind &&
-          (this.season != null || name.endsWith('季')) &&
-          this.season == candidate.season &&
-          name == candidate.name &&
+          (season != null || name.endsWith('季')) &&
+          season == candidate.season &&
+          exactName &&
           (year! - candidate.year!).abs() == 1) {
         if (doubanId.isNotEmpty && doubanId == candidate.doubanId) return true;
         return variants.any(
@@ -475,66 +559,90 @@ class _Group {
                     candidate.title.releaseDateText.contains('${known.year}-'));
       });
     }
-    final season = candidate.season;
-    final sameSeason = this.season == season;
+    final sameSeason = season == candidate.season;
     if (kind == _Kind.variety && candidate.kind == kind && !sameSeason) {
       return false;
     }
-    final exactSeason =
-        season != null &&
-        sameSeason &&
-        name.isNotEmpty &&
-        name == candidate.name;
+    final exactSeason = candidate.season != null && sameSeason && exactName;
+    final sameYear = year != null && year == candidate.year;
+    final regularTv = {_Kind.series, _Kind.anime};
+    // A numbered and a themed title may share a season when the same
+    // season-specific subject comes with corroborating aliases. Broad family
+    // aliases alone may be attached to several seasons.
+    final scopedAlias = sharedAlias.any((alias) {
+      final ordinal = cinemaSeasonName(alias)?.number;
+      return ordinal != null &&
+          (season == null || ordinal == season) &&
+          (candidate.season == null || ordinal == candidate.season);
+    });
+    final matchedSeasonSubject =
+        sameSubject &&
+        (sameYear || sharesReleaseDay(candidate)) &&
+        (scopedAlias ||
+            sharesReleaseDay(candidate) &&
+                (matchingNames || sharedAlias.isNotEmpty));
     if (kind != _Kind.unknown &&
         candidate.kind != _Kind.unknown &&
         kind != candidate.kind) {
       if ({kind, candidate.kind}.containsAll({_Kind.variety, _Kind.series}) &&
           sameSeason &&
-          name == candidate.name &&
-          doubanId.isNotEmpty &&
-          doubanId == candidate.doubanId &&
+          exactName &&
+          sameSubject &&
           (candidate.title.sourceId == 'douban-discovery' ||
               variants.first.sourceId == 'douban-discovery')) {
         return true;
       }
-      // Older subject suggestions stored every TV series as a movie.
-      // Repair those rows only with a corroborating, same-season native entry.
-      if (candidate.title.sourceId == 'douban-discovery' &&
-          candidate.kind == _Kind.movie &&
-          (kind == _Kind.series || kind == _Kind.anime) &&
-          sameSeason &&
-          name.isNotEmpty &&
-          name == candidate.name &&
-          year != null &&
-          year == candidate.year &&
-          doubanId.isNotEmpty &&
-          doubanId == candidate.doubanId &&
-          variants.any(
-            (v) =>
-                v.sourceId != 'douban-discovery' &&
-                (exactSeason || v.routes.any((r) => r.episodes.length > 1)),
-          )) {
+      if (regularTv.contains(kind) && regularTv.contains(candidate.kind)) {
+        // Providers and public metadata classify the same animated series
+        // differently. Normalized titles with the identical subject are safe.
+        final publicMetadata =
+            candidate.title.sourceId == 'douban-discovery' ||
+            variants.any((v) => v.sourceId == 'douban-discovery');
+        return sameSubject &&
+                exactName &&
+                (publicMetadata ||
+                    hasEpisodic &&
+                        candidate.episodic &&
+                        sharesReleaseDay(candidate)) ||
+            matchedSeasonSubject ||
+            exactSeason &&
+                (sameSubject ||
+                    variants.any((v) => _kind(v.category) == candidate.kind));
+      }
+      final groupMetadata = variants.every(
+        (v) => v.sourceId == 'douban-discovery',
+      );
+      final candidateMetadata = candidate.title.sourceId == 'douban-discovery';
+      // Suggestions can report "movie" for TV. Only an identical subject with
+      // episodic playback (or an exact numbered season) repairs that claim.
+      if (sameSubject &&
+          exactName &&
+          (sameYear || sharesReleaseDay(candidate)) &&
+          ((kind == _Kind.movie &&
+                  groupMetadata &&
+                  regularTv.contains(candidate.kind) &&
+                  (candidate.episodic || exactSeason)) ||
+              (candidate.kind == _Kind.movie &&
+                  candidateMetadata &&
+                  regularTv.contains(kind) &&
+                  (hasEpisodic || exactSeason)))) {
         return true;
       }
-      // Some catalogues file a TV anime under series. A shared season subject
-      // resolves that disagreement without merging films or adaptations.
-      return exactSeason &&
-          {kind, candidate.kind}.containsAll({_Kind.series, _Kind.anime}) &&
-          (doubanId.isNotEmpty && doubanId == candidate.doubanId ||
-              variants.any((v) => _kind(v.category) == candidate.kind));
+      // A one-part theatrical release can be filed under either animation or
+      // movies. It must share a subject, or a release day and name with a
+      // corroborated theatrical candidate. The episodic guard above still wins.
+      return {kind, candidate.kind}.containsAll({_Kind.movie, _Kind.anime}) &&
+          exactName &&
+          (hasFeature || candidate.feature) &&
+          (sameSubject || sameYear && sharesReleaseDay(candidate));
     }
-    if (name.isEmpty || name != candidate.name) {
-      return sameSeason &&
-          kind == candidate.kind &&
-          kind != _Kind.unknown &&
-          year != null &&
-          year == candidate.year &&
-          (candidate.aliases.contains(name) ||
-              cinemaTitleAliases(variants.first.aliases).any(
-                (alias) =>
-                    cinemaGroupedWorkTitleKey(alias, variants.first.year) ==
-                    candidate.name,
-              ));
+    if (!exactName) {
+      return matchedSeasonSubject ||
+          (sameSeason &&
+              kind == candidate.kind &&
+              kind != _Kind.unknown &&
+              sameYear &&
+              matchingNames);
     }
     if (sharesExternalId(candidate)) return true;
     if (exactSeason &&
@@ -556,12 +664,25 @@ class _Group {
   }
 
   void add(_Candidate candidate) {
+    final metadataOnly = variants.every(
+      (v) => v.sourceId == 'douban-discovery',
+    );
     variants.add(candidate.title);
+    names.add(candidate.name);
+    aliases.addAll(candidate.aliases);
+    if (candidate.releaseDay.isNotEmpty) releaseDays.add(candidate.releaseDay);
+    hasEpisodic = hasEpisodic || candidate.episodic;
+    hasFeature = hasFeature || candidate.feature;
     if (doubanId.isEmpty) doubanId = candidate.doubanId;
     if (imdbId.isEmpty) imdbId = candidate.imdbId;
     if (rottenId.isEmpty) rottenId = candidate.rottenId;
     year ??= candidate.year;
-    if (kind == _Kind.unknown) kind = candidate.kind;
+    season ??= candidate.season;
+    if (kind == _Kind.unknown ||
+        (metadataOnly && candidate.title.sourceId != 'douban-discovery') ||
+        (candidate.feature && candidate.kind == _Kind.movie)) {
+      kind = candidate.kind;
+    }
   }
 }
 

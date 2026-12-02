@@ -20,6 +20,148 @@ CinemaTitle _title(
 
 void main() {
   test(
+    'a named anime season resolves a numbered listing and metadata card without joining other seasons',
+    () {
+      const series = '星际旅程';
+      const numberedAlias = 'Star Journey Season 2';
+      final bare = _title(
+        's1',
+        source: 'feed-a',
+        name: series,
+        year: '2022',
+        category: '日本动漫',
+        doubanId: '35001432',
+      );
+      final bareMetadata = _title(
+        '35001432',
+        source: 'douban-discovery',
+        name: series,
+        year: '2022',
+        category: '电视剧',
+        doubanId: '35001432',
+      );
+      final numbered = _title(
+        's2a',
+        source: 'feed-a',
+        name: '星际旅程第二季',
+        year: '2023',
+        category: '日本动漫',
+        doubanId: '36189163',
+      ).copyWith(aliases: numberedAlias);
+      final themed = _title(
+        's2b',
+        source: 'feed-b',
+        name: '$series—远航篇—',
+        year: '2023',
+        category: '日韩动漫',
+        doubanId: '36189163',
+      ).copyWith(aliases: numberedAlias);
+      final wrongSeason = _title(
+        's3',
+        source: 'feed-b',
+        name: '星际旅程第三季',
+        year: '2023',
+        category: '日韩动漫',
+        doubanId: '36189164',
+      ).copyWith(aliases: numberedAlias);
+      final groups = groupCinemaTitles([
+        bareMetadata,
+        bare,
+        numbered,
+        themed,
+        wrongSeason,
+      ]);
+      expect(groups.map((group) => group.variants), [
+        [bareMetadata, bare],
+        [numbered, themed],
+        [wrongSeason],
+      ]);
+      expect(groups.first.representative, same(bare));
+    },
+  );
+
+  test(
+    'decorated feeds group a TV release separately from its same-year theatrical preview',
+    () {
+      final episodes = [
+        const CinemaRoute(
+          name: '线路',
+          episodes: [
+            CinemaEpisode(name: '第01集', url: 'https://example.test/1.m3u8'),
+            CinemaEpisode(name: '第02集', url: 'https://example.test/2.m3u8'),
+          ],
+        ),
+      ];
+      CinemaTitle entry(
+        String id,
+        String name, {
+        String day = '',
+        String subject = '',
+        String aliases = '',
+        String category = '日本动漫',
+        List<CinemaRoute> routes = const [],
+        String remarks = '',
+      }) => CinemaTitle(
+        id: id,
+        sourceId: 'provider-$id',
+        title: name,
+        year: '2026',
+        category: category,
+        doubanId: subject,
+        releaseDateText: day,
+        aliases: aliases,
+        routes: routes,
+        remarks: remarks,
+      );
+      final numbered = entry(
+        'season-beacon',
+        '星际旅程 破晓篇(2026)',
+        day: '2026-07-25(日本)',
+        subject: '36189165',
+        aliases: 'Star Journey Season 4',
+        routes: episodes,
+      );
+      final dash = entry('season-dashes', '星际旅程-破晓篇-', routes: episodes);
+      final tag = entry('season-classifier', '星际旅程-破晓篇-动漫', remarks: '更新至10集');
+      final preview = entry(
+        'theater-beacon',
+        '星际旅程 破晓篇',
+        day: '2026-06-21',
+        subject: '38532820',
+        aliases: '星际旅程 破晓篇 剧场版',
+      );
+      final previewBadge = entry(
+        'theater-misfiled',
+        '星际旅程 破晓篇',
+        day: '2026-06-21(日本)',
+        subject: '38532820',
+        remarks: '抢先版',
+      );
+      final previewIdless = entry(
+        'theater-idless',
+        '星际旅程-破晓篇-',
+        day: '2026-06-21',
+        category: '动画电影',
+      );
+      final ambiguous = entry('ambiguous', '星际旅程 破晓篇', remarks: '抢先版');
+      final groups = groupCinemaTitles([
+        numbered,
+        dash,
+        tag,
+        preview,
+        previewBadge,
+        previewIdless,
+        ambiguous,
+      ]);
+      expect(groups.map((group) => group.variants), [
+        [numbered, dash, tag],
+        [preview, previewBadge, previewIdless],
+        [ambiguous],
+      ]);
+    },
+  );
+
+  test(
     'provider punctuation joins anime rows while editions and conflicting IDs stay distinct',
     () {
       CinemaTitle anime(String id, String name) => _title(

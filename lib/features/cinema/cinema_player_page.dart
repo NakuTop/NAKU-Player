@@ -92,6 +92,7 @@ import 'package:kazumi/utils/constants.dart';
 import 'package:kazumi/utils/media.dart';
 
 import 'cinema_playback_candidates.dart';
+import 'cinema_series_episodes.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_show_picker.dart';
 import 'cinema_repository.dart';
@@ -127,6 +128,16 @@ import 'cinema_optical_glass.dart';
     return null;
   }
   final oldEpisode = oldRoute.episodes[saved.episodeIndex];
+  final scopedSaved = cinemaScopedPlaybackTitle(saved.title);
+  final preserved = identical(scopedSaved, saved.title)
+      ? oldEpisode
+      : scopedSaved.routes
+            .where((route) => route.name == oldRoute.name)
+            .expand((route) => route.episodes)
+            .where((episode) => episode.url == oldEpisode.url)
+            .firstOrNull;
+  if (preserved == null) return null;
+  final oldNumber = cinemaPlaybackEpisodeCoordinate(scopedSaved, preserved);
   final byUrl = <({int routeIndex, int episodeIndex})>[];
   final byName = <({int routeIndex, int episodeIndex})>[];
   for (var route = 0; route < current.routes.length; route++) {
@@ -143,7 +154,10 @@ import 'cinema_optical_glass.dart';
       if (oldRoute.name.trim().isNotEmpty &&
           oldEpisode.name.trim().isNotEmpty &&
           current.routes[route].name.trim() == oldRoute.name.trim() &&
-          candidate.name.trim() == oldEpisode.name.trim()) {
+          (candidate.name.trim() == preserved.name.trim() ||
+              oldNumber.season != null &&
+                  oldNumber.episode != null &&
+                  oldNumber == cinemaPlaybackEpisodeCoordinate(current, candidate))) {
         byName.add(selection);
       }
     }
@@ -446,7 +460,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         (existing ??
               (widget.originalSearch ?? CinemaOriginalSearch.instance).find(
                 originalLibraryTitle(anchor.title, null, identity: _title),
-                anchor.episode.name,
+                cinemaEpisodeLookupLabel(anchor.episode, title: anchor.title),
               ))
           ..addListener(_originalChanged);
   }
@@ -1844,12 +1858,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         widget.offlinePaths != null) {
       return next;
     }
-    final position = originalEpisode(current.episode.name);
+    final position = cinemaPlaybackEpisodeCoordinate(current.title, current.episode);
     if (position.episode == null) return next;
     final target = position.episode! + step;
     if (target < 1 ||
         (next != null &&
-            originalEpisode(next.episode.name).episode == target)) {
+            cinemaPlaybackEpisodeCoordinate(next.title, next.episode).episode == target)) {
       return next;
     }
     // A fast route can contain a single episode. Navigate using another
@@ -1857,7 +1871,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     for (final sibling in _catalogue.matching(current)) {
       if (sibling.source.id == originalCatalogSource.id) continue;
       final index = sibling.route.episodes.indexWhere((item) {
-        final coord = originalEpisode(item.name);
+        final coord = cinemaPlaybackEpisodeCoordinate(sibling.title, item);
         return coord.episode == target &&
             (coord.season == null ||
                 position.season == null ||
@@ -3630,7 +3644,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               .split('\\')
               .last
         : '';
-    return '${episode.name} $filename'.trim();
+    return '${cinemaEpisodeLookupLabel(episode, title: _title)} $filename'.trim();
   }
 
   bool get _usesNASPlayback =>
@@ -7991,7 +8005,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     final anchor = _selection;
                     if (anchor == null) return;
                     (widget.originalSearch ?? CinemaOriginalSearch.instance)
-                        .invalidate(anchor.title, anchor.episode.name);
+                        .invalidate(
+                          originalLibraryTitle(anchor.title, null, identity: _title),
+                          cinemaEpisodeLookupLabel(anchor.episode, title: anchor.title),
+                        );
                     setState(() => _lookupOriginal(anchor));
                   }
                 : null,

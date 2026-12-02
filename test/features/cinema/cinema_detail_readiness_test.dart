@@ -1202,12 +1202,53 @@ void main() {
       final hd = find.byKey(const ValueKey('cinema-detail-sources-region'));
       expect(find.descendant(of: hd, matching: regularChip), findsOneWidget);
       expect(find.descendant(of: hd, matching: originalChip), findsOneWidget);
+      expect(tester.widget<CinemaNeonDecode>(hd).regional, isTrue);
+
+      void checkGlass({required bool loading}) {
+        for (final chip in [regularChip, originalChip]) {
+          final glass = find.descendant(
+            of: chip,
+            matching: find.byType(CinemaGlass),
+          );
+          final pill = find.descendant(
+            of: glass,
+            matching: find.byType(ClipRRect),
+          );
+          expect(
+            tester.widget<ClipRRect>(pill).borderRadius,
+            BorderRadius.circular(22),
+          );
+          expect(
+            find.ancestor(
+              of: glass,
+              matching: find.byWidgetPredicate(
+                (widget) => widget is ImageFiltered && widget.enabled,
+              ),
+            ),
+            findsNothing,
+            reason: 'Sampling the whole pill would flatten the rounded edge.',
+          );
+          final label = find.descendant(
+            of: pill,
+            matching: find.byType(CinemaNeonRegion),
+          );
+          final pixels = tester.state<CinemaNeonRegionState>(label).debugSnapshot;
+          expect(pixels.filtered, loading);
+          if (loading) {
+            expect(pixels.pixelSize, inExclusiveRange(1, 10));
+            expect(pixels.blurSigma, lessThan(2));
+          }
+        }
+      }
+
       bool filtered() =>
           tester.state<CinemaNeonDecodeState>(hd).debugSnapshot.filtersEnabled;
       expect(filtered(), true);
+      checkGlass(loading: true);
       probe.gate!.complete();
       await frames(tester, 25);
       expect(filtered(), true);
+      checkGlass(loading: true);
       expect(
         tester
             .widget<TextButton>(
@@ -1224,6 +1265,7 @@ void main() {
       posters['ready-a']!.complete(frame);
       await frames(tester, 55);
       expect(filtered(), false);
+      checkGlass(loading: false);
       expect(
         find.descendant(of: originalChip, matching: find.text('4K')),
         findsOneWidget,

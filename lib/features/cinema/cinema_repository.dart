@@ -11,6 +11,7 @@ import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_source_health.dart';
 import 'cinema_seasons.dart';
+import 'cinema_series_episodes.dart';
 
 class CinemaSourceException implements Exception {
   const CinemaSourceException(this.message);
@@ -794,7 +795,9 @@ class CinemaRepository {
         )
         .toList();
     return CinemaPage(
-      items: splitSeasons ? items.expand(cinemaSplitSeasons).toList() : items,
+      items: (splitSeasons ? items.expand(cinemaSplitSeasons) : items)
+          .map(cinemaScopedPlaybackTitle)
+          .toList(),
       categories: hideShortDramas
           ? categories.where((c) => !hidden.contains(c.id)).toList()
           : categories,

@@ -208,6 +208,32 @@ String cinemaCleanWorkTitle(String title, String releaseYear) {
   return name;
 }
 
+final _providerCategorySuffix = RegExp(
+  r'(?:[-–—|｜_·]+\s*|[（(\[【]\s*)'
+  r'(动漫|動漫|动画|動畫|电影|電影|剧集|劇集|电视剧|電視劇)'
+  r'\s*[)）\]】]?\s*$',
+);
+final _animeCategory = RegExp(r'动漫|動漫|动画|動畫');
+final _filmCategory = RegExp(r'电影|電影|片$');
+final _seriesCategory = RegExp(r'剧|劇');
+
+/// Some feeds append their category after a delimiter. Only disregard a
+/// matching catalogue label. Text such as "剧场版", "总集篇" and "下篇"
+/// remains part of the named edition.
+String cinemaProviderWorkTitle(String title, String year, String category) {
+  final name = cinemaCleanWorkTitle(title, year);
+  final suffix = _providerCategorySuffix.firstMatch(name);
+  if (suffix == null) return name;
+  final label = suffix[1]!;
+  final agrees = _animeCategory.hasMatch(label)
+      ? _animeCategory.hasMatch(category)
+      : _filmCategory.hasMatch(label)
+      ? _filmCategory.hasMatch(category)
+      : _seriesCategory.hasMatch(category);
+  final head = name.substring(0, suffix.start).trim();
+  return agrees && head.isNotEmpty ? cinemaCleanWorkTitle(head, year) : name;
+}
+
 final _hanSeparator = RegExp(
   r'(?<=[\u3400-\u9fff])[\p{P}\p{Z}\s~∼−⋅⋯]+(?=[\u3400-\u9fff])',
   unicode: true,

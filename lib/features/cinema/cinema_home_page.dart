@@ -8,6 +8,7 @@ import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_source_connections.dart';
 import 'cinema_playback_candidates.dart';
+import 'cinema_series_episodes.dart';
 import 'cinema_mobile_scaffold.dart';
 import 'cinema_movie_versions.dart';
 import 'package:flutter/services.dart';
@@ -2159,6 +2160,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       );
       return;
     }
+    title = cinemaScopedPlaybackTitle(title);
     final currentSource = _findSource(title.sourceId);
     final restoreTVSources = NakuDevice.isTV && currentSource?.enabled != true;
     if (!restoreTVSources &&
@@ -2476,10 +2478,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   CinemaPlaybackCandidate? _savedTVEpisode(CinemaHistory history) {
-    final selection = cinemaResumeSelection(history.title, history);
+    final title = cinemaScopedPlaybackTitle(history.title);
+    final selection = cinemaResumeSelection(title, history);
     if (selection == null) return null;
     return CinemaPlaybackCandidate(
-      title: history.title,
+      title: title,
       source: originalCatalogSource,
       routeIndex: selection.routeIndex,
       episodeIndex: selection.episodeIndex,
@@ -6084,6 +6087,11 @@ class _TitleDetails extends StatefulWidget {
 }
 
 class _TitleDetailsState extends State<_TitleDetails> {
+  late final _initialResume = widget.resume == null
+      ? null
+      : cinemaResumeSelection(
+          cinemaScopedPlaybackTitle(widget.title), widget.resume!,
+        );
   late final _comparison = CinemaDetailComparison(
     title: widget.title,
     source: widget.source,
@@ -6095,8 +6103,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
     preferFullHD:
         _compactQuality ||
         (NakuDevice.isTV && widget.source.id != cinemaNASSource.id),
-    initialRoute: widget.resume?.routeIndex ?? 0,
-    initialEpisode: widget.resume?.episodeIndex ?? 0,
+    initialRoute: _initialResume?.routeIndex ?? 0,
+    initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
   );
   OriginalLookup? _originalLookup;
@@ -6136,8 +6144,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _originalAnchor = episode == null ? null : t;
       _originalRoad = road;
       _originalEpisode = index;
-      _originalLabel =
-          widget.historyEpisode?.episode.name ?? episode?.name ?? '第1集';
+      final selected = widget.historyEpisode?.episode ?? episode;
+      _originalLabel = selected == null
+          ? '第1集'
+          : cinemaEpisodeLookupLabel(selected, title: t);
       final identity = widget.originalIdentity ?? widget.title;
       final subject = _originalSubject = identity.copyWith(
         aliases: {
@@ -6248,7 +6258,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
         ? _comparison.results[recommendation!.key]
         : null;
     final matches = _originalLookup?.matches;
-    final label = title.routes[route].episodes[episode].name;
+    final label = cinemaEpisodeLookupLabel(
+      title.routes[route].episodes[episode], title: title,
+    );
     final coordinate = originalEpisode(label);
     final sameEpisode =
         matches?.acceptsEpisode(label) ??
@@ -6293,7 +6305,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
-  late CinemaTitle _selectedTitle = widget.title;
+  late CinemaTitle _selectedTitle = cinemaScopedPlaybackTitle(widget.title);
   late CinemaSource _selectedSource = widget.source;
   late Future<CinemaTitle> _detail = widget.resolvedDetail
       ? Future.value(_selectedTitle)
@@ -7070,7 +7082,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   context,
                 ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
               ),
-              child: Text(label),
+              // Keep the optical material and its silhouette out of the
+              // sampling pass. Only the label decodes with the source row.
+              child: CinemaNeonRegion(
+                ready: false,
+                intensity: .25,
+                child: Text(label),
+              ),
             ),
           ),
         ),
@@ -7899,6 +7917,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             CinemaNeonDecode(
               key: const ValueKey('cinema-detail-sources-region'),
               loading: !(_hdReady(snapshot) && _uhdReady(snapshot)),
+              regional: true,
               revealOnEntry: true,
               reduceMotion: CinemaAppearanceScope.of(context).reduceMotion,
               child: _sourceControls(title, snapshot),

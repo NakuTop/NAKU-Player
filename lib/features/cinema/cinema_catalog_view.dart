@@ -155,7 +155,11 @@ List<CinemaTitle> rankCinemaSearch(
     final (index, title) = entry;
     var tier = 8, distance = 0, season = 0, family = title.key;
     for (final variant in [title, ...?variants[title.key]]) {
-      final name = cinemaCleanWorkTitle(variant.title, variant.year);
+      final name = cinemaProviderWorkTitle(
+        variant.title,
+        variant.year,
+        variant.category,
+      );
       final numbered = cinemaSeasonName(name);
       final extra = RegExp(
         '解说|解說|影评|影評|预告|預告|花絮',

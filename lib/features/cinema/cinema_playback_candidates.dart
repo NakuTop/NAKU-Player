@@ -4,10 +4,10 @@ import 'cinema_catalog_categories.dart';
 import 'cinema_grouping.dart';
 import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
-import 'cinema_original_match.dart' show originalEpisode;
 import 'cinema_movie_versions.dart';
 import 'cinema_repository.dart';
 import 'cinema_seasons.dart';
+import 'cinema_series_episodes.dart';
 import 'cinema_variety_episode.dart';
 
 /// A concrete source, route and episode. Indexes only identify a selection
@@ -152,19 +152,13 @@ int? cinemaMatchPlaybackEpisode({
                 label(e.name) == name,
           );
   }
-  final number = originalEpisode(current.episode.name);
+  final number = cinemaPlaybackEpisodeCoordinate(current.title, current.episode);
   if (number.episode != null && !_movie(current.title) && !_movie(target)) {
     final part = cinemaPlaybackEpisodePart(current.episode.name);
-    final currentSeason =
-        number.season ??
-        cinemaSeasonName(current.title.title)?.number ??
-        current.title.originalReference?.season;
-    final targetSeason =
-        cinemaSeasonName(target.title)?.number ??
-        target.originalReference?.season;
+    final currentSeason = number.season;
     final index = unique((e) {
-      final other = originalEpisode(e.name);
-      final season = other.season ?? targetSeason;
+      final other = cinemaPlaybackEpisodeCoordinate(target, e);
+      final season = other.season;
       if (currentSeason == null && season != null && season != 1) return false;
       return other.episode == number.episode &&
           part == cinemaPlaybackEpisodePart(e.name) &&
@@ -279,9 +273,9 @@ class CinemaPlaybackCatalogue {
         _sources.keys,
       ),
     );
-    if (title.routes.isNotEmpty) _loaded[title.key] = title;
+    if (title.routes.isNotEmpty) _loaded[title.key] = cinemaScopedPlaybackTitle(title);
     for (final item in this.variants) {
-      if (item.routes.isNotEmpty) _loaded[item.key] = item;
+      if (item.routes.isNotEmpty) _loaded[item.key] = cinemaScopedPlaybackTitle(item);
     }
   }
 
@@ -300,7 +294,7 @@ class CinemaPlaybackCatalogue {
       ),
     );
     for (final item in variants) {
-      if (item.routes.isNotEmpty) _loaded.putIfAbsent(item.key, () => item);
+      if (item.routes.isNotEmpty) _loaded.putIfAbsent(item.key, () => cinemaScopedPlaybackTitle(item));
     }
   }
 
@@ -333,8 +327,9 @@ class CinemaPlaybackCatalogue {
               throw const CinemaSourceException('返回的作品与当前影片不一致，请手动核对。');
             }
             _matchedAnchor = null;
-            _loaded[title.key] = detail;
-            return detail;
+            final scoped = cinemaScopedPlaybackTitle(detail);
+            _loaded[title.key] = scoped;
+            return scoped;
           })
           .catchError((Object error) {
             final message = error is TimeoutException

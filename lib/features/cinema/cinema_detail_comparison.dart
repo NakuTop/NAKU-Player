@@ -5,7 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
-import 'cinema_original_match.dart' show originalEpisode;
+import 'cinema_series_episodes.dart';
 import 'cinema_movie_versions.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_repository.dart';
@@ -157,19 +157,13 @@ class CinemaDetailComparison extends ChangeNotifier {
     ];
     if (listEquals(titles, _episodeTitles)) return _episodes;
     _episodeTitles = titles;
-    final expectedSeason =
-        cinemaSeasonName(_initialTitle.title)?.number ??
-        _initialTitle.originalReference?.season;
+    final expectedSeason = cinemaPlaybackSeason(_initialTitle);
     final numbered = <(int, int, String), CinemaPlaybackCandidate>{};
     final named = <String, CinemaPlaybackCandidate>{};
     for (final title in titles) {
-      final season =
-          cinemaSeasonName(title.title)?.number ??
-          title.originalReference?.season ??
-          expectedSeason;
       final film = _film.hasMatch(title.category);
       final series =
-          season != null ||
+          cinemaPlaybackSeason(title) != null ||
           cinemaVarietyCategory(title.category) ||
           !film && _series.hasMatch(title.category);
       final source = title.sourceId == 'douban-discovery'
@@ -180,8 +174,8 @@ class CinemaDetailComparison extends ChangeNotifier {
         final items = title.routes[r].episodes;
         for (var e = 0; e < items.length; e++) {
           final label = items[e].name.trim();
-          final coordinate = originalEpisode(label);
-          final s = coordinate.season ?? season ?? 1;
+          final coordinate = cinemaPlaybackEpisodeCoordinate(title, items[e]);
+          final s = coordinate.season ?? expectedSeason ?? 1;
           if (label.isEmpty || expectedSeason != null && s != expectedSeason) {
             continue;
           }
