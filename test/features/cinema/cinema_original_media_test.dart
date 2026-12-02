@@ -535,6 +535,49 @@ void main() {
     );
   });
 
+  test('unnumbered TV releases require the exact dated work and episode', () {
+    final work = OriginalWork(
+      names: ['南城旧事', '南城舊事', 'Old Stories of the South'],
+      years: {'1998'},
+      season: 1,
+      episode: 3,
+      episodeCount: 10,
+    );
+    expect(work.matchRelease('南城旧事 (1998) 第3集 2160p'), false);
+    expect(work.matchRelease('南城舊事 (1998) 全十集 2160p'), true);
+    expect(work.matchRelease('Old.Stories.of.the.South.1998.E03.2160p'), false);
+    for (final release in [
+      '南城旧事 第3集 2160p',
+      '南城旧事 (1998) 第4集 2160p',
+      '南城旧事 (1998) 全12集 2160p',
+      '南城旧事之后 (1998) 第3集 2160p',
+      '南城旧事 (2008) 第3集 2160p',
+      '南城旧事 (1998) 第3集 第4集 2160p',
+      '南城旧事 (1998) 第3集 1080p UHD',
+      '南城旧事 (1998) S02E03 2160p',
+    ]) {
+      expect(work.matchRelease(release), isNull, reason: release);
+    }
+    expect(
+      OriginalWork(
+        names: work.names,
+        years: work.years,
+        season: 2,
+        episode: 3,
+      ).matchRelease('南城旧事 (1998) 第3集 2160p'),
+      isNull,
+    );
+    expect(
+      OriginalWork(
+        names: work.names,
+        years: work.years,
+        season: 1,
+        episode: 3,
+      ).matchRelease('南城旧事 (1998) 全10集 2160p'),
+      isNull,
+    );
+  });
+
   test(
     'series pack labels, numbered files and multi-season folders keep the exact episode',
     () {

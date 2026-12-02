@@ -34,6 +34,7 @@ final _episodeOnly = RegExp(
       r')\s*[集话話]|(?<![a-z0-9])(?:ep(?:isode)?|e)[ ._-]*(\d{1,4})(?![a-z0-9]))',
   caseSensitive: false,
 );
+final _completeSeries = RegExp(r'全\s*(' + _digits + r')\s*[集话話]');
 final _multiple = RegExp(
   r'(?:e\d{1,4}|第\s*\d+\s*集)\s*(?:[-~至到]\s*(?:e|第)?\d|e\d)|s\d{1,2}\s*[-~]\s*s?\d',
   caseSensitive: false,
@@ -156,6 +157,14 @@ class OriginalWork {
     return false;
   }
 
+  bool _matchesDatedTitle(String prefix) {
+    final year = _year.allMatches(prefix).lastOrNull;
+    return year != null &&
+        years.contains(year[1]) &&
+        _matchesPrefix(prefix.substring(0, year.start)) &&
+        originalNameKey(prefix.substring(year.end)).isEmpty;
+  }
+
   /// Match work identity before ranking. A season pack still needs a unique
   /// member from its real manifest before it can be played.
   bool? matchRelease(String name) {
@@ -192,6 +201,24 @@ class OriginalWork {
       return null;
     }
     if (scopes.isEmpty && season == 1) {
+      // A dated first-run series may be published without a season number.
+      // Require a unique episode marker or an independently known pack size.
+      final single = _episodeOnly.allMatches(name).singleOrNull;
+      final complete = _completeSeries.allMatches(name).singleOrNull;
+      if (single != null &&
+          !_completeSeries.hasMatch(name) &&
+          originalNumber(single[1] ?? single[2]) == episode &&
+          _matchesDatedTitle(name.substring(0, single.start))) {
+        return false;
+      }
+      if (complete != null &&
+          !_episodeOnly.hasMatch(name) &&
+          episode != null &&
+          episode! <= episodeCount &&
+          originalNumber(complete[1]) == episodeCount &&
+          _matchesDatedTitle(name.substring(0, complete.start))) {
+        return true;
+      }
       final tag = _groupedEpisode(name);
       if (tag != null &&
           originalNumber(tag[1] ?? tag[2]) == episode &&

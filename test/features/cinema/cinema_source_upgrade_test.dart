@@ -223,10 +223,11 @@ void main() {
     },
   );
 
-  test('1.10 presets add Feifan and Juliang and remove Modu and 360', () {
+  test('bundled sources retain ordering and include Liangzi HLS', () {
     final sources = bundledCinemaSources;
-    final filmLibrary = Platform.isMacOS || Platform.isAndroid;
-    final presetCount = filmLibrary ? 9 : 8;
+    final filmLibrary =
+        Platform.isMacOS || Platform.isAndroid || Platform.isWindows;
+    final presetCount = filmLibrary ? 10 : 9;
     expect(sources.take(presetCount).map((source) => source.id), [
       'maccms-feifan',
       'maccms-juliang',
@@ -237,6 +238,7 @@ void main() {
       'maccms-ruyi',
       'maccms-zuid',
       if (filmLibrary) cinemaFilmLibrarySource.id,
+      cinemaLiangziSource.id,
     ]);
     expect(
       sources.skip(presetCount).every((s) => s.kind == CinemaSourceKind.kazumi),
@@ -256,6 +258,35 @@ void main() {
       source.validate();
     }
   });
+
+  test(
+    'Liangzi HLS migration appends the source once and preserves removal',
+    () async {
+      await writeLegacy(legacyLibrary([customSource]));
+      final store = CinemaStore(
+        file: file,
+        sourcePacks: [cinemaLiangziSourcePack],
+      );
+      addTearDown(store.dispose);
+      await store.load();
+      expect(store.lastError, isNull);
+      expect(store.sources.map((source) => source.toJson()), [
+        customSource.toJson(),
+        cinemaLiangziSource.toJson(),
+      ]);
+      expect(store.favorites.single.key, favorite.key);
+      expect(store.history.single.positionSeconds, 123);
+      await store.removeSource(cinemaLiangziSource.id);
+      await store.flush();
+      final reopened = CinemaStore(
+        file: file,
+        sourcePacks: [cinemaLiangziSourcePack],
+      );
+      addTearDown(reopened.dispose);
+      await reopened.load();
+      expect(reopened.sources.single.toJson(), customSource.toJson());
+    },
+  );
 
   test(
     'current upgrade preserves library, persists removal and source order',
