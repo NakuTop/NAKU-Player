@@ -8,11 +8,14 @@ import 'dart:async';
 import 'dart:collection';
 import 'package:flutter/services.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart'
+    show WidgetsBinding, WidgetsBindingObserver;
 import 'package:synchronized/synchronized.dart';
 
 import 'package:media_kit/media_kit.dart';
 
 import 'package:media_kit_video/src/utils/query_decoders.dart';
+import 'package:media_kit_video/src/video_controller/android_video_controller/output_size.dart';
 import 'package:media_kit_video/src/video_controller/platform_video_controller.dart';
 
 /// {@template android_video_controller}
@@ -23,7 +26,8 @@ import 'package:media_kit_video/src/video_controller/platform_video_controller.d
 /// The [PlatformVideoController] implementation based on native JNI & C/C++ used on Android.
 ///
 /// {@endtemplate}
-class AndroidVideoController extends PlatformVideoController {
+class AndroidVideoController extends PlatformVideoController
+    with WidgetsBindingObserver {
   /// Whether [AndroidVideoController] is supported on the current platform or not.
   static bool get supported => Platform.isAndroid;
 
@@ -34,8 +38,10 @@ class AndroidVideoController extends PlatformVideoController {
   final lock = Lock();
 
   NativePlayer get platform => player.platform as NativePlayer;
+  bool get _closing => _disposing || platform.disposed;
 
   Future<void> setProperty(String key, String value) async {
+    if (_closing) return;
     await platform.setProperty(key, value, waitForInitialization: false);
   }
 
@@ -51,6 +57,7 @@ class AndroidVideoController extends PlatformVideoController {
   /// Listener for updating the --wid property.
   Future<void> widListener() {
     return lock.synchronized(() async {
+      if (_closing) return;
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
       final androidSurfaceSizeValue = [width, height].join('x');
@@ -73,10 +80,14 @@ class AndroidVideoController extends PlatformVideoController {
       );
       // A fresh or resized output must not issue a seek into an opening HLS
       // segment or a partially cached original. Repaint a paused replacement.
-      if (widValue != '0') {
+      if (widValue != '0' && !_closing) {
         if (_hasBoundOutput && !player.state.playing &&
             player.state.position > Duration.zero) {
-          await player.seek(player.state.position);
+          try {
+            await player.seek(player.state.position);
+          } on AssertionError {
+            if (!_closing) rethrow;
+          }
         }
         _hasBoundOutput = true;
         if (!_firstOutputBound.isCompleted) _firstOutputBound.complete();
@@ -86,62 +97,82 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// [StreamSubscription] for listening to video [Rect].
   StreamSubscription<VideoParams>? videoParamsSubscription;
+  bool get _fitDisplay =>
+      configuration.vo == 'gpu' &&
+      configuration.androidAttachSurfaceAfterVideoParameters == false;
+  (int, int)? _displayPixels;
+  bool _readDisplay = true;
+  bool _disposing = false;
+
+  @override
+  void didChangeMetrics() {
+    _readDisplay = true;
+    unawaited(_updateOutput(player.state.videoParams));
+  }
 
   /// {@macro android_video_controller}
-  AndroidVideoController._(
-    super.player,
-    super.configuration,
-  ) {
+  AndroidVideoController._(super.player, super.configuration) {
     wid.addListener(widListener);
-    videoParamsSubscription = player.stream.videoParams.listen(
-      (event) => lock.synchronized(() async {
-        final int width;
-        final int height;
-        if (event.rotate == 0 || event.rotate == 180) {
-          width = event.dw ?? 0;
-          height = event.dh ?? 0;
-        } else {
-          // width & height are swapped for 90 or 270 degrees rotation.
-          width = event.dh ?? 0;
-          height = event.dw ?? 0;
-        }
-
-        final isZero = width == 0 || height == 0;
-        final isSame = width == rect.value?.width.toInt() &&
-            height == rect.value?.height.toInt();
-        if (isZero || isSame) {
-          return;
-        }
-
-        final handle = await player.handle;
-
-        final previousWindow = wid.value;
-        await _channel.invokeMethod(
-          'VideoOutputManager.SetSurfaceSize',
-          {
-            'handle': handle.toString(),
-            'width': width.toString(),
-            'height': height.toString(),
-          },
-        );
-
-        rect.value = Rect.fromLTWH(
-          0.0,
-          0.0,
-          width.toDouble(),
-          height.toDouble(),
-        );
-        if (previousWindow != null && previousWindow != 0 &&
-            previousWindow == wid.value) {
-          await setProperty('android-surface-size', '${width}x$height');
-        }
-
-        if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
-          waitUntilFirstFrameRenderedCompleter.complete();
-        }
-      }),
-    );
+    if (_fitDisplay) WidgetsBinding.instance.addObserver(this);
+    videoParamsSubscription = player.stream.videoParams.listen(_updateOutput);
   }
+
+  Future<void> _updateOutput(VideoParams event) => lock.synchronized(() async {
+    if (_closing) return;
+    final swap = event.rotate == 90 || event.rotate == 270;
+    final sourceWidth = (swap ? event.dh : event.dw) ?? 0;
+    final sourceHeight = (swap ? event.dw : event.dh) ?? 0;
+    if (sourceWidth <= 0 || sourceHeight <= 0) return;
+    if (_fitDisplay && _readDisplay) {
+      _readDisplay = false;
+      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+      try {
+        final size = await _channel.invokeListMethod<int>(
+          'Utils.GetDisplayPixels',
+          {'displayId': view?.display.id},
+        );
+        _displayPixels = size != null && size.length == 2
+            ? (size[0], size[1])
+            : null;
+      } on PlatformException {
+        // A display can be disconnected while its mode is being queried.
+        _displayPixels = null;
+      }
+    }
+    if (_closing) return;
+    final (width, height) = androidOutputSize(
+      sourceWidth,
+      sourceHeight,
+      _displayPixels,
+    );
+    final isSame =
+        width == rect.value?.width.toInt() &&
+        height == rect.value?.height.toInt();
+    if (isSame) {
+      return;
+    }
+
+    final handle = await player.handle;
+    if (_closing) return;
+    final previousWindow = wid.value;
+    await _channel.invokeMethod('VideoOutputManager.SetSurfaceSize', {
+      'handle': handle.toString(),
+      'width': width.toString(),
+      'height': height.toString(),
+    });
+
+    if (_closing) return;
+    rect.value = Rect.fromLTWH(0.0, 0.0, width.toDouble(), height.toDouble());
+    if (previousWindow != null &&
+        previousWindow != 0 &&
+        previousWindow == wid.value) {
+      await setProperty('android-surface-size', '${width}x$height');
+    }
+
+    if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
+      waitUntilFirstFrameRenderedCompleter.complete();
+    }
+  });
 
   /// {@macro android_video_controller}
   static Future<PlatformVideoController> create(
@@ -249,18 +280,17 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
-    super.dispose();
-    wid.dispose();
+    _disposing = true;
+    if (_fitDisplay) WidgetsBinding.instance.removeObserver(this);
     wid.removeListener(widListener);
-    await videoParamsSubscription?.cancel();
     final handle = await player.handle;
     _controllers.remove(handle);
-    await _channel.invokeMethod(
-      'VideoOutputManager.Dispose',
-      {
-        'handle': handle.toString(),
-      },
-    );
+    await videoParamsSubscription?.cancel();
+    super.dispose();
+    wid.dispose();
+    await _channel.invokeMethod('VideoOutputManager.Dispose', {
+      'handle': handle.toString(),
+    });
   }
 
   /// Currently created [AndroidVideoController]s.
