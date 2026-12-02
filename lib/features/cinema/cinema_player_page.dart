@@ -2039,7 +2039,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     String? selectionNotice,
     OriginalSelection? original,
     PreparedOriginal? preparedOriginal,
-    bool tvCodecFallback = false,
+    _TVOriginalDecoder tvDecoder = _TVOriginalDecoder.system,
   }) async {
     final requested = title ?? _title;
     final matching = original?.matches ?? _originalLookup?.matches;
@@ -2286,7 +2286,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           if (actual != null &&
               CinemaTVMediaEnvironment.hasBundledVideoDecoder(actual.codec) &&
               !CinemaTVMediaEnvironment.instance.supportsOriginalVideo(actual)) {
-            tvCodecFallback = true;
+            if (tvDecoder == _TVOriginalDecoder.system) {
+              tvDecoder = _TVOriginalDecoder.bundled;
+            }
             _logOriginal(_originalAttempts[request.edition.hash] ?? 0, 'decode',
                 'status=bundled-decoder codec=${actual.codec}');
           }
@@ -2366,7 +2368,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (!_isCurrent(generation)) return;
       // Each selection owns a player. A late response from an old selection
       // cannot seek, stop, or reopen the player's newer selection.
-      if (tvCodecFallback) {
+      if (tvDecoder != _TVOriginalDecoder.system) {
         await _tvDecoderRetirement;
         if (!_isCurrent(generation)) return;
       }
@@ -2381,10 +2383,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _preferences,
         widget.createPlayer,
         originalPlayback: originalPlayback,
-        tvCodecFallback: tvCodecFallback,
+        tvDecoder: tvDecoder,
         useMpvFrameSignal:
             Platform.isAndroid &&
-            (!NakuDevice.isTV || tvCodecFallback) &&
+            (!NakuDevice.isTV || tvDecoder != _TVOriginalDecoder.system) &&
             widget.createPlayer == null,
       );
       candidate.keyboardTransport = CinemaKeyboardTransport(
@@ -3930,31 +3932,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.player.stream.error.listen((message) {
         if (!current()) return;
         if (playback.player case final CinemaTVNativePlayer tv) {
-          final original = _original;
-          final stream = _originalLease;
-          final code = int.tryParse(
-            RegExp(r'（(\d+)）').firstMatch(message)?[1] ?? '',
-          );
-          final actual = original == null ? null :
-              _originalEngine.measured(original.matches, original.edition);
-          final decoderFailed = (code == 4001 || code == 4003) &&
-              actual != null &&
-              CinemaTVMediaEnvironment.hasBundledVideoDecoder(actual.codec);
-          if ((tv.lastErrorIsAudio || decoderFailed) &&
-              original != null && stream != null && !playback.tvCodecFallback) {
-            // Transfer this exact open file (and its warm alternate). A TV
-            // with a restricted system decoder can often render the same
-            // media and downmix its audio through the bundled player.
-            _originalLease = null;
-            _logOriginalDecode(playback, tv.lastErrorIsAudio ? 'audio-compatibility' : 'video-compatibility');
-            unawaited(_playEpisode(_routeIndex, _episodeIndex,
-              automatic: true,
-              resumeAt: _positionForEpisode(_routeIndex, _episodeIndex),
-              playWhenReady: _pendingPlayIntent,
-              original: original,
-              preparedOriginal: (selection: original, stream: stream),
-              tvCodecFallback: true,
-            ));
+          final code = tv.lastErrorCode;
+          final audio = tv.lastErrorIsAudio;
+          if ((audio || const {4001, 4002, 4003, 4004, 4005}.contains(code)) &&
+              _retryTVOriginalDecoder(
+                playback,
+                reason: '${audio ? 'audio' : 'video'}-compatibility code=$code',
+                decoder: audio ? _TVOriginalDecoder.bundled : _TVOriginalDecoder.software,
+              )) {
             return;
           }
           final status = int.tryParse(
@@ -3982,6 +3967,46 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
       }),
     ]);
+  }
+
+  bool _retryTVOriginalDecoder(
+    _CinemaPlayback playback, {
+    required String reason,
+    required _TVOriginalDecoder decoder,
+  }) {
+    final original = _original, stream = _originalLease;
+    if (!identical(_playback, playback) ||
+        !_isCurrent(playback.generation) ||
+        playback.player is! CinemaTVNativePlayer ||
+        playback.tvCodecFallback ||
+        original == null ||
+        stream == null) {
+      return false;
+    }
+    final actual = _originalEngine.measured(original.matches, original.edition);
+    if (decoder == _TVOriginalDecoder.software &&
+        actual != null &&
+        !CinemaTVMediaEnvironment.hasBundledVideoDecoder(actual.codec)) {
+      return false;
+    }
+
+    _logOriginalDecode(playback, reason);
+    // Transfer the open file and its prepared alternate to the new player.
+    // _playEpisode synchronously retires this generation, including late errors.
+    _originalLease = null;
+    unawaited(
+      _playEpisode(
+        _routeIndex,
+        _episodeIndex,
+        automatic: true,
+        resumeAt: _positionForEpisode(_routeIndex, _episodeIndex),
+        playWhenReady: _pendingPlayIntent,
+        original: original,
+        preparedOriginal: (selection: original, stream: stream),
+        tvDecoder: decoder,
+      ),
+    );
+    return true;
   }
 
   void _observeNativeFirstFrame(_CinemaPlayback playback) {
@@ -4061,6 +4086,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.originalStartupGuard.observe(
       deliveredBytes: read?.bytes,
       readIdle: read?.idle,
+      waitingForPayload: (read?.pending ?? 0) > 0,
       decoderInputs: player is CinemaTVNativePlayer
           ? player.diagnostics.queuedVideoInputs
           : null,
@@ -4106,8 +4132,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (decision == null) return;
       timer.cancel();
       final read = _originalLease?.readActivity;
+      final tv = playback.player;
+      final queued = tv is CinemaTVNativePlayer
+          ? tv.diagnostics.queuedVideoInputs
+          : 0;
       final waitingForData =
-          decision == CinemaOriginalStartupTimeout.noProgress &&
           read != null &&
           read.pending > 0 &&
           (read.bytes == 0 || read.idle >= const Duration(seconds: 5));
@@ -4115,13 +4144,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         playback.originalAttempt ?? 0,
         'decode',
         'status=startup-timeout reason=${decision.name} '
-        'foregroundSeconds=${guard.foregroundSeconds}',
+            'foregroundSeconds=${guard.foregroundSeconds} decoderInputs=$queued '
+            'playerBytes=${read?.bytes ?? 0} waitingReads=${read?.pending ?? 0}',
       );
+      // An accepted video sample rules out an empty input queue. Some hardware
+      // decoders report neither an error nor a first frame for that profile.
+      if ((queued > 0 ||
+              (!waitingForData &&
+                  (_originalLease?.hasPrimedMedia == true ||
+                      (read?.bytes ?? 0) > 0))) &&
+          _retryTVOriginalDecoder(
+            playback,
+            reason: 'first-frame-compatibility',
+            decoder: queued > 0
+                ? _TVOriginalDecoder.software
+                : _TVOriginalDecoder.bundled,
+          )) {
+        return;
+      }
       _fail(
         playback.generation,
-        waitingForData
-            ? '原画一直等不到后续数据，正在查找同集其他版本。'
-            : '原画未显示首帧，正在查找同集其他版本。',
+        waitingForData ? '原画一直等不到后续数据，正在查找同集其他版本。' : '原画未显示首帧，正在查找同集其他版本。',
         failure: waitingForData
             ? CinemaPlaybackFailure.transientNetwork
             : CinemaPlaybackFailure.decoder,
@@ -6556,6 +6599,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   CinemaTVOriginalStartupLabel(
                     key: ValueKey(_generation),
                     phase: _originalStartup!.phase,
+                    usingBundledDecoder: _playback?.tvCodecFallback ?? false,
+                    readActivity: () => _originalLease?.readActivity,
                     diagnostics: switch (_playback?.player) {
                       CinemaTVNativePlayer p => p.diagnostics,
                       _ => null,
@@ -8337,6 +8382,8 @@ class _CinemaStartupStatusState extends State<_CinemaStartupStatus> {
       : const SizedBox.shrink();
 }
 
+enum _TVOriginalDecoder { system, bundled, software }
+
 class _CinemaPlayback {
   _CinemaPlayback(
     this.title,
@@ -8347,11 +8394,12 @@ class _CinemaPlayback {
     this.createPlayer, {
     required this.originalPlayback,
     required this.useMpvFrameSignal,
-    required this.tvCodecFallback,
+    required this.tvDecoder,
   });
   final bool originalPlayback;
   final bool useMpvFrameSignal;
-  final bool tvCodecFallback;
+  final _TVOriginalDecoder tvDecoder;
+  bool get tvCodecFallback => tvDecoder != _TVOriginalDecoder.system;
   bool hasMpvVideoOutput = false;
   bool recoveringAudio = false;
   final failedAudioCodecs = <String>{};
@@ -8381,7 +8429,9 @@ class _CinemaPlayback {
   late final controller = VideoController(
     player,
     initializeBeforeFrame: Platform.isMacOS,
-    configuration: preferences.videoConfiguration,
+    configuration: tvDecoder == _TVOriginalDecoder.software
+        ? preferences.videoConfiguration.copyWith(hwdec: 'no')
+        : preferences.videoConfiguration,
   );
   late final liveSubtitles = CinemaLiveSubtitles(player);
   late final bufferMonitor = CinemaBufferMonitor(player);

@@ -231,11 +231,8 @@ class CinemaOriginalStreamView {
     return response;
   }
 
-  void _countRead() {
-    _readRequests++;
-    if (_pendingReads++ == 0) _lastReadProgress = _playbackReads.elapsed;
-  }
-
+  // Startup decisions follow bytes sent to the player. Background peer
+  // probes and index prefetches do not show that the decoder has read them.
   void _countBytes(int count) {
     _readBytes += count;
     _lastReadProgress = _playbackReads.elapsed;
@@ -244,17 +241,16 @@ class CinemaOriginalStreamView {
   Future<void> _loadMediaWindow(_OriginalMediaWindow window) async {
     final client = _directClient();
     _clients.add(client);
-    final timer = Timer(
-      const Duration(seconds: 10),
-      () => client.close(force: true),
-    );
-    _countRead();
+    const idleLimit = Duration(seconds: 10);
     try {
-      final response = await _requestRange(client, window.start, window.end);
-      await for (final chunk in response) {
+      final response = await _requestRange(
+        client,
+        window.start,
+        window.end,
+      ).timeout(idleLimit);
+      await for (final chunk in response.timeout(idleLimit)) {
         if (window.used + chunk.length > window.data.length) break;
         window.append(chunk);
-        _countBytes(chunk.length);
       }
     } on Exception {
       // Validated bytes already present can still serve a decoder's range.
@@ -264,8 +260,6 @@ class CinemaOriginalStreamView {
         _mediaReads.remove(window.start);
         _mediaBytes -= window.data.length;
       }
-      _pendingReads--;
-      timer.cancel();
       _clients.remove(client);
       client.close(force: true);
     }
@@ -364,6 +358,7 @@ class CinemaOriginalStreamView {
       response.headers.set('Content-Type', _contentType);
       response.contentLength = end - start;
       if (request.method == 'HEAD') return;
+      if (_readRequests++ == 0) _lastReadProgress = _playbackReads.elapsed;
       final blocks = _blocks.entries.toList()
         ..sort((a, b) => a.key.compareTo(b.key));
       int pos = start;
@@ -378,6 +373,7 @@ class CinemaOriginalStreamView {
           );
           pos += n;
           await response.flush();
+          _countBytes(n);
           continue;
         }
         if (layout != null && pos >= layout.start && pos < layout.end) {
@@ -393,10 +389,16 @@ class CinemaOriginalStreamView {
             .firstOrNull;
         if (index != null) {
           final span = index.key;
-          final bytes = await (_indexReads[span] ??= _readIndex(
-            span.start,
-            span.end,
-          ));
+          _pendingReads++;
+          final Uint8List? bytes;
+          try {
+            bytes = await (_indexReads[span] ??= _readIndex(
+              span.start,
+              span.end,
+            ));
+          } finally {
+            _pendingReads--;
+          }
           if (finished || _closed) return;
           if (bytes != null) {
             final offset = pos - index.key.start;
@@ -404,6 +406,7 @@ class CinemaOriginalStreamView {
             response.add(Uint8List.sublistView(bytes, offset, offset + count));
             pos += count;
             await response.flush();
+            _countBytes(count);
             continue;
           }
         }
@@ -425,12 +428,19 @@ class CinemaOriginalStreamView {
         if (shared != null) {
           final before = pos;
           final limit = min(last, shared.end);
-          await response.addStream(
-            shared.read(original, limit).map((chunk) {
-              pos += chunk.length;
-              return chunk;
-            }),
-          );
+          final waitsForPeer = limit > shared.loadedEnd;
+          if (waitsForPeer) _pendingReads++;
+          try {
+            await response.addStream(
+              shared.read(original, limit).map((chunk) {
+                pos += chunk.length;
+                _countBytes(chunk.length);
+                return chunk;
+              }),
+            );
+          } finally {
+            if (waitsForPeer) _pendingReads--;
+          }
           if (pos == before) throw const HttpException('原画分段未收到数据');
           await response.flush();
           continue;
@@ -440,7 +450,7 @@ class CinemaOriginalStreamView {
         // Keep a few recent windows for a decoder's repeated reads or seeks.
         final client = upstream ??= _directClient();
         _clients.add(client);
-        _countRead();
+        _pendingReads++;
         try {
           final rsp = await _requestRange(client, original, last);
           var received = 0;

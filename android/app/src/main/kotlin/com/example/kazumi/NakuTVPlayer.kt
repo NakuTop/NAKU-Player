@@ -454,7 +454,8 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 it.type == ExoPlaybackException.TYPE_RENDERER && MimeTypes.isAudio(it.rendererFormat?.sampleMimeType)
             } == true || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
-            emit(mapOf("error" to playbackError(error), "audioError" to audioError))
+            emit(mapOf("error" to playbackError(error), "errorCode" to error.errorCode,
+                "audioError" to audioError))
         }
         override fun onCues(cueGroup: CueGroup) {
             cues = cueGroup.cues.mapNotNull { it.text?.toString() }
@@ -486,7 +487,8 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                         else "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
                     compatibilityError = reason
                     player.stop()
-                    emit(mapOf("error" to reason, "audioError" to audioError))
+                    emit(mapOf("error" to reason, "audioError" to audioError,
+                        "errorCode" to PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
                 }
             }
             val rows = mutableListOf<Map<String, Any?>>()

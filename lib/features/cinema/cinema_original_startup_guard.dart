@@ -13,6 +13,7 @@ class CinemaOriginalStartupGuard {
   int _foregroundSeconds = 0;
   int _bytesAtLastProgress = 0, _decoderInputs = 0;
   int? _lastProgress, _trackAt;
+  bool _awaitingMedia = false;
   CinemaOriginalStartupTimeout? _pending;
 
   int get foregroundSeconds => _foregroundSeconds;
@@ -24,9 +25,15 @@ class CinemaOriginalStartupGuard {
   void observe({
     int? deliveredBytes,
     Duration? readIdle,
+    bool waitingForPayload = false,
     int? decoderInputs,
     required bool videoTrackReady,
   }) {
+    _awaitingMedia =
+        waitingForPayload &&
+        (deliveredBytes ?? 0) >= _minimumBytes &&
+        readIdle != null &&
+        readIdle < const Duration(seconds: 15);
     if (deliveredBytes != null &&
         deliveredBytes - _bytesAtLastProgress >= _minimumBytes) {
       _bytesAtLastProgress = deliveredBytes;
@@ -66,6 +73,7 @@ class CinemaOriginalStartupGuard {
                       : primed
                       ? 30
                       : 22) &&
+              !_awaitingMedia &&
               !hasRecentProgress
         ? CinemaOriginalStartupTimeout.noProgress
         : null;

@@ -94,7 +94,8 @@ class _OriginalFixture extends CinemaOriginalEngine {
     CancelToken cancel,
     Duration remaining,
   ) async => null;
-  _OriginalFixture({this.failAll = false, this.failHashes = const {'first'}});
+  _OriginalFixture({this.failAll = false, this.failHashes = const {'first'}, this.distinctUrls = false});
+  final bool distinctUrls;
   final Set<String> failHashes;
   final bool failAll;
   Completer<void>? openGate;
@@ -118,7 +119,7 @@ class _OriginalFixture extends CinemaOriginalEngine {
       throw const FormatException('此版本暂时无法连接');
     }
     return _OriginalFixtureStream(
-      Uri.parse('http://127.0.0.1:7777/video'),
+      Uri.parse(distinctUrls ? 'http://127.0.0.1:7777/${edition.hash}' : 'http://127.0.0.1:7777/video'),
       {},
       const OriginalFile(3, 'episode.mkv', 100),
       () async {
@@ -2099,6 +2100,151 @@ void main() {
     await unmount(tester);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  for (final fault in [
+    'unsupported',
+    'exceeds-capabilities',
+    'stalled-decoder',
+    'starved-file',
+    'both-decoders-stall',
+  ]) {
+    testWidgets('TV first segment retains its file across $fault', (
+      tester,
+    ) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      addTearDown(() => NakuDevice.isTV = wasTV);
+      const channel = MethodChannel('test/first-segment-tv');
+      final events = StreamController<dynamic>.broadcast();
+      final opened = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'open') opened.add(call);
+        return null;
+      });
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(channel, null);
+        await events.close();
+      });
+      OriginalEdition edition(String hash, int seeds) => OriginalEdition(
+        hash: hash,
+        name: 'Fixture.S01E01.2160p',
+        seeds: seeds,
+        size: 1000,
+        pack: false,
+        magnet: '',
+      );
+      final main = edition('a' * 40, 30), backup = edition('b' * 40, 6);
+      final matches = OriginalMatches(
+        OriginalWork(names: [_title.title], years: {}, season: 1, episode: 1),
+        [main, backup],
+      );
+      final starved = fault == 'starved-file';
+      final engine = _OriginalFixture(failHashes: {}, distinctUrls: true)
+        ..activity = (_) => (
+          requests: 2,
+          bytes: starved ? 0 : 2000000,
+          pending: starved ? 1 : 0,
+          idle: const Duration(seconds: 20),
+        );
+      final frames = <Player, Completer<void>>{};
+      late CinemaTVNativePlayer native;
+      await mount(
+        tester,
+        {},
+        viewport: const Size(1280, 720),
+        stallFirst: true,
+        initialPosition: 47,
+        initialOriginal: (matches: matches, edition: main),
+        originalEngine: engine,
+        originalSearch: _OriginalIndexFixture(matches),
+        originalFrameSignal: (player) => frames[player]!.future,
+        playerFactory: (config) {
+          late final Player player;
+          if (frames.isEmpty) {
+            player = native = CinemaTVNativePlayer(
+              configuration: config,
+              channel: channel,
+              events: events.stream,
+            );
+          } else {
+            final backend = _Backend(
+              config,
+              videoWidth: 3840,
+              videoHeight: 1600,
+            );
+            backends.add(backend);
+            player = _Player(backend);
+          }
+          frames[player] = Completer<void>();
+          return player;
+        },
+      );
+      await tester.pump();
+      expect(opened, hasLength(1));
+      expect(engine.released, isEmpty);
+      if (fault == 'unsupported' || fault == 'exceeds-capabilities') {
+        events.add({
+          'id': native.id,
+          'audioError': false,
+          if (fault == 'exceeds-capabilities') 'errorCode': 4004,
+          'error': fault == 'unsupported'
+              ? '轨道不支持（4005）'
+              : 'decoder rejected format',
+        });
+      } else if (!starved) {
+        events.add({
+          'id': native.id,
+          'tvDiagnostics': {
+            'time': 1000,
+            'segment': 1,
+            'phase': 'starting',
+            'queuedVideoInputs': 5,
+            'decoderActive': true,
+          },
+        });
+      }
+      for (var i = 0; i < 58 && backends.isEmpty; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 10)),
+        );
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.pump();
+      expect(backends, hasLength(1));
+      expect(engine.attempts, [main.hash, backup.hash]);
+      expect(engine.released, starved ? [main.hash] : isEmpty);
+      expect(
+        backends.single.opened?.uri,
+        starved
+            ? 'http://127.0.0.1:7777/${backup.hash}'
+            : opened.single.arguments['url'],
+      );
+      expect(backends.single.opened?.start, const Duration(seconds: 47));
+      if (fault == 'both-decoders-stall') {
+        final abandoned = frames.values.last;
+        for (var i = 0; i < 60 && backends.length < 2; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 10)),
+          );
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(backends, hasLength(2));
+        expect(
+          backends.last.opened?.uri,
+          'http://127.0.0.1:7777/${backup.hash}',
+        );
+        expect(engine.released, [main.hash]);
+        abandoned.complete();
+      }
+      frames.values.last.complete();
+      await tester.pump();
+      expect(engine.released, [
+        starved || fault == 'both-decoders-stall' ? main.hash : backup.hash,
+      ]);
+      await unmount(tester);
+      expect(engine.released, unorderedEquals([main.hash, backup.hash]));
+    });
+  }
 
   for (final firstStalls in [false, true]) {
     testWidgets(

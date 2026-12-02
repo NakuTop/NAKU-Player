@@ -83,17 +83,72 @@ Future<Uint8List> _collect(HttpClientResponse response) async {
 }
 
 void main() {
-  test('retiring a losing original closes an in-flight read and its waiters', () async {
-    const size = 768 * 1024;
-    final origin = await _Origin.start(size, pauseAt: 65536);
-    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
-    addTearDown(origin.close);
-    final pending = view.warmPlayback(start: 0, length: size,
-        timeout: const Duration(seconds: 10));
-    await origin.firstPacket.future.timeout(const Duration(seconds: 3));
-    await view.close().timeout(const Duration(seconds: 3));
-    await pending.timeout(const Duration(seconds: 3));
-  });
+  test(
+    'retiring a losing original closes an in-flight read and its waiters',
+    () async {
+      const size = 768 * 1024;
+      final origin = await _Origin.start(size, pauseAt: 65536);
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        size,
+        null,
+        {},
+      );
+      addTearDown(origin.close);
+      final pending = view.warmPlayback(
+        start: 0,
+        length: size,
+        timeout: const Duration(seconds: 10),
+      );
+      await origin.firstPacket.future.timeout(const Duration(seconds: 3));
+      await view.close().timeout(const Duration(seconds: 3));
+      await pending.timeout(const Duration(seconds: 3));
+    },
+  );
+
+  test(
+    'a slow but steadily delivered range survives ten seconds of total reading',
+    () async {
+      const chunkSize = 64 * 1024, size = 3 * chunkSize;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final res = request.response
+          ..bufferOutput = false
+          ..statusCode = 206
+          ..contentLength = size
+          ..headers.set('Content-Range', 'bytes 0-${size - 1}/$size');
+        try {
+          for (var i = 0; i < 3; i++) {
+            if (i > 0)
+              await Future<void>.delayed(const Duration(milliseconds: 5300));
+            res.add(Uint8List(chunkSize)..[0] = i);
+            await res.flush();
+          }
+          await res.close();
+        } on Exception {
+          // A failing assertion can tear down the client before all three writes.
+        }
+      });
+      final view = await CinemaOriginalStreamView.open(
+        Uri.http('127.0.0.1:${server.port}', '/film'),
+        size,
+        null,
+        {},
+      );
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await server.close(force: true);
+      });
+      final bytes = await _collect(
+        await _range(client, view.url, 'bytes=0-${size - 1}'),
+      );
+      expect(bytes.length, size);
+      expect([bytes[0], bytes[chunkSize], bytes[2 * chunkSize]], [0, 1, 2]);
+      expect(view.readActivity.bytes, size);
+    },
+  );
 
   test(
     'measures fresh MP4 bytes and hands the same unfinished range to the decoder',
@@ -122,6 +177,12 @@ void main() {
       await origin.firstPacket.future;
       final observed = await sample;
       expect(observed?.bytes, 64 * kib);
+      expect(
+        view.readActivity.bytes,
+        0,
+        reason: 'a speculative peer sample has no decoder',
+      );
+      expect(view.readActivity.pending, 0);
       expect(origin.ranges, [(start: 128 * kib, end: 512 * kib)]);
       expect(view.url.path, endsWith('/video.mp4'));
 
@@ -144,7 +205,11 @@ void main() {
         Uint8List.sublistView(origin.data, 0, 512 * kib),
       );
       expect(view.readActivity.requests, 1);
-      expect(view.readActivity.bytes, 384 * kib);
+      expect(
+        view.readActivity.bytes,
+        512 * kib,
+        reason: 'the decoder also received the already cached 128 KiB',
+      );
       expect(
         await view.warmPlayback(
           start: 0,

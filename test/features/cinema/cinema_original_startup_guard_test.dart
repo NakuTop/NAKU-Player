@@ -25,6 +25,34 @@ void main() {
     }
   });
 
+  test(
+    'an in-flight range that already supplied media survives a short peer gap',
+    () {
+      final guard = CinemaOriginalStartupGuard();
+      for (var second = 0; second < 15; second++) {
+        guard.observe(
+          deliveredBytes: 1024 * 1024,
+          waitingForPayload: true,
+          readIdle: Duration(seconds: second),
+          videoTrackReady: false,
+        );
+        expect(tick(guard), isNull);
+      }
+      for (var second = 15; second <= 16; second++) {
+        guard.observe(
+          deliveredBytes: 1024 * 1024,
+          waitingForPayload: true,
+          readIdle: Duration(seconds: second),
+          videoTrackReady: false,
+        );
+        expect(
+          tick(guard),
+          second == 15 ? isNull : CinemaOriginalStartupTimeout.noProgress,
+        );
+      }
+    },
+  );
+
   test('standby takes over only after confirming no input progress', () {
     final guard = CinemaOriginalStartupGuard();
     for (var second = 1; second <= 12; second++) {
