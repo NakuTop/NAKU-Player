@@ -84,11 +84,13 @@ void main() {
   Completer<void>? gate;
   Completer<void>? started;
   Completer<void>? relayStarted;
+  Completer<void>? finishLargeSegment;
   setUp(() async {
     online = true;
     gate = null;
     started = null;
     relayStarted = null;
+    finishLargeSegment = null;
     hits.clear();
     directory = await Directory.systemTemp.createTemp('naku-buffer-cache-');
     origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -103,6 +105,14 @@ void main() {
           request.response.write(
             '#EXTM3U\n#EXTINF:10,\nseg.ts\n${request.uri.path.contains('live') ? '' : '#EXT-X-ENDLIST\n'}',
           );
+          return;
+        }
+        final remainder = finishLargeSegment;
+        if (remainder != null) {
+          request.response.contentLength = 33 * 1024 * 1024;
+          request.response.add(data);
+          await request.response.flush();
+          await remainder.future;
           return;
         }
         if (started != null && !started!.isCompleted) started!.complete();
@@ -165,6 +175,62 @@ void main() {
       client.close(force: true);
     }
   }
+
+  test(
+    'oversized fragments stream before EOF without blocking a second client',
+    () async {
+      final opened = (await cache.open(
+        url('vod.m3u8'),
+        {},
+        backgroundPrefetchAllowed: false,
+      ))!;
+      final media = Uri.parse(
+        String.fromCharCodes(
+          await read(opened.url),
+        ).split('\n').firstWhere((line) => line.startsWith('http')),
+      );
+      finishLargeSegment = Completer<void>();
+      final first = HttpClient();
+      final second = HttpClient();
+      final reads = <StreamIterator<List<int>>>[];
+      const timeout = Duration(seconds: 2);
+      Future<void> receivePrefix(HttpClient client, String name) async {
+        final request = await client.getUrl(media).timeout(timeout);
+        final response = await request.close().timeout(
+          timeout,
+          onTimeout: () =>
+              throw TimeoutException('$name fragment response headers: $hits'),
+        );
+        expect(response.statusCode, 200);
+        expect(response.contentLength, 33 * 1024 * 1024);
+        final chunks = StreamIterator<List<int>>(response);
+        reads.add(chunks);
+        expect(
+          await chunks.moveNext().timeout(
+            timeout,
+            onTimeout: () =>
+                throw TimeoutException('$name first fragment bytes: $hits'),
+          ),
+          isTrue,
+        );
+        expect(chunks.current, data.take(chunks.current.length));
+      }
+
+      try {
+        await receivePrefix(first, 'first');
+        await receivePrefix(second, 'second');
+        expect(hits['/seg.ts'], 2);
+      } finally {
+        first.close(force: true);
+        second.close(force: true);
+        finishLargeSegment!.complete();
+        for (final read in reads) {
+          await read.cancel();
+        }
+        await opened.session.close();
+      }
+    },
+  );
 
   test(
     'TV initial prefetch suspension leaves manifest and requested segments available',

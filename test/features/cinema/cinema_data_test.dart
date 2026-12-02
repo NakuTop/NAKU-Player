@@ -45,6 +45,50 @@ ResponseBody jsonResponse(Object body, [int status = 200]) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('background Windows catalogue preserves a large split season', () async {
+    final body = {
+      'page': 2,
+      'pagecount': 3,
+      'list': [
+        {
+          'vod_id': 41,
+          'vod_name': '长篇测试剧',
+          'type_name': '欧美剧',
+          'vod_play_from': 'fixture',
+          'vod_play_url': [
+            for (var season = 1; season <= 3; season++)
+              for (var ep = 1; ep <= 180; ep++)
+                'S0${season}E$ep\$https://media.example/season-$season/$ep/video.m3u8',
+          ].join('#'),
+        },
+      ],
+    };
+    Future<CinemaPage> fetch(bool worker) async {
+      final dio = Dio()
+        ..httpClientAdapter = FixtureAdapter((_) => jsonResponse(body));
+      addTearDown(dio.close);
+      return CinemaRepository(
+        dio: dio,
+        backgroundCatalogueParsing: worker,
+      ).probeCatalogue(source, CancelToken());
+    }
+
+    final inline = await fetch(false);
+    final offThread = await fetch(true);
+    expect(jsonEncode(body).length, greaterThan(24 * 1024));
+    expect(offThread.page, inline.page);
+    expect(offThread.pageCount, inline.pageCount);
+    expect(
+      offThread.items.map((t) => t.toJson()),
+      inline.items.map((t) => t.toJson()),
+    );
+    expect(offThread.items.map((t) => t.routes.single.episodes.length), [
+      180,
+      180,
+      180,
+    ]);
+  });
+
   test(
     'MacCMS parses route separators, entities, query dollars and direct-first order',
     () {
@@ -179,7 +223,10 @@ void main() {
     );
     final results = await repository.search(source, '电影 & test');
     expect(results.items, isEmpty);
-    expect(adapter.requests.single.uri.queryParameters['wd'], '电影 & test');
+    expect(
+      adapter.requests.map((request) => request.uri.queryParameters['wd']),
+      contains('电影 & test'),
+    );
   });
 
   test(

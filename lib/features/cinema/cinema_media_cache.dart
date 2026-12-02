@@ -803,35 +803,38 @@ class CinemaMediaCache extends ChangeNotifier {
         upstream.headers.value('content-length') ?? '',
       );
       if (length != null) response.contentLength = length;
-      var builder = cache ? BytesBuilder(copy: false) : null;
-      final saved = cache && !_pending.containsKey(storeKey)
+      if (request.method == 'HEAD') return;
+      const cacheLimit = 32 * 1024 * 1024;
+      var builder = cache && (length == null || length <= cacheLimit)
+          ? BytesBuilder(copy: false)
+          : null;
+      final saved = builder != null && !_pending.containsKey(storeKey)
           ? Completer<File?>()
           : null;
       if (saved != null) _pending[storeKey] = saved.future;
       try {
-        await for (final chunk in upstream.data!.stream) {
-          if (session.closed) {
-            token.cancel();
-            break;
-          }
-          session.downloadedBytes += chunk.length;
-          if (builder != null) {
-            if (builder.length + chunk.length > 32 * 1024 * 1024) {
-              builder = null;
-            } else {
-              builder.add(chunk);
+        // The HTTP sink pauses upstream when the decoder is busy. Send the
+        // first bytes promptly without flushing on every network packet.
+        response.bufferOutput = false;
+        await response.addStream(
+          upstream.data!.stream.takeWhile((_) => !session.closed).map((chunk) {
+            session.downloadedBytes += chunk.length;
+            final pending = builder;
+            if (pending != null) {
+              if (pending.length + chunk.length > cacheLimit) {
+                builder = null;
+              } else {
+                pending.add(chunk);
+              }
             }
-          }
-          if (request.method != 'HEAD') {
-            response.add(chunk);
-            await response.flush();
-          } else {
-            token.cancel();
-            break;
-          }
-        }
-        if (builder != null && builder.length > 0 && !token.isCancelled) {
-          final file = await _store(storeKey, builder.takeBytes(), session);
+            return chunk;
+          }),
+        );
+        if (session.closed) token.cancel();
+        await response.flush();
+        final bytes = builder;
+        if (bytes != null && bytes.length > 0 && !token.isCancelled) {
+          final file = await _store(storeKey, bytes.takeBytes(), session);
           saved?.complete(file);
         }
       } finally {

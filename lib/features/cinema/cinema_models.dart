@@ -1,4 +1,5 @@
 import 'package:html/parser.dart' as html;
+
 import 'cinema_media_identity.dart';
 
 enum CinemaSourceKind { maccms, kazumi, direct }
@@ -578,9 +579,18 @@ List<Map<String, dynamic>> jsonMaps(Object? value) => value is List
           .map((item) => Map<String, dynamic>.from(item))
           .toList()
     : [];
+final _cinemaPlainText = RegExp(r'^[^<&\x00]*$');
+final _cinemaWhitespace = RegExp(r'\s+');
+
 String cleanCinemaText(Object? value) {
+  final text = textValue(value);
+  // Most provider fields and media addresses contain plain text. Keep HTML
+  // sanitizing and entity decoding for fields that can exercise either.
+  if (_cinemaPlainText.hasMatch(text)) {
+    return text.replaceAll(_cinemaWhitespace, ' ').trim();
+  }
   final fragment = html.parseFragment(
-    textValue(value).replaceAll(
+    text.replaceAll(
       RegExp(
         r'</?(p|div|br|li|h[1-6]|tr|td)(\s[^>]*)?/?>',
         caseSensitive: false,
@@ -591,5 +601,5 @@ String cleanCinemaText(Object? value) {
   for (final node in fragment.querySelectorAll('script,style')) {
     node.remove();
   }
-  return (fragment.text ?? '').replaceAll(RegExp(r'\s+'), ' ').trim();
+  return (fragment.text ?? '').replaceAll(_cinemaWhitespace, ' ').trim();
 }
