@@ -586,6 +586,11 @@ class CinemaOriginalSearch {
         orElse: () => primary,
       );
       final coordinate = work.series ? 'S${s}E$e' : '2160p';
+      final datedFirstSeason =
+          work.season == 1 &&
+              cinemaSeasonName(cinemaCleanWorkTitle(t.title, t.year)) == null
+          ? work.years.firstOrNull
+          : null;
       await Future.wait([
         for (final query in {
           if (work.imdbId.isNotEmpty) work.imdbId,
@@ -616,6 +621,11 @@ class CinemaOriginalSearch {
           }),
         if (chineseName != null) byName('$chineseName $coordinate 中字', true),
         byName('$internationalName $coordinate CHS', false),
+        if (datedFirstSeason != null)
+          for (final name in {chineseName ?? primary, internationalName}) ...[
+            byName('$name $datedFirstSeason 2160p', true),
+            byName('$name $datedFirstSeason', false),
+          ],
         if (work.series) ...[
           byName('$internationalName S$s CHS', true),
           // Subtitle groups index individual episodes by number without an SxxExx tag.
