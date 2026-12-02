@@ -13,6 +13,14 @@ import 'cinema_video_metadata.dart';
 class CinemaTVMediaEnvironment {
   CinemaTVMediaEnvironment({this.reader, this.supported, this.now});
   static final instance = CinemaTVMediaEnvironment();
+  static final _phoneOriginals = CinemaTVMediaEnvironment(
+    supported: () => Platform.isAndroid,
+  );
+  static CinemaTVMediaEnvironment? get originalPlayback => NakuDevice.isTV
+      ? instance
+      : Platform.isAndroid
+      ? _phoneOriginals
+      : null;
   final Future<Map<String, dynamic>> Function()? reader;
   final bool Function()? supported;
   final DateTime Function()? now;
@@ -118,7 +126,8 @@ class CinemaTVMediaEnvironment {
     }
     final size = sizeFor(result.codec);
     // An old bridge has no capability snapshot; do not invent codec support.
-    if (_snapshot['decoderCapabilities'] is! List) return true;
+    final codecs = _snapshot['decoderCapabilities'];
+    if (codecs is! List || codecs.isEmpty) return true;
     return size != null &&
         result.width! <= size.width &&
         result.height! <= size.height;
@@ -150,6 +159,10 @@ class CinemaTVMediaEnvironment {
     );
   }
 
+  // Both Android packages bundle libavcodec for these common original files.
+  static bool hasBundledVideoDecoder(String codec) =>
+      const {'AVC', 'H.264', 'HEVC', 'H.265'}.contains(codec.toUpperCase());
+
   /// Release names describe the encode only provisionally. A missing hardware
   /// snapshot cannot rule out a release, and hybrid DV/HDR10 remains playable.
   int originalCompatibility(OriginalEdition edition) {
@@ -163,9 +176,13 @@ class CinemaTVMediaEnvironment {
         : RegExp(r'(?:x264|h[ .]?264|avc)').hasMatch(name)
         ? 'AVC'
         : '';
+    var rank = 0;
     if (codecs is List && codecs.isNotEmpty && codec.isNotEmpty) {
       final size = sizeFor(codec);
-      if (size == null || (size.width < 3840 && size.height < 2160)) return -1;
+      if (size == null || (size.width < 3840 && size.height < 2160)) {
+        if (!hasBundledVideoDecoder(codec)) return -1;
+        rank = 2;
+      }
     }
     final display = _snapshot['displayCapabilities'];
     final dv = RegExp(r'(?:\bdv\b|dovi|dolby[ ._-]*vision)').hasMatch(name);
@@ -182,10 +199,32 @@ class CinemaTVMediaEnvironment {
       if (!RegExp(
         r'hdr10|hdr[ ._-]*10|hybrid|hdr[ ._-]+dv|dv[ ._-]+hdr',
       ).hasMatch(name)) {
-        return 1;
+        if (rank < 1) rank = 1;
       }
     }
-    return 0;
+    if (rank == 0 &&
+        display is Map &&
+        display['known'] == true &&
+        display['hdr10'] != true &&
+        display['dolbyVision'] != true &&
+        RegExp(r'\bhdr(?:[ ._-]*10)?\b').hasMatch(name) &&
+        !RegExp(r'\bsdr\b').hasMatch(name)) {
+      rank = 1;
+    }
+    final audioDecoders = _snapshot['audioDecoders'];
+    if (audioDecoders is List &&
+        audioDecoders.isNotEmpty &&
+        !RegExp(r'\b(?:aac|flac|opus|mp3)(?=\b|[257]\.[01])').hasMatch(name)) {
+      final mime = RegExp(r'\b(?:truehd|true[ ._-]hd)\b').hasMatch(name)
+          ? 'audio/true-hd'
+          : RegExp(r'\bdts(?:[ ._-]?(?:hd|ma|x))?\b').hasMatch(name)
+          ? 'audio/vnd.dts'
+          : RegExp(r'\b(?:ddp|eac3|e-ac-3)(?:\d|\b)').hasMatch(name)
+          ? 'audio/eac3'
+          : null;
+      if (mime != null && !audioDecoders.contains(mime) && rank < 1) rank = 1;
+    }
+    return rank;
   }
 
   /// Manifest hints eliminate unsupported DV-only variants before a speed

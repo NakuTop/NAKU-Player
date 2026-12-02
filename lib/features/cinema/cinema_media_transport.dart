@@ -202,10 +202,7 @@ class CinemaMediaProbeResult {
         h <= 0) {
       return 0;
     }
-    if (w >= 7680 || h >= 4320) return 4320;
-    if (w >= 3840 || h >= 2160) return 2160;
-    if (h >= 1080) return 1080;
-    return h;
+    return cinemaVideoQualityTier(w, h);
   }
 
   String get qualityLabel => confirmedQualityTier == 0

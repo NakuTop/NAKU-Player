@@ -10,6 +10,18 @@ import 'cinema_video_metadata_test.dart'
     show metadataBox, metadataMp4, metadataTs;
 
 void main() {
+  test('wide cinema crops use the measured HD tier while HD labels and smaller pictures do not', () {
+    int tier(int width, int height, [CinemaQualityEvidence evidence = CinemaQualityEvidence.videoHeader]) =>
+        CinemaMediaProbeResult(ok: true, elapsedMs: 1, width: width, height: height,
+            qualityEvidence: evidence).confirmedQualityTier;
+    expect(tier(1920, 800), 1080);
+    expect(tier(1920, 816), 1080);
+    expect(tier(1440, 1080), 1080);
+    expect(tier(1280, 720), 720);
+    expect(tier(1920, 400), 400);
+    expect(tier(3840, 1608), 2160);
+    expect(tier(1920, 800, CinemaQualityEvidence.unknown), 0);
+  });
   late HttpServer server;
   late Dio dio;
   final hits = <String, int>{};

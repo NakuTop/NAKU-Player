@@ -180,6 +180,23 @@ class CinemaOriginalEngine {
     _tracks[_key(m, e)] = v;
   }
 
+  // Starting one helper is shared by every candidate and precedes peer timing.
+  Future<void> prepareForPlayback() async {
+    _idle?.cancel();
+    await _start();
+    _retireWhenIdle();
+  }
+
+  void _retireWhenIdle() {
+    if (_users != 0) return;
+    _idle?.cancel();
+    _idle = Timer(const Duration(seconds: 3), () {
+      if (_users == 0) {
+        _stopping = _stop().whenComplete(() => _stopping = null);
+      }
+    });
+  }
+
   Future<void> _start() async {
     await _stopping;
     if (_process != null && _base != null && _boot == null) return;
@@ -198,6 +215,32 @@ class CinemaOriginalEngine {
         '${root.path}/accs.db',
       ).writeAsString(jsonEncode({'naku': secret}), flush: true);
       final disk = await Directory('${root.path}/cache').create();
+      final profile = <String, dynamic>{
+        'StoreSettingsInJson': true,
+        'UseDisk': true,
+        'CacheSize': 128 << 20,
+        'PreloadCache': 4,
+        'ReaderReadAHead': 85,
+        'TorrentsSavePath': disk.path,
+        'RemoveCacheOnDrop': true,
+        'DisableUpload': true,
+        'DisableUPNP': true,
+        'EnableDLNA': false,
+        'EnableLPD': false,
+        'EnableBonjour': false,
+        'TrackTimecode': false,
+        'ConnectionsLimit': 45,
+        'TorrentDisconnectTimeout': 30,
+        'RetrackersMode': 0,
+        'DefaultTrackers': '',
+        'TrackersListURL': '',
+        'ResponsiveMode': true,
+      };
+      // TorrServer reads this session's profile before opening its listener.
+      // Changing it through /settings after launch restarts the peer engine.
+      await File(
+        '${root.path}/settings.json',
+      ).writeAsString(jsonEncode({'BitTorr': profile}), flush: true);
       final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
           port = socket.port;
       await socket.close();
@@ -232,8 +275,8 @@ class CinemaOriginalEngine {
         }),
       );
       Map? settings;
-      final end = DateTime.now().add(const Duration(seconds: 8));
-      while (!exited && DateTime.now().isBefore(end)) {
+      final boot = Stopwatch()..start();
+      while (!exited && boot.elapsed < const Duration(seconds: 24)) {
         try {
           settings = await _post('/settings', {'action': 'get'}) as Map;
           break;
@@ -242,35 +285,22 @@ class CinemaOriginalEngine {
         }
       }
       if (settings == null) throw const FormatException('本机原画引擎启动超时');
-      await _post('/settings', {
-        'action': 'set',
-        'sets': {
-          ...settings,
-          'UseDisk': true,
-          'CacheSize': 128 << 20,
-          'PreloadCache': 4,
-          'ReaderReadAHead': 85,
-          'TorrentsSavePath': disk.path,
-          'RemoveCacheOnDrop': true,
-          'DisableUpload': true,
-          'DisableUPNP': true,
-          'EnableDLNA': false,
-          'EnableLPD': false,
-          'EnableBonjour': false,
-          'TrackTimecode': false,
-          'ConnectionsLimit': 45,
-          'RetrackersMode': 0,
-          'DefaultTrackers': '',
-          'TrackersListURL': '',
-          'ResponsiveMode': true,
-        },
-      });
-      final checked = await _post('/settings', {'action': 'get'});
-      if (checked is! Map ||
-          checked['UseDisk'] != true ||
-          checked['DisableUpload'] != true ||
-          checked['TorrentsSavePath'] != disk.path) {
-        throw const FormatException('本机缓存未就绪');
+      bool configured(Map values) =>
+          values['UseDisk'] == true &&
+          values['DisableUpload'] == true &&
+          values['TorrentsSavePath'] == disk.path &&
+          values['PreloadCache'] == profile['PreloadCache'] &&
+          values['CacheSize'] == profile['CacheSize'] &&
+          values['RetrackersMode'] == profile['RetrackersMode'];
+      if (!configured(settings)) {
+        await _post('/settings', {
+          'action': 'set',
+          'sets': {...settings, ...profile},
+        }, timeout: const Duration(seconds: 24));
+        final checked = await _post('/settings', {'action': 'get'});
+        if (checked is! Map || !configured(checked)) {
+          throw const FormatException('本机缓存未就绪');
+        }
       }
     } catch (_) {
       await _stop();
@@ -278,7 +308,11 @@ class CinemaOriginalEngine {
     }
   }
 
-  Future<dynamic> _post(String path, Map<String, dynamic> data) async {
+  Future<dynamic> _post(
+    String path,
+    Map<String, dynamic> data, {
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
     final client = _client, base = _base;
     if (client == null || base == null) throw const FormatException('原画引擎已关闭');
     final req = await client
@@ -289,7 +323,7 @@ class CinemaOriginalEngine {
     req.headers.contentType = ContentType.json;
     req.add(utf8.encode(jsonEncode(data)));
     final deadline = Timer(
-      const Duration(seconds: 5),
+      timeout,
       () => req.abort(TimeoutException('原画引擎响应超时')),
     );
     try {
@@ -352,13 +386,8 @@ class CinemaOriginalEngine {
           } catch (_) {}
         });
       }
-      if (--_users == 0) {
-        _idle = Timer(const Duration(seconds: 3), () {
-          if (_users == 0) {
-            _stopping = _stop().whenComplete(() => _stopping = null);
-          }
-        });
-      }
+      _users--;
+      _retireWhenIdle();
     }
 
     void check() {

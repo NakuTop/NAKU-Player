@@ -477,9 +477,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }) => _originalEngine.preferred(
     matches,
     excluding: {..._triedOriginals, ...attempted},
-    compatibility: NakuDevice.isTV
-        ? CinemaTVMediaEnvironment.instance.originalCompatibility
-        : null,
+    compatibility: CinemaTVMediaEnvironment.originalPlayback?.originalCompatibility,
   );
 
   OriginalSelection? _nextOriginal() =>
@@ -540,9 +538,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   OriginalPlaybackRace _startOriginalRace(OriginalSelection first) {
     final pinned = _pinnedOriginalVersion;
-    final television = NakuDevice.isTV
-        ? CinemaTVMediaEnvironment.instance
-        : null;
+    final device = CinemaTVMediaEnvironment.originalPlayback;
     late final OriginalPlaybackRace race;
     race = OriginalPlaybackRace(
       first: first,
@@ -551,7 +547,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           : _originalEngine.alternate(
               first,
               excluding: _triedOriginals,
-              compatibility: television?.originalCompatibility,
+              compatibility: device?.originalCompatibility,
             ),
       firstExclusive: pinned,
       hedgeDelay: Duration.zero,
@@ -589,7 +585,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ? null
                 : (v) =>
                       (v.width >= 3840 || v.height >= 2160) &&
-                      (television?.supportsOriginalVideo(v) ?? true),
+                      (!NakuDevice.isTV ||
+                          (device?.supportsOriginalVideo(v) ?? true) ||
+                          CinemaTVMediaEnvironment.hasBundledVideoDecoder(v.codec)),
             onStage: (next) {
               if (!identical(_originalRace, race) || cancel.isCancelled) return;
               final now = clock.elapsed;
@@ -690,7 +688,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       now: _tvBackgroundNow,
       position: playback.position,
       bufferedUntil: playback.player.state.buffer,
-      ready: playback.ready && !_loading && !_closing,
+      ready: playback.ready && playback.firstFrameRendered && !_loading && !_closing,
       playing: playback.player.state.playing,
       buffering: playback.player.state.buffering,
       foreground:
@@ -1521,7 +1519,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _automaticProbePending =
         automaticSelection &&
         _qualityMode == null &&
-        !(_compareMacRoutes && initial && widget.measuredQuality?.ok == true);
+        !((_compareMacRoutes || Platform.isAndroid) &&
+            initial && widget.measuredQuality?.ok == true);
     _probeResults.clear();
     if (initial && widget.measuredQuality != null &&
         _qualityMode != CinemaPlaybackQuality.fullHD) {
@@ -2040,6 +2039,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     String? selectionNotice,
     OriginalSelection? original,
     PreparedOriginal? preparedOriginal,
+    bool tvCodecFallback = false,
   }) async {
     final requested = title ?? _title;
     final matching = original?.matches ?? _originalLookup?.matches;
@@ -2232,9 +2232,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
         var ready = preparedOriginal;
         if (ready == null) {
-          if (NakuDevice.isTV) {
-            await CinemaTVMediaEnvironment.instance.refresh();
+          if (Platform.isAndroid) {
+            setState(() => _originalStartup = (
+              generation: generation, phase: OriginalStartupPhase.startingEngine,
+            ));
+            final boot = Stopwatch()..start();
+            await _originalEngine.prepareForPlayback();
+            if (!_isCurrent(generation)) return;
+            KazumiLogger().i('Cinema original stage=engine status=ready '
+                'ms=${boot.elapsedMilliseconds}', forceLog: true);
           }
+          await CinemaTVMediaEnvironment.originalPlayback?.refresh();
           if (!_isCurrent(generation)) return;
           final matches = _originalLookup?.matches ?? request.matches;
           if (!_pinnedOriginalVersion) {
@@ -2273,6 +2281,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
         _title = selectedTitle;
         _originalLease = stream;
+        if (NakuDevice.isTV) {
+          final actual = _originalEngine.measured(request.matches, request.edition);
+          if (actual != null &&
+              CinemaTVMediaEnvironment.hasBundledVideoDecoder(actual.codec) &&
+              !CinemaTVMediaEnvironment.instance.supportsOriginalVideo(actual)) {
+            tvCodecFallback = true;
+            _logOriginal(_originalAttempts[request.edition.hash] ?? 0, 'decode',
+                'status=bundled-decoder codec=${actual.codec}');
+          }
+        }
         mediaUrl = stream.url.toString();
         mediaHeaders = stream.headers;
       } else if (nas) {
@@ -2348,6 +2366,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (!_isCurrent(generation)) return;
       // Each selection owns a player. A late response from an old selection
       // cannot seek, stop, or reopen the player's newer selection.
+      if (tvCodecFallback) {
+        await _tvDecoderRetirement;
+        if (!_isCurrent(generation)) return;
+      }
       final originalPlayback =
           Platform.isMacOS &&
           (original != null || localFile != null && route.name == '原画');
@@ -2359,10 +2381,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _preferences,
         widget.createPlayer,
         originalPlayback: originalPlayback,
-        useMpvOriginalFrameSignal:
-            original != null &&
+        tvCodecFallback: tvCodecFallback,
+        useMpvFrameSignal:
             Platform.isAndroid &&
-            !NakuDevice.isTV &&
+            (!NakuDevice.isTV || tvCodecFallback) &&
             widget.createPlayer == null,
       );
       candidate.keyboardTransport = CinemaKeyboardTransport(
@@ -2593,7 +2615,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
           if (cached != null) {
             candidate.cacheSession = cached.session;
-            if (Platform.isMacOS) {
+            if (Platform.isMacOS || Platform.isAndroid) {
               cached.session.onRootManifestRefused = (status) {
                 if (!_isCurrent(generation) || candidate.ready) return;
                 _refusedRoutes.add(_mediaRouteKey(selection));
@@ -2646,12 +2668,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
         });
       }
-      if (Platform.isMacOS && widget.videoSurfaceBuilder == null) {
-        // mpv starts in audio-only mode. Bind the texture before open even if
-        // AppKit has suspended Flutter frames for a hidden window.
+      if ((Platform.isMacOS || candidate.useMpvFrameSignal) &&
+          widget.videoSurfaceBuilder == null) {
+        // Bind the output before opening media. Android's first size callback
+        // can precede both the surface binding and presentation.
         await candidate.controller.platform.future;
         if (!_isCurrent(generation)) return;
-        candidate.logStage('controller-ready');
+        if (Platform.isMacOS) candidate.logStage('controller-ready');
         _observeNativeFirstFrame(candidate);
       }
       await candidate.player.setVolume(_volume);
@@ -2675,11 +2698,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!_isCurrent(generation)) return;
         if (original != null) {
           await configureLocalOriginalPlayback(native);
-          if (candidate.useMpvOriginalFrameSignal) {
-            await native.setProperty('video-latency-hacks', 'no');
-          }
         } else if (NakuDevice.isTV && nas) {
           await native.setProperty('http-proxy', '');
+        }
+        if (candidate.useMpvFrameSignal) {
+          await native.setProperty('video-latency-hacks', 'no');
         }
         // Probe each input independently. Forcing HLS globally also forces
         // external SRT/ASS inputs through the HLS demuxer and rejects them.
@@ -2814,6 +2837,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           pb = (b.width ?? 0) * (b.height ?? 0);
       return pa == pb ? b.bitrate.compareTo(a.bitrate) : pb.compareTo(pa);
     });
+    if (candidates.length == 1) {
+      final only = candidates.single.uri;
+      _tvHlsPreferred = null;
+      _tvHlsLastVariant = only.toString();
+      return cinemaTVSelectHlsVariant(text, base, only);
+    }
     CinemaHlsVariant? selected;
     if (_tvHlsPreferred != null) {
       selected = candidates
@@ -3661,6 +3690,43 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               .elementAtOrNull(_episodeIndex)
               ?.url;
 
+  // mpv can start the video clock after its first audio decoder failed. Try the
+  // other embedded soundtracks before giving up the buffered original.
+  Future<void> _recoverOriginalAudio(_CinemaPlayback playback, String codec) async {
+    final native = playback.player.platform;
+    if (native is! NativePlayer || !playback.failedAudioCodecs.add(codec)) return;
+    bool current() => _isCurrent(playback.generation) && identical(_playback, playback);
+    final revision = playback.failedAudioCodecs.length;
+    playback.recoveringAudio = true;
+    try {
+      final count = int.tryParse(await native.getProperty('track-list/count')) ?? 0;
+      String? next;
+      var found = false;
+      for (var i = 0; i < count; i++) {
+        final key = 'track-list/$i';
+        if (await native.getProperty('$key/type') != 'audio') continue;
+        final name = await native.getProperty('$key/codec');
+        if (name == codec) found = true;
+        if (name.isNotEmpty && !playback.failedAudioCodecs.contains(name)) {
+          next ??= await native.getProperty('$key/id');
+        }
+      }
+      if (!current() || !found || revision != playback.failedAudioCodecs.length) return;
+      if (next != null && next.isNotEmpty) {
+        await playback.player.setAudioTrack(AudioTrack(next, null, null));
+        if (current()) _logOriginalDecode(playback, 'alternate-audio-track');
+      } else {
+        _fail(playback.generation, '此原画的音轨无法解码，正在尝试同一影片的其他版本。',
+            failure: CinemaPlaybackFailure.decoder, recoverCurrent: false);
+      }
+    } finally {
+      if (current() && revision == playback.failedAudioCodecs.length) {
+        playback.recoveringAudio = false;
+        _updateReady(playback, playback.generation);
+      }
+    }
+  }
+
   void _listenTo(_CinemaPlayback playback, int generation) {
     bool current() => _isCurrent(generation) && identical(_playback, playback);
     void observeFailure(String message) {
@@ -3701,9 +3767,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
     playback.subscriptions.addAll([
       playback.player.stream.log.listen((event) {
-        if (playback.useMpvOriginalFrameSignal &&
-            event.text.trim() == 'first video frame after restart shown') {
-          _handleFirstFrame(playback);
+        if (!current()) return;
+        if (playback.useMpvFrameSignal && _original != null &&
+            event.text.contains('Failed to initialize a decoder for codec')) {
+          final codec = RegExp("Failed to initialize a decoder for codec '([^']+)'")
+              .firstMatch(event.text)?[1];
+          if (codec != null) unawaited(_recoverOriginalAudio(playback, codec));
+        }
+        if (playback.useMpvFrameSignal && !playback.firstFrameRendered &&
+            event.prefix == 'cplayer') {
+          final message = event.text.trim();
+          if (message.startsWith('VO: [')) {
+            playback.hasMpvVideoOutput = !message.startsWith('VO: [null]');
+          } else if (playback.hasMpvVideoOutput &&
+              message == 'first video frame after restart shown') {
+            _handleFirstFrame(playback);
+          }
         }
         observeFailure(event.text);
       }),
@@ -3850,10 +3929,34 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }),
       playback.player.stream.error.listen((message) {
         if (!current()) return;
-        if (playback.player is CinemaTVNativePlayer) {
+        if (playback.player case final CinemaTVNativePlayer tv) {
+          final original = _original;
+          final stream = _originalLease;
           final code = int.tryParse(
             RegExp(r'（(\d+)）').firstMatch(message)?[1] ?? '',
           );
+          final actual = original == null ? null :
+              _originalEngine.measured(original.matches, original.edition);
+          final decoderFailed = (code == 4001 || code == 4003) &&
+              actual != null &&
+              CinemaTVMediaEnvironment.hasBundledVideoDecoder(actual.codec);
+          if ((tv.lastErrorIsAudio || decoderFailed) &&
+              original != null && stream != null && !playback.tvCodecFallback) {
+            // Transfer this exact open file (and its warm alternate). A TV
+            // with a restricted system decoder can often render the same
+            // media and downmix its audio through the bundled player.
+            _originalLease = null;
+            _logOriginalDecode(playback, tv.lastErrorIsAudio ? 'audio-compatibility' : 'video-compatibility');
+            unawaited(_playEpisode(_routeIndex, _episodeIndex,
+              automatic: true,
+              resumeAt: _positionForEpisode(_routeIndex, _episodeIndex),
+              playWhenReady: _pendingPlayIntent,
+              original: original,
+              preparedOriginal: (selection: original, stream: stream),
+              tvCodecFallback: true,
+            ));
+            return;
+          }
           final status = int.tryParse(
             RegExp(r'HTTP (\d{3})').firstMatch(message)?[1] ?? '',
           );
@@ -3882,7 +3985,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }
 
   void _observeNativeFirstFrame(_CinemaPlayback playback) {
-    if (playback.firstFrameObserved || playback.useMpvOriginalFrameSignal) {
+    if (playback.firstFrameObserved || playback.useMpvFrameSignal) {
       return;
     }
     playback.firstFrameObserved = true;
@@ -3930,7 +4033,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.fatalErrorTimer = null;
     }
     setState(() => playback.firstFrameRendered = true);
-    if (playback.ready) _finishOriginalStartup(playback);
+    if (playback.ready) {
+      _finishOriginalStartup(playback);
+    } else {
+      _updateReady(playback, playback.generation);
+    }
     _recordFirstFrame(playback);
     if (widget.castHandoff && NakuDevice.isTV) {
       final sent = CinemaPlaybackCandidate(
@@ -4056,11 +4163,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.firstFrameWatch = null;
-    // Android's mpv surface can report a resize before it presents a frame.
-    // Its dimensions confirm video, while Media3 and the Mac texture also
-    // provide a rendered-frame signal.
     final rendered =
-        Platform.isMacOS || playback.player is CinemaTVNativePlayer;
+        Platform.isMacOS || playback.useMpvFrameSignal ||
+        playback.player is CinemaTVNativePlayer;
     _health.observe(
       _source,
       ok: true,
@@ -4125,27 +4230,41 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _updateReady(_CinemaPlayback playback, int generation) {
     if (!_isCurrent(generation) ||
         playback.ready ||
+        playback.recoveringAudio ||
         !playback.opened ||
         (playback.width <= 0 || playback.height <= 0)) {
       return;
     }
     final original = _original;
+    final androidOutput = NakuDevice.isTV ||
+        defaultTargetPlatform == TargetPlatform.android;
+    if (androidOutput && !playback.firstFrameRendered &&
+        (widget.videoSurfaceBuilder == null ||
+            (original != null && widget.originalFrameSignal != null) ||
+            (widget.castHandoff && playback.player is CinemaTVNativePlayer))) {
+      if (original == null) {
+        playback.firstFrameTimeout ??= const Duration(seconds: 30);
+        _syncFirstFrameTimeout(playback);
+      }
+      return;
+    }
+    final outputTier = cinemaVideoQualityTier(playback.width, playback.height);
     if (original != null) {
-      _originalEngine.record(
-        original.matches,
-        original.edition,
-        CinemaVideoMetadata(playback.width, playback.height, ''),
-      );
-      if (!_pinnedOriginalVersion &&
-          playback.width < 3840 &&
-          playback.height < 2160) {
+      // The current lease's inspected video header describes the source;
+      // a decoder can scale its presentation surface to the device's display.
+      final verifiedFile = _originalLease?.startup?.confirmed4K == true;
+      if (!verifiedFile) {
+        _originalEngine.record(
+          original.matches,
+          original.edition,
+          CinemaVideoMetadata(playback.width, playback.height, ''),
+        );
+      }
+      if (!_pinnedOriginalVersion && !verifiedFile && outputTier < 2160) {
         _fail(generation, '此版本实测低于 4K。', failure: CinemaPlaybackFailure.format);
         return;
       }
-    } else if (_requireMeasuredFullHD &&
-        (playback.width >= 3840 ||
-            playback.height < 1080 ||
-            playback.height >= 2160)) {
+    } else if (_requireMeasuredFullHD && outputTier != 1080) {
       _fail(
         generation,
         '实际画质与实测 1080p 不符，正在查找同集线路。',
@@ -4379,6 +4498,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       unawaited(_reopenSavedAfterFailure(selection!, generation, message, failure));
       return;
     }
+    if (Platform.isAndroid && selection != null &&
+        _refusedRoutes.contains(_mediaRouteKey(selection)) &&
+        (_playback?.firstFrameRendered != true) && !_manualRouteSelection) {
+      unawaited(_advanceAfterFailure(message));
+      return;
+    }
     if (failure == CinemaPlaybackFailure.format &&
         (_downgradeTVHLS(failure) || _downgradeTVNAS(generation, failure))) {
       return;
@@ -4501,7 +4626,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   void _retirePlayer(_CinemaPlayback old) {
     final disposal = old.dispose();
-    if (old.player is! CinemaTVNativePlayer) {
+    if (old.player is! CinemaTVNativePlayer && !old.tvCodecFallback) {
       unawaited(disposal);
       return;
     }
@@ -6574,9 +6699,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _observeNativeFirstFrame(playback);
       }
       final waitingForFirstFrame =
-          nativeCinema &&
-          playback?.ready == true &&
-          playback?.firstFrameRendered != true;
+          (nativeCinema || Platform.isAndroid) &&
+          playback != null && playback.opened &&
+          playback.width > 0 && playback.height > 0 &&
+          !playback.firstFrameRendered;
       final television = NakuDevice.isTV;
       final mountTVHUD = television && _tvControlsVisible &&
           !_loading && _error == null && playback != null;
@@ -7122,7 +7248,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 // percentage. An unknown network wait keeps its current lamp.
                 loadStage: playback == null
                     ? CinemaPlayerLoadStage.connecting
-                    : playback.ready
+                    : waitingForFirstFrame || playback.ready
                     ? CinemaPlayerLoadStage.waitingForFrame
                     : CinemaPlayerLoadStage.opening,
                 // The existing generation-safe gate requires open plus real video
@@ -8220,10 +8346,15 @@ class _CinemaPlayback {
     this.preferences,
     this.createPlayer, {
     required this.originalPlayback,
-    required this.useMpvOriginalFrameSignal,
+    required this.useMpvFrameSignal,
+    required this.tvCodecFallback,
   });
   final bool originalPlayback;
-  final bool useMpvOriginalFrameSignal;
+  final bool useMpvFrameSignal;
+  final bool tvCodecFallback;
+  bool hasMpvVideoOutput = false;
+  bool recoveringAudio = false;
+  final failedAudioCodecs = <String>{};
   final CinemaTitle title;
   final int routeIndex;
   final int episodeIndex;
@@ -8236,11 +8367,11 @@ class _CinemaPlayback {
   Player _createPlayer() {
     final config = preferences.configurationFor(
       originalPlayback: originalPlayback,
-      verboseFrameSignal: useMpvOriginalFrameSignal,
+      verboseFrameSignal: useMpvFrameSignal,
     );
     final created =
         createPlayer?.call(config) ??
-        (Platform.isAndroid && NakuDevice.isTV
+        (Platform.isAndroid && NakuDevice.isTV && !tvCodecFallback
             ? CinemaTVNativePlayer(configuration: config)
             : Player(configuration: config));
     homepodAudioRoute = CinemaHomePodPlayerRoute(created);

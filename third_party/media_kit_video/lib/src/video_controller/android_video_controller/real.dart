@@ -45,6 +45,9 @@ class AndroidVideoController extends PlatformVideoController {
     }
   }
 
+  bool _hasBoundOutput = false;
+  final _firstOutputBound = Completer<void>();
+
   /// Listener for updating the --wid property.
   Future<void> widListener() {
     return lock.synchronized(() async {
@@ -68,10 +71,16 @@ class AndroidVideoController extends PlatformVideoController {
           if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
         },
       );
-      // Instead of seeking to the start (Duration.zero), seek to the current playback position
-      // without jumping the user to the start of the media.
-      final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      // A fresh or resized output must not issue a seek into an opening HLS
+      // segment or a partially cached original. Repaint a paused replacement.
+      if (widValue != '0') {
+        if (_hasBoundOutput && !player.state.playing &&
+            player.state.position > Duration.zero) {
+          await player.seek(player.state.position);
+        }
+        _hasBoundOutput = true;
+        if (!_firstOutputBound.isCompleted) _firstOutputBound.complete();
+      }
     });
   }
 
@@ -106,6 +115,7 @@ class AndroidVideoController extends PlatformVideoController {
 
         final handle = await player.handle;
 
+        final previousWindow = wid.value;
         await _channel.invokeMethod(
           'VideoOutputManager.SetSurfaceSize',
           {
@@ -121,6 +131,10 @@ class AndroidVideoController extends PlatformVideoController {
           width.toDouble(),
           height.toDouble(),
         );
+        if (previousWindow != null && previousWindow != 0 &&
+            previousWindow == wid.value) {
+          await setProperty('android-surface-size', '${width}x$height');
+        }
 
         if (!waitUntilFirstFrameRenderedCompleter.isCompleted) {
           waitUntilFirstFrameRenderedCompleter.complete();
@@ -134,22 +148,23 @@ class AndroidVideoController extends PlatformVideoController {
     Player player,
     VideoControllerConfiguration configuration,
   ) async {
-    Future<String> getDefaultHwdec() async {
-      // Enforce software rendering in emulators.
-      bool hw = configuration.enableHardwareAcceleration;
+    Future<String> selectHwdec() async {
+      if (!configuration.enableHardwareAcceleration || configuration.hwdec == 'no') {
+        return 'no';
+      }
       final bool isEmulator = await _channel.invokeMethod('Utils.IsEmulator');
       if (isEmulator) {
-        hw = false;
-        debugPrint('media_kit: Emulator detected.');
-        debugPrint('media_kit: Enforcing S/W rendering.');
+        // Emulated MediaCodec can hang in dequeueOutputBuffer even after
+        // advertising 4K. An explicit "auto-safe" still requests auto mode.
+        return 'no';
       }
-      return hw ? 'auto-safe' : 'no';
+      return configuration.hwdec ?? 'auto-safe';
     }
 
     // Update [configuration] to have default values.
     configuration = configuration.copyWith(
       vo: configuration.vo ?? 'gpu',
-      hwdec: configuration.hwdec ?? await getDefaultHwdec(),
+      hwdec: await selectHwdec(),
     );
 
     // Retrieve the native handle of the [Player].
@@ -200,6 +215,17 @@ class AndroidVideoController extends PlatformVideoController {
         'hwdec-codecs': 'h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1',
       },
     );
+
+    if (configuration.androidAttachSurfaceAfterVideoParameters == false) {
+      // Register a real output before mpv opens media. The first decoded frame
+      // can arrive before the stream publishes its full presentation size.
+      await _channel.invokeMethod('VideoOutputManager.SetSurfaceSize', {
+        'handle': handle.toString(),
+        'width': '16',
+        'height': '16',
+      });
+      await controller._firstOutputBound.future.timeout(const Duration(seconds: 5));
+    }
 
     // Return the [PlatformVideoController].
     return controller;

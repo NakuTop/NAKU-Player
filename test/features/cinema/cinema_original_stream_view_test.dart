@@ -83,6 +83,18 @@ Future<Uint8List> _collect(HttpClientResponse response) async {
 }
 
 void main() {
+  test('retiring a losing original closes an in-flight read and its waiters', () async {
+    const size = 768 * 1024;
+    final origin = await _Origin.start(size, pauseAt: 65536);
+    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
+    addTearDown(origin.close);
+    final pending = view.warmPlayback(start: 0, length: size,
+        timeout: const Duration(seconds: 10));
+    await origin.firstPacket.future.timeout(const Duration(seconds: 3));
+    await view.close().timeout(const Duration(seconds: 3));
+    await pending.timeout(const Duration(seconds: 3));
+  });
+
   test(
     'measures fresh MP4 bytes and hands the same unfinished range to the decoder',
     () async {

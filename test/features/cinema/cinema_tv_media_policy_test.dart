@@ -2,12 +2,46 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
 import 'package:kazumi/features/cinema/cinema_nas_playback.dart';
+import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_route_probe.dart';
 import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
 import 'package:kazumi/request/core/network_config.dart';
 
 void main() {
+  test('an empty decoder snapshot lets Media3 try the measured HD route', () async {
+    final environment = CinemaTVMediaEnvironment(
+      supported: () => true,
+      reader: () async => {'decoderCapabilities': []},
+    );
+    await environment.refresh();
+    expect(environment.supports(const CinemaMediaProbeResult(ok: true,
+        elapsedMs: 5, width: 1920, height: 800, codec: 'H.264')), isTrue);
+  });
+
+  test('original selection keeps a bundled decoder after native encodes', () async {
+    final env = CinemaTVMediaEnvironment(supported: () => true, reader: () async => {
+      'decoderCapabilities': [
+        {'codec': 'AVC', 'maxWidth': 3840, 'maxHeight': 2160},
+        {'codec': 'HEVC', 'maxWidth': 1920, 'maxHeight': 1080},
+      ],
+      'audioDecoders': ['audio/mp4a-latm'],
+      'displayCapabilities': {'known': true, 'hdr10': false, 'dolbyVision': false},
+    });
+    await env.refresh();
+    int rank(String encode) => env.originalCompatibility(OriginalEdition(
+        name: 'Movie.2160p.$encode', hash: 'a' * 40, size: 100,
+        seeds: 1, pack: false, magnet: ''));
+    expect(rank('AVC.SDR.AAC5.1'), 0);
+    expect(rank('AVC.TrueHD.AAC5.1'), 0);
+    expect(rank('AVC.TrueHD'), 1);
+    expect(rank('AVC.HDR10'), 1);
+    expect(rank('HEVC.SDR.AAC'), 2);
+    expect(rank('HEVC.TrueHD'), 2);
+    expect(rank('HEVC.DV.Profile.5'), -1);
+    expect(rank('AV1'), -1);
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
     'system proxy honors exclusions and explicit proxy remains authoritative',

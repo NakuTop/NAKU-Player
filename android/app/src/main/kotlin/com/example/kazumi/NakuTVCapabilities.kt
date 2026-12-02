@@ -13,6 +13,7 @@ import android.view.Display
 /** Read-only network identity and actual hardware decoder size support. */
 internal object NakuTVCapabilities {
     @Volatile private var decoderSnapshot: List<Map<String, Any>>? = null
+    @Volatile private var audioSnapshot: List<String>? = null
 
     data class Output(val known: Boolean, val dolbyVision: Boolean, val hdr10: Boolean, val hlg: Boolean)
     fun display(context: Context): Output {
@@ -47,6 +48,11 @@ internal object NakuTVCapabilities {
                 mapOf("type" to it.type, "encodings" to it.encodings.toList(),
                     "channelCounts" to it.channelCounts.toList())
             } ?: emptyList()),
+            "audioDecoders" to (audioSnapshot ?: runCatching {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence()
+                    .filterNot { it.isEncoder }.flatMap { it.supportedTypes.asSequence() }
+                    .filter { it.startsWith("audio/") }.distinct().toList()
+            }.getOrDefault(emptyList()).also { audioSnapshot = it }),
             "decoderCapabilities" to (decoderSnapshot ?: readDecoders().also { decoderSnapshot = it })
         )
     }

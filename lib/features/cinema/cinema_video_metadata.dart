@@ -7,6 +7,17 @@ class CinemaVideoMetadata {
   final String codec;
 }
 
+/// Resolution class of the encoded picture, including cinema crops of an HD master.
+int cinemaVideoQualityTier(int width, int height) {
+  if (width <= 0 || height <= 0) return 0;
+  if (width >= 7680 || height >= 4320) return 4320;
+  if (width >= 3840 || height >= 2160) return 2160;
+  if (height >= 1080 || width >= 1920 && width <= 2048 && height >= 720) {
+    return 1080;
+  }
+  return height;
+}
+
 CinemaVideoMetadata? cinemaVideoMetadata(
   Uint8List bytes, {
   bool mp4Tail = false,

@@ -13,14 +13,12 @@ import android.util.Log;
 import android.view.Surface;
 
 import com.alexmercerind.mediakitandroidhelper.MediaKitAndroidHelper;
-import java.util.HashSet;
 import java.util.Locale;
 
 import io.flutter.view.TextureRegistry;
 
 public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     private static final String TAG = "VideoOutput";
-    private static final HashSet<Long> deletedGlobalObjectRefs = new HashSet<>();
     private static final Handler handler = new Handler(Looper.getMainLooper());
 
 
@@ -33,6 +31,7 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     private final TextureRegistry.SurfaceProducer surfaceProducer;
     private final TextureRegistry.SurfaceTextureEntry surfaceTextureEntry;
     private Surface surfaceTextureSurface;
+    private Surface producerSurface;
     private int surfaceTextureWidth = 1;
     private int surfaceTextureHeight = 1;
     private boolean surfaceTextureNotified = false;
@@ -121,7 +120,12 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceAvailable");
             id = surfaceProducer.id();
-            wid = newGlobalObjectRef(surfaceProducer.getSurface());
+            Surface next = surfaceProducer.getSurface();
+            if (producerSurface != next || wid == 0) {
+                releaseProducerReference();
+                producerSurface = next;
+                wid = newGlobalObjectRef(next);
+            }
             textureUpdateCallback.onTextureUpdate(id, wid, surfaceProducer.getWidth(), surfaceProducer.getHeight());
         }
     }
@@ -131,11 +135,15 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
         synchronized (lock) {
             Log.i(TAG, "onSurfaceCleanup");
             textureUpdateCallback.onTextureUpdate(id, 0, surfaceProducer.getWidth(), surfaceProducer.getHeight());
-            if (wid != 0) {
-                final long widReference = wid;
-                handler.postDelayed(() -> deleteGlobalObjectRef(widReference), 5000);
-            }
+            releaseProducerReference();
         }
+    }
+
+    private void releaseProducerReference() {
+        final long previous = wid;
+        wid = 0;
+        producerSurface = null;
+        if (previous != 0) handler.postDelayed(() -> deleteGlobalObjectRef(previous), 5000);
     }
 
     private void createSurfaceTextureSurface() {
@@ -176,14 +184,6 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
     }
 
     private static void deleteGlobalObjectRef(long ref) {
-        if (deletedGlobalObjectRefs.contains(ref)) {
-            Log.i(TAG, String.format(Locale.ENGLISH, "deleteGlobalObjectRef: ref = %d ALREADY DELETED", ref));
-            return;
-        }
-        if (deletedGlobalObjectRefs.size() > 100) {
-            deletedGlobalObjectRefs.clear();
-        }
-        deletedGlobalObjectRefs.add(ref);
         Log.i(TAG, String.format(Locale.ENGLISH, "deleteGlobalObjectRef: ref = %d", ref));
         try {
             MediaKitAndroidHelper.deleteGlobalObjectRef(ref);

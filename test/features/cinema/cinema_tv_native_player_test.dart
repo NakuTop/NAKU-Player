@@ -114,6 +114,18 @@ void main() {
     await sub.cancel();
   });
 
+  test('an unsupported soundtrack can retry the file independently of network errors', () async {
+    events.add({'id': player.id, 'error': 'audio', 'audioError': true});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.lastErrorIsAudio, isTrue);
+    events.add({'id': player.id, 'error': 'network'});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.lastErrorIsAudio, isFalse);
+    events.add({'id': player.id, 'error': 'audio', 'audioError': true});
+    await Future<void>.delayed(Duration.zero);
+    await player.open(Media('https://fixture.invalid/next.mkv'));
+    expect(player.lastErrorIsAudio, isFalse);
+  });
   test('dimensions cannot complete the first-frame gate', () async {
     var rendered = false;
     unawaited(player.waitUntilFirstFrameRendered.then((_) => rendered = true));

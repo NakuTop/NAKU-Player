@@ -2012,7 +2012,7 @@ void main() {
             elapsedMs: 12,
             mbps: regular ? 10 : 160,
             width: regular ? 1920 : 1280,
-            height: regular ? 1080 : 720,
+            height: regular ? 800 : 720,
             qualityEvidence: CinemaQualityEvidence.videoHeader,
           );
         };
@@ -2027,6 +2027,11 @@ void main() {
         originalSearch: _OriginalIndexFixture(matches),
         originalEngine: engine,
         qualityMode: CinemaPlaybackQuality.ultraHD,
+        playerFactory: (config) {
+          final backend = _Backend(config, videoWidth: 1920, videoHeight: 800);
+          backends.add(backend);
+          return _Player(backend);
+        },
         initialPosition: 88,
         probe: probe,
       );
@@ -2046,6 +2051,10 @@ void main() {
         ),
       );
       expect(backends.last.opened?.start, const Duration(seconds: 88));
+      final shown = backends.last;
+      await tester.pump(const Duration(seconds: 2));
+      expect(shown.disposed, isFalse);
+      expect(find.textContaining('暂未找到同集可播放'), findsNothing);
       await unmount(tester);
       debugDefaultTargetPlatformOverride = null;
     },
@@ -2162,6 +2171,56 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       },
     );
+  }
+
+  for (final television in [false, true]) {
+    testWidgets('Android keeps the original behind the loading screen until actual presentation (TV: $television)', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      NakuDevice.isTV = television;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        NakuDevice.isTV = false;
+      });
+      final editions = [
+        for (final hash in ['a', 'b'])
+          OriginalEdition(hash: hash * 40, name: 'Fixture 2160p', size: 90000,
+              seeds: hash == 'a' ? 30 : 5, pack: false, magnet: ''),
+      ];
+      final matches = OriginalMatches(
+        OriginalWork(names: [_title.title], years: {}, season: 1, episode: 1),
+        editions,
+      );
+      final frame = Completer<void>();
+      final engine = _OriginalFixture(failHashes: {});
+      await mount(tester, {}, stallFirst: true,
+        initialOriginal: (matches: matches, edition: editions.first),
+        originalEngine: engine, originalSearch: _OriginalIndexFixture(matches),
+        originalFrameSignal: (_) => frame.future,
+        playerFactory: (config) {
+          final backend = _Backend(config, videoWidth: 640, videoHeight: 360);
+          backends.add(backend);
+          return _Player(backend);
+        },
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(backends, hasLength(1));
+      expect(engine.released, isEmpty);
+      expect(tester.widget<CinemaPlayerEntrance>(find.byType(CinemaPlayerEntrance)).ready, isFalse);
+      final decoder = backends.single;
+      decoder.widthController.add(3840);
+      decoder.heightController.add(1608);
+      await tester.pump(const Duration(seconds: 4));
+      expect(engine.released, isEmpty);
+      frame.complete();
+      await tester.pump();
+      await tester.pump();
+      expect(tester.widget<CinemaPlayerEntrance>(find.byType(CinemaPlayerEntrance)).ready, isTrue);
+      expect(engine.released, [editions.last.hash]);
+      expect(backends.single, same(decoder));
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+      NakuDevice.isTV = false;
+    });
   }
 
   testWidgets('an original receiving video survives the old deadlines', (

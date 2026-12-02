@@ -32,6 +32,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.video.VideoRendererEventListener
@@ -216,6 +217,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         var closed = false
         private var mediaEpoch = 0
         private var compatibilityError: String? = null
+        private var audioError = false
         private var droppedFrames = 0
         private var diagnosticSegment = 0
         private var diagnosticPhase = ""
@@ -321,6 +323,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             resetDiagnostics()
             seekPosition = null
             compatibilityError = null
+            audioError = false
             trackRows = emptyList()
             cues = emptyList()
             packets.invalidate()
@@ -384,7 +387,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 firstFrame, size.width, size.height)
             val replayError = if (full) (compatibilityError ?: player.playerError?.let {
                 playbackError(it)
-            })?.let { mapOf("error" to it) } ?: emptyMap() else emptyMap()
+            })?.let { mapOf("error" to it, "audioError" to audioError) } ?: emptyMap() else emptyMap()
             val metadata = if (full) mapOf("tracks" to trackRows, "cues" to cues) + replayError + extra else extra
             val diagnostics = sampleDiagnostics(full)
             val packet = packets.packet(id, snapshot, if (diagnostics == null) metadata else
@@ -433,7 +436,11 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             emit(); refreshTicker()
         }
         override fun onVideoSizeChanged(videoSize: VideoSize) { emit() }
-        override fun onRenderedFirstFrame() { firstFrame = true; emit() }
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            if (closed || firstFrame || surfaces[id]?.any { it.isVideoOutput(output) } != true) return
+            firstFrame = true
+            emit()
+        }
         private fun playbackError(error: PlaybackException): String {
             val status = generateSequence(error.cause) { it.cause }.take(8)
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
@@ -443,33 +450,43 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            emit(mapOf("error" to playbackError(error)))
+            audioError = (error as? ExoPlaybackException)?.let {
+                it.type == ExoPlaybackException.TYPE_RENDERER && MimeTypes.isAudio(it.rendererFormat?.sampleMimeType)
+            } == true || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+            emit(mapOf("error" to playbackError(error), "audioError" to audioError))
         }
         override fun onCues(cueGroup: CueGroup) {
             cues = cueGroup.cues.mapNotNull { it.text?.toString() }
             emit(mapOf("cues" to cues))
         }
+        private fun unsupportedTrack(tracks: Tracks): Int? {
+            fun unsupported(type: Int): Boolean {
+                val groups = tracks.groups.filter { it.type == type }
+                return groups.isNotEmpty() && groups.none { group ->
+                    group.isSelected || (0 until group.length).any { group.isTrackSupported(it) }
+                }
+            }
+            return when {
+                unsupported(C.TRACK_TYPE_VIDEO) -> C.TRACK_TYPE_VIDEO
+                unsupported(C.TRACK_TYPE_AUDIO) -> C.TRACK_TYPE_AUDIO
+                else -> null
+            }
+        }
+
         override fun onTracksChanged(tracks: Tracks) {
-            // With strict track support, Media3 can otherwise continue an
-            // unsupported video as audio-only instead of raising an error.
-            val videos = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-            val audios = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-            val unsupportedVideo = videos.isNotEmpty() && videos.none { group ->
-                (0 until group.length).any { group.isTrackSupported(it) }
-            }
-            val unsupportedAudio = audios.isNotEmpty() && audios.none { group ->
-                (0 until group.length).any { group.isTrackSupported(it) }
-            }
-            if ((unsupportedVideo || unsupportedAudio) && compatibilityError == null) {
+            if (compatibilityError == null && unsupportedTrack(tracks) != null) {
                 val epoch = mediaEpoch
                 handler.post {
-                    if (!closed && epoch == mediaEpoch && compatibilityError == null) {
-                        compatibilityError = if (unsupportedVideo)
-                            "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
-                        else "电视及当前音响不支持此音轨，正在检查兼容播放（4005）"
-                        player.stop()
-                        emit(mapOf("error" to compatibilityError))
-                    }
+                    if (closed || epoch != mediaEpoch || compatibilityError != null) return@post
+                    // Track discovery can replace an incomplete group before this task runs.
+                    val type = unsupportedTrack(player.currentTracks) ?: return@post
+                    audioError = type == C.TRACK_TYPE_AUDIO
+                    val reason = if (audioError) "电视及当前音响不支持此音轨，正在检查兼容播放（4005）"
+                        else "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
+                    compatibilityError = reason
+                    player.stop()
+                    emit(mapOf("error" to reason, "audioError" to audioError))
                 }
             }
             val rows = mutableListOf<Map<String, Any?>>()
@@ -596,6 +613,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             ready = true
             attach()
         }
+        fun isVideoOutput(output: Any): Boolean =
+            ready && view.player === sessions[id]?.player &&
+                (view.videoSurfaceView as? SurfaceView)?.holder?.surface === output
+
         fun visible(): Boolean = ready && attached && view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE
         fun updateCaptions() {
             val subtitle = view.subtitleView ?: return

@@ -506,12 +506,14 @@ class CinemaOriginalStreamView {
 
   Future<void> close() async {
     _closed = true;
-    for (final window in _mediaReads.values) {
+    for (final window in _mediaReads.values.toList(growable: false)) {
       window.finish();
     }
     _mediaReads.clear();
     _mediaBytes = 0;
-    for (final c in _clients) {
+    final clients = _clients.toList(growable: false);
+    _clients.clear();
+    for (final c in clients) {
       c.close(force: true);
     }
     await _server.close(force: true);

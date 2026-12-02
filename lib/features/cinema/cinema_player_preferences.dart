@@ -191,6 +191,10 @@ class CinemaPlayerPreferences {
       VideoControllerConfiguration(
         enableHardwareAcceleration: hardwareAcceleration,
         hwdec: hardwareAcceleration ? hardwareDecoder : 'no',
+        // The Android activity uses Skia. Its SurfaceTexture keeps the same
+        // native window when the decoder discovers the picture's real size.
+        enableAndroidSurfaceProducer: false,
+        androidAttachSurfaceAfterVideoParameters: false,
       );
 
   int? nextEpisode({
