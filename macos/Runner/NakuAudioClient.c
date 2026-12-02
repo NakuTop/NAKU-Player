@@ -10,7 +10,9 @@
 #include <string.h>
 #include <xpc/xpc.h>
 
-#define NAKU_READER_KEEP_FRAMES ((uint64_t)NAKU_AUDIO_RATE * 96u / 1000u)
+// Keep delayed producer audio available to the sender after a scheduling stall.
+// Reading still starts as soon as frames arrive.
+#define NAKU_READER_KEEP_FRAMES ((uint64_t)NAKU_AUDIO_RATE * 208u / 1000u)
 #define NAKU_REPLY_TIMEOUT_NS (5ull * NSEC_PER_SEC)
 #define NAKU_ERROR_UNAVAILABLE 1
 #define NAKU_ERROR_PROTOCOL 4

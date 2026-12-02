@@ -472,10 +472,9 @@ public final class NakuAirPlaySender {
     // Unisson's observed default DriftCompensatedSource configuration at
     // 0x1000f48c4: 15 ms target, 40 ms maximum, bounded ±1000 ppm correction.
     private let pcmSource: NakuAirPlayDriftBuffer
-    // Keep startup headroom at 100 ms. Allow a producer burst on top of
-    // that headroom before trimming; capacity is not a playout delay.
+    // Allow a short capture scheduling pause, plus room for the incoming burst.
     static let systemCaptureBuffer = NakuAirPlayDriftBuffer.Configuration(
-        targetMs: 100, maximumMs: 275, maxCorrectionPPM: 1000)
+        targetMs: 152, maximumMs: 330, maxCorrectionPPM: 1000)
     private var connection: RTSPConnection?, events: RTSPConnection?
     private var audioFD: Int32 = -1, controlFD: Int32 = -1, timingFD: Int32 = -1
     private var audioDest = sockaddr_in(), controlDest = sockaddr_in()

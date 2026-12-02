@@ -50,14 +50,17 @@ int main(void) {
     assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0);
     writeFrames(ring, 10, 6000);
     assert(NAKUAudioReaderRead(&reader, out, 16, &dropped) == 16);
-    assert(dropped == 6000 - 10 - NAKU_READER_KEEP_FRAMES);
-    assert(out[0] == (float)(6000-NAKU_READER_KEEP_FRAMES));
-    assert(reader.cursor == 6000-NAKU_READER_KEEP_FRAMES+16);
+    assert(dropped == 0 && out[0] == 10 && reader.cursor == 26);
+    writeFrames(ring, 6000, 12000);
+    assert(NAKUAudioReaderRead(&reader, out, 16, &dropped) == 16);
+    assert(dropped == 12000 - 26 - NAKU_READER_KEEP_FRAMES);
+    assert(out[0] == (float)(12000-NAKU_READER_KEEP_FRAMES));
+    assert(reader.cursor == 12000-NAKU_READER_KEEP_FRAMES+16);
     // A generation change starts at current write position, not stale audio.
     atomic_store(&ring->writeFrame, 100);
     atomic_store(&ring->generation, 2);
     assert(NAKUAudioReaderRead(&reader, out, 32, &dropped) == 0 && reader.cursor == 100);
-    assert(dropped == 6000 - 10 - NAKU_READER_KEEP_FRAMES);
+    assert(dropped == 12000 - 26 - NAKU_READER_KEEP_FRAMES);
     reader.cursor = NAKU_AUDIO_CAPACITY-2;
     atomic_store(&ring->writeFrame, reader.cursor);
     writeFrames(ring, reader.cursor, reader.cursor+4);
@@ -80,6 +83,6 @@ int main(void) {
     assert(replyOK(reply,error,sizeof(error),&code));
     xpc_release(reply);
     pthread_mutex_destroy(&reader.mutex); free(ring);
-    puts("PASS: exact-source ring validation, reads, 96ms retention/drops, generation/counter reset, wraparound, disconnect, broker reply classification");
+    puts("PASS: exact-source ring validation, reads, capture jitter and bounded backlog, generation/counter reset, wraparound, disconnect, broker reply classification");
     return 0;
 }

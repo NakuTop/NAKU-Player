@@ -8,8 +8,8 @@ enum NakuAudioLog {
   private static let queue = DispatchQueue(label: "naku.audio.diagnostics")
   static func write(_ format: String, _ arguments: CVarArg...) {
     let message = String(format: format, arguments: arguments)
-    NSLog("%@", message)
     queue.async {
+      NSLog("%@", message)
       guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
       let url = cache.appendingPathComponent("NAKUAudioDiagnostics.log")
       let line = "\(Date().timeIntervalSince1970) \(message)\n"
@@ -183,7 +183,9 @@ final class NakuVirtualAudioCapture {
   private var converter: NakuPCMConverter?
   private var previous: [String: String] = [:]
   private var scratch: AVAudioPCMBuffer?
-  private(set) var droppedFrames: UInt64 = 0
+  private let statisticsLock = NSLock()
+  private var readerDrops: UInt64 = 0
+  var droppedFrames: UInt64 { statisticsLock.withLock { readerDrops } }
 
   init(onPCM: @escaping (Data) -> Void) {
     self.onPCM = onPCM; queue.setSpecific(key: queueKey, value: true)
@@ -248,7 +250,9 @@ final class NakuVirtualAudioCapture {
     do {
       guard NAKUAudioReaderIsConnected(reader) else { throw NakuVirtualAudioError.unavailable("NAKU 虚拟声卡连接已中断。") }
       for _ in 0..<8 {
-        let count = NAKUAudioReaderRead(reader, scratch.floatChannelData![0], Int(scratch.frameCapacity), &droppedFrames)
+        var drops: UInt64 = 0
+        let count = NAKUAudioReaderRead(reader, scratch.floatChannelData![0], Int(scratch.frameCapacity), &drops)
+        statisticsLock.withLock { readerDrops = drops }
         if count == 0 { break }
         scratch.frameLength = AVAudioFrameCount(count)
         let data = try converter.convert(scratch)

@@ -15,6 +15,7 @@ class HomePodAudioDiagnostics {
 
   static const metricKeys = [
     'capturedFrames',
+    'captureDroppedFrames',
     'nonzeroSamples',
     'peakSample',
     'packetsSent',
@@ -98,6 +99,7 @@ class HomePodHealthSampler {
     } else if (after['packetsSent'] == before['packetsSent']) {
       health = HomePodConnectionHealth.senderStalled;
     } else if (const [
+      'captureDroppedFrames',
       'senderUnderruns',
       'senderDroppedFrames',
       'senderLateSends',

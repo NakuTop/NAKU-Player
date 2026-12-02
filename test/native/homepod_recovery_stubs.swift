@@ -15,6 +15,7 @@ enum NakuVirtualAudioDriver {
 }
 final class NakuVirtualAudioCapture {
   var onError: ((Error) -> Void)?
+  let droppedFrames: UInt64 = 0
   let isRefreshingRoute = false
   init(_ receive: @escaping (Data) -> Void) {}
   func start(shouldContinue: () -> Bool) throws {}

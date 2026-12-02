@@ -42,12 +42,15 @@ final class NakuAirPlayDriftBuffer {
         let targetMs: Double, maximumMs: Double, maxCorrectionPPM: Double
     }
     static let capacity = 16384, taps = 48, phases = 512
+    private static let transitionFrames = 176
     private static let rate = NakuAirPlayAudioClock.sampleRate
     private let configuration: Configuration
     private var samples = [Float](repeating: 0, count: capacity*2)
     private var writeFrame = 0
     private var position = 0.0
     private var priming = true
+    private var transitionPending = false
+    private var lastLeft: Int16 = 0, lastRight: Int16 = 0
     private var filteredDepth: Double, integral = 0.0
     private(set) var ratio = 1.0
     private(set) var underruns: UInt64 = 0, droppedFrames: UInt64 = 0
@@ -63,6 +66,7 @@ final class NakuAirPlayDriftBuffer {
 
     func reset(clearCounters: Bool = false) {
         writeFrame = 0; position = 0; priming = true; ratio = 1; integral = 0
+        transitionPending = false; lastLeft = 0; lastRight = 0
         filteredDepth = configuration.targetMs*Self.rate/1000
         if clearCounters { underruns = 0; droppedFrames = 0 }
     }
@@ -88,6 +92,7 @@ final class NakuAirPlayDriftBuffer {
         if position < Double(oldest) {
             droppedFrames &+= UInt64(Double(oldest)-position)
             position = Double(oldest); priming = true
+            transitionPending = true
         }
     }
 
@@ -102,10 +107,11 @@ final class NakuAirPlayDriftBuffer {
         if depth > configuration.maximumMs*Self.rate/1000+lateFrames {
             let drop = max(0, Int(depth-target-lateFrames))
             position += Double(drop); droppedFrames &+= UInt64(drop)
+            transitionPending = true
             depth = Double(writeFrame)-position
         }
         if priming {
-            guard depth >= target else { return Data(repeating: 0, count: count*4) }
+            guard depth >= target else { return silence(count: count) }
             priming = false; filteredDepth = depth
         }
         // The one-second queue filter and PI gains come from the reference.
@@ -121,7 +127,8 @@ final class NakuAirPlayDriftBuffer {
         let end = Int(position+ratio*Double(count-1))+24
         guard end < writeFrame else {
             priming = true; underruns &+= 1
-            return Data(repeating: 0, count: count*4)
+            transitionPending = true
+            return silence(count: count)
         }
         var output = Data(count: count*4)
         let coefficients = Self.kernel
@@ -151,7 +158,39 @@ final class NakuAirPlayDriftBuffer {
                 }
             }
         }
+        continueWaveform(&output)
         return output
+    }
+
+    private func silence(count: Int) -> Data {
+        var output = Data(repeating: 0, count: count*4)
+        continueWaveform(&output, muted: true)
+        return output
+    }
+
+    private func continueWaveform(_ output: inout Data, muted: Bool = false) {
+        let ramp = transitionPending && (!muted || lastLeft != 0 || lastRight != 0)
+        if ramp || !muted {
+            let leftAtJoin = Int(lastLeft), rightAtJoin = Int(lastRight)
+            output.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
+                if ramp {
+                    // Conceal only the discontinuity. Keep packet size and sample timing unchanged.
+                    for frame in 0..<Self.transitionFrames {
+                        let remaining = Self.transitionFrames-frame-1
+                        let offset = frame*4
+                        let left = Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: offset, as: Int16.self)))
+                        let right = Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: offset+2, as: Int16.self)))
+                        let fadedLeft = Int16(left+(leftAtJoin-left)*remaining/Self.transitionFrames)
+                        let fadedRight = Int16(right+(rightAtJoin-right)*remaining/Self.transitionFrames)
+                        raw.storeBytes(of: fadedLeft.littleEndian, toByteOffset: offset, as: Int16.self)
+                        raw.storeBytes(of: fadedRight.littleEndian, toByteOffset: offset+2, as: Int16.self)
+                    }
+                }
+                lastLeft = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: raw.count-4, as: Int16.self))
+                lastRight = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: raw.count-2, as: Int16.self))
+            }
+        }
+        if !muted { transitionPending = false }
     }
 
     private static let kernel: [Float] = {

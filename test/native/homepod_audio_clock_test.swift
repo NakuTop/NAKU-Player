@@ -49,10 +49,35 @@ func runHomePodAudioClockTests() throws {
             try require(abs(left-8192) <= 2 && abs(right+4096) <= 2, "FIR DC gain and stereo isolation")
         }
     }
-    for _ in 0..<8 { _ = buffer.read() }
+    // A depleted queue must not jump from a live waveform straight to zero,
+    // or from silence to full gain when the producer resumes.
+    let concealed = buffer.read()
+    func sample(_ data: Data, frame: Int, channel: Int = 0) -> Int {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: frame*4+channel*2, as: Int16.self)))
+        }
+    }
+    let fading = buffer.read()
+    try require(abs(sample(fading, frame: 0)-sample(concealed, frame: frames-1)) < 256 &&
+                sample(fading, frame: frames-1) == 0, "underrun ramps to silence")
+    for _ in 0..<5 { _ = buffer.read() }
     try require(buffer.underruns == 1 && buffer.isPriming, "one starvation episode returns to priming")
-    buffer.append(pcm(900)); _ = buffer.read()
+    buffer.append(pcm(900))
+    let recoveredPCM = buffer.read()
     try require(!buffer.isPriming, "starved source resumes with headroom")
+    try require(abs(sample(recoveredPCM, frame: 0)) < 256 &&
+                abs(sample(recoveredPCM, frame: frames-1)-8192) <= 2, "refill ramps back to full gain")
+    let trim = NakuAirPlayDriftBuffer(configuration: configuration)
+    trim.append(pcm(900))
+    let beforeTrim = trim.read()
+    trim.append(pcm(2400, left: -8192, right: 4096))
+    let afterTrim = trim.read()
+    try require(trim.droppedFrames > 0 &&
+                abs(sample(afterTrim, frame: 0)-sample(beforeTrim, frame: frames-1)) < 256 &&
+                abs(sample(afterTrim, frame: 0, channel: 1)-sample(beforeTrim, frame: frames-1, channel: 1)) < 256 &&
+                abs(sample(afterTrim, frame: frames-1)+8192) <= 2 &&
+                abs(sample(afterTrim, frame: frames-1, channel: 1)-4096) <= 2,
+                "a stale queue trim joins both channels without a full-scale step")
     buffer.append(pcm(NakuAirPlayDriftBuffer.capacity*3))
     try require(buffer.bufferedFrames <= NakuAirPlayDriftBuffer.capacity && buffer.droppedFrames > 0,
                 "large producer writes remain bounded and observable")
@@ -82,7 +107,20 @@ func runHomePodAudioClockTests() throws {
         _ = wideBurst.read()
     }
     try require(wideBurst.droppedFrames == 0 && wideBurst.underruns == 0,
-                "144 ms producer bursts preserve audio without increasing startup target")
+                "144 ms producer bursts fit within normal queue headroom")
+
+    let system = NakuAirPlayDriftBuffer(configuration: NakuAirPlaySender.systemCaptureBuffer)
+    let delayedPackets = 17   // 136 ms capture interruption, then delivery from the shared ring.
+    var didStart = false
+    for period in 0..<400 {
+        if period < 100 || period >= 100+delayedPackets {
+            system.append(pcm(frames*(period == 100+delayedPackets ? delayedPackets+1 : 1)))
+        }
+        if !system.isPriming { didStart = true }
+        _ = system.read()
+    }
+    try require(didStart && system.underruns == 0 && system.droppedFrames == 0,
+                "system headroom absorbs a 136 ms delivery delay with no muted or skipped packet")
 
     // Exercise the actual FIR/PI consumer against a deterministic source clock,
     // with fixed 352-frame deadlines and source clocks 300 ppm faster/slower.

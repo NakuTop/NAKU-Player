@@ -131,7 +131,8 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
   private static var supported: Bool { true }
 
   private func diagnostics(_ sender: NakuAirPlaySender) -> [String: Any] {
-    ["packetsSent": NSNumber(value: sender.packetsSent),
+    ["captureDroppedFrames": NSNumber(value: capture?.droppedFrames ?? 0),
+     "packetsSent": NSNumber(value: sender.packetsSent),
      "senderBufferedFrames": sender.bufferedFrames,
      "senderUnderruns": NSNumber(value: sender.underruns),
      "senderDroppedFrames": NSNumber(value: sender.droppedFrames),
@@ -425,8 +426,8 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
         let frames = self.capturedBytes / 4, nonzero = self.nonzeroSamples
         let peak = self.peakSample
         self.counterLock.unlock()
-        NakuAudioLog.write("NAKUHomePod audio: frames=%llu nonzero=%llu peak=%d packets=%llu queue=%d underruns=%llu dropped=%llu drift=%.1fppm late=%llu resets=%llu retransmits=%llu",
-              frames, nonzero, peak, self.sender?.packetsSent ?? 0,
+        NakuAudioLog.write("NAKUHomePod audio: frames=%llu captureDrops=%llu nonzero=%llu peak=%d packets=%llu queue=%d underruns=%llu dropped=%llu drift=%.1fppm late=%llu resets=%llu retransmits=%llu",
+              frames, self.capture?.droppedFrames ?? 0, nonzero, peak, self.sender?.packetsSent ?? 0,
               self.sender?.bufferedFrames ?? 0, self.sender?.underruns ?? 0,
               self.sender?.droppedFrames ?? 0, self.sender?.driftPPM ?? 0,
               self.sender?.lateSends ?? 0, self.sender?.clockResets ?? 0,

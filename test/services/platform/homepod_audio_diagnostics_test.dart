@@ -7,8 +7,10 @@ void main() {
     int frames,
     int packets, {
     int underruns = 0,
+    int captureDrops = 0,
   }) => HomePodAudioDiagnostics.decode({
     'capturedFrames': frames,
+    'captureDroppedFrames': captureDrops,
     'packetsSent': packets,
     'senderUnderruns': underruns,
     'nonzeroSamples': 0,
@@ -18,6 +20,7 @@ void main() {
   test('diagnostics copy only known states and finite numeric counters', () {
     final diagnostics = HomePodAudioDiagnostics.decode({
       'packetsSent': 17,
+      'captureDroppedFrames': 512,
       'senderDriftPPM': -203.5,
       'senderUnderruns': -1,
       'senderLateSends': double.nan,
@@ -35,6 +38,7 @@ void main() {
       'status': 'unknown',
       'counters': {
         'packetsSent': 17,
+        'captureDroppedFrames': 512,
         'senderDriftPPM': -203.5,
         'senderUnderruns': 0,
       },
@@ -62,6 +66,11 @@ void main() {
       start.add(const Duration(seconds: 6)),
     );
     expect(sampler.health, HomePodConnectionHealth.stable);
+    sampler.sample(
+      snapshot(5000, 50, underruns: 8, captureDrops: 512),
+      start.add(const Duration(seconds: 8)),
+    );
+    expect(sampler.health, HomePodConnectionHealth.unstable);
   });
 
   test(
