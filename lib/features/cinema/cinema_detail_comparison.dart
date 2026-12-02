@@ -40,7 +40,9 @@ class CinemaDetailComparison extends ChangeNotifier {
   final CinemaMediaProbe _probe;
   final bool _ownsProbe, preferFullHD;
   static const _quickParallelism = 2;
-  static const _quickTimeout = Duration(milliseconds: 2400);
+  // A master playlist, a variant playlist and its first video sample are
+  // separate requests. Give the sample time to confirm the advertised size.
+  static const _quickTimeout = Duration(milliseconds: 3200);
   final _quickResults = <String, CinemaMediaProbeResult>{};
   final CinemaTitle _initialTitle;
   final int initialRoute, initialEpisode;

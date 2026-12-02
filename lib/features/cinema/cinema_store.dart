@@ -1220,26 +1220,22 @@ List<CinemaSource> _initialCinemaSources() {
   final profile = PersonalDefaults.current.sources;
   if (profile.isEmpty) return bundledCinemaSources;
   final sources = profile.map(CinemaSource.fromJson).toList();
-  if ((Platform.isMacOS || Platform.isAndroid) &&
-      !sources.any(
-        (s) =>
-            s.id == cinemaRuyiSource.id ||
-            _canonicalUrl(s.url) == _canonicalUrl(cinemaRuyiSource.url),
-      )) {
-    sources.insert(
-      sources.lastIndexWhere((s) => s.kind == CinemaSourceKind.maccms) + 1,
-      cinemaRuyiSource,
-    );
-  }
-  if ((Platform.isAndroid || Platform.isMacOS || Platform.isWindows) &&
-      !sources.any(
-        (s) =>
-            s.id == cinemaFilmLibrarySource.id ||
-            _canonicalUrl(s.url) == _canonicalUrl(cinemaFilmLibrarySource.url),
-      )) {
-    sources.insert(
-      sources.lastIndexWhere((s) => s.kind == CinemaSourceKind.maccms) + 1,
+  for (final preset in [
+    if (Platform.isMacOS || Platform.isAndroid) cinemaRuyiSource,
+    if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
       cinemaFilmLibrarySource,
+    cinemaLiangziSource,
+  ]) {
+    if (sources.any(
+      (s) =>
+          s.id == preset.id ||
+          _canonicalUrl(s.url) == _canonicalUrl(preset.url),
+    )) {
+      continue;
+    }
+    sources.insert(
+      sources.lastIndexWhere((s) => s.kind == CinemaSourceKind.maccms) + 1,
+      preset,
     );
   }
   return sources;
@@ -1256,6 +1252,19 @@ const cinemaFilmLibraryPack = CinemaSourcePack(
   id: 'cinema-android-film-library-3.2.21',
   backupVersion: '3.2.21',
   sources: [cinemaFilmLibrarySource],
+);
+
+const cinemaLiangziSource = CinemaSource(
+  id: 'maccms-liangzi',
+  name: '量子影视',
+  kind: CinemaSourceKind.maccms,
+  url: 'https://lzzyapi.com/api.php/provide/vod/from/lzm3u8/',
+  description: '电影 / 剧集 · HLS',
+);
+const cinemaLiangziSourcePack = CinemaSourcePack(
+  id: 'cinema-liangzi-hls',
+  backupVersion: '3.2.55',
+  sources: [cinemaLiangziSource],
 );
 
 const cinema030SourcePack = CinemaSourcePack(
@@ -1338,6 +1347,7 @@ final bundledCinemaSourcePacks = List<CinemaSourcePack>.unmodifiable([
   if (Platform.isMacOS || Platform.isAndroid) cinemaMacRuyiSourcePack,
   if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
     cinemaFilmLibraryPack,
+  cinemaLiangziSourcePack,
 ]);
 
 /// Public third-party catalogues verified on 2026-10-08. Availability and quality
@@ -1369,6 +1379,7 @@ final List<CinemaSource> bundledCinemaSources = [
   ...cinemaZuidSourcePack.sources,
   if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
     cinemaFilmLibrarySource,
+  cinemaLiangziSource,
   CinemaSource(
     id: 'kazumi-dm84',
     name: 'DM84',
