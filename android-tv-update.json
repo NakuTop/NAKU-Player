@@ -1,5 +1,62 @@
 [
   {
+    "tag_name": "android-tv-v3.2.54+182",
+    "name": "NAKU android-tv-v3.2.54+182",
+    "body": "完善华为智慧屏 V75 等机型的原画起播。普通解码错误会保留当前文件尝试兼容播放。遇到屏幕无法显示的纯杜比视界视频时，改选同一作品的兼容版本，同时保留带有可用 HDR10 或 HLG 基础层的版本。",
+    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v3.2.54%2B182",
+    "published_at": "2026-12-02T14:20:11Z",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "NAKU-TV-3.2.54-Android-universal.apk",
+        "state": "uploaded",
+        "size": 166519594,
+        "digest": "sha256:ccfd524d092b467e4ab97bad680e83200baf4819728c47c0d524611d1f3d9aee",
+        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.54%2B182/NAKU-TV-3.2.54-Android-universal.apk",
+        "build": 182,
+        "deltas": [
+          {
+            "name": "NAKU-TV-181-182.gdiff.gz",
+            "state": "uploaded",
+            "size": 29446889,
+            "digest": "sha256:adee1edebe26cccd91017484126994405094507e4e6339ce2efd69373e040af4",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.54%2B182/NAKU-TV-181-182.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.53",
+            "base_build": 181,
+            "base_sha256": "44e1749b854450ad49a7bb0953b2d197f51cb531ebecbf05a1225172f6eb3d71",
+            "target_sha256": "ccfd524d092b467e4ab97bad680e83200baf4819728c47c0d524611d1f3d9aee"
+          },
+          {
+            "name": "NAKU-TV-180-182.gdiff.gz",
+            "state": "uploaded",
+            "size": 29446877,
+            "digest": "sha256:1ed1129f2506297a7695fcd8eccb5fc6b66b7b202553b9722e3029dde31b4ac5",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.54%2B182/NAKU-TV-180-182.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.52",
+            "base_build": 180,
+            "base_sha256": "948ca6f96c8db253ec10489dd53d195a4640c8a7a0581f78a88337e1c53e0e65",
+            "target_sha256": "ccfd524d092b467e4ab97bad680e83200baf4819728c47c0d524611d1f3d9aee"
+          },
+          {
+            "name": "NAKU-TV-179-182.gdiff.gz",
+            "state": "uploaded",
+            "size": 29447143,
+            "digest": "sha256:7babb83bcbdac0a8f78339514ea2e3abe802dec2d386572883d3f976881a902e",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.54%2B182/NAKU-TV-179-182.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.51",
+            "base_build": 179,
+            "base_sha256": "9877b1df3f1fe1c695c96a07e58d8889523a84699bb17c2bd0716b9196af4c10",
+            "target_sha256": "ccfd524d092b467e4ab97bad680e83200baf4819728c47c0d524611d1f3d9aee"
+          }
+        ]
+      }
+    ]
+  },
+  {
     "tag_name": "android-tv-v3.2.53+181",
     "name": "NAKU android-tv-v3.2.53+181",
     "body": "原画起播按播放器实际读取的数据判断进度，分段连续传输时保留当前线路。 电视遇到系统解码器拒绝轨道或已收到视频仍没有首帧时，会保留同一文件尝试兼容解码，兼容播放的进度也会单独显示。",
@@ -465,63 +522,6 @@
             "base_build": 170,
             "base_sha256": "0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a",
             "target_sha256": "161a9710a191b431d7c8f707349c268796629283ebf499cb97458f475a06e447"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "tag_name": "android-tv-v3.2.45+173",
-    "name": "NAKU Android TV 3.2.45",
-    "body": "详情页固定播放按钮和线路状态，普通线路与原画独立匹配。返回时保留海报焦点与浏览位置。播放器的设置面板避开字幕和进度条，手机拖动时预览时间，电视可依照实际按钮位置移动焦点。起播、同步与下载显示对应阶段和重试入口。磨砂材质集中用于浮层，更新了海报反馈与原画光晕。\n",
-    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v3.2.45%2B173",
-    "published_at": "2026-12-01T04:11:20Z",
-    "draft": false,
-    "prerelease": false,
-    "assets": [
-      {
-        "name": "NAKU-TV-3.2.45-Android-universal.apk",
-        "state": "uploaded",
-        "size": 166278051,
-        "digest": "sha256:bbdfa907729bd04dca467a679d543e4a5c40a9759b07dd548bad6b724d05c869",
-        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.45%2B173/NAKU-TV-3.2.45-Android-universal.apk",
-        "build": 173,
-        "deltas": [
-          {
-            "name": "NAKU-TV-172-173.gdiff.gz",
-            "state": "uploaded",
-            "size": 29309950,
-            "digest": "sha256:baf9da80fc99399bd20a15b77903cb95e24d76372ce289f3bd82adeb2cf31e6e",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.45%2B173/NAKU-TV-172-173.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.44",
-            "base_build": 172,
-            "base_sha256": "024e2cdf439f6823a65de1598b7334f57708b54c0bc23c6ffbef839d62c7d584",
-            "target_sha256": "bbdfa907729bd04dca467a679d543e4a5c40a9759b07dd548bad6b724d05c869"
-          },
-          {
-            "name": "NAKU-TV-171-173.gdiff.gz",
-            "state": "uploaded",
-            "size": 29309933,
-            "digest": "sha256:0c3dd2ae666b57935f68120de9d8de00247880a8b5462989ea8a245914f49e78",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.45%2B173/NAKU-TV-171-173.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.43",
-            "base_build": 171,
-            "base_sha256": "217063653aa6830325721c31b4a64e85d44674e2c2fb69d7154c5159289c5855",
-            "target_sha256": "bbdfa907729bd04dca467a679d543e4a5c40a9759b07dd548bad6b724d05c869"
-          },
-          {
-            "name": "NAKU-TV-170-173.gdiff.gz",
-            "state": "uploaded",
-            "size": 29309937,
-            "digest": "sha256:6254b2d8445915b3d12db2883e6067dc39dfd7192dada7a9dc0c1f9d0a75603a",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.45%2B173/NAKU-TV-170-173.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.42",
-            "base_build": 170,
-            "base_sha256": "0c63490dcfe0d4bc5ae87f58ffb9e2a97ae1913c88354cb35e0917e14b7cba8a",
-            "target_sha256": "bbdfa907729bd04dca467a679d543e4a5c40a9759b07dd548bad6b724d05c869"
           }
         ]
       }
