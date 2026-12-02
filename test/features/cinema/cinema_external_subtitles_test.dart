@@ -73,6 +73,57 @@ Dialogue: 0,0:00:03.50,0:00:04.00,Default,,0,0,0,,{\p1}m 0 0 l 10 10{\p0}下一�
     },
   );
   test(
+    'cached cue intervals preserve ordering across overlaps and seeks',
+    () async {
+      String stamp(int milliseconds) {
+        final seconds = milliseconds ~/ 1000;
+        return '00:${(seconds ~/ 60).toString().padLeft(2, '0')}:'
+            '${(seconds % 60).toString().padLeft(2, '0')},'
+            '${(milliseconds % 1000).toString().padLeft(3, '0')}';
+      }
+
+      final source = [
+        '1\n00:00:00,000 --> 00:02:00,000\n长字幕',
+        for (var i = 1; i <= 112; i++)
+          '${i + 1}\n${stamp(i * 800)} --> ${stamp(i * 800 + 1900)}\n'
+              '第$i条\n共享行',
+      ].join('\n\n');
+      final expected = cinemaSubtitleCues(source);
+      final state = cinemaExternalSubtitleState(_Player());
+      state.select(source, 'fixture.srt', '1', 0);
+      for (final position in [
+        0,
+        800,
+        801,
+        1000,
+        28799,
+        28800,
+        81512,
+        83600,
+        120000,
+        82999,
+        28800,
+        27399,
+        40000,
+        40001,
+        48400,
+        0,
+      ]) {
+        state.updatePosition(Duration(milliseconds: position));
+        expect(
+          state.text.value,
+          {
+            for (final cue in expected)
+              if (cue.start <= position && position < cue.end)
+                ...cue.text.split('\n'),
+          }.join('\n'),
+          reason: 'playback position $position',
+        );
+      }
+      await state.close();
+    },
+  );
+  test(
     'WebVTT short timestamps, cue settings and HTML formatting are preserved as plain cues',
     () {
       final text = cinemaSubtitleSrt(

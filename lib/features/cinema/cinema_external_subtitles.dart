@@ -141,6 +141,74 @@ String cinemaSubtitleSrt(String source) {
       .join('\n');
 }
 
+/// Skip groups whose last cue has already ended. A long cue cannot hide
+/// another overlapping cue, even after seeking backwards.
+class _SubtitleTimeline {
+  _SubtitleTimeline(List<CinemaSubtitleCue> values)
+    : cues = List.unmodifiable(values) {
+    for (final (index, cue) in cues.indexed) {
+      if (index % _blockSize == 0) {
+        _blockEnds.add(cue.end);
+      } else if (cue.end > _blockEnds.last) {
+        _blockEnds[_blockEnds.length - 1] = cue.end;
+      }
+    }
+  }
+
+  static const _blockSize = 32;
+  final List<CinemaSubtitleCue> cues;
+  final _blockEnds = <int>[];
+  List<String> _lines = const [];
+  int? _cachedFrom, _nextChange;
+
+  List<String> linesAt(int time) {
+    final from = _cachedFrom;
+    final next = _nextChange;
+    if (from != null && time >= from && (next == null || time < next)) {
+      return _lines;
+    }
+
+    var low = 0, high = cues.length;
+    while (low < high) {
+      final middle = (low + high) ~/ 2;
+      if (cues[middle].start <= time) {
+        low = middle + 1;
+      } else {
+        high = middle;
+      }
+    }
+    final visible = <String>{};
+    int? nextChange = low < cues.length ? cues[low].start : null;
+    for (var i = 0; i < low; i += _blockSize) {
+      if (_blockEnds[i ~/ _blockSize] <= time) continue;
+      for (var j = i; j < low && j < i + _blockSize; j++) {
+        final cue = cues[j];
+        if (cue.end <= time) continue;
+        visible.addAll(cue.text.split('\n'));
+        if (nextChange == null || cue.end < nextChange) nextChange = cue.end;
+      }
+    }
+    _cachedFrom = time;
+    _nextChange = nextChange;
+    return _lines = visible.isEmpty ? const [] : visible.toList();
+  }
+}
+
+typedef _PreparedSubtitle = ({
+  String normalized,
+  String fingerprint,
+  _SubtitleTimeline timeline,
+});
+
+_PreparedSubtitle _prepareNormalizedSubtitle(String normalized) => (
+  normalized: normalized,
+  fingerprint: sha256.convert(utf8.encode(normalized)).toString(),
+  timeline: _SubtitleTimeline(cinemaSubtitleCues(normalized)),
+);
+
+_PreparedSubtitle _prepareSubtitle(String text) =>
+    _prepareNormalizedSubtitle(cinemaSubtitleSrt(text));
+
 final _sessions = Expando<CinemaExternalSubtitleState>();
 CinemaExternalSubtitleState cinemaExternalSubtitleState(Player player) =>
     _sessions[player] ??= CinemaExternalSubtitleState(player);
@@ -166,7 +234,7 @@ class CinemaExternalSubtitleState {
         player.stream.track.listen((track) {
           final selected =
               track.subtitle.id == _nativeId || track.subtitle.id == _filePath;
-          if (selected && _cues.isNotEmpty) {
+          if (selected && cues.isNotEmpty) {
             active.value = true;
             _position = player.state.position;
             _update();
@@ -198,18 +266,20 @@ class CinemaExternalSubtitleState {
   String origin = 'manual';
   Future<void> _pendingSave = Future<void>.value();
   final _subscriptions = <StreamSubscription<dynamic>>[];
-  List<CinemaSubtitleCue> _cues = [];
+  _SubtitleTimeline _timeline = _SubtitleTimeline(const []);
+  List<String>? _lastLines;
+  String _lastSecondary = '', _lastRendered = '';
   String _nativeId = '', _filePath = '';
   String _normalized = '';
   String title = '在线字幕', language = 'zh';
   String _secondary = '';
   Duration _position = Duration.zero;
   double get delay => timing.value.offsetSeconds;
-  List<CinemaSubtitleCue> get cues => List.unmodifiable(_cues);
+  List<CinemaSubtitleCue> get cues => _timeline.cues;
   String get sourceIdentity => _filePath;
   String get normalizedSubtitle => _normalized;
   bool ownsTrack(SubtitleTrack track) =>
-      _cues.isNotEmpty && (track.id == _nativeId || track.id == _filePath);
+      cues.isNotEmpty && (track.id == _nativeId || track.id == _filePath);
   Future<void> Function()? disableSavedSelection;
   ({Duration subtitle, Duration media})? firstSyncAnchor;
   CinemaSubtitleTiming? Function(String fingerprint)? readSavedTiming;
@@ -228,18 +298,34 @@ class CinemaExternalSubtitleState {
     double offset, {
     String title = '在线字幕',
     String language = 'zh',
+  }) => _selectPrepared(
+    _prepareNormalizedSubtitle(normalized),
+    path,
+    id,
+    offset,
+    title: title,
+    language: language,
+  );
+
+  void _selectPrepared(
+    _PreparedSubtitle subtitle,
+    String path,
+    String id,
+    double offset, {
+    required String title,
+    required String language,
   }) {
-    _normalized = normalized;
+    _normalized = subtitle.normalized;
     origin = 'manual';
     sourceLabel.value = '手动加载 · 本地文件或链接';
     this.title = title.length > 512 ? title.substring(0, 512) : title;
     this.language = language.length > 32 ? language.substring(0, 32) : language;
-    _cues = cinemaSubtitleCues(normalized);
+    _timeline = subtitle.timeline;
     _position = player.state.position;
     _filePath = path;
     _nativeId = id;
     firstSyncAnchor = null;
-    fingerprint = sha256.convert(utf8.encode(normalized)).toString();
+    fingerprint = subtitle.fingerprint;
     timing.value =
         readSavedTiming?.call(fingerprint) ??
         CinemaSubtitleTiming(offsetSeconds: offset);
@@ -284,14 +370,16 @@ class CinemaExternalSubtitleState {
   void _update() {
     if (_closed || !active.value) return;
     final at = timing.value.subtitleTime(_position).inMilliseconds;
-    final lines = <String>{};
-    for (final cue in _cues) {
-      if (cue.start > at) break;
-      if (cue.end > at) lines.addAll(cue.text.split('\n'));
+    final lines = _timeline.linesAt(at);
+    if (!identical(_lastLines, lines) || _lastSecondary != _secondary) {
+      _lastLines = lines;
+      _lastSecondary = _secondary;
+      _lastRendered = [
+        ...lines,
+        if (_secondary.isNotEmpty && !lines.contains(_secondary)) _secondary,
+      ].join('\n');
     }
-    if (_secondary.isNotEmpty) lines.add(_secondary);
-    final value = lines.join('\n');
-    if (text.value != value) text.value = value;
+    if (text.value != _lastRendered) text.value = _lastRendered;
   }
 
   Future<void> close() =>
@@ -350,9 +438,10 @@ Future<void> applyCinemaExternalSubtitle(
   }
 
   checkCurrent();
-  final normalized = text.length > 32768
-      ? await compute(cinemaSubtitleSrt, text)
-      : cinemaSubtitleSrt(text);
+  final prepared = text.length > 32768
+      ? await compute(_prepareSubtitle, text)
+      : _prepareSubtitle(text);
+  final normalized = prepared.normalized;
   checkCurrent();
   final native = player.platform;
   if (native is! NativePlayer) {
@@ -363,9 +452,9 @@ Future<void> applyCinemaExternalSubtitle(
     );
     await player.setSubtitleTrack(track);
     checkCurrent();
-    cinemaExternalSubtitleState(player).select(
-      normalized,
-      'data:${sha256.convert(utf8.encode(normalized))}',
+    cinemaExternalSubtitleState(player)._selectPrepared(
+      prepared,
+      'data:${prepared.fingerprint}',
       track.id,
       0,
       title: title,
@@ -410,8 +499,8 @@ Future<void> applyCinemaExternalSubtitle(
   checkCurrent();
   final offset = double.tryParse(await native.getProperty('sub-delay')) ?? 0;
   checkCurrent();
-  session.select(
-    normalized,
+  session._selectPrepared(
+    prepared,
     file.path,
     selected,
     offset,

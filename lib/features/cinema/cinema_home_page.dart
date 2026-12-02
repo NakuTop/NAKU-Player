@@ -4536,7 +4536,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       provider: provider,
       ratingRevision: _ratingRevision,
       scoreOf: (title) => _ratings.scoreFor(title, provider),
-      onBackgroundReady: Platform.isMacOS && searching
+      onBackgroundReady: (Platform.isMacOS || Platform.isAndroid) && searching
           ? () {
               if (mounted && identical(state, _catalog)) setState(() {});
             }

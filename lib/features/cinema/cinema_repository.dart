@@ -6,6 +6,7 @@ import 'dart:isolate';
 import 'cinema_catalog_categories.dart';
 
 import 'package:dio/dio.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/plugins/plugins.dart';
 
@@ -33,12 +34,17 @@ typedef _MacCmsResponse = ({
 // Provider responses can finish together. Bound local parsing separately from
 // the network requests so a source search cannot claim every available core.
 const _smallMacCmsResponse = 24 * 1024;
-const _maxMacCmsWorkers = 2;
+int get _maxMacCmsWorkers =>
+    Platform.isAndroid && (NakuDevice.isTV || Platform.numberOfProcessors < 6)
+    ? 1
+    : 2;
 var _activeMacCmsWorkers = 0;
 final _macCmsWorkerWaiters = Queue<Completer<void>>();
 
 bool _usesMacCmsWorker(Object? body) =>
-    Platform.isMacOS && body is String && body.length >= _smallMacCmsResponse;
+    (Platform.isMacOS || Platform.isAndroid) &&
+    body is String &&
+    body.length >= _smallMacCmsResponse;
 
 Future<T> _parseMacCmsOffThread<T>(
   T Function(_MacCmsResponse) parse,
