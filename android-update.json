@@ -1,67 +1,55 @@
 {
-  "tag_name": "3.2.49",
-  "name": "NAKU 播放器 Android 手机版 3.2.49",
-  "body": "- 同一季的数字季号、篇章名和多语言别名使用同一套聚合规则，海报和片源归到一张卡。\n- 详情补上晚返回的同季片源，选集、换源和续播沿用同一季、同一集。\n- 保留同名独立作品、衍生作品和预告的不同条目。\n",
-  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.49-android",
-  "published_at": "2026-12-02T03:38:50Z",
+  "tag_name": "3.2.50",
+  "name": "NAKU v3.2.50-android",
+  "body": "优化视频分片转发和外挂字幕定位，并减少搜索期间的界面线程负担。",
+  "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/v3.2.50-android",
+  "published_at": "2026-12-02T10:51:13Z",
   "draft": false,
   "prerelease": false,
   "assets": [
     {
-      "name": "NAKUPlayer-3.2.49-Android-Mobile.apk",
+      "name": "NAKUPlayer-3.2.50-Android-Mobile.apk",
       "state": "uploaded",
-      "size": 166473840,
-      "digest": "sha256:34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a",
-      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.49-android/NAKUPlayer-3.2.49-Android-Mobile.apk",
-      "build": 177,
+      "size": 166491137,
+      "digest": "sha256:e26c9cb6f1b7cf84ae62a15148bbde4ebf3f8a7faa0fead21adaff8924efd97e",
+      "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-android/NAKUPlayer-3.2.50-Android-Mobile.apk",
+      "build": 178,
       "deltas": [
         {
-          "name": "NAKU-Mobile-175-177.gdiff.gz",
+          "name": "NAKU-Mobile-177-178.gdiff.gz",
           "state": "uploaded",
-          "size": 27199062,
-          "digest": "sha256:8dbcab6c95b489e82abf8fac3ec9bc2476262c883726b47a3a29cdbc1da607f9",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.49-android/NAKU-Mobile-175-177.gdiff.gz",
+          "size": 27213363,
+          "digest": "sha256:0e261b0f4f347dfe62726b71f8c057a09b7bd6b49780bd4660d23a8470a749fe",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-android/NAKU-Mobile-177-178.gdiff.gz",
+          "format": "gdiff4-gzip",
+          "base_version": "3.2.49",
+          "base_build": 177,
+          "base_sha256": "34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a",
+          "target_sha256": "e26c9cb6f1b7cf84ae62a15148bbde4ebf3f8a7faa0fead21adaff8924efd97e"
+        },
+        {
+          "name": "NAKU-Mobile-175-178.gdiff.gz",
+          "state": "uploaded",
+          "size": 27213353,
+          "digest": "sha256:c317c06f5bef9874e610cbecacb4f0063513ace1993ae087afab9f5c2c0787b7",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-android/NAKU-Mobile-175-178.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.47",
           "base_build": 175,
           "base_sha256": "5fcedad0429683e2c6e7ae7f5d6a61c909aabb1b30805dc39a6cd511f52ed1c8",
-          "target_sha256": "34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a"
+          "target_sha256": "e26c9cb6f1b7cf84ae62a15148bbde4ebf3f8a7faa0fead21adaff8924efd97e"
         },
         {
-          "name": "NAKU-Mobile-174-177.gdiff.gz",
+          "name": "NAKU-Mobile-174-178.gdiff.gz",
           "state": "uploaded",
-          "size": 29475329,
-          "digest": "sha256:292cc5f5266c30150a19513385d1db8a1d3dd8e3933d095b5d26b020dd80553d",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.49-android/NAKU-Mobile-174-177.gdiff.gz",
+          "size": 29488587,
+          "digest": "sha256:0ecbb7243cae528d0865fef7ad1e41aae4fb6646109680a393b931383bfa7200",
+          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.50-android/NAKU-Mobile-174-178.gdiff.gz",
           "format": "gdiff4-gzip",
           "base_version": "3.2.46",
           "base_build": 174,
           "base_sha256": "2a34b65e7fea87170eedb7e47269764d2f4114aa081c6b4f7c44a506e55491f9",
-          "target_sha256": "34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a"
-        },
-        {
-          "name": "NAKU-Mobile-173-177.gdiff.gz",
-          "state": "uploaded",
-          "size": 29475315,
-          "digest": "sha256:ef953c13b79a0c52df93910bf7d7d1f4669f66499e37203def1bcc410b1212e1",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.49-android/NAKU-Mobile-173-177.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.45",
-          "base_build": 173,
-          "base_sha256": "40c1f5562f11065465b5813f29b1c63f43783d9e4415d6ae442f1a4da32ca9c1",
-          "target_sha256": "34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a"
-        },
-        {
-          "name": "NAKU-Mobile-170-177.gdiff.gz",
-          "state": "uploaded",
-          "size": 29509885,
-          "digest": "sha256:91af0e4a6e23189094416f2b208f62054f11fe1cb0505fd250fcd549f5ecdb91",
-          "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/v3.2.49-android/NAKU-Mobile-170-177.gdiff.gz",
-          "format": "gdiff4-gzip",
-          "base_version": "3.2.42",
-          "base_build": 170,
-          "base_sha256": "3fc68aa8806a31b40a0f744cf4cffeba85a40cf1a0b9d2cac06b2c3edad4dff5",
-          "target_sha256": "34775dd763a2bf5d701c7a65dc7068ffb44dfefa1d0f211e6f6fa4e12fa9b00a"
+          "target_sha256": "e26c9cb6f1b7cf84ae62a15148bbde4ebf3f8a7faa0fead21adaff8924efd97e"
         }
       ]
     }
