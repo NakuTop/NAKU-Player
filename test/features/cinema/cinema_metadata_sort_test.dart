@@ -129,7 +129,7 @@ void main() {
   test(
     'Douban ID and provider-reported Douban score have separate contracts',
     () {
-      for (final value in ['1', '1292052', 1292052]) {
+      for (final value in ['1292052', 1292052]) {
         expect(_parse({'vod_douban_id': value}).doubanId, value.toString());
       }
       for (final value in [
@@ -137,6 +137,8 @@ void main() {
         '',
         0,
         '0',
+        1,
+        '1',
         -1,
         '0123',
         1.5,

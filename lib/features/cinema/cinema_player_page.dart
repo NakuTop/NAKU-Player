@@ -128,7 +128,13 @@ import 'cinema_optical_glass.dart';
     return null;
   }
   final oldEpisode = oldRoute.episodes[saved.episodeIndex];
-  final scopedSaved = cinemaScopedPlaybackTitle(saved.title);
+  final hasScope = current.routes.any((route) => route.episodes.any(
+    (episode) => episode.seasonEpisode != null,
+  ));
+  final scopedSaved = cinemaScopedPlaybackTitle(
+    saved.title,
+    window: hasScope ? cinemaEpisodeWindow(current, [(title: current, origin: current.sourceId)]) : null,
+  );
   final preserved = identical(scopedSaved, saved.title)
       ? oldEpisode
       : scopedSaved.routes

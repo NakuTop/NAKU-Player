@@ -157,7 +157,9 @@ class CinemaDetailComparison extends ChangeNotifier {
     ];
     if (listEquals(titles, _episodeTitles)) return _episodes;
     _episodeTitles = titles;
-    final expectedSeason = cinemaPlaybackSeason(_initialTitle);
+    final expectedSeason = cinemaPlaybackSeason(
+      catalogue.loaded(_initialTitle) ?? _initialTitle,
+    );
     final numbered = <(int, int, String), CinemaPlaybackCandidate>{};
     final named = <String, CinemaPlaybackCandidate>{};
     for (final title in titles) {
@@ -331,7 +333,9 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           });
         }
-        _anchor ??= _initialCandidate();
+        final previous = _anchor;
+        _anchor = (previous == null ? null : catalogue.rebased(previous)) ??
+            _initialCandidate();
         final additions = CinemaRouteProbeBatch.plan(
           fairCandidates().where((c) => !_checked.contains(c.key)),
           limit: candidates.length,

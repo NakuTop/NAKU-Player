@@ -88,7 +88,8 @@ class CinemaTitleGroup {
         : selected;
     // Home binds verified discovery IDs before grouping. Grouping can still
     // borrow cover art, but a public suggestion cannot supply a source rating.
-    final ratingSources = discoverySuggestions && base.sourceId != 'douban-discovery'
+    final ratingSources =
+        discoverySuggestions && base.sourceId != 'douban-discovery'
         ? concrete.where((item) => item.sourceId != 'douban-discovery')
         : concrete;
     Set<String> identities(String Function(CinemaTitle) read) => ratingSources
@@ -96,14 +97,16 @@ class CinemaTitleGroup {
         .map((id) => id.trim())
         .where((id) => id.isNotEmpty)
         .toSet();
-    final douban = identities((title) => title.doubanId);
+    final douban = identities((title) => parseCinemaDoubanId(title.doubanId));
     final imdb = identities((title) => title.imdbId);
     final rotten = identities((title) => title.rottenTomatoesId);
     // A conflicting external ID means the purported variants need inspection.
     // Never transfer a different provider's identity through that conflict.
     if ([douban, imdb, rotten].any((ids) => ids.length > 1)) return base;
     String available(String own, String Function(CinemaTitle) select) =>
-        own.isNotEmpty ? own : concrete.map(select).where((url) => url.isNotEmpty).firstOrNull ?? '';
+        own.isNotEmpty
+        ? own
+        : concrete.map(select).where((url) => url.isNotEmpty).firstOrNull ?? '';
     final landscape = available(base.landscapePoster, (t) => t.landscapePoster);
     final poster = available(base.poster, (t) => t.poster);
     final doubanId = douban.firstOrNull ?? '';
@@ -119,11 +122,30 @@ class CinemaTitleGroup {
     }
     final imdbId = imdb.firstOrNull ?? '';
     final rottenId = rotten.firstOrNull ?? '';
-    final years = concrete.map((title) => title.year.trim()).where((year) => year.isNotEmpty).toSet();
+    final season = cinemaTitleSeason(base);
+    final aliases = season == null
+        ? base.aliases
+        : {
+            ...cinemaTitleAliases(base.aliases),
+            for (final title in concrete)
+              if (title.key != base.key &&
+                  (cinemaTitleSeason(title)?.number ?? season.number) ==
+                      season.number) ...[
+                title.title,
+                ...cinemaTitleAliases(title.aliases),
+              ],
+          }.where((alias) => alias != base.title).take(8).join(' / ');
+    final years = concrete
+        .map((title) => title.year.trim())
+        .where((year) => year.isNotEmpty)
+        .toSet();
     final year = base.year.isEmpty && years.length == 1
         ? years.single
         : base.year;
-    if (base.landscapePoster == landscape && base.poster == poster && base.year == year &&
+    if (base.landscapePoster == landscape &&
+        base.poster == poster &&
+        base.year == year &&
+        base.aliases == aliases &&
         base.doubanId == doubanId &&
         base.imdbId == imdbId &&
         base.rottenTomatoesId == rottenId &&
@@ -134,6 +156,7 @@ class CinemaTitleGroup {
       landscapePoster: landscape,
       poster: poster,
       year: year,
+      aliases: aliases,
       doubanId: doubanId,
       imdbId: imdbId,
       rottenTomatoesId: rottenId,
@@ -202,6 +225,8 @@ List<CinemaTitleGroup> groupCinemaTitles(
       candidate.name,
       candidate.regionalName,
       ...candidate.aliases,
+      ...candidate.seasonKeys,
+      if (candidate.doubanId.isNotEmpty) 'douban:${candidate.doubanId}',
     };
     final possible = lookup
         .expand((key) => byName[key] ?? const <_Group>[])
@@ -244,7 +269,16 @@ List<CinemaTitleGroup> groupCinemaTitles(
   return result..sort((a, b) => order[a.key]!.compareTo(order[b.key]!));
 }
 
-enum _Kind { movie, series, variety, anime, documentary, commentary, unknown }
+enum _Kind {
+  movie,
+  series,
+  variety,
+  anime,
+  documentary,
+  commentary,
+  shortForm,
+  unknown,
+}
 
 Set<String> _credits(String value) => value
     .split(RegExp(r'[,，、/|;；]|(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])'))
@@ -270,6 +304,10 @@ Set<String> _credits(String value) => value
     .toSet();
 
 final _featureLabel = RegExp(r'剧场版|劇場版|先行上映|先行剧场|先行劇場|总集篇|總集篇');
+final _promoCategory = RegExp(
+  r'预告|預告|花絮|宣传片|宣傳片|trailer',
+  caseSensitive: false,
+);
 final _previewBadge = RegExp(r'抢先版|搶先版|先行版');
 final _animationFilm = RegExp(r'动画(?:电影|片)|動畫(?:電影|片)|动漫电影|動漫電影');
 final _numberedEpisode = RegExp(
@@ -299,6 +337,7 @@ bool _standaloneFeature(CinemaTitle title) =>
 
 _Kind _entryKind(CinemaTitle title) {
   final kind = _kind(title.category);
+  if (_promoCategory.hasMatch(title.category)) return _Kind.commentary;
   if (title.sourceId == 'douban-discovery') {
     if (cinemaVarietyCategory(title.genres)) return _Kind.variety;
     if (kind == _Kind.series && _kind(title.genres) == _Kind.anime) {
@@ -392,7 +431,7 @@ Map<String, String> _varietySeasonNames(Iterable<CinemaTitle> titles) {
 }
 
 int _identityStrength(CinemaTitle title) =>
-    (title.doubanId.trim().isNotEmpty ? 4 : 0) +
+    (parseCinemaDoubanId(title.doubanId).isNotEmpty ? 4 : 0) +
     (title.imdbId.trim().isNotEmpty ? 2 : 0) +
     (title.rottenTomatoesId.trim().isNotEmpty ? 1 : 0);
 
@@ -401,7 +440,9 @@ class _Candidate {
     : workTitle =
           identityName ??
           cinemaProviderWorkTitle(title.title, title.year, title.category),
-      doubanId = cinemaIsSeasonProjection(title) ? '' : title.doubanId.trim(),
+      doubanId = cinemaIsSeasonProjection(title)
+          ? ''
+          : parseCinemaDoubanId(title.doubanId),
       imdbId = cinemaIsSeasonProjection(title) ? '' : title.imdbId.trim(),
       rottenId = cinemaIsSeasonProjection(title)
           ? ''
@@ -417,7 +458,23 @@ class _Candidate {
 
   final CinemaTitle title;
   final String workTitle;
-  late final season = cinemaSeasonName(workTitle)?.number;
+  late final season =
+      (cinemaSeasonName(workTitle) ?? cinemaTitleSeason(title))?.number;
+  late final seasonKeys = cinemaTitleSeasonKeys(
+    title,
+    includeUnnumberedAliases: false,
+  );
+  late final unlabelledSeasonKeys = season == null
+      ? cinemaUnlabelledSeasonKeys(title)
+      : const <String>{};
+  late final chapterNames = {
+    for (final name in [workTitle, ...cinemaTitleAliases(title.aliases)])
+      if (cinemaNamedSeasonFamily(name) != null)
+        cinemaGroupedWorkTitleKey(
+          cinemaSeasonName(name)?.work ?? name,
+          title.year,
+        ),
+  };
   late final name = cinemaGroupedWorkTitleKey(workTitle, title.year);
   late final aliases = cinemaTitleAliases(title.aliases)
       .map((alias) => cinemaGroupedWorkTitleKey(alias, title.year))
@@ -453,6 +510,9 @@ class _Group {
       hasFeature = candidate.feature,
       names = {candidate.name},
       aliases = {...candidate.aliases},
+      seasonKeys = {...candidate.seasonKeys},
+      unlabelledSeasonKeys = {...candidate.unlabelledSeasonKeys},
+      chapterNames = {...candidate.chapterNames},
       releaseDays = {if (candidate.releaseDay.isNotEmpty) candidate.releaseDay},
       variants = [candidate.title];
 
@@ -463,6 +523,7 @@ class _Group {
   int? year;
   bool hasEpisodic, hasFeature;
   final Set<String> names, aliases, releaseDays;
+  final Set<String> seasonKeys, unlabelledSeasonKeys, chapterNames;
   final List<CinemaTitle> variants;
 
   bool sharesReleaseDay(_Candidate candidate) =>
@@ -483,6 +544,12 @@ class _Group {
     if (conflicts(doubanId, candidate.doubanId) ||
         conflicts(imdbId, candidate.imdbId) ||
         conflicts(rottenId, candidate.rottenId)) {
+      return false;
+    }
+    const standaloneCategories = {_Kind.commentary, _Kind.shortForm};
+    if (kind != candidate.kind &&
+        (standaloneCategories.contains(kind) ||
+            standaloneCategories.contains(candidate.kind))) {
       return false;
     }
     if ((season != null &&
@@ -566,6 +633,11 @@ class _Group {
     final exactSeason = candidate.season != null && sameSeason && exactName;
     final sameYear = year != null && year == candidate.year;
     final regularTv = {_Kind.series, _Kind.anime};
+    final sameSeasonKey =
+        candidate.season != null &&
+        sameSeason &&
+        candidate.seasonKeys.any(seasonKeys.contains);
+    final exactChapter = chapterNames.any(candidate.chapterNames.contains);
     // A numbered and a themed title may share a season when the same
     // season-specific subject comes with corroborating aliases. Broad family
     // aliases alone may be attached to several seasons.
@@ -578,9 +650,27 @@ class _Group {
     final matchedSeasonSubject =
         sameSubject &&
         (sameYear || sharesReleaseDay(candidate)) &&
-        (scopedAlias ||
+        (sameSeasonKey ||
+            (season != null || candidate.season != null) && exactChapter ||
+            scopedAlias ||
             sharesReleaseDay(candidate) &&
                 (matchingNames || sharedAlias.isNotEmpty));
+    final corroboratedAlias =
+        sharesReleaseDay(candidate) &&
+        (season == null &&
+                candidate.seasonKeys.any(unlabelledSeasonKeys.contains) ||
+            candidate.season == null &&
+                candidate.unlabelledSeasonKeys.any(seasonKeys.contains));
+    final matchedTranslatedSeason =
+        (sameSeasonKey || corroboratedAlias) &&
+        regularTv.contains(kind) &&
+        regularTv.contains(candidate.kind) &&
+        (sameYear ||
+            sharesReleaseDay(candidate) ||
+            sharesExternalId(candidate) ||
+            exactChapter &&
+                (cinemaIsSeasonProjection(candidate.title) ||
+                    variants.any(cinemaIsSeasonProjection)));
     if (kind != _Kind.unknown &&
         candidate.kind != _Kind.unknown &&
         kind != candidate.kind) {
@@ -605,6 +695,7 @@ class _Group {
                         candidate.episodic &&
                         sharesReleaseDay(candidate)) ||
             matchedSeasonSubject ||
+            matchedTranslatedSeason ||
             exactSeason &&
                 (sameSubject ||
                     variants.any((v) => _kind(v.category) == candidate.kind));
@@ -638,6 +729,7 @@ class _Group {
     }
     if (!exactName) {
       return matchedSeasonSubject ||
+          matchedTranslatedSeason ||
           (sameSeason &&
               kind == candidate.kind &&
               kind != _Kind.unknown &&
@@ -670,6 +762,9 @@ class _Group {
     variants.add(candidate.title);
     names.add(candidate.name);
     aliases.addAll(candidate.aliases);
+    seasonKeys.addAll(candidate.seasonKeys);
+    unlabelledSeasonKeys.addAll(candidate.unlabelledSeasonKeys);
+    chapterNames.addAll(candidate.chapterNames);
     if (candidate.releaseDay.isNotEmpty) releaseDays.add(candidate.releaseDay);
     hasEpisodic = hasEpisodic || candidate.episodic;
     hasFeature = hasFeature || candidate.feature;
@@ -710,10 +805,11 @@ _Kind _kind(String value) {
     '脑洞悬疑',
     '腦洞懸疑',
   }.contains(name)) {
-    return _Kind.series;
+    return _Kind.shortForm;
   }
+  if (name.contains('短剧')) return _Kind.shortForm;
   if (RegExp(
-    '电视剧|连续剧|剧集|国产剧|大陆剧|内地剧|欧美剧|美国剧|英国剧|美剧|日剧|韩剧|日本剧|韩国剧|香港剧|港澳剧|台湾剧|海外剧|泰国剧|泰剧|Netflix自制剧|短剧',
+    '电视剧|连续剧|剧集|国产剧|大陆剧|内地剧|欧美剧|美国剧|英国剧|美剧|日剧|韩剧|日本剧|韩国剧|香港剧|港澳剧|台湾剧|海外剧|泰国剧|泰剧|Netflix自制剧',
     caseSensitive: false,
   ).hasMatch(name)) {
     return _Kind.series;
@@ -729,7 +825,10 @@ _Kind _kind(String value) {
 int? _year(String text, _Kind kind) {
   final value = cinemaIdentityTypography(cinemaCatalogYear(text)).trim();
   if (RegExp(r'^[1-9][0-9]{3}$').hasMatch(value)) return int.parse(value);
-  if (kind != _Kind.series && kind != _Kind.anime && kind != _Kind.variety) {
+  if (kind != _Kind.series &&
+      kind != _Kind.anime &&
+      kind != _Kind.variety &&
+      kind != _Kind.shortForm) {
     return null;
   }
   final range = RegExp(

@@ -8,7 +8,8 @@ import 'cinema_media_identity.dart';
 import 'cinema_rating_lookup.dart' show cinemaImdbSuggestionId;
 import 'cinema_douban_access.dart';
 import 'cinema_filters.dart' show cinemaSearchKey;
-import 'cinema_seasons.dart' show cinemaSourceQuery;
+import 'cinema_seasons.dart'
+    show cinemaMatchesSeasonQuery, cinemaSeasonLookupKey, cinemaSourceQuery;
 
 class CinemaDiscoveryTitle {
   const CinemaDiscoveryTitle({
@@ -163,6 +164,77 @@ class CinemaSearchDiscovery {
     this.hasMore = false,
     this.message = '',
   });
+  Iterable<String> _seasonNames(CinemaDiscoveryTitle title, int number) => [
+    title.originalTitle,
+    title.title,
+    ...cinemaTitleAliases(title.aliases),
+  ].where((name) => cinemaSeasonName(name)?.number == number);
+
+  /// Discovery suggestions and follow-up queries stay inside the active
+  /// season. Rebuild the bounded alternatives from its matching suggestions
+  /// so earlier, unrelated suggestions cannot consume the entire query budget.
+  CinemaSearchDiscovery forSeason(CinemaSeasonName season) {
+    final scoped = titles
+        .where((title) => cinemaMatchesSeasonQuery(title.metadata, season))
+        .toList();
+    final seen = {cinemaSeasonLookupKey(season)};
+    return CinemaSearchDiscovery(
+      titles: scoped,
+      queries: scoped
+          .expand((title) => _seasonNames(title, season.number))
+          .where(
+            (name) => seen.add(cinemaSeasonLookupKey(cinemaSeasonName(name)!)),
+          )
+          .take(2)
+          .toList(),
+      people: people,
+      celebrityId: celebrityId,
+      celebrityName: celebrityName,
+      nextStart: nextStart,
+      hasMore: hasMore,
+      message: message,
+    );
+  }
+
+  /// Retain a translated result only when the explicit provider season and
+  /// the one corresponding metadata suggestion agree. The alias helps search
+  /// aggregation without assigning a rating ID from an unverified suggestion.
+  CinemaTitle? matchSeasonAlternative(
+    CinemaTitle result,
+    String alternateQuery,
+    CinemaSeasonName requested,
+  ) {
+    if (cinemaMatchesSeasonQuery(result, requested)) return result;
+    final alternate = cinemaSeasonName(alternateQuery);
+    if (alternate == null ||
+        alternate.number != requested.number ||
+        !cinemaMatchesSeasonQuery(result, alternate)) {
+      return null;
+    }
+    final key = cinemaSeasonLookupKey(alternate);
+    final matching = titles
+        .where(
+          (title) =>
+              title.kind == 'tv' &&
+              (result.year.isNotEmpty && result.year == title.year ||
+                  result.doubanId.isNotEmpty && result.doubanId == title.id) &&
+              (result.doubanId.isEmpty || result.doubanId == title.id) &&
+              _seasonNames(title, requested.number).any(
+                (name) => cinemaSeasonLookupKey(cinemaSeasonName(name)!) == key,
+              ),
+        )
+        .take(2)
+        .length;
+    if (matching != 1) return null;
+    final translated = result.copyWith(
+      aliases: {
+        ...cinemaTitleAliases(result.aliases),
+        '${requested.work} 第${requested.number}季',
+      }.join(' / '),
+    );
+    return cinemaMatchesSeasonQuery(translated, requested) ? translated : null;
+  }
+
   final List<CinemaDiscoveryTitle> titles;
   final List<CinemaDiscoveryPerson> people;
   final List<String> queries;

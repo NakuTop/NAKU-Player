@@ -1601,14 +1601,16 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       },
     );
     if (!loadMore && mounted && generation == state.generation) {
-      final anchors = state.items
-          .where(
-            (title) =>
-                cinemaMatchesKeyword(title, keyword) &&
-                title.aliases.isNotEmpty,
-          )
-          .take(3)
-          .toList();
+      final anchors = rankCinemaSearch(
+        state.items
+            .where(
+              (title) =>
+                  cinemaMatchesKeyword(title, keyword) &&
+                  title.aliases.isNotEmpty,
+            )
+            .toList(),
+        keyword,
+      ).take(3).toList();
       final queries = anchors
           .expand((title) => cinemaTitleAliases(title.aliases))
           .where((alias) => cinemaSearchKey(alias) != cinemaSearchKey(keyword))
@@ -1622,9 +1624,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             try {
               final result = await _repository.search(source, query);
               if (!mounted || generation != state.generation) return;
-              final keys = state.items.map((item) => item.key).toSet();
+              final incoming = result.items.map((item) => item.key).toSet();
               final anchorKeys = anchors.map((item) => item.key).toSet();
-              final matches = groupCinemaTitles([...anchors, ...result.items])
+              final matches = groupCinemaTitles(
+                mergeCinemaSearchPage(anchors, result.items),
+              )
                   .where(
                     (group) => group.variants.any(
                       (item) => anchorKeys.contains(item.key),
@@ -1633,9 +1637,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   .expand((group) => group.variants)
                   .where(
                     (item) =>
-                        _ordinaryCategory(item.category) && keys.add(item.key),
+                        _ordinaryCategory(item.category) &&
+                        incoming.contains(item.key),
                   );
-              _changed(state, () => state.items = [...state.items, ...matches]);
+              _changed(
+                state,
+                () => state.items = mergeCinemaSearchPage(state.items, matches),
+              );
             } catch (_) {
               // Alias lookup is supplemental to the original source search.
             }
@@ -1716,11 +1724,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         mounted && generation == state.generation && !cancel.isCancelled;
     _changed(state, () => state.discoveryLoading = true);
     try {
-      final discovery = await _discoveryRepository.search(
+      final result = await _discoveryRepository.search(
         keyword,
         cancelToken: cancel,
       );
       if (!current()) return;
+      final season = cinemaSeasonName(keyword);
+      final discovery = season == null ? result : result.forSeason(season);
       _changed(state, () {
         state.discovery = discovery;
         state.items = state.items
@@ -1737,19 +1747,30 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           try {
             final result = await _repository.search(source, query);
             if (!current()) return;
-            final keys = state.items.map((t) => t.key).toSet();
-            final matches = result.items
-                .map((title) => _withDiscoveryIdentity(title, discovery))
-                .where(
-                  (t) =>
-                      _ordinaryCategory(t.category) &&
-                      (t.category.isEmpty ||
-                          _searchCategoryMatches(t.category, section)) &&
-                      keys.add(t.key),
-                )
-                .toList();
+            final candidates = result.items.map(
+              (title) => _withDiscoveryIdentity(title, discovery),
+            );
+            final matches =
+                (season == null
+                        ? candidates
+                        : candidates
+                              .map(
+                                (title) => discovery.matchSeasonAlternative(
+                                  title,
+                                  query,
+                                  season,
+                                ),
+                              )
+                              .nonNulls)
+                    .where(
+                      (t) =>
+                          _ordinaryCategory(t.category) &&
+                          (t.category.isEmpty ||
+                              _searchCategoryMatches(t.category, section)),
+                    )
+                    .toList();
             _changed(state, () {
-              state.items = [...state.items, ...matches];
+              state.items = mergeCinemaSearchPage(state.items, matches);
               final count = state.items
                   .where((t) => t.sourceId == source.id)
                   .length;
@@ -6110,6 +6131,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   OriginalLookup? _originalLookup;
   CinemaTitle? _originalAnchor;
   CinemaTitle? _originalSubject;
+  CinemaTitle? _originalScopeInput;
   String _originalLabel = '';
   late final _originalEngine =
       widget.originalEngine ?? CinemaOriginalEngine.instance;
@@ -6130,6 +6152,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final detail = _detail;
     void attach(CinemaTitle t) {
       if (!mounted || _disposing || !identical(detail, _detail)) return;
+      t = _comparison.catalogue.loaded(t) ?? t;
+      _originalScopeInput = t;
       final saved = widget.resume;
       final resume = saved == null ? null : cinemaResumeSelection(t, saved);
       final road =
@@ -6212,14 +6236,21 @@ class _TitleDetailsState extends State<_TitleDetails> {
     if (widget.source.id == cinemaNASSource.id) return;
     if (_compactQuality) _streaming4K = _comparison.streaming4K;
     final measured = _comparison.measuredRecommendation;
-    final tier = _comparison.results.values.fold<int>(
+    final tier = _comparison.candidates.fold<int>(
       0,
-      (highest, result) => math.max(highest, result.confirmedQualityTier),
+      (highest, candidate) => math.max(
+        highest,
+        _comparison.results[candidate.key]?.confirmedQualityTier ?? 0,
+      ),
     );
     widget.onQualityConfirmed?.call(tier);
     final best = measured ?? _comparison.recommended;
     if (!_variantChosen && !_routeChosen) {
       _recommended = best;
+      final scoped = _comparison.catalogue.loaded(_selectedTitle);
+      if (_originalEngine.available && scoped != null && !identical(scoped, _originalScopeInput)) {
+        _matchOriginal();
+      }
     }
     setState(() {});
   }
@@ -8120,7 +8151,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
       child: FutureBuilder<CinemaTitle>(
         future: _detail,
         initialData: _selectedTitle.routes.isNotEmpty ? _selectedTitle : null,
-        builder: (context, latest) {
+        builder: (context, latestResult) {
+          final scoped = _comparison.catalogue.loaded(_selectedTitle);
+          final latest = scoped == null || latestResult.data?.key != scoped.key
+              ? latestResult
+              : AsyncSnapshot<CinemaTitle>.withData(latestResult.connectionState, scoped);
           // FutureBuilder keeps the prior result while the next source loads.
           // Preserve the page elements without presenting a prior route as new.
           final snapshot =

@@ -144,9 +144,14 @@ class CinemaSource {
 }
 
 class CinemaEpisode {
-  const CinemaEpisode({required this.name, required this.url, this.seasonEpisode});
+  const CinemaEpisode({
+    required this.name,
+    required this.url,
+    this.seasonEpisode,
+  });
   final String name;
   final String url;
+
   /// Season-local coordinate for a provider label using series-wide numbering.
   final int? seasonEpisode;
   bool get isDirect => RegExp(
@@ -154,7 +159,8 @@ class CinemaEpisode {
     caseSensitive: false,
   ).hasMatch(Uri.tryParse(url)?.path ?? '');
   Map<String, dynamic> toJson() => {
-    'name': name, 'url': url,
+    'name': name,
+    'url': url,
     if (seasonEpisode != null) 'seasonEpisode': seasonEpisode,
   };
   factory CinemaEpisode.fromJson(Map<String, dynamic> json) => CinemaEpisode(
@@ -482,6 +488,8 @@ DateTime? parseCinemaSourceUpdatedAt(Object? value) {
 
 String parseCinemaDoubanId(Object? value) {
   final id = value is String || value is int ? value.toString().trim() : '';
+  // Some MacCMS feeds use 1 to mean the record has no linked Douban subject.
+  if (id == '1') return '';
   return RegExp(r'^[1-9][0-9]*$').hasMatch(id) ? id : '';
 }
 

@@ -433,13 +433,11 @@ class CinemaRepository {
       }
     }
     final fragmentPage = page == 1 && items.isEmpty
-        ? await _searchFragments(source, season.work, (title) {
-            if (cinemaMatchesSeasonQuery(title, season)) return true;
-            final found = cinemaSeasonName(title.title);
-            return found != null &&
-                found.number == season.number &&
-                cinemaSameSearchTitle(found.work, season.work, title.year);
-          })
+        ? await _searchFragments(
+            source,
+            season.work,
+            (title) => cinemaMatchesSeasonQuery(title, season),
+          )
         : null;
     if (pages.isEmpty && fragmentPage == null) throw failure!;
     for (final title in fragmentPage?.items ?? const <CinemaTitle>[]) {

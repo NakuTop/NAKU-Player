@@ -450,6 +450,70 @@ void main() {
   );
 
   test(
+    'an explicit season query rejects a separate family with the same ordinal',
+    () async {
+      final adapter = _Adapter(
+        (options, _) => ResponseBody.fromString(
+          jsonEncode({
+            'code': 1,
+            'pagecount': 1,
+            'list': [
+              for (final (id, title) in [
+                ('77899', '美国恐怖故事 第一季'),
+                ('42727', '美国恐怖故事集 第一季'),
+                ('30755', '美国恐怖故事 第二季'),
+              ])
+                {'vod_id': id, 'vod_name': title, 'type_name': '欧美剧'},
+            ],
+          }),
+          200,
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
+        ),
+      );
+      final result = await _repository(adapter).search(_source, '美国恐怖故事第1季');
+      expect(result.items.map((title) => title.id), ['77899']);
+    },
+  );
+
+  test(
+    'a named TV chapter with tagged episodes remains discoverable by number',
+    () async {
+      final adapter = _Adapter(
+        (options, _) => ResponseBody.fromString(
+          jsonEncode({
+            'code': 1,
+            'pagecount': 1,
+            'list': [
+              {
+                'vod_id': '630315548891021314',
+                'vod_name': '美国恐怖故事：双面',
+                'type_name': '欧美剧',
+                'vod_douban_id': '30301247',
+                'vod_play_from': 'hls',
+                'vod_play_url':
+                    'S10E01\$https://media.example/s10.m3u8'
+                    '#S10E02\$https://media.example/s10e2.m3u8',
+              },
+            ],
+          }),
+          200,
+          headers: {Headers.contentTypeHeader: ['application/json']},
+        ),
+      );
+      final repository = _repository(adapter);
+      final exact = await repository.search(_source, '美国恐怖故事第10季');
+      expect(exact.items.single.doubanId, '30301247');
+      expect(exact.items.single.routes.single.episodes, hasLength(2));
+      expect(
+        (await repository.search(_source, '美国恐怖故事第9季')).items,
+        isEmpty,
+      );
+    },
+  );
+
+  test(
     'same trimmed search coalesces and subsequent discovery reuses its response',
     () async {
       final started = Completer<void>(), release = Completer<void>();

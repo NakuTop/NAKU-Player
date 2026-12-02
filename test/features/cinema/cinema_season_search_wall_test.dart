@@ -10,6 +10,67 @@ import 'package:kazumi/features/cinema/cinema_seasons.dart';
 
 void main() {
   test(
+    'late discovery keeps the requested season and its scoped provider queries',
+    () {
+      const tv = '美国恐怖故事';
+      final season = cinemaSeasonName('${tv}第1季')!;
+      const suggestion = CinemaSearchDiscovery(
+        titles: [
+          CinemaDiscoveryTitle(
+            id: '6729183',
+            title: '美国恐怖故事 第一季',
+            year: '2011',
+            kind: 'tv',
+            originalTitle: 'American Horror Story Season 1',
+          ),
+          CinemaDiscoveryTitle(
+            id: '35063924',
+            title: '美国恐怖故事集 第一季',
+            year: '2021',
+            kind: 'tv',
+          ),
+          CinemaDiscoveryTitle(
+            id: '7916275',
+            title: '美国恐怖故事 第二季',
+            year: '2012',
+            kind: 'tv',
+          ),
+        ],
+        queries: [
+          '美国恐怖故事集 第一季',
+          '美国恐怖故事 第二季',
+          'American Horror Story Season 1',
+        ],
+      );
+      final scoped = suggestion.forSeason(season);
+      expect(scoped.titles.map((title) => title.id), ['6729183']);
+      expect(scoped.queries, ['American Horror Story Season 1']);
+      const translated = CinemaTitle(
+        id: 'english',
+        sourceId: 'provider',
+        title: 'American Horror Story Season 1',
+        category: '欧美剧',
+        year: '2011',
+      );
+      final match = scoped.matchSeasonAlternative(
+        translated,
+        scoped.queries.single,
+        season,
+      );
+      expect(match?.aliases, contains('美国恐怖故事 第1季'));
+      expect(match?.doubanId, isEmpty);
+      expect(
+        scoped.matchSeasonAlternative(
+          translated.copyWith(year: '2026'),
+          scoped.queries.single,
+          season,
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test(
     'variety projections keep main episodes and only specials attributed to that season',
     () {
       const t = CinemaTitle(

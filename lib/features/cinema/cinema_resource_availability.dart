@@ -65,6 +65,7 @@ class CinemaResourceAvailabilityService {
     CinemaHomeCache? cache,
   }) : _now = now ?? DateTime.now,
        _cache = cache;
+  static const _matchingVersion = 3;
   final CinemaRepository repository;
   final DateTime Function() _now;
   final CinemaHomeCache? _cache;
@@ -78,11 +79,19 @@ class CinemaResourceAvailabilityService {
       .toList();
 
   String _key(CinemaTitle title, Iterable<CinemaSource> sources) => jsonEncode([
-    if (repository.hideShortDramas) 'catalog-ai-drama-filter-v1',
-    cinemaMediaTitleKey(title.title),
+    'work-scope',
+    _matchingVersion,
+    repository.hideShortDramas,
+    cinemaGroupedWorkTitleKey(
+      cinemaProviderWorkTitle(title.title, title.year, title.category),
+      title.year,
+    ),
     title.year,
     title.doubanId,
+    title.imdbId,
+    title.rottenTomatoesId,
     title.category,
+    title.releaseDateText,
     _sources(sources).map((s) => s.toJson()).toList(),
   ]);
 
@@ -106,10 +115,7 @@ class CinemaResourceAvailabilityService {
           final state = CinemaResourceState.values.byName(
             stored['state'] as String,
           );
-          if (state != CinemaResourceState.found &&
-              stored['matchingVersion'] != 2) {
-            return entry;
-          }
+          if (stored['matchingVersion'] != _matchingVersion) return entry;
           if (state != CinemaResourceState.found &&
               state != CinemaResourceState.missing &&
               state != CinemaResourceState.incomplete &&
@@ -191,20 +197,26 @@ class CinemaResourceAvailabilityService {
     ].where((v) => sourceIds.contains(v.sourceId) && playable(v)).toList();
     List<CinemaTitle> matchingEvidence() {
       if (evidence.isEmpty || known.isEmpty) return evidence;
-      final members = groupCinemaTitles([title, ...evidence]).first.variants;
-      final keys = members.map((v) => v.key).toSet();
+      final variants = <String, CinemaTitle>{
+        for (final item in [...target.value.variants, ...evidence])
+          if (sourceIds.contains(item.sourceId) && playable(item)) item.key: item,
+      };
+      final members = groupCinemaTitles([
+        variants[title.key] ?? title,
+        ...variants.values,
+      ]).first.variants;
       return orderCinemaVariants(
-        {
-          for (final v in evidence)
-            if (keys.contains(v.key)) v.key: v,
-        }.values,
+        members.where((item) => variants.containsKey(item.key)),
         sourceIds,
       );
     }
 
     late final matched = matchingEvidence();
+    final cachedKeys = target.value.variants.map((item) => item.key).toSet();
     final freshMatch =
-        target.value.state != CinemaResourceState.found && matched.isNotEmpty;
+        matched.isNotEmpty &&
+        (target.value.state != CinemaResourceState.found ||
+            matched.any((item) => !cachedKeys.contains(item.key)));
     final ttl = target.value.state == CinemaResourceState.incomplete
         ? const Duration(seconds: 30)
         : target.value.state == CinemaResourceState.found
@@ -224,10 +236,7 @@ class CinemaResourceAvailabilityService {
       // An earlier metadata-only check may still finish empty. The next
       // check uses the catalogue response that arrived in the meantime.
       return pending.then(
-        (value) =>
-            value.state == CinemaResourceState.found ||
-                _disposed ||
-                isCurrent?.call() == false
+        (value) => _disposed || isCurrent?.call() == false
             ? value
             : check(title, selected, known: known, isCurrent: isCurrent),
       );
@@ -419,7 +428,7 @@ class CinemaResourceAvailabilityService {
       } finally {
         if (!_disposed && target.completedAt != null) {
           await _cache?.put('resource', _key(title, selected), {
-            'matchingVersion': 2,
+            'matchingVersion': _matchingVersion,
             'at': target.completedAt!.toIso8601String(),
             'retryAfter': target.retryAfter?.toIso8601String(),
             'state': target.value.state.name,

@@ -123,12 +123,22 @@ void main() {
         'vod_play_url':
             '${_bundle()['vod_play_url']}#花絮\$https://fixture.invalid/special.mp4',
       };
-      expect(
-        CinemaRepository.parseMacCmsPage(_source, {
-          'list': [special],
-        }).items.single.id,
+      final projected = CinemaRepository.parseMacCmsPage(_source, {
+        'list': [special],
+      }).items;
+      expect(projected.map((title) => title.id), [
         '629306141028909058',
-      );
+        '629306141028909058~s1',
+        '629306141028909058~s2',
+        '629306141028909058~s3',
+      ]);
+      expect(projected.first.routes.single.episodes.last.name, '花絮');
+      for (final (index, season) in projected.skip(1).indexed) {
+        expect(
+          season.routes.single.episodes.map((episode) => episode.url),
+          everyElement(contains('/${index + 1}/')),
+        );
+      }
       expect(cinemaSourceQuery('The White Lotus'), 'The White Lotus');
       expect(cinemaSourceQuery('老友记 第一季'), '老友记第一季');
       expect(cinemaSourceQuery('老友记 第 1 季'), '老友记第1季');

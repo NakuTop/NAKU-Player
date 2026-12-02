@@ -181,6 +181,53 @@ void main() {
       },
     );
   }
+  for (final inFlight in [false, true]) {
+    test(
+      'late same-season sources enrich a positive resource result, inFlight=$inFlight',
+      () async {
+        final second = _source.copyWith(id: 'two');
+        final sources = [_source, second];
+        final native = _edition(
+          'one',
+          '流人第一季',
+          year: '2022',
+          routes: false,
+        ).copyWith(category: '欧美剧');
+        final hydrated = _edition(
+          'one',
+          '流人第一季',
+          year: '2022',
+        ).copyWith(category: '欧美剧');
+        final alternate = _edition(
+          'two',
+          '流人 第1季',
+          year: '2022',
+          source: 'two',
+        ).copyWith(category: '欧美剧');
+        final other = _edition(
+          'other',
+          '流人第二季',
+          year: '2022',
+          source: 'two',
+        ).copyWith(category: '欧美剧');
+        final repo = _NativeRepository()..hydrated = hydrated;
+        if (inFlight) repo.detailGate = Completer<CinemaTitle>();
+        final service = CinemaResourceAvailabilityService(repo);
+        addTearDown(service.dispose);
+
+        final first = service.check(native, sources);
+        if (!inFlight) expect((await first).variants, [hydrated]);
+        final next = service.check(native, sources, known: [alternate, other]);
+        if (inFlight) repo.detailGate!.complete(hydrated);
+        expect((await first).variants, [hydrated]);
+        final result = await next;
+        expect(result.variants, [hydrated, alternate]);
+        expect(result.state, CinemaResourceState.found);
+        expect(repo.details, 1);
+      },
+    );
+  }
+
   test(
     'a playable alternate corroborates a native card without refetching its empty anchor',
     () async {

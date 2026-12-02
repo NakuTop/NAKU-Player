@@ -26,7 +26,10 @@ class CinemaPlaybackCandidate {
   final int episodeIndex;
   CinemaRoute get route => title.routes[routeIndex];
   CinemaEpisode get episode => route.episodes[episodeIndex];
-  String get key => '${title.key}::$routeIndex::$episodeIndex';
+  // A late season projection can give an old index to a different episode.
+  // Keep probe/attempt results scoped to media without logging its signed URL.
+  String get key =>
+      '${title.key}::$routeIndex::$episodeIndex@${episode.url.hashCode}';
 }
 
 /// CDN expiry is useful only when the parameter explicitly carries an epoch.
@@ -49,32 +52,63 @@ bool cinemaSavedAddressExpired(String address, DateTime now) {
 /// Playback failover can relax edition preferences separately after this step.
 CinemaPlaybackCandidate? cinemaRefreshedRoute(
   CinemaPlaybackCandidate saved,
-  CinemaTitle fresh,
-) {
+  CinemaTitle fresh, {
+  bool exactMedia = false,
+}) {
   final old = saved.title;
   bool conflict(String a, String b) => a.isNotEmpty && b.isNotEmpty && a != b;
-  final oldSeason = cinemaSeasonName(old.title)?.number;
-  final newSeason = cinemaSeasonName(fresh.title)?.number;
+  final oldSeason = cinemaPlaybackSeason(old);
+  final newSeason = cinemaPlaybackSeason(fresh);
   if (fresh.key != old.key ||
       conflict(old.year, fresh.year) ||
-      conflict(parseCinemaDoubanId(old.doubanId), parseCinemaDoubanId(fresh.doubanId)) ||
-      conflict(parseCinemaImdbId(old.imdbId), parseCinemaImdbId(fresh.imdbId)) ||
+      conflict(
+        parseCinemaDoubanId(old.doubanId),
+        parseCinemaDoubanId(fresh.doubanId),
+      ) ||
+      conflict(
+        parseCinemaImdbId(old.imdbId),
+        parseCinemaImdbId(fresh.imdbId),
+      ) ||
       oldSeason != null && newSeason != null && oldSeason != newSeason) {
     return null;
   }
   final matches = <CinemaPlaybackCandidate>[];
+  final urls = <CinemaPlaybackCandidate>[];
+  final label = _episodeName(saved.episode.name);
+  final local = saved.episode.seasonEpisode == null
+      ? null
+      : cinemaPlaybackEpisodeCoordinate(old, saved.episode);
   for (final (road, route) in fresh.routes.indexed) {
     if (route.name.trim() != saved.route.name.trim()) continue;
-    final label = _episodeName(saved.episode.name);
-    if (label.isEmpty) continue;
     for (final (index, episode) in route.episodes.indexed) {
-      if (_episodeName(episode.name) == label) {
-        matches.add(CinemaPlaybackCandidate(
-          title: fresh, source: saved.source, routeIndex: road, episodeIndex: index,
-        ));
+      if (saved.episode.url.isNotEmpty && episode.url == saved.episode.url) {
+        urls.add(
+          CinemaPlaybackCandidate(
+            title: fresh,
+            source: saved.source,
+            routeIndex: road,
+            episodeIndex: index,
+          ),
+        );
+      } else if (!exactMedia &&
+          label.isNotEmpty &&
+          (_episodeName(episode.name) == label ||
+              local != null &&
+                  local == cinemaPlaybackEpisodeCoordinate(fresh, episode) &&
+                  cinemaPlaybackEpisodePart(saved.episode.name) ==
+                      cinemaPlaybackEpisodePart(episode.name))) {
+        matches.add(
+          CinemaPlaybackCandidate(
+            title: fresh,
+            source: saved.source,
+            routeIndex: road,
+            episodeIndex: index,
+          ),
+        );
       }
     }
   }
+  if (urls.isNotEmpty) return urls.singleOrNull;
   return matches.singleOrNull;
 }
 
@@ -136,12 +170,11 @@ int? cinemaMatchPlaybackEpisode({
     if (cinemaVarietyEdition.hasMatch(current.title.title) !=
         cinemaVarietyEdition.hasMatch(target.title))
       return null;
-    String label(String s) =>
-        cinemaIdentityTypography(s)
-            .toLowerCase()
-            .replaceAll(RegExp(r'\s+'), '')
-            .replaceFirst(RegExp(r'^第\d+集(?=(?:19|20)\d{6})'), '')
-            .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
+    String label(String s) => cinemaIdentityTypography(s)
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceFirst(RegExp(r'^第\d+集(?=(?:19|20)\d{6})'), '')
+        .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
     final name = label(current.episode.name);
     final edition = CinemaShowEpisode(current.episode.name).section;
     return name.isEmpty
@@ -152,7 +185,10 @@ int? cinemaMatchPlaybackEpisode({
                 label(e.name) == name,
           );
   }
-  final number = cinemaPlaybackEpisodeCoordinate(current.title, current.episode);
+  final number = cinemaPlaybackEpisodeCoordinate(
+    current.title,
+    current.episode,
+  );
   if (number.episode != null && !_movie(current.title) && !_movie(target)) {
     final part = cinemaPlaybackEpisodePart(current.episode.name);
     final currentSeason = number.season;
@@ -273,10 +309,11 @@ class CinemaPlaybackCatalogue {
         _sources.keys,
       ),
     );
-    if (title.routes.isNotEmpty) _loaded[title.key] = cinemaScopedPlaybackTitle(title);
+    if (title.routes.isNotEmpty) _loaded[title.key] = title;
     for (final item in this.variants) {
-      if (item.routes.isNotEmpty) _loaded[item.key] = cinemaScopedPlaybackTitle(item);
+      if (item.routes.isNotEmpty) _loaded[item.key] = item;
     }
+    _updateEpisodeWindow();
   }
 
   final CinemaTitle _anchor;
@@ -288,22 +325,65 @@ class CinemaPlaybackCatalogue {
     _matchedAnchor = null;
     variants = List.unmodifiable(
       orderCinemaVariants(
-        groupCinemaTitles([_anchor, ...variants, ...values]).first.variants
+        groupCinemaTitles([_anchor, ...variants, ...values])
+            .firstWhere(
+              (group) => group.variants.any((item) => item.key == _anchor.key),
+            )
+            .variants
             .where((v) => _sources.containsKey(v.sourceId)),
         _sources.keys,
       ),
     );
     for (final item in variants) {
-      if (item.routes.isNotEmpty) _loaded.putIfAbsent(item.key, () => cinemaScopedPlaybackTitle(item));
+      if (item.routes.isNotEmpty) _loaded.putIfAbsent(item.key, () => item);
     }
+    _updateEpisodeWindow();
   }
 
   final Map<String, CinemaTitle> _loaded = {};
+  final Map<String, CinemaTitle> _scoped = {};
+  CinemaEpisodeWindow? _episodeWindow;
   final Map<String, Future<CinemaTitle>> _pending = {};
   final Map<String, String> errors = {};
 
   CinemaSource sourceFor(CinemaTitle title) => _sources[title.sourceId]!;
-  CinemaTitle? loaded(CinemaTitle title) => _loaded[title.key];
+  void _updateEpisodeWindow() {
+    final next = cinemaEpisodeWindow(_anchor, [
+      for (final variant in variants)
+        if (_loaded[variant.key] case final title?)
+          (
+            title: title,
+            origin: Uri.tryParse(sourceFor(variant).url)?.host ?? '',
+          ),
+    ]);
+    if (next == _episodeWindow) return;
+    _episodeWindow = next;
+    _scoped.clear();
+    _matchedAnchor = null;
+  }
+
+  CinemaTitle? loaded(CinemaTitle title) {
+    final raw = _loaded[title.key];
+    return raw == null
+        ? null
+        : _scoped.putIfAbsent(
+            title.key,
+            () => cinemaScopedPlaybackTitle(raw, window: _episodeWindow),
+          );
+  }
+
+  /// Preserve a selected episode when evidence shifts indexes. An out-of-scope
+  /// episode must not be interpreted as a different local ordinal.
+  CinemaPlaybackCandidate? rebased(CinemaPlaybackCandidate candidate) {
+    final fresh = loaded(candidate.title);
+    if (fresh == null || identical(fresh, candidate.title)) return candidate;
+    final newlyScoped =
+        _episodeWindow != null &&
+        !identical(_loaded[candidate.title.key], fresh) &&
+        candidate.episode.seasonEpisode == null;
+    return cinemaRefreshedRoute(candidate, fresh, exactMedia: newlyScoped);
+  }
+
   bool isLoading(CinemaTitle title) => _pending.containsKey(title.key);
   Iterable<CinemaTitle> get unread => variants.where(
     (title) =>
@@ -311,7 +391,7 @@ class CinemaPlaybackCatalogue {
   );
 
   Future<CinemaTitle> load(CinemaTitle title, {bool retry = false}) {
-    final current = _loaded[title.key];
+    final current = loaded(title);
     if (current != null) return Future.value(current);
     if (!retry && errors.containsKey(title.key)) {
       return Future.error(CinemaSourceException(errors[title.key]!));
@@ -327,9 +407,10 @@ class CinemaPlaybackCatalogue {
               throw const CinemaSourceException('返回的作品与当前影片不一致，请手动核对。');
             }
             _matchedAnchor = null;
-            final scoped = cinemaScopedPlaybackTitle(detail);
-            _loaded[title.key] = scoped;
-            return scoped;
+            _loaded[title.key] = detail;
+            _scoped.remove(title.key);
+            _updateEpisodeWindow();
+            return loaded(title)!;
           })
           .catchError((Object error) {
             final message = error is TimeoutException
@@ -347,6 +428,8 @@ class CinemaPlaybackCatalogue {
   Future<CinemaTitle> refresh(CinemaTitle title) {
     _matchedAnchor = null;
     _loaded.remove(title.key);
+    _scoped.remove(title.key);
+    // Keep a proven window while refreshing its individual source.
     return load(title, retry: true);
   }
 
@@ -383,6 +466,9 @@ class CinemaPlaybackCatalogue {
   CinemaPlaybackCandidate? _matchedAnchor;
   List<CinemaPlaybackCandidate> _matchedRows = const [];
   List<CinemaPlaybackCandidate> matching(CinemaPlaybackCandidate current) {
+    final mapped = rebased(current);
+    if (mapped == null) return const [];
+    current = mapped;
     if (_matchedAnchor?.key == current.key &&
         identical(_matchedAnchor?.title, current.title))
       return List.of(_matchedRows);
