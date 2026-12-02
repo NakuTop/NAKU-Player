@@ -9,13 +9,19 @@ import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.view.Display
+import androidx.media3.common.Format
 
 /** Read-only network identity and actual hardware decoder size support. */
 internal object NakuTVCapabilities {
     @Volatile private var decoderSnapshot: List<Map<String, Any>>? = null
     @Volatile private var audioSnapshot: List<String>? = null
 
-    data class Output(val known: Boolean, val dolbyVision: Boolean, val hdr10: Boolean, val hlg: Boolean)
+    data class Output(val known: Boolean, val dolbyVision: Boolean, val hdr10: Boolean, val hlg: Boolean) {
+        fun supports(format: Format): Boolean = NakuTVColorPolicy.mode(
+            format.sampleMimeType, format.codecs, format.colorInfo?.colorTransfer ?: -1,
+            format.colorInfo?.colorRange ?: -1, known, dolbyVision, hdr10, hlg
+        ) != NakuTVColorPolicy.UNSUPPORTED
+    }
     fun display(context: Context): Output {
         val legacy = NakuTVColorPolicy.legacyHuawei(Build.MODEL)
         val panel = (context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)

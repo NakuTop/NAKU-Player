@@ -3934,7 +3934,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (playback.player case final CinemaTVNativePlayer tv) {
           final code = tv.lastErrorCode;
           final audio = tv.lastErrorIsAudio;
-          if ((audio || const {4001, 4002, 4003, 4004, 4005}.contains(code)) &&
+          if (!tv.lastErrorIsUnsupportedDisplay &&
+              (audio || const {4001, 4002, 4003, 4004, 4005}.contains(code)) &&
               _retryTVOriginalDecoder(
                 playback,
                 reason: '${audio ? 'audio' : 'video'}-compatibility code=$code',

@@ -39,6 +39,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   final diagnostics = CinemaTVDiagnostics();
   String? mediaMimeType;
   bool lastErrorIsAudio = false;
+  bool lastErrorIsUnsupportedDisplay = false;
   int? lastErrorCode;
   String? preferredAudioLanguage;
   Uri? httpProxy;
@@ -125,6 +126,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     if (raw['error'] is String) {
       final message = raw['error'] as String;
       lastErrorIsAudio = raw['audioError'] == true;
+      lastErrorIsUnsupportedDisplay = raw['displayUnsupported'] == true;
       lastErrorCode = (raw['errorCode'] as num?)?.toInt() ??
           int.tryParse(RegExp(r'（(\d+)）').firstMatch(message)?[1] ?? '');
       errorController.add(message);
@@ -280,6 +282,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
     lastErrorIsAudio = false;
+    lastErrorIsUnsupportedDisplay = false;
     lastErrorCode = null;
     _lastTrackRows = null;
     _unsupportedAudioIds = const {};

@@ -449,13 +449,23 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             return if (status == null) message else "$message HTTP $status"
         }
 
+        private fun displayRejectsAllVideo(tracks: Tracks, failedFormat: Format? = null): Boolean {
+            val video = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+            if (video.isEmpty()) return failedFormat != null &&
+                MimeTypes.isVideo(failedFormat.sampleMimeType) && !output.supports(failedFormat)
+            return video.none { group ->
+                (0 until group.length).any { output.supports(group.getTrackFormat(it)) }
+            }
+        }
+
         override fun onPlayerError(error: PlaybackException) {
             audioError = (error as? ExoPlaybackException)?.let {
                 it.type == ExoPlaybackException.TYPE_RENDERER && MimeTypes.isAudio(it.rendererFormat?.sampleMimeType)
             } == true || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
                 error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
             emit(mapOf("error" to playbackError(error), "errorCode" to error.errorCode,
-                "audioError" to audioError))
+                "audioError" to audioError, "displayUnsupported" to
+                    displayRejectsAllVideo(player.currentTracks, (error as? ExoPlaybackException)?.rendererFormat)))
         }
         override fun onCues(cueGroup: CueGroup) {
             cues = cueGroup.cues.mapNotNull { it.text?.toString() }
@@ -486,8 +496,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     val reason = if (audioError) "电视及当前音响不支持此音轨，正在检查兼容播放（4005）"
                         else "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
                     compatibilityError = reason
+                    // stop() may clear the track groups. Classify the display before retiring them.
+                    val displayUnsupported = displayRejectsAllVideo(player.currentTracks)
                     player.stop()
-                    emit(mapOf("error" to reason, "audioError" to audioError,
+                    emit(mapOf("error" to reason, "audioError" to audioError, "displayUnsupported" to displayUnsupported,
                         "errorCode" to PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED))
                 }
             }

@@ -42,6 +42,39 @@ void main() {
     expect(rank('AV1'), -1);
   });
 
+  test('4K original selection respects the reported Dolby Vision capability', () async {
+    Future<CinemaTVMediaEnvironment> screen({required bool dolbyVision}) async {
+      final environment = CinemaTVMediaEnvironment(
+        supported: () => true,
+        reader: () async => {
+          'decoderCapabilities': [
+            {'codec': 'HEVC', 'maxWidth': 3840, 'maxHeight': 2160},
+          ],
+          'displayCapabilities': {
+            'known': true, 'hdr10': true, 'hlg': true, 'dolbyVision': dolbyVision,
+          },
+        },
+      );
+      await environment.refresh();
+      return environment;
+    }
+
+    final hdrScreen = await screen(dolbyVision: false);
+    final dvScreen = await screen(dolbyVision: true);
+    int rank(CinemaTVMediaEnvironment screen, String tag) =>
+        screen.originalCompatibility(OriginalEdition(
+          name: 'Movie.2160p.HEVC.$tag', hash: 'a' * 40, size: 100,
+          seeds: 1, pack: false, magnet: '',
+        ));
+    for (final tag in ['dvhe.05.06', 'dvh1.05.06']) {
+      expect(rank(hdrScreen, tag), -1);
+      expect(rank(dvScreen, tag), 0);
+    }
+    expect(rank(hdrScreen, 'dvh1.08.06.HDR10'), 0);
+    expect(rank(hdrScreen, 'HDR10'), 0);
+    expect(rank(hdrScreen, 'SDR'), 0);
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
     'system proxy honors exclusions and explicit proxy remains authoritative',

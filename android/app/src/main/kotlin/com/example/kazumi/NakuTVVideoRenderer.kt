@@ -22,17 +22,12 @@ internal class NakuTVVideoRenderer(
     .setMaxDroppedFramesToNotify(50)) {
     private val output = NakuTVCapabilities.display(context)
 
-    private fun safe(format: Format): Boolean = NakuTVColorPolicy.mode(
-        format.sampleMimeType, format.codecs, format.colorInfo?.colorTransfer ?: -1,
-        format.colorInfo?.colorRange ?: -1, output.known, output.dolbyVision,
-        output.hdr10, output.hlg) != NakuTVColorPolicy.UNSUPPORTED
-
     override fun supportsFormat(selector: MediaCodecSelector, format: Format): Int =
-        if (safe(format)) super.supportsFormat(selector, format)
+        if (output.supports(format)) super.supportsFormat(selector, format)
         else RendererCapabilities.create(C.FORMAT_UNSUPPORTED_SUBTYPE)
 
     override fun getDecoderInfos(selector: MediaCodecSelector, format: Format,
         requiresSecureDecoder: Boolean): List<MediaCodecInfo> =
-        if (safe(format)) super.getDecoderInfos(selector, format, requiresSecureDecoder)
+        if (output.supports(format)) super.getDecoderInfos(selector, format, requiresSecureDecoder)
         else emptyList()
 }

@@ -185,12 +185,16 @@ class CinemaTVMediaEnvironment {
       }
     }
     final display = _snapshot['displayCapabilities'];
-    final dv = RegExp(r'(?:\bdv\b|dovi|dolby[ ._-]*vision)').hasMatch(name);
+    final dvProfile = RegExp(
+      r'(?:^|[^a-z0-9])(?:dvhe|dvh1|dvav|dva1|dav1)[._-](\d{2})(?=$|[^a-z0-9])',
+    ).firstMatch(name)?.group(1);
+    final dv = dvProfile != null ||
+        RegExp(r'(?:\bdv\b|dovi|dolby[ ._-]*vision)').hasMatch(name);
     if (dv &&
         display is Map &&
         display['known'] == true &&
         display['dolbyVision'] != true) {
-      if (RegExp(
+      if (dvProfile == '05' || RegExp(
         r'(?:profile|prof|p)[ ._-]*0?5\b|dv[ ._-]*only|dvhe\.05',
       ).hasMatch(name)) {
         return -1;

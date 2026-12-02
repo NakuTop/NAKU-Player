@@ -2104,6 +2104,7 @@ void main() {
   for (final fault in [
     'unsupported',
     'exceeds-capabilities',
+    'unsupported-display',
     'stalled-decoder',
     'starved-file',
     'both-decoders-stall',
@@ -2139,6 +2140,8 @@ void main() {
         [main, backup],
       );
       final starved = fault == 'starved-file';
+      final displayRejected = fault == 'unsupported-display';
+      final switchesFile = starved || displayRejected;
       final engine = _OriginalFixture(failHashes: {}, distinctUrls: true)
         ..activity = (_) => (
           requests: 2,
@@ -2182,11 +2185,12 @@ void main() {
       await tester.pump();
       expect(opened, hasLength(1));
       expect(engine.released, isEmpty);
-      if (fault == 'unsupported' || fault == 'exceeds-capabilities') {
+      if (fault == 'unsupported' || fault == 'exceeds-capabilities' || displayRejected) {
         events.add({
           'id': native.id,
           'audioError': false,
           if (fault == 'exceeds-capabilities') 'errorCode': 4004,
+          if (displayRejected) ...{'errorCode': 4005, 'displayUnsupported': true},
           'error': fault == 'unsupported'
               ? '轨道不支持（4005）'
               : 'decoder rejected format',
@@ -2212,10 +2216,10 @@ void main() {
       await tester.pump();
       expect(backends, hasLength(1));
       expect(engine.attempts, [main.hash, backup.hash]);
-      expect(engine.released, starved ? [main.hash] : isEmpty);
+      expect(engine.released, switchesFile ? [main.hash] : isEmpty);
       expect(
         backends.single.opened?.uri,
-        starved
+        switchesFile
             ? 'http://127.0.0.1:7777/${backup.hash}'
             : opened.single.arguments['url'],
       );
@@ -2239,7 +2243,7 @@ void main() {
       frames.values.last.complete();
       await tester.pump();
       expect(engine.released, [
-        starved || fault == 'both-decoders-stall' ? main.hash : backup.hash,
+        switchesFile || fault == 'both-decoders-stall' ? main.hash : backup.hash,
       ]);
       await unmount(tester);
       expect(engine.released, unorderedEquals([main.hash, backup.hash]));
