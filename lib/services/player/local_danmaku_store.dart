@@ -9,7 +9,7 @@ const maxDanmakuImportBytes = 8 * 1024 * 1024;
 
 /// Accept standard Bilibili XML and DanDanPlay JSON; the HTML parser does not
 /// resolve XML external entities. Imported entries are plain text, never markup.
-List<DanmakuEntry> parseLocalDanmaku(String content) {
+List<DanmakuEntry> parseLocalDanmaku(String content, {Object? decodedJson}) {
   if (utf8.encode(content).length > maxDanmakuImportBytes ||
       RegExp(
         r'<!\s*(DOCTYPE|ENTITY)',
@@ -54,7 +54,7 @@ List<DanmakuEntry> parseLocalDanmaku(String content) {
       add(node.text, node.attributes['p'], xml: true);
     }
   } else {
-    final json = jsonDecode(content);
+    final json = decodedJson ?? jsonDecode(content);
     final entries = json is List
         ? json
         : json is Map

@@ -25,6 +25,57 @@ import 'package:kazumi/services/platform/logvar_credential_store.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_tv_auxiliary.dart';
 
+Future<
+  ({
+    List<DanmakuEntry> entries,
+    bool multiSource,
+    bool windowed,
+    String source,
+    double offset,
+    bool enabled,
+  })?
+>
+_readDanmakuCache(({String path, String? showEpisode}) request) async {
+  final file = await File(request.path).open();
+  late final List<int> bytes;
+  try {
+    final size = await file.length();
+    if (size > maxDanmakuImportBytes) return null;
+    bytes = await file.read(size);
+  } finally {
+    await file.close();
+  }
+  final text = utf8.decode(bytes);
+  final data = jsonDecode(text);
+  final metadata = data is Map ? data : null;
+  final rawSource = metadata?['source'];
+  final source = rawSource is String ? rawSource : '已保存弹幕';
+  final multiSource = metadata?['multiSource'] == true;
+  final windowed = metadata?['windowed'] == true;
+  if (request.showEpisode != null &&
+      (windowed || multiSource || source.startsWith('NAS ·')) &&
+      metadata?['showEpisode'] != request.showEpisode) {
+    return null;
+  }
+  final comments = metadata?['comments'];
+  final loaded = comments is List && comments.isEmpty
+      ? <DanmakuEntry>[]
+      : multiSource
+      ? parseCinemaMultiSourceData(data)
+      : parseLocalDanmaku(text, decodedJson: data);
+  final offset = metadata?['offset'];
+  return (
+    entries: loaded,
+    multiSource: multiSource,
+    windowed: windowed,
+    source: source,
+    offset: offset is num && offset.isFinite
+        ? offset.clamp(-3600, 3600).toDouble()
+        : 0.0,
+    enabled: metadata?['enabled'] == true,
+  );
+}
+
 /// Only public platform page URLs can leave the player. Private playback URLs,
 /// NAS paths, signed query strings and arbitrary hosts are not source IDs.
 Uri cinemaPublicDanmakuLink(String value) {
@@ -551,38 +602,21 @@ class CinemaDanmakuController extends ChangeNotifier {
     }
     try {
       final file = await _file();
-      if (!await file.exists() || await file.length() > maxDanmakuImportBytes) {
-        return;
-      }
-      final text = await file.readAsString();
-      final data = jsonDecode(text);
-      final show = autoQuery?.showEpisode;
-      if (show != null && data is Map &&
-          (data['windowed'] == true || data['multiSource'] == true ||
-              data['source'].toString().startsWith('NAS ·')) &&
-          data['showEpisode'] != show.text) return;
-      final loaded =
-          data is Map &&
-              data['comments'] is List &&
-              (data['comments'] as List).isEmpty
-          ? <DanmakuEntry>[]
-          : data is Map && data['multiSource'] == true
-          ? await compute(parseCinemaMultiSourceCache, text)
-          : await compute(parseLocalDanmaku, text);
-      if (_closed || entries.isNotEmpty) return;
-      _multiSourceData = data is Map && data['multiSource'] == true;
+      if (_closed || !await file.exists()) return;
+      final cache = await compute(_readDanmakuCache, (
+        path: file.path,
+        showEpisode: autoQuery?.showEpisode?.text,
+      ));
+      if (_closed || entries.isNotEmpty || cache == null) return;
+      _multiSourceData = cache.multiSource;
+      final selectedMarkers = _selectedSources.map((id) => '[$id]').toSet();
       entries = _multiSourceData
-          ? loaded
-                .where(
-                  (entry) =>
-                      _selectedSources.any((id) => entry.source == '[$id]'),
-                )
+          ? cache.entries
+                .where((e) => selectedMarkers.contains(e.source))
                 .toList()
-          : loaded;
-      _windowed = data is Map && data['windowed'] == true;
-      source = data is Map && data['source'] is String
-          ? '${data['source']}'
-          : '已保存弹幕';
+          : cache.entries;
+      _windowed = cache.windowed;
+      source = cache.source;
       if (autoQuery != null &&
           directClientFactory == null &&
           cinemaSelectableDanmakuSources.values.any(
@@ -599,19 +633,12 @@ class CinemaDanmakuController extends ChangeNotifier {
             .take(6000)
             .toList();
       }
-      offset =
-          data is Map &&
-              data['offset'] is num &&
-              (data['offset'] as num).isFinite
-          ? (data['offset'] as num).toDouble().clamp(-3600, 3600)
-          : 0;
+      offset = cache.offset;
       // A display preference applies to subsequent episodes too. Respect old
       // per-video opt-outs until the user makes a new global choice.
       enabled = store.extras['cinemaDanmakuEnabled'] is bool
           ? store.extras['cinemaDanmakuEnabled'] == true
-          : data is Map &&
-                data['enabled'] == true &&
-                store.extras['danmakuAutoMatch'] != false;
+          : cache.enabled && store.extras['danmakuAutoMatch'] != false;
       _syncPlaying();
       notifyListeners();
     } catch (_) {
@@ -1129,8 +1156,8 @@ Future<void> showCinemaDanmakuSheet(
         builder: (_) => CinemaDanmakuStylePanel(controller: controller),
       )
     : showCinemaPlayerPanel<void>(
-      context: context,
-      title: '弹幕',
+        context: context,
+        title: '弹幕',
         isScrollControlled: true,
         constraints: const BoxConstraints(maxWidth: 480),
         backgroundColor: CinemaTheme.panelDataFor(
@@ -1184,25 +1211,28 @@ class CinemaDanmakuStylePanel extends StatelessWidget {
       );
       return Column(
         children: [
-if (Theme.of(context).platform != TargetPlatform.macOS)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(24, 12, 12, 0),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    '弹幕',
-                    style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+          if (Theme.of(context).platform != TargetPlatform.macOS)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(24, 12, 12, 0),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '弹幕',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: '完成',
-                  onPressed: () => Navigator.pop(context),
-                  icon: const Icon(Icons.close),
-                ),
-              ],
+                  IconButton(
+                    tooltip: '完成',
+                    onPressed: () => Navigator.pop(context),
+                    icon: const Icon(Icons.close),
+                  ),
+                ],
+              ),
             ),
-          ),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.fromLTRB(24, 0, 24, 16),

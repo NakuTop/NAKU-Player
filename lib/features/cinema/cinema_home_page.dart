@@ -336,7 +336,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   String? get _categoryId => _catalog.categoryId;
   set _categoryId(String? value) => _catalog.categoryId = value;
   String? get _error => _catalog.error;
-  bool get _loading => _catalog.loading;
+  bool get _loading => _catalog.loading || _catalog.viewCache.isPreparing;
   bool get _searching => _catalog.searching;
   bool get _desktopSearchActive =>
       _searching ||
@@ -4536,6 +4536,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       provider: provider,
       ratingRevision: _ratingRevision,
       scoreOf: (title) => _ratings.scoreFor(title, provider),
+      onBackgroundReady: Platform.isMacOS && searching
+          ? () {
+              if (mounted && identical(state, _catalog)) setState(() {});
+            }
+          : null,
     );
   }
 

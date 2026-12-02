@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:isolate';
 import 'cinema_catalog_categories.dart';
 
 import 'package:dio/dio.dart';
@@ -18,6 +20,136 @@ class CinemaSourceException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+typedef _MacCmsResponse = ({
+  CinemaSource source,
+  Object? body,
+  List<CinemaCategory> categories,
+  bool hideShortDramas,
+  String searchQuery,
+});
+
+// Provider responses can finish together. Bound local parsing separately from
+// the network requests so a source search cannot claim every available core.
+const _smallMacCmsResponse = 24 * 1024;
+const _maxMacCmsWorkers = 2;
+var _activeMacCmsWorkers = 0;
+final _macCmsWorkerWaiters = Queue<Completer<void>>();
+
+bool _usesMacCmsWorker(Object? body) =>
+    Platform.isMacOS && body is String && body.length >= _smallMacCmsResponse;
+
+Future<T> _parseMacCmsOffThread<T>(
+  T Function(_MacCmsResponse) parse,
+  _MacCmsResponse response,
+  CancelToken token,
+) async {
+  if (_activeMacCmsWorkers < _maxMacCmsWorkers) {
+    _activeMacCmsWorkers++;
+  } else {
+    final waiter = Completer<void>();
+    _macCmsWorkerWaiters.addLast(waiter);
+    await waiter.future;
+  }
+  // Keep the closure local to the pure parser and its sendable input. The
+  // repository and CancelToken contain UI-isolate state and remain on the UI.
+  try {
+    if (token.isCancelled) throw token.cancelError!;
+    return await _runMacCmsParser(parse, response);
+  } finally {
+    if (_macCmsWorkerWaiters.isEmpty) {
+      _activeMacCmsWorkers--;
+    } else {
+      _macCmsWorkerWaiters.removeFirst().complete();
+    }
+  }
+}
+
+Future<T> _runMacCmsParser<T>(
+  T Function(_MacCmsResponse) parse,
+  _MacCmsResponse response,
+) => Isolate.run(() => parse(response), debugName: 'MacCMS catalogue parser');
+
+Map<String, dynamic> _decodeMacCmsBody(_MacCmsResponse response) {
+  final body = response.body;
+  final Object? decoded = body is String
+      ? jsonDecode(body.replaceFirst('\uFEFF', ''))
+      : body;
+  if (decoded is! Map) throw const FormatException('顶层数据不是 JSON 对象');
+  final data = Map<String, dynamic>.from(decoded);
+  if (data['code'] != null && textValue(data['code']) != '1') {
+    throw CinemaSourceException(
+      '${response.source.name}返回错误：${cleanCinemaText(data['msg'])}',
+    );
+  }
+  if (data['list'] is! List) {
+    throw const FormatException('缺少 MacCMS list 数组');
+  }
+  return data;
+}
+
+CinemaPage _decodeMacCmsPage(_MacCmsResponse response) =>
+    CinemaRepository.parseMacCmsPage(
+      response.source,
+      _decodeMacCmsBody(response),
+      categories: response.categories,
+      hideShortDramas: response.hideShortDramas,
+      searchQuery: response.searchQuery,
+    );
+
+List<CinemaCategory> _decodeMacCmsCategories(_MacCmsResponse response) =>
+    jsonMaps(_decodeMacCmsBody(response)['class'])
+        .map(
+          (entry) => CinemaCategory(
+            id: textValue(entry['type_id']),
+            name: cleanCinemaText(entry['type_name']),
+            parentId: textValue(entry['type_pid']),
+          ),
+        )
+        .where((entry) => entry.id.isNotEmpty && entry.name.isNotEmpty)
+        .toList();
+
+class _MacCmsDetailRows {
+  _MacCmsDetailRows(this._titles);
+
+  final List<CinemaTitle> _titles;
+  List<CinemaTitle>? _whole;
+  List<CinemaTitle>? _seasons;
+
+  List<CinemaTitle> get whole => _whole ??= _parseWhole();
+  List<CinemaTitle> get seasons => _seasons ??= _parseSeasons();
+
+  List<CinemaTitle> _parseWhole() =>
+      _titles.map(cinemaScopedPlaybackTitle).toList();
+
+  List<CinemaTitle> _parseSeasons() => [
+    for (final (index, title) in _titles.indexed)
+      for (final season in cinemaSplitSeasons(title))
+        identical(season, title)
+            ? (_whole?[index] ?? cinemaScopedPlaybackTitle(title))
+            : cinemaScopedPlaybackTitle(season),
+  ];
+
+  void prepare() {
+    _whole = _parseWhole();
+    _seasons = _parseSeasons();
+  }
+}
+
+_MacCmsDetailRows _decodeMacCmsDetail(_MacCmsResponse response) {
+  final details = _MacCmsDetailRows(
+    CinemaRepository._parseMacCmsPage(
+      response.source,
+      _decodeMacCmsBody(response),
+      splitSeasons: false,
+      scopePlayback: false,
+    ).items,
+  );
+  // Eagerly resolve both only for a large response already on a worker.
+  // The usual small detail reads only prepare their requested view.
+  if (_usesMacCmsWorker(response.body)) details.prepare();
+  return details;
 }
 
 /// MacCMS is a catalogue of its own. No Bangumi title matching is involved.
@@ -111,7 +243,7 @@ class CinemaRepository {
 
   final Dio _dio;
   final _pendingDetailResponses =
-      <(String, String, String), Future<Map<String, dynamic>>>{};
+      <(String, String, String), Future<_MacCmsDetailRows>>{};
   final CinemaSourceHealth? health;
   final _CatalogueCache<(String, String), List<CinemaCategory>> _categories;
   final _CatalogueCache<(String, String, String, int), CinemaPage> _pages;
@@ -143,25 +275,20 @@ class CinemaRepository {
       return const CinemaPage(items: []);
     }
     final key = (source.id, _sourceIdentity(source), categoryId ?? '', page);
-    return _pages.load(key, () async {
-      final categoriesFuture = categories(source);
-      final bodyFuture = _request(source, {
-        'ac': 'detail',
-        'pg': '$page',
-        if (categoryId != null && categoryId.isNotEmpty) 't': categoryId,
-      });
-      // Register both futures immediately so either error remains observable.
-      final responses = await Future.wait<Object>([
-        categoriesFuture,
-        bodyFuture,
-      ]);
-      return parseMacCmsPage(
+    return _pages.load(
+      key,
+      () => _request(
         source,
-        responses[1] as Map<String, dynamic>,
-        categories: responses[0] as List<CinemaCategory>,
+        {
+          'ac': 'detail',
+          'pg': '$page',
+          if (categoryId != null && categoryId.isNotEmpty) 't': categoryId,
+        },
+        decode: _decodeMacCmsPage,
+        taxonomy: categories(source),
         hideShortDramas: hideShortDramas,
-      );
-    });
+      ),
+    );
   }
 
   /// Bypass the catalogue cache for a user-initiated connection test.
@@ -170,32 +297,26 @@ class CinemaRepository {
     CancelToken cancel,
   ) async {
     source.validate();
-    final body = await _request(
+    return _request(
       source,
       {'ac': 'detail', 'pg': '1'},
+      decode: _decodeMacCmsPage,
       cancel: cancel,
       recordHealth: false,
     );
-    return parseMacCmsPage(source, body);
   }
 
   Future<List<CinemaCategory>> categories(CinemaSource source) async {
     source.validate();
     if (source.kind != CinemaSourceKind.maccms) return [];
     final key = (source.id, _sourceIdentity(source));
-    return _categories.load(key, () async {
-      final body = await _request(source, {'ac': 'list', 'pg': '1'});
-      return jsonMaps(body['class'])
-          .map(
-            (entry) => CinemaCategory(
-              id: textValue(entry['type_id']),
-              name: cleanCinemaText(entry['type_name']),
-              parentId: textValue(entry['type_pid']),
-            ),
-          )
-          .where((entry) => entry.id.isNotEmpty && entry.name.isNotEmpty)
-          .toList();
-    });
+    return _categories.load(
+      key,
+      () => _request(source, {
+        'ac': 'list',
+        'pg': '1',
+      }, decode: _decodeMacCmsCategories),
+    );
   }
 
   /// Some MacCMS providers support [year], while others silently ignore it.
@@ -222,23 +343,21 @@ class CinemaRepository {
       jsonEncode({'category': categoryId, 'year': year}),
       page,
     );
-    return _pages.load(key, () async {
-      final results = await Future.wait<Object>([
-        categories(source),
-        _request(source, {
+    return _pages.load(
+      key,
+      () => _request(
+        source,
+        {
           'ac': 'detail',
           'pg': '$page',
           'year': year,
           if (categoryId != null && categoryId.isNotEmpty) 't': categoryId,
-        }),
-      ]);
-      return parseMacCmsPage(
-        source,
-        results[1] as Map<String, dynamic>,
-        categories: results[0] as List<CinemaCategory>,
+        },
+        decode: _decodeMacCmsPage,
+        taxonomy: categories(source),
         hideShortDramas: hideShortDramas,
-      );
-    });
+      ),
+    );
   }
 
   Future<CinemaPage> search(
@@ -489,16 +608,11 @@ class CinemaRepository {
           : categories(source)
                 .timeout(const Duration(seconds: 2))
                 .catchError((Object _) => const <CinemaCategory>[]);
-      final body = await _request(source, {
-        'ac': 'detail',
-        'wd': keyword,
-        'pg': '$page',
-        't': ?categoryId,
-      });
-      return parseMacCmsPage(
+      return _request(
         source,
-        body,
-        categories: await taxonomy,
+        {'ac': 'detail', 'wd': keyword, 'pg': '$page', 't': ?categoryId},
+        decode: _decodeMacCmsPage,
+        taxonomy: taxonomy,
         hideShortDramas: hideShortDramas,
         searchQuery: keyword,
       );
@@ -542,21 +656,23 @@ class CinemaRepository {
     }
     if (source.kind == CinemaSourceKind.direct) return title;
     if (source.kind == CinemaSourceKind.maccms) {
-      // Multiple season projections and foreground/background lookups can share
-      // the raw response. Each caller still resolves its own season and IDs.
+      // A shared response is decoded once. Each caller still selects its own
+      // whole-work or season projection.
       final id = cinemaCatalogId(title.id);
       final key = (source.id, _sourceIdentity(source), id);
-      final body = await _pendingDetailResponses.putIfAbsent(
+      final details = await _pendingDetailResponses.putIfAbsent(
         key,
-        () => _request(source, {'ac': 'detail', 'ids': id}).whenComplete(() {
-          _pendingDetailResponses.remove(key);
-        }),
+        () =>
+            _request(source, {
+              'ac': 'detail',
+              'ids': id,
+            }, decode: _decodeMacCmsDetail).whenComplete(() {
+              _pendingDetailResponses.remove(key);
+            }),
       );
-      final items = parseMacCmsPage(
-        source,
-        body,
-        splitSeasons: cinemaIsSeasonProjection(title),
-      ).items;
+      final items = cinemaIsSeasonProjection(title)
+          ? details.seasons
+          : details.whole;
       final match = items.where((item) => item.id == title.id).firstOrNull;
       if (match == null) throw const CinemaSourceException('片源未返回此影片详情，可能已下架');
       if (match.category == '伦理片' &&
@@ -634,9 +750,13 @@ class CinemaRepository {
     }
   }
 
-  Future<Map<String, dynamic>> _request(
+  Future<T> _request<T>(
     CinemaSource source,
     Map<String, String> query, {
+    required T Function(_MacCmsResponse) decode,
+    Future<List<CinemaCategory>>? taxonomy,
+    bool hideShortDramas = false,
+    String searchQuery = '',
     CancelToken? cancel,
     bool recordHealth = true,
   }) async {
@@ -652,7 +772,7 @@ class CinemaRepository {
     }
     final watch = Stopwatch()..start();
     try {
-      final response = await _dio
+      final pending = _dio
           .get<Object?>(
             target.toString(),
             options: Options(
@@ -669,23 +789,32 @@ class CinemaRepository {
               token.cancel('片源请求超时');
               throw CinemaSourceException('${source.name}请求超时，请重试或换源');
             },
-          );
-      Object? decoded = response.data;
-      if (decoded is String) {
-        decoded = jsonDecode(decoded.replaceFirst('\uFEFF', ''));
-      }
-      if (decoded is! Map) throw const FormatException('顶层数据不是 JSON 对象');
-      final data = Map<String, dynamic>.from(decoded);
-      if (data['code'] != null && textValue(data['code']) != '1') {
-        throw CinemaSourceException(
-          '${source.name}返回错误：${cleanCinemaText(data['msg'])}',
-        );
-      }
-      if (data['list'] is! List) {
-        throw const FormatException('缺少 MacCMS list 数组');
-      }
+          )
+          .whenComplete(watch.stop);
+      // Register both futures immediately so either error remains observable.
+      final results = await Future.wait<Object>([pending, ?taxonomy]);
+      final raw = (results.first as Response<Object?>).data;
+      final response = (
+        source: CinemaSource(
+          id: source.id,
+          name: source.name,
+          kind: source.kind,
+          url: source.url,
+        ),
+        body: raw,
+        categories: taxonomy == null
+            ? const <CinemaCategory>[]
+            : results.last as List<CinemaCategory>,
+        hideShortDramas: hideShortDramas,
+        searchQuery: searchQuery,
+      );
+      if (token.isCancelled) throw token.cancelError!;
+      final result = _usesMacCmsWorker(raw)
+          ? await _parseMacCmsOffThread(decode, response, token)
+          : decode(response);
+      if (token.isCancelled) throw token.cancelError!;
       health?.observe(source, ok: true, latencyMs: watch.elapsedMilliseconds);
-      return data;
+      return result;
     } on DioException catch (error) {
       if (CancelToken.isCancel(error)) rethrow;
       final status = error.response?.statusCode;
@@ -713,6 +842,23 @@ class CinemaRepository {
     Map<String, dynamic> data, {
     List<CinemaCategory> categories = const [],
     bool splitSeasons = true,
+    bool hideShortDramas = false,
+    String searchQuery = '',
+  }) => _parseMacCmsPage(
+    source,
+    data,
+    categories: categories,
+    splitSeasons: splitSeasons,
+    hideShortDramas: hideShortDramas,
+    searchQuery: searchQuery,
+  );
+
+  static CinemaPage _parseMacCmsPage(
+    CinemaSource source,
+    Map<String, dynamic> data, {
+    List<CinemaCategory> categories = const [],
+    bool splitSeasons = true,
+    bool scopePlayback = true,
     bool hideShortDramas = false,
     String searchQuery = '',
   }) {
@@ -749,8 +895,15 @@ class CinemaRepository {
             id: textValue(entry['vod_id']),
             sourceId: source.id,
             title: cleanCinemaText(entry['vod_name']),
-            poster: artwork(['vod_pic', 'vod_pic_thumb', 'vod_pic_slide']).firstOrNull?.toString() ?? '',
-            landscapePoster: artwork(['vod_pic_slide']).firstOrNull?.toString() ?? '',
+            poster:
+                artwork([
+                  'vod_pic',
+                  'vod_pic_thumb',
+                  'vod_pic_slide',
+                ]).firstOrNull?.toString() ??
+                '',
+            landscapePoster:
+                artwork(['vod_pic_slide']).firstOrNull?.toString() ?? '',
             description: cleanCinemaText(
               entry['vod_content'] ?? entry['vod_blurb'],
             ),
@@ -792,10 +945,11 @@ class CinemaRepository {
               cinemaMatchesWorkQuery(t, searchQuery),
         )
         .toList();
+    final scoped = splitSeasons ? items.expand(cinemaSplitSeasons) : items;
     return CinemaPage(
-      items: (splitSeasons ? items.expand(cinemaSplitSeasons) : items)
-          .map(cinemaScopedPlaybackTitle)
-          .toList(),
+      items: scopePlayback
+          ? scoped.map(cinemaScopedPlaybackTitle).toList()
+          : items,
       categories: hideShortDramas
           ? categories.where((c) => !hidden.contains(c.id)).toList()
           : categories,

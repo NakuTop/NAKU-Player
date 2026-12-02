@@ -45,6 +45,83 @@ ResponseBody jsonResponse(Object body, [int status = 200]) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('plain and marked-up provider text retain the same cleanup', () {
+    expect(cleanCinemaText('  流人\t第 1 季\r\n> 正片  '), '流人 第 1 季 > 正片');
+    expect(
+      cleanCinemaText('https://stream.example/video.m3u8'),
+      'https://stream.example/video.m3u8',
+    );
+    expect(
+      cleanCinemaText('<div>流人&nbsp;第一季</div><script>hidden()</script>'),
+      '流人 第一季',
+    );
+    expect(
+      cleanCinemaText('https://stream.example/?n=1&amp;quality=4K'),
+      'https://stream.example/?n=1&quality=4K',
+    );
+  });
+
+  test(
+    'large concurrent bundle reads share parsing and keep whole and season routes',
+    () async {
+      final episodes = [
+        for (final season in [1, 2])
+          for (var index = 1; index <= 200; index++)
+            '第 $season 季 第 $index 集\$https://media.example/s$season/episode$index/long-media-path/stream/index.m3u8',
+      ];
+      final body = {
+        'code': 1,
+        'list': [
+          {
+            'vod_id': 123,
+            'vod_name': '分季剧集',
+            'type_name': '电视剧',
+            'vod_play_from': 'hls',
+            'vod_play_url': episodes.join('#'),
+          },
+        ],
+      };
+      final raw = jsonEncode(body);
+      expect(raw.length, greaterThan(24 * 1024));
+      final adapter = FixtureAdapter(
+        (_) => ResponseBody.fromString('\uFEFF$raw', 200),
+      );
+      final repository = CinemaRepository(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      final parsed = await Future.wait([
+        repository.detail(
+          source,
+          const CinemaTitle(id: '123', sourceId: 'movies', title: '分季剧集'),
+        ),
+        repository.detail(
+          source,
+          const CinemaTitle(
+            id: '123~s2',
+            sourceId: 'movies',
+            title: '分季剧集 第2季',
+          ),
+        ),
+      ]);
+      final expectedWhole = CinemaRepository.parseMacCmsPage(
+        source,
+        body,
+        splitSeasons: false,
+      ).items.single;
+      final expectedScoped = CinemaRepository.parseMacCmsPage(
+        source,
+        body,
+      ).items.last;
+      expect(parsed.map((title) => title.toJson()).toList(), [
+        expectedWhole.toJson(),
+        expectedScoped.toJson(),
+      ]);
+      expect(parsed[0].routes.single.episodes, hasLength(400));
+      expect(parsed[1].routes.single.episodes, hasLength(200));
+      expect(adapter.requests, hasLength(1));
+    },
+  );
+
   test(
     'MacCMS parses route separators, entities, query dollars and direct-first order',
     () {
@@ -244,6 +321,7 @@ void main() {
         jsonResponse({'list': []}, 503),
         jsonResponse({'code': 0, 'msg': '维护中', 'list': []}),
         ResponseBody.fromString('<html>Cloudflare challenge</html>', 200),
+        ResponseBody.fromString('{broken ${' ' * (25 * 1024)}', 200),
         jsonResponse({'code': 1, 'other': []}),
       ]) {
         final adapter = FixtureAdapter((_) => response);

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_catalog_view.dart';
 import 'package:kazumi/features/cinema/cinema_filters.dart';
@@ -25,6 +27,57 @@ CinemaTitle title(
 );
 
 void main() {
+  test(
+    'dense aggregation coalesces batches and keeps the latest query',
+    () async {
+      final cache = CinemaCatalogViewCache();
+      final ready = Completer<void>();
+      var updates = 0;
+      final first = title('first', source: 'backup', name: '今日电影');
+      List<CinemaTitle> rows(String label) => [
+        for (var i = 0; i < 84; i++) title('$i', name: '$label $i'),
+        first,
+        title('preferred', source: 'preferred', name: '今日电影'),
+      ];
+      CinemaCatalogView resolve(List<CinemaTitle> items, String query) =>
+          cache.resolve(
+            items: items,
+            filters: const CinemaFilters(),
+            grouped: true,
+            search: query,
+            sourcePriority: const ['preferred', 'backup'],
+            onBackgroundReady: () {
+              updates++;
+              if (!ready.isCompleted) ready.complete();
+            },
+          );
+      final initial = resolve([first], '电影');
+      expect(resolve(rows('旧批次'), '电影'), same(initial));
+      expect(cache.isPreparing, isTrue);
+      final latest = rows('新批次');
+      expect(resolve(latest, '新批次').visible, isEmpty);
+      await ready.future.timeout(const Duration(seconds: 5));
+      final prepared = resolve(latest, '新批次');
+      final expected = CinemaCatalogViewCache().resolve(
+        items: latest,
+        filters: const CinemaFilters(),
+        grouped: true,
+        search: '新批次',
+        sourcePriority: const ['preferred', 'backup'],
+      );
+      expect(
+        prepared.visible.map((title) => title.key),
+        expected.visible.map((title) => title.key),
+      );
+      expect(
+        prepared.variants['preferred::preferred']!.map((title) => title.key),
+        ['backup::first', 'preferred::preferred'],
+      );
+      expect(cache.isPreparing, isFalse);
+      expect(updates, 1);
+    },
+  );
+
   test(
     'a late preferred edition keeps its search slot and older results keep their order',
     () {

@@ -268,8 +268,10 @@ class CinemaMultiSourceDanmakuClient
 
 /// Private cache keeps provenance; the generic import parser intentionally
 /// labels every imported row Local and must remain unchanged.
-List<DanmakuEntry> parseCinemaMultiSourceCache(String text) {
-  final data = jsonDecode(text);
+List<DanmakuEntry> parseCinemaMultiSourceCache(String text) =>
+    parseCinemaMultiSourceData(jsonDecode(text));
+
+List<DanmakuEntry> parseCinemaMultiSourceData(Object? data) {
   if (data is! Map || data['comments'] is! List) return [];
   final result = <DanmakuEntry>[];
   for (final row in (data['comments'] as List).take(6000)) {

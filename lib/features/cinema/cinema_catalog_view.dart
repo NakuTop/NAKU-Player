@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
 import 'cinema_aggregate_catalog.dart'
     show CinemaAggregateKind, cinemaMatchesAggregateKind;
 import 'cinema_filters.dart';
@@ -5,17 +9,142 @@ import 'cinema_grouping.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
 
+typedef _FilterKey = (String, String, String, bool, bool, String);
+typedef _CatalogInput = ({
+  List<CinemaTitle> items,
+  List<CinemaTitle> discovery,
+  CinemaFilters filters,
+  List<String> sourcePriority,
+  _FilterKey key,
+  String search,
+});
+typedef _GroupedCatalog = ({
+  List<CinemaTitleGroup> groups,
+  List<CinemaTitle> representatives,
+  Map<String, List<CinemaTitle>> variants,
+});
+typedef _SearchRank = ({int tier, int gap, String family, int season});
+typedef _PreparedCatalogue = ({
+  _GroupedCatalog catalogue,
+  Map<String, _SearchRank> ranks,
+});
+
+_PreparedCatalogue _prepareCatalog(_CatalogInput input) {
+  final catalogue = _groupCatalog(input);
+  final query = _CinemaSearchQuery(input.search);
+  return (
+    catalogue: catalogue,
+    ranks: {
+      if (query.needle.isNotEmpty)
+        for (final title in catalogue.representatives)
+          title.key: query.rank(title, catalogue.variants[title.key]),
+    },
+  );
+}
+
+_GroupedCatalog _groupCatalog(_CatalogInput input) {
+  final (_, _, _, grouped, searching, _) = input.key;
+  final all = input.discovery.isEmpty
+      ? input.items
+      : mergeCinemaSearchPage(input.items, input.discovery);
+  final filters = input.filters;
+  final filtered = filters.isEmpty ? all : all.where(filters.matches).toList();
+  final groups = !grouped
+      ? const <CinemaTitleGroup>[]
+      : !searching
+      ? groupCinemaTitles(filtered, sourcePriority: input.sourcePriority)
+      : groupCinemaTitles(
+              all,
+              sourcePriority: input.sourcePriority,
+              discoverySuggestions: input.discovery.isNotEmpty,
+            )
+            .where(
+              (group) =>
+                  filters.matches(group.catalogTitle) ||
+                  group.variants.any(filters.matches),
+            )
+            .toList();
+  return (
+    groups: groups,
+    representatives: grouped
+        ? groups.map((group) => group.catalogTitle).toList()
+        : filtered,
+    variants: {
+      for (final group in groups) group.catalogTitle.key: group.variants,
+    },
+  );
+}
+
 /// One destination's derived catalogue. Callers replace the input list when
 /// its contents change. Score updates only re-sort; they never re-group works.
 class CinemaCatalogViewCache {
   List<CinemaTitle>? _items, _discovery;
-  (String, String, String, bool, bool, String)? _filterKey;
+  _FilterKey? _filterKey;
   (CinemaCatalogSort?, String, int, String, CinemaAggregateKind?)? _sortKey;
   List<CinemaTitle> _representatives = const [];
   List<CinemaTitleGroup> _groups = const [];
   Map<String, List<CinemaTitle>> _variants = const {};
   CinemaCatalogView? _view;
   String _query = '';
+  _CatalogInput? _wanted, _failed;
+  (_CatalogInput, _PreparedCatalogue)? _prepared;
+  Map<String, _SearchRank>? _ranks;
+  String _rankQuery = '';
+  void Function()? _notifyPrepared;
+  bool _workerRunning = false;
+
+  bool get isPreparing => _wanted != null;
+
+  static bool _sameInput(_CatalogInput? old, _CatalogInput next) =>
+      old != null &&
+      identical(old.items, next.items) &&
+      identical(old.discovery, next.discovery) &&
+      old.key == next.key &&
+      old.search == next.search;
+
+  static bool _dense(_CatalogInput input) {
+    if (input.items.length + input.discovery.length >= 80) return true;
+    var episodes = 0;
+    for (final title in input.items) {
+      for (final route in title.routes) {
+        episodes += route.episodes.length;
+        if (episodes >= 320) return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> _prepareLatest() async {
+    _workerRunning = true;
+    try {
+      while (_wanted != null) {
+        final input = _wanted!;
+        _PreparedCatalogue? result;
+        try {
+          result = await compute(_prepareCatalog, input);
+        } catch (_) {
+          // The same inputs can still use the synchronous path.
+          if (_sameInput(_wanted, input)) _failed = input;
+        }
+        if (!_sameInput(_wanted, input)) continue;
+        _wanted = null;
+        if (result != null) _prepared = (input, result);
+        final notify = _notifyPrepared;
+        _notifyPrepared = null;
+        notify?.call();
+      }
+    } finally {
+      _workerRunning = false;
+    }
+  }
+
+  static const _emptyView = CinemaCatalogView(
+    groups: [],
+    representatives: [],
+    visible: [],
+    variants: {},
+    indices: {},
+  );
 
   CinemaCatalogView resolve({
     required List<CinemaTitle> items,
@@ -29,6 +158,7 @@ class CinemaCatalogViewCache {
     List<String> sourcePriority = const [],
     int ratingRevision = 0,
     double? Function(CinemaTitle)? scoreOf,
+    void Function()? onBackgroundReady,
   }) {
     final filterKey = (
       filters.year,
@@ -41,37 +171,48 @@ class CinemaCatalogViewCache {
     if (!identical(_items, items) ||
         !identical(_discovery, discovery) ||
         _filterKey != filterKey) {
+      final input = (
+        items: items,
+        discovery: discovery,
+        filters: filters,
+        sourcePriority: sourcePriority,
+        key: filterKey,
+        search: search,
+      );
+      final prepared = _prepared;
+      if (!_sameInput(prepared?.$1, input) &&
+          !_sameInput(_failed, input) &&
+          onBackgroundReady != null &&
+          grouped &&
+          search.trim().isNotEmpty &&
+          _dense(input)) {
+        _wanted = input;
+        _notifyPrepared = onBackgroundReady;
+        if (!_workerRunning) unawaited(_prepareLatest());
+        // A new filter or query must never momentarily show a previous grid.
+        return _query == search && _filterKey == filterKey
+            ? _view ?? _emptyView
+            : _emptyView;
+      }
+      final ready = _sameInput(prepared?.$1, input) ? prepared!.$2 : null;
+      final data = ready?.catalogue ?? _groupCatalog(input);
       _items = items;
       _discovery = discovery;
       _filterKey = filterKey;
-      // Fresh public metadata replaces the same subject suggested by a
-      // previous search or kept in the local library.
-      final all = discovery.isEmpty
-          ? items
-          : mergeCinemaSearchPage(items, discovery);
-      final filtered = all.where(filters.matches).toList();
-      _groups = !grouped
-          ? const []
-          : search.trim().isEmpty
-          ? groupCinemaTitles(filtered, sourcePriority: sourcePriority)
-          : groupCinemaTitles(
-                  all,
-                  sourcePriority: sourcePriority,
-                  discoverySuggestions: discovery.isNotEmpty,
-                )
-                .where(
-                  (g) =>
-                      filters.matches(g.catalogTitle) ||
-                      g.variants.any(filters.matches),
-                )
-                .toList();
-      _representatives = grouped
-          ? _groups.map((group) => group.catalogTitle).toList()
-          : filtered;
-      _variants = {
-        for (final group in _groups) group.catalogTitle.key: group.variants,
-      };
+      _groups = data.groups;
+      _representatives = data.representatives;
+      _variants = data.variants;
+      _ranks = ready?.ranks;
+      _rankQuery = search;
       _sortKey = null;
+      _wanted = null;
+      _prepared = null;
+      _failed = null;
+      _notifyPrepared = null;
+    } else if (_wanted != null) {
+      // Returning to the last committed results invalidates a pending batch.
+      _wanted = null;
+      _notifyPrepared = null;
     }
     final sortKey = (
       sort,
@@ -112,11 +253,12 @@ class CinemaCatalogViewCache {
             return i.compareTo(j);
           });
       }
-      visible = rankCinemaSearch(
+      visible = _orderCinemaSearch(
         visible,
         search,
         variants: _variants,
         preferredKind: preferredKind,
+        ranks: _rankQuery == search ? _ranks : null,
       );
     }
     _query = search;
@@ -139,31 +281,25 @@ List<CinemaTitle> mergeCinemaSearchPage(
   for (final item in updates) item.key: item,
 }.values.toList();
 
-/// Relevance belongs to a work. The existing catalogue order breaks ties
-/// between families, while numbered seasons within a family stay together.
-List<CinemaTitle> rankCinemaSearch(
-  List<CinemaTitle> titles,
-  String query, {
-  Map<String, List<CinemaTitle>> variants = const {},
-  CinemaAggregateKind? preferredKind,
-}) {
-  final requested = cinemaSeasonName(query);
-  final needle = cinemaSearchKey(requested?.work ?? query);
-  if (needle.isEmpty) return titles;
-  final familyOrder = <String, int>{};
-  final rows = titles.indexed.map((entry) {
-    final (index, title) = entry;
+final _supplementalTitle = RegExp('解说|解說|影评|影評|预告|預告|花絮');
+
+class _CinemaSearchQuery {
+  _CinemaSearchQuery(this.query) : requested = cinemaSeasonName(query);
+
+  final String query;
+  final CinemaSeasonName? requested;
+  late final String needle = cinemaSearchKey(requested?.work ?? query);
+
+  _SearchRank rank(CinemaTitle title, List<CinemaTitle>? variants) {
     var tier = 8, distance = 0, season = 0, family = title.key;
-    for (final variant in [title, ...?variants[title.key]]) {
+    for (final variant in [title, ...?variants]) {
       final name = cinemaProviderWorkTitle(
         variant.title,
         variant.year,
         variant.category,
       );
       final numbered = cinemaSeasonName(name);
-      final extra = RegExp(
-        '解说|解說|影评|影評|预告|預告|花絮',
-      ).hasMatch('${variant.category} $name');
+      final extra = _supplementalTitle.hasMatch('${variant.category} $name');
       for (final candidate in [name, ...cinemaTitleAliases(variant.aliases)]) {
         final parsed = cinemaSeasonName(candidate);
         final base = cinemaSearchKey(parsed?.work ?? candidate);
@@ -177,7 +313,7 @@ List<CinemaTitle> rankCinemaSearch(
               variant.year,
             );
         final match = exact
-            ? (requested == null || number == requested.number ? 0 : 1)
+            ? (requested == null || number == requested!.number ? 0 : 1)
             : base.startsWith(needle)
             ? 2
             : base.contains(needle)
@@ -199,16 +335,47 @@ List<CinemaTitle> rankCinemaSearch(
         }
       }
     }
-    final order = familyOrder.putIfAbsent(family, () => index);
+    return (tier: tier, gap: distance, family: family, season: season);
+  }
+}
+
+/// Relevance belongs to a work. The existing catalogue order breaks ties
+/// between families, while numbered seasons within a family stay together.
+List<CinemaTitle> rankCinemaSearch(
+  List<CinemaTitle> titles,
+  String query, {
+  Map<String, List<CinemaTitle>> variants = const {},
+  CinemaAggregateKind? preferredKind,
+}) => _orderCinemaSearch(
+  titles,
+  query,
+  variants: variants,
+  preferredKind: preferredKind,
+);
+
+List<CinemaTitle> _orderCinemaSearch(
+  List<CinemaTitle> titles,
+  String query, {
+  required Map<String, List<CinemaTitle>> variants,
+  required CinemaAggregateKind? preferredKind,
+  Map<String, _SearchRank>? ranks,
+}) {
+  final search = _CinemaSearchQuery(query);
+  if (search.needle.isEmpty) return titles;
+  final familyOrder = <String, int>{};
+  final rows = titles.indexed.map((entry) {
+    final (index, title) = entry;
+    final rank = ranks?[title.key] ?? search.rank(title, variants[title.key]);
+    final order = familyOrder.putIfAbsent(rank.family, () => index);
     return (
       title: title,
-      tier: tier,
-      gap: distance,
+      tier: rank.tier,
+      gap: rank.gap,
       preferred:
           preferredKind != null &&
           cinemaMatchesAggregateKind(title, preferredKind),
       family: order,
-      season: season,
+      season: rank.season,
       index: index,
     );
   }).toList();
