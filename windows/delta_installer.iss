@@ -71,7 +71,7 @@ begin
     Result := '';
   except
     Log(GetExceptionMessage);
-    Result := 'This update requires the official NAKU Player {#BaseVersion} installation.' +
-      #13#10 + 'Confirm the previous installation directory and retry.';
+    Result := 'This update requires the official NAKU Player {#BaseVersion} installation.' + #13#10 +
+      'Confirm the previous installation directory and retry.';
   end;
 end;
