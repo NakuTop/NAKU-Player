@@ -1238,14 +1238,22 @@ void _validatePacks(List<CinemaSourcePack> packs) {
 String _canonicalUrl(String value) {
   final uri = requireHttpUrl(value);
   final scheme = uri.scheme.toLowerCase();
+  final host = uri.host.toLowerCase();
+  final port = uri.hasPort && uri.port != (scheme == 'https' ? 443 : 80)
+      ? uri.port
+      : null;
+  final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+  final ikunAlias = scheme == 'https' &&
+      host == _ikunApiHost &&
+      port == null &&
+      !uri.hasQuery &&
+      _ikunAliasPaths.contains(path);
   final keys = uri.queryParametersAll.keys.toList()..sort();
   return Uri(
     scheme: scheme,
-    host: uri.host.toLowerCase(),
-    port: uri.hasPort && uri.port != (scheme == 'https' ? 443 : 80)
-        ? uri.port
-        : null,
-    path: uri.path.replaceFirst(RegExp(r'/+$'), ''),
+    host: host,
+    port: port,
+    path: ikunAlias ? _ikunHlsPath : path,
     queryParameters: keys.isEmpty
         ? null
         : {for (final key in keys) key: uri.queryParametersAll[key]!},
@@ -1315,11 +1323,20 @@ const cinemaLiangziSourcePack = CinemaSourcePack(
   sources: [cinemaLiangziSource],
 );
 
+const _ikunApiHost = 'ikunzyapi.com';
+const _ikunApiPath = '/api.php/provide/vod';
+const _ikunHlsPath = '$_ikunApiPath/from/ikm3u8/at/json';
+const _ikunAliasPaths = {
+  _ikunApiPath,
+  '$_ikunApiPath/at/json',
+  '$_ikunApiPath/from/ikm3u8',
+};
+
 const cinemaIKunSource = CinemaSource(
   id: 'maccms-ikun',
   name: 'iKun影视',
   kind: CinemaSourceKind.maccms,
-  url: 'https://ikunzyapi.com/api.php/provide/vod/from/ikm3u8/at/json',
+  url: 'https://$_ikunApiHost$_ikunHlsPath',
   description: '电影 / 剧集 / 综艺 · HLS',
 );
 const cinemaIKunSourcePack = CinemaSourcePack(

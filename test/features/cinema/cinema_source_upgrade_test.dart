@@ -407,15 +407,48 @@ void main() {
     ]);
   });
 
-  test('handset iKun migration keeps a custom disabled equivalent URL', () async {
+  for (final url in [
+    'https://IKUNZYAPI.COM:443/api.php/provide/vod/#saved',
+    'https://ikunzyapi.com/api.php/provide/vod/at/json',
+    'https://ikunzyapi.com/api.php/provide/vod/from/ikm3u8/',
+    'https://ikunzyapi.com/api.php/provide/vod/from/ikm3u8/at/json',
+  ]) {
+    test('handset iKun migration preserves a custom source at $url', () async {
+      useAndroidDevice();
+      final customIKun = customSource.copyWith(id: 'custom-ikun', url: url);
+      final original = [customSource, customIKun, cinemaRuyiSource];
+      await writeLegacy({
+        ...legacyLibrary(original),
+        'appliedSourcePacks': [
+          for (final pack in bundledCinemaSourcePacks)
+            if (pack != cinemaIKunSourcePack) pack.id,
+        ],
+      });
+      final phone = CinemaStore(file: file);
+      addTearDown(phone.dispose);
+      await phone.load();
+      expect(phone.sources.map((source) => source.toJson()), [
+        for (final source in original) source.toJson(),
+      ]);
+      expect(phone.sourceById(cinemaIKunSource.id), isNull);
+    });
+  }
+
+  test('handset iKun migration leaves unrelated endpoints distinct', () async {
     useAndroidDevice();
-    final customIKun = customSource.copyWith(
-      id: 'custom-ikun',
-      url:
-          'https://IKUNZYAPI.COM:443/api.php/provide/vod/from/ikm3u8/at/json/#saved',
-    );
+    const differentEndpoints = [
+      'https://ikunzyapi.com/api.php/provide/vod?custom=1',
+      'https://ikunzyapi.com:8443/api.php/provide/vod',
+      'https://other.ikunzyapi.com/api.php/provide/vod',
+      'https://ikunzyapi.com/api.php/provide/vod/from/custom',
+      'http://ikunzyapi.com/api.php/provide/vod',
+    ];
+    final original = [
+      for (final (index, url) in differentEndpoints.indexed)
+        customSource.copyWith(id: 'custom-ikun-$index', url: url),
+    ];
     await writeLegacy({
-      ...legacyLibrary([customSource, customIKun]),
+      ...legacyLibrary(original),
       'appliedSourcePacks': [
         for (final pack in bundledCinemaSourcePacks)
           if (pack != cinemaIKunSourcePack) pack.id,
@@ -425,10 +458,9 @@ void main() {
     addTearDown(phone.dispose);
     await phone.load();
     expect(phone.sources.map((source) => source.toJson()), [
-      customSource.toJson(),
-      customIKun.toJson(),
+      for (final source in original) source.toJson(),
+      cinemaIKunSource.toJson(),
     ]);
-    expect(phone.sourceById(cinemaIKunSource.id), isNull);
   });
 
   test(
