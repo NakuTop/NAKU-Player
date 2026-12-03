@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 
 const customSource = CinemaSource(
   id: 'my-source',
@@ -297,8 +299,9 @@ void main() {
     final sources = bundledCinemaSources;
     final filmLibrary =
         Platform.isMacOS || Platform.isAndroid || Platform.isWindows;
-    final presetCount = filmLibrary ? 10 : 9;
-    expect(sources.take(presetCount).map((source) => source.id), [
+    final handset =
+        defaultTargetPlatform == TargetPlatform.android && !NakuDevice.isTV;
+    final expected = [
       'maccms-feifan',
       'maccms-juliang',
       'maccms-guangsu',
@@ -309,9 +312,13 @@ void main() {
       'maccms-zuid',
       if (filmLibrary) cinemaFilmLibrarySource.id,
       cinemaLiangziSource.id,
-    ]);
+      if (handset) cinemaIKunSource.id,
+    ];
+    expect(sources.take(expected.length).map((source) => source.id), expected);
     expect(
-      sources.skip(presetCount).every((s) => s.kind == CinemaSourceKind.kazumi),
+      sources
+          .skip(expected.length)
+          .every((s) => s.kind == CinemaSourceKind.kazumi),
       true,
     );
     expect(cinema030SourcePack.sources.map((source) => source.url), [
@@ -327,6 +334,101 @@ void main() {
     for (final source in sources) {
       source.validate();
     }
+  });
+
+  void useAndroidDevice({bool television = false}) {
+    final previousPlatform = debugDefaultTargetPlatformOverride;
+    final previousTV = NakuDevice.isTV;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    NakuDevice.isTV = television;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = previousPlatform;
+      NakuDevice.isTV = previousTV;
+    });
+  }
+
+  test('iKun is available on fresh Android handset libraries only', () async {
+    useAndroidDevice(television: true);
+    final television = CinemaStore(file: File('${directory.path}/tv.json'));
+    addTearDown(television.dispose);
+    await television.load();
+    final expected = television.sources.map((source) => source.id).toList();
+    expect(expected, isNot(contains(cinemaIKunSource.id)));
+    expect(bundledCinemaSourcePacks, isNot(contains(cinemaIKunSourcePack)));
+
+    NakuDevice.isTV = false;
+    final phone = CinemaStore(file: file);
+    addTearDown(phone.dispose);
+    await phone.load();
+    final lastFilmSource = television.sources.lastIndexWhere(
+      (source) => source.kind == CinemaSourceKind.maccms,
+    );
+    expected.insert(lastFilmSource + 1, cinemaIKunSource.id);
+    expect(phone.sources.map((source) => source.id), expected);
+    expect(phone.sourceById(cinemaIKunSource.id)?.enabled, true);
+    expect(
+      phone.sourceById(cinemaIKunSource.id)?.url,
+      'https://ikunzyapi.com/api.php/provide/vod/from/ikm3u8/at/json',
+    );
+    expect(bundledCinemaSourcePacks, contains(cinemaIKunSourcePack));
+  });
+
+  test('handset iKun migration preserves old order and user removal', () async {
+    useAndroidDevice();
+    final anime = bundledCinemaSources.firstWhere(
+      (source) => source.kind == CinemaSourceKind.kazumi,
+    );
+    final original = [customSource, cinemaRuyiSource, anime];
+    await writeLegacy({
+      ...legacyLibrary(original),
+      'appliedSourcePacks': [
+        for (final pack in bundledCinemaSourcePacks)
+          if (pack != cinemaIKunSourcePack) pack.id,
+      ],
+    });
+    final phone = CinemaStore(file: file);
+    addTearDown(phone.dispose);
+    await phone.load();
+    expect(phone.sources.map((source) => source.toJson()), [
+      customSource.toJson(),
+      cinemaRuyiSource.toJson(),
+      cinemaIKunSource.toJson(),
+      anime.toJson(),
+    ]);
+    expect(phone.favorites.single.key, favorite.key);
+    expect(phone.history.single.positionSeconds, 123);
+
+    await phone.removeSource(cinemaIKunSource.id);
+    final reopened = CinemaStore(file: file);
+    addTearDown(reopened.dispose);
+    await reopened.load();
+    expect(reopened.sources.map((source) => source.toJson()), [
+      for (final source in original) source.toJson(),
+    ]);
+  });
+
+  test('handset iKun migration keeps a custom disabled equivalent URL', () async {
+    useAndroidDevice();
+    final customIKun = customSource.copyWith(
+      id: 'custom-ikun',
+      url:
+          'https://IKUNZYAPI.COM:443/api.php/provide/vod/from/ikm3u8/at/json/#saved',
+    );
+    await writeLegacy({
+      ...legacyLibrary([customSource, customIKun]),
+      'appliedSourcePacks': [
+        for (final pack in bundledCinemaSourcePacks)
+          if (pack != cinemaIKunSourcePack) pack.id,
+      ],
+    });
+    final phone = CinemaStore(file: file);
+    addTearDown(phone.dispose);
+    await phone.load();
+    expect(phone.sources.map((source) => source.toJson()), [
+      customSource.toJson(),
+      customIKun.toJson(),
+    ]);
+    expect(phone.sourceById(cinemaIKunSource.id), isNull);
   });
 
   test(

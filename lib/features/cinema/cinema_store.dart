@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/services/storage/personal_defaults.dart';
 import 'dart:convert';
 import 'dart:io';
@@ -1271,6 +1272,7 @@ List<CinemaSource> _initialCinemaSources() {
     if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
       cinemaFilmLibrarySource,
     cinemaLiangziSource,
+    if (_includeIKunForHandset) cinemaIKunSource,
   ]) {
     if (sources.any(
       (s) =>
@@ -1312,6 +1314,22 @@ const cinemaLiangziSourcePack = CinemaSourcePack(
   backupVersion: '3.2.55',
   sources: [cinemaLiangziSource],
 );
+
+const cinemaIKunSource = CinemaSource(
+  id: 'maccms-ikun',
+  name: 'iKun影视',
+  kind: CinemaSourceKind.maccms,
+  url: 'https://ikunzyapi.com/api.php/provide/vod/from/ikm3u8/at/json',
+  description: '电影 / 剧集 / 综艺 · HLS',
+);
+const cinemaIKunSourcePack = CinemaSourcePack(
+  id: 'cinema-ikun-hls',
+  backupVersion: '3.2.58',
+  sources: [cinemaIKunSource],
+);
+
+bool get _includeIKunForHandset =>
+    defaultTargetPlatform == TargetPlatform.android && !NakuDevice.isTV;
 
 const cinema030SourcePack = CinemaSourcePack(
   id: 'cinema-sources-0.3.0',
@@ -1395,21 +1413,35 @@ const cinemaMacRuyiSourcePack = CinemaSourcePack(
   sources: [cinemaRuyiSource],
 );
 
-final bundledCinemaSourcePacks = List<CinemaSourcePack>.unmodifiable([
-  cinema030SourcePack,
-  cinema110SourcePack,
-  cinemaZuidSourcePack,
-  cinemaWithdrawFourkAVSourcePack,
-  if (Platform.isMacOS || Platform.isAndroid) cinemaMacRuyiSourcePack,
-  if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
-    cinemaFilmLibraryPack,
-  cinemaLiangziSourcePack,
-  cinemaFeifanHttpsPack,
-]);
+List<CinemaSourcePack> get bundledCinemaSourcePacks =>
+    List<CinemaSourcePack>.unmodifiable([
+      cinema030SourcePack,
+      cinema110SourcePack,
+      cinemaZuidSourcePack,
+      cinemaWithdrawFourkAVSourcePack,
+      if (Platform.isMacOS || Platform.isAndroid) cinemaMacRuyiSourcePack,
+      if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
+        cinemaFilmLibraryPack,
+      cinemaLiangziSourcePack,
+      cinemaFeifanHttpsPack,
+      if (_includeIKunForHandset) cinemaIKunSourcePack,
+    ]);
 
-/// Public third-party catalogues verified on 2026-10-08. Availability and quality
-/// are claims of each provider; these are not Netflix or studio endpoints.
-final List<CinemaSource> bundledCinemaSources = [
+/// Bundled public third-party catalogues.
+List<CinemaSource> get bundledCinemaSources => _includeIKunForHandset
+    ? _handsetBundledCinemaSources
+    : _bundledCinemaSources;
+
+final _handsetBundledCinemaSources = List<CinemaSource>.unmodifiable(
+  List<CinemaSource>.of(_bundledCinemaSources)..insert(
+    _bundledCinemaSources.lastIndexWhere(
+      (source) => source.kind == CinemaSourceKind.maccms,
+    ) + 1,
+    cinemaIKunSource,
+  ),
+);
+
+final List<CinemaSource> _bundledCinemaSources = [
   ...cinema110SourcePack.sources,
   const CinemaSource(
     id: 'maccms-guangsu',
