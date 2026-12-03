@@ -256,7 +256,7 @@ void main() {
     final sources = bundledCinemaSources;
     final filmLibrary =
         Platform.isMacOS || Platform.isAndroid || Platform.isWindows;
-    final presetCount = filmLibrary ? 10 : 9;
+    final presetCount = 9 + (filmLibrary ? 1 : 0) + (Platform.isMacOS ? 1 : 0);
     expect(sources.take(presetCount).map((source) => source.id), [
       'maccms-feifan',
       'maccms-juliang',
@@ -268,6 +268,7 @@ void main() {
       'maccms-zuid',
       if (filmLibrary) cinemaFilmLibrarySource.id,
       cinemaLiangziSource.id,
+      if (Platform.isMacOS) cinemaIKunSource.id,
     ]);
     expect(
       sources.skip(presetCount).every((s) => s.kind == CinemaSourceKind.kazumi),
@@ -286,6 +287,60 @@ void main() {
     for (final source in sources) {
       source.validate();
     }
+  });
+
+  for (final path in [
+    '',
+    '/at/json',
+    '/from/ikm3u8/',
+    '/from/ikm3u8/at/json',
+  ]) {
+    test(
+      'iKun upgrade preserves a manually configured official URL $path',
+      () async {
+        final saved = customSource.copyWith(
+          id: 'custom-ikun',
+          url: 'https://ikunzyapi.com/api.php/provide/vod$path',
+        );
+        final old = [saved, customSource];
+        await writeLegacy(legacyLibrary(old));
+        final store = CinemaStore(
+          file: file,
+          sourcePacks: [cinemaIKunSourcePack],
+        );
+        addTearDown(store.dispose);
+        await store.load();
+        expect(store.lastError, isNull);
+        expect(
+          store.sources.map((s) => s.toJson()),
+          old.map((s) => s.toJson()),
+        );
+      },
+    );
+  }
+
+  test('iKun upgrade appends once and respects later removal', () async {
+    final alternate = customSource.copyWith(
+      url: 'https://ikunzyapi.com/api.php/provide/vod?type=tv',
+    );
+    await writeLegacy(legacyLibrary([alternate]));
+    CinemaStore open() =>
+        CinemaStore(file: file, sourcePacks: [cinemaIKunSourcePack]);
+    final store = open();
+    addTearDown(store.dispose);
+    await store.load();
+    expect(store.lastError, isNull);
+    expect(store.sources.map((s) => s.toJson()), [
+      alternate.toJson(),
+      cinemaIKunSource.toJson(),
+    ]);
+    expect(store.history.single.positionSeconds, 123);
+    await store.removeSource(cinemaIKunSource.id);
+    await store.flush();
+    final reopened = open();
+    addTearDown(reopened.dispose);
+    await reopened.load();
+    expect(reopened.sources.single.toJson(), alternate.toJson());
   });
 
   test(

@@ -32,6 +32,7 @@ class _Player implements Player {
   Completer<void>? pauseGate;
   Completer<void>? playObserved;
   Completer<void>? pauseObserved;
+  final pauseCompleted = Completer<void>();
   @override
   PlatformPlayer? get platform => null;
   @override
@@ -42,6 +43,7 @@ class _Player implements Player {
     if (pauseObserved?.isCompleted == false) pauseObserved!.complete();
     await pauseGate?.future;
     _state = _state.copyWith(playing: false);
+    if (!pauseCompleted.isCompleted) pauseCompleted.complete();
   }
 
   @override
@@ -873,9 +875,7 @@ void main() {
     final next = controller(3, client: client, playing: true);
     final player = next.player as _Player;
     final pending = next.load();
-    for (var index = 0; index < 8; index++) {
-      await Future<void>.delayed(Duration.zero);
-    }
+    await player.pauseCompleted.future.timeout(const Duration(seconds: 5));
     expect(player.state.playing, false);
     next.beginManualSelection();
     gate.complete();
@@ -894,9 +894,7 @@ void main() {
     final next = controller(3, client: client, playing: true);
     final player = next.player as _Player;
     final pending = next.load();
-    for (var index = 0; index < 8; index++) {
-      await Future<void>.delayed(Duration.zero);
-    }
+    await player.pauseCompleted.future.timeout(const Duration(seconds: 5));
     next.close();
     gate.complete();
     await pending;
@@ -920,9 +918,7 @@ void main() {
     );
     final player = next.player as _Player;
     final pending = next.load();
-    for (var index = 0; index < 8; index++) {
-      await Future<void>.delayed(Duration.zero);
-    }
+    await player.pauseCompleted.future.timeout(const Duration(seconds: 5));
     allowed = false;
     gate.complete();
     await pending;

@@ -1238,14 +1238,22 @@ void _validatePacks(List<CinemaSourcePack> packs) {
 String _canonicalUrl(String value) {
   final uri = requireHttpUrl(value);
   final scheme = uri.scheme.toLowerCase();
+  final host = uri.host.toLowerCase();
+  final port = uri.hasPort && uri.port != (scheme == 'https' ? 443 : 80)
+      ? uri.port
+      : null;
+  final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
+  final ikunAlias = scheme == 'https' &&
+      host == _ikunApiHost &&
+      port == null &&
+      !uri.hasQuery &&
+      _ikunAliasPaths.contains(path);
   final keys = uri.queryParametersAll.keys.toList()..sort();
   return Uri(
     scheme: scheme,
-    host: uri.host.toLowerCase(),
-    port: uri.hasPort && uri.port != (scheme == 'https' ? 443 : 80)
-        ? uri.port
-        : null,
-    path: uri.path.replaceFirst(RegExp(r'/+$'), ''),
+    host: host,
+    port: port,
+    path: ikunAlias ? _ikunHlsPath : path,
     queryParameters: keys.isEmpty
         ? null
         : {for (final key in keys) key: uri.queryParametersAll[key]!},
@@ -1272,6 +1280,7 @@ List<CinemaSource> _initialCinemaSources() {
     if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
       cinemaFilmLibrarySource,
     cinemaLiangziSource,
+    if (Platform.isMacOS) cinemaIKunSource,
   ]) {
     if (sources.any(
       (s) =>
@@ -1312,6 +1321,28 @@ const cinemaLiangziSourcePack = CinemaSourcePack(
   id: 'cinema-liangzi-hls',
   backupVersion: '3.2.55',
   sources: [cinemaLiangziSource],
+);
+
+const _ikunApiHost = 'ikunzyapi.com';
+const _ikunApiPath = '/api.php/provide/vod';
+const _ikunHlsPath = '$_ikunApiPath/from/ikm3u8/at/json';
+const _ikunAliasPaths = {
+  _ikunApiPath,
+  '$_ikunApiPath/at/json',
+  '$_ikunApiPath/from/ikm3u8',
+};
+
+const cinemaIKunSource = CinemaSource(
+  id: 'maccms-ikun',
+  name: 'iKun影视',
+  kind: CinemaSourceKind.maccms,
+  url: 'https://$_ikunApiHost$_ikunHlsPath',
+  description: '电影 / 剧集 / 综艺 · HLS',
+);
+const cinemaIKunSourcePack = CinemaSourcePack(
+  id: 'cinema-ikun-hls',
+  backupVersion: '3.2.58',
+  sources: [cinemaIKunSource],
 );
 
 const cinema030SourcePack = CinemaSourcePack(
@@ -1406,6 +1437,7 @@ final bundledCinemaSourcePacks = List<CinemaSourcePack>.unmodifiable([
     cinemaFilmLibraryPack,
   cinemaLiangziSourcePack,
   cinemaFeifanHttpsPack,
+  if (Platform.isMacOS) cinemaIKunSourcePack,
 ]);
 
 /// Public third-party catalogues verified on 2026-10-08. Availability and quality
@@ -1438,6 +1470,7 @@ final List<CinemaSource> bundledCinemaSources = [
   if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
     cinemaFilmLibrarySource,
   cinemaLiangziSource,
+  if (Platform.isMacOS) cinemaIKunSource,
   CinemaSource(
     id: 'kazumi-dm84',
     name: 'DM84',
