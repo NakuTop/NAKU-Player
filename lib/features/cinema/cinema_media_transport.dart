@@ -180,6 +180,8 @@ class CinemaMediaProbeResult {
     this.reason = '',
     this.codec = '',
     this.hlsVariants = const [],
+    this.hlsFallbackSource,
+    this.hlsFallbackVariants = const {},
     this.hasUhdVariant = false,
     this.qualityEvidence = CinemaQualityEvidence.unknown,
   });
@@ -187,6 +189,8 @@ class CinemaMediaProbeResult {
   final bool playlistRead;
   final String codec;
   final List<Uri> hlsVariants;
+  final Uri? hlsFallbackSource;
+  final Map<Uri, Uri> hlsFallbackVariants;
   final bool hasUhdVariant;
   final CinemaQualityEvidence qualityEvidence;
   final bool ok;
@@ -230,26 +234,35 @@ class CinemaMediaProbeCache {
   void clear() => entries.clear();
 }
 
+typedef _HlsVariantRetry = ({
+  CinemaHlsVariant variant,
+  Map<Uri, Uri> path,
+  bool hasUhdVariant,
+});
+
 class CinemaMediaProbe {
   CinemaMediaProbe({
     CinemaMediaTransport? transport,
     this.quick = false,
     this.preferFullHD = false,
+    this.allowHlsVariantFallback = false,
     CinemaMediaProbeCache? cache,
   }) : transport = transport ?? CinemaMediaTransport(),
        _results = cache ?? CinemaMediaProbeCache();
   factory CinemaMediaProbe.detail({
     CinemaMediaTransport? transport,
     bool preferFullHD = false,
+    bool allowHlsVariantFallback = false,
   }) => CinemaMediaProbe(
     transport: transport,
     quick: true,
     preferFullHD: preferFullHD,
+    allowHlsVariantFallback: allowHlsVariantFallback,
     cache: _detailResults,
   );
   static final _detailResults = CinemaMediaProbeCache();
   final CinemaMediaTransport transport;
-  final bool quick, preferFullHD;
+  final bool quick, preferFullHD, allowHlsVariantFallback;
   final CinemaMediaProbeCache _results;
   Map<String, ({DateTime at, CinemaMediaProbeResult result})> get _cache =>
       _results.entries;
@@ -264,6 +277,7 @@ class CinemaMediaProbe {
               hls,
               quick,
               preferFullHD,
+              allowHlsVariantFallback,
               {for (final name in names) name: headers[name]},
             ]),
           ),
@@ -312,6 +326,7 @@ class CinemaMediaProbe {
     CancelToken? cancel,
     required Duration timeout,
     required bool hls,
+    _HlsVariantRetry? retry,
   }) async {
     final token = CancelToken(), timer = Stopwatch()..start();
     if (cancel?.isCancelled == true) token.cancel();
@@ -319,22 +334,29 @@ class CinemaMediaProbe {
       unawaited(cancel.whenCancel.then((_) => token.cancel()));
     }
     final deadline = Timer(timeout, () => token.cancel('测速超时'));
-    int? width, height, bitrate;
-    var evidence = CinemaQualityEvidence.unknown;
+    final rendition = retry?.variant;
+    int? width = rendition?.width,
+        height = rendition?.height,
+        bitrate = rendition?.bitrate;
+    var evidence = width != null && height != null
+        ? CinemaQualityEvidence.manifest
+        : CinemaQualityEvidence.unknown;
     CinemaHlsProbeResource? sampleResource, initialization;
-    var codec = '';
-    var hasUhdVariant = false;
-    final selectedVariants = <Uri>[];
+    var codec = rendition?.codec ?? '';
+    var hasUhdVariant = retry?.hasUhdVariant ?? false;
+    final selectedVariants = <Uri, Uri>{...?retry?.path};
+    _HlsVariantRetry? alternate;
     var stage = CinemaMediaStage.file;
     var playlistRead = false;
     try {
-      var target = Uri.parse(url);
+      final source = Uri.parse(url);
+      var target = rendition?.uri ?? source;
       if (!['http', 'https'].contains(target.scheme)) {
         throw const FormatException('仅支持网络视频');
       }
       if (hls || target.path.toLowerCase().endsWith('.m3u8')) {
         stage = CinemaMediaStage.playlist;
-        for (var depth = 0; depth < 4; depth++) {
+        for (var depth = selectedVariants.length; depth < 4; depth++) {
           final document = await transport.read(
             target,
             headers,
@@ -367,8 +389,26 @@ class CinemaMediaProbe {
               evidence = CinemaQualityEvidence.manifest;
               throw const FormatException('此清单没有常规画质');
             }
+            if (preferFullHD && allowHlsVariantFallback && retry == null) {
+              final backup = cinemaPreferredHlsVariant(
+                variants.where(
+                  (v) =>
+                      v.uri != variant.uri &&
+                      (v.width ?? 0) > 0 &&
+                      (v.height ?? 0) > 0,
+                ),
+                fullHD: true,
+              );
+              if (backup != null) {
+                alternate = (
+                  variant: backup,
+                  path: {...selectedVariants, target: backup.uri},
+                  hasUhdVariant: hasUhdVariant,
+                );
+              }
+            }
+            selectedVariants[target] = variant.uri;
             target = variant.uri;
-            selectedVariants.add(target);
             width = variant.width;
             height = variant.height;
             bitrate = variant.bitrate;
@@ -547,9 +587,35 @@ class CinemaMediaProbe {
         bitrate: bitrate,
         codec: codec,
         qualityEvidence: evidence,
-        hlsVariants: List.unmodifiable(selectedVariants),
+        hlsVariants: List.unmodifiable(selectedVariants.values),
+        hlsFallbackSource: retry == null ? null : source,
+        hlsFallbackVariants: retry == null
+            ? const {}
+            : Map.unmodifiable(selectedVariants),
       );
     } catch (error) {
+      final remaining = timeout - timer.elapsed;
+      // A readable master can point at a video CDN that rejects one rendition.
+      // Reuse the master path and the original deadline for a single alternate.
+      if (!token.isCancelled &&
+          alternate != null &&
+          remaining > Duration.zero &&
+          error is DioException &&
+          const {403, 404, 410, 444, 451}.contains(error.response?.statusCode)) {
+        final result = await _measure(
+          url,
+          headers,
+          cancel: token,
+          timeout: remaining,
+          hls: true,
+          retry: alternate,
+        );
+        if (!token.isCancelled &&
+            result.confirmedQualityTier > 0 &&
+            result.confirmedQualityTier <= 1080) {
+          return result;
+        }
+      }
       return CinemaMediaProbeResult(
         stage: stage,
         playlistRead: playlistRead,
@@ -611,6 +677,25 @@ class CinemaHlsVariant {
   final int bitrate;
   final int? width, height;
   final String codec, codecs, videoRange;
+}
+
+/// The measured fallback can be reused only for the same playback source.
+CinemaHlsVariant? cinemaMeasuredFallbackHlsVariant(
+  Iterable<CinemaHlsVariant> variants,
+  Uri source,
+  Uri master,
+  CinemaMediaProbeResult? measured,
+) {
+  if (measured == null ||
+      measured.hlsFallbackSource != source ||
+      measured.confirmedQualityTier <= 0 ||
+      measured.confirmedQualityTier > 1080) {
+    return null;
+  }
+  return cinemaPreferredHlsVariant(
+    variants.where((v) => measured.hlsFallbackVariants[master] == v.uri),
+    fullHD: true,
+  );
 }
 
 /// In Full HD mode prefer the largest rendition up to 1080p. An unlabelled

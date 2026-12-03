@@ -398,6 +398,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       CinemaMediaProbe(
         preferFullHD: widget.qualityMode != null ||
             widget.source.kind == CinemaSourceKind.maccms,
+        allowHlsVariantFallback:
+            !NakuDevice.isTV &&
+            (Platform.isMacOS || Platform.isAndroid) &&
+            !widget.manualRouteSelection &&
+            widget.qualityMode != CinemaPlaybackQuality.ultraHD,
       );
   CancelToken? _routeProbeToken;
   CinemaPlaybackCandidate? _routeComparisonAnchor;
@@ -1524,7 +1529,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !(_compareMacRoutes && initial && widget.measuredQuality?.ok == true);
     _probeResults.clear();
     if (initial && widget.measuredQuality != null &&
-        _qualityMode != CinemaPlaybackQuality.fullHD) {
+        (_qualityMode != CinemaPlaybackQuality.fullHD ||
+            widget.measuredQuality!.hlsFallbackSource != null)) {
       _probeResults[anchor.key] = widget.measuredQuality!;
     }
     _refusedRoutes.clear();
@@ -1717,7 +1723,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         probeTimeout: const Duration(milliseconds: 1400),
       );
       if (!_isCurrent(generation) || token.isCancelled) return null;
-      return _bestSourcePriority(samples)?.candidate;
+      final best = _bestSourcePriority(samples);
+      if (best != null && best.result.hlsFallbackSource != null) {
+        _probeResults[best.candidate.key] = best.result;
+      }
+      return best?.candidate;
     } finally {
       if (identical(_routeProbeToken, token)) _routeProbeToken = null;
     }
@@ -2504,6 +2514,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final strictFullHD = _requireMeasuredFullHD;
           final confirmedVariant = _probeResults[selection.key];
           final mode = _manualRouteSelection ? null : _qualityMode;
+          final sourceUri = Uri.parse(mediaUrl);
+          final pinOrdinaryFallback =
+              _autoBestRoute &&
+              !_manualRouteSelection &&
+              mode != CinemaPlaybackQuality.ultraHD &&
+              confirmedVariant?.hlsFallbackSource != null &&
+              confirmedVariant!.hlsFallbackSource == sourceUri;
           final preferredVariants =
               Platform.isMacOS &&
                   initial &&
@@ -2546,9 +2563,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       generation,
                     ),
                   )
-                : mode != null
+                : mode != null || pinOrdinaryFallback
                 ? (text, base) async {
                     final variants = cinemaHlsVariants(text, base);
+                    final measuredFallback = pinOrdinaryFallback
+                        ? cinemaMeasuredFallbackHlsVariant(
+                            variants,
+                            sourceUri,
+                            base,
+                            confirmedVariant,
+                          )
+                        : null;
+                    if (measuredFallback != null) {
+                      return cinemaTVSelectHlsVariant(
+                        text,
+                        base,
+                        measuredFallback.uri,
+                      );
+                    }
+                    if (mode == null) return text;
                     final selected = cinemaPreferredHlsVariant(
                       variants,
                       fullHD: mode == CinemaPlaybackQuality.fullHD,
