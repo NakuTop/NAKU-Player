@@ -14,6 +14,7 @@ import android.graphics.drawable.Drawable
 import android.os.Build
 import android.os.Bundle
 import android.os.StatFs
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.app.PictureInPictureParams
 import android.graphics.drawable.Icon
@@ -131,6 +132,9 @@ class MainActivity: AudioServiceActivity() {
                 val television = (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                 result.success(mapOf("television" to television,
                     "originalHost" to java.io.File(applicationInfo.nativeLibraryDir, "libnaku_original_host.so").absolutePath))
+            } else if (call.method == "mediaNetworkIdentity") {
+                val connectivity = getSystemService(ConnectivityManager::class.java)
+                result.success(connectivity?.activeNetwork?.toString() ?: "offline")
             } else if (call.method == "mediaNetwork") {
                 result.success(NakuTVCapabilities.read(this))
             } else result.notImplemented()

@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
+import 'cinema_media_routing.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_hls_ads.dart';
 import 'cinema_playback_buffer.dart';
@@ -65,6 +66,7 @@ class CinemaCacheSession {
     this.cache,
     this.id,
     this.headers, {
+    required this.routingPolicy,
     this.manifestPolicy,
     this.detectAds = false,
     this.titleKey,
@@ -74,6 +76,18 @@ class CinemaCacheSession {
   final String id;
   final String? titleKey;
   final Map<String, String> headers;
+  final CinemaMediaRoutingPolicy routingPolicy;
+  bool get _isDirectOnly => routingPolicy == CinemaMediaRoutingPolicy.directOnly;
+  CinemaMediaTransport get _transport =>
+      _isDirectOnly ? cache._direct : cache.transport;
+  int? get _networkRevision =>
+      _isDirectOnly ? CinemaMediaNetwork.instance.revision : null;
+
+  // On-disk media keeps its existing content key. Active HTTP transfers must
+  // belong to the same connection policy and network as their consumers.
+  String _pendingKey(String key, int? revision) =>
+      revision == null ? key : '$key|direct|$revision';
+
   final Future<String> Function(String manifest, Uri base)? manifestPolicy;
   final bool detectAds;
   final Map<Uri, List<CinemaHlsAdBreak>> _adTimelines = {};
@@ -155,7 +169,7 @@ class CinemaCacheSession {
     }
     position = at.inMilliseconds / 1000;
     if (buffering && !this.buffering && networkMediaUri != null) {
-      cache.transport.router?.reconsiderAfterStall(networkMediaUri!);
+      _transport.router?.reconsiderAfterStall(networkMediaUri!);
     }
     this.buffering = buffering;
     if (buffering) {
@@ -234,6 +248,9 @@ class CinemaMediaCache extends ChangeNotifier {
 
   Directory? _directory;
   final CinemaMediaTransport transport;
+  CinemaMediaTransport? _directTransport;
+  CinemaMediaTransport get _direct => _directTransport ??=
+      CinemaMediaTransport.direct(network: CinemaMediaNetwork.instance);
   CinemaCachePreferences preferences;
   final Duration prefetchAdoptionTimeout;
   HttpServer? _server;
@@ -362,6 +379,7 @@ class CinemaMediaCache extends ChangeNotifier {
     String url,
     Map<String, String> headers, {
     bool hls = false,
+    CinemaMediaRoutingPolicy routingPolicy = CinemaMediaRoutingPolicy.configured,
     bool detectAds = false,
     String? titleKey,
     Future<String> Function(String manifest, Uri base)? manifestPolicy,
@@ -382,6 +400,7 @@ class CinemaMediaCache extends ChangeNotifier {
       this,
       '${++_serial}',
       Map.unmodifiable(headers),
+      routingPolicy: routingPolicy,
       manifestPolicy: manifestPolicy,
       detectAds: detectAds,
       titleKey: titleKey,
@@ -449,12 +468,13 @@ class CinemaMediaCache extends ChangeNotifier {
         !session.backgroundPrefetchAllowed) {
       return null;
     }
-    return _pending.putIfAbsent(key, () async {
+    final pendingKey = session._pendingKey(key, session._networkRevision);
+    return _pending.putIfAbsent(pendingKey, () async {
       _background++;
       final token = session._token = CancelToken();
-      session._fetchKey = key;
+      session._fetchKey = pendingKey;
       try {
-        final data = await transport.bytes(
+        final data = await session._transport.bytes(
           segment.uri,
           session.headers,
           cancel: token,
@@ -473,15 +493,17 @@ class CinemaMediaCache extends ChangeNotifier {
                         int.parse(bounds[2]!) - int.parse(bounds[1]!) + 1))) {
           return null;
         }
-        session.networkRoute = transport.router?.labelFor(segment.uri) ?? '';
+        session.networkRoute = session._isDirectOnly
+            ? '直连'
+            : session._transport.router?.labelFor(segment.uri) ?? '';
         return await _store(key, data, session);
       } catch (_) {
         return null;
       } finally {
         _background--;
-        _pending.remove(key);
+        _pending.remove(pendingKey);
         if (identical(session._token, token)) session._token = null;
-        if (session._fetchKey == key) session._fetchKey = null;
+        if (session._fetchKey == pendingKey) session._fetchKey = null;
       }
     });
   }
@@ -550,7 +572,7 @@ class CinemaMediaCache extends ChangeNotifier {
         session._requests.add(cancel);
         late final ({String text, Uri uri}) document;
         try {
-          document = await transport.document(
+          document = await session._transport.document(
             resource.uri,
             session.headers,
             cancel: cancel,
@@ -609,7 +631,12 @@ class CinemaMediaCache extends ChangeNotifier {
         final wholeKey = _key(resource.uri, session.headers, null);
         final canUseWhole =
             range == null || RegExp(r'^bytes=(\d*)-(\d*)$').hasMatch(range);
-        final pendingKey = _pending.containsKey(key) || !canUseWhole ? key : wholeKey;
+        final revision = session._networkRevision;
+        final exactPending = session._pendingKey(key, revision);
+        final wholePending = session._pendingKey(wholeKey, revision);
+        final pendingKey = _pending.containsKey(exactPending) || !canUseWhole
+            ? exactPending
+            : wholePending;
         final pending = cacheable ? _pending[pendingKey] : null;
         // Claim the live request before yielding to disk I/O. Buffering can
         // suspend speculative traffic while the local file lookup is pending.
@@ -621,7 +648,7 @@ class CinemaMediaCache extends ChangeNotifier {
             cached = await _cached(key, session);
             if (cached == null) {
               cached = await pending.timeout(prefetchAdoptionTimeout, onTimeout: () => null);
-              completeFile = pendingKey == wholeKey;
+              completeFile = pendingKey == wholePending;
             }
           } finally {
             _release(_promoted, pendingKey);
@@ -756,7 +783,8 @@ class CinemaMediaCache extends ChangeNotifier {
     );
     try {
       if (resource.persist) session.networkMediaUri = resource.uri;
-      final upstream = await transport.stream(
+      final revision = session._networkRevision;
+      final upstream = await session._transport.stream(
         resource.uri,
         session.headers,
         cancel: token,
@@ -764,7 +792,9 @@ class CinemaMediaCache extends ChangeNotifier {
         metadata: !resource.persist,
       );
       if (resource.persist) {
-        session.networkRoute = upstream.extra['cinemaRoute'] as String? ?? '';
+        session.networkRoute = session._isDirectOnly
+            ? '直连'
+            : upstream.extra['cinemaRoute'] as String? ?? '';
       }
       final response = request.response;
       response.statusCode = upstream.statusCode ?? 200;
@@ -808,10 +838,11 @@ class CinemaMediaCache extends ChangeNotifier {
       var builder = cache && (length == null || length <= cacheLimit)
           ? BytesBuilder(copy: false)
           : null;
-      final saved = builder != null && !_pending.containsKey(storeKey)
+      final pendingKey = session._pendingKey(storeKey, revision);
+      final saved = builder != null && !_pending.containsKey(pendingKey)
           ? Completer<File?>()
           : null;
-      if (saved != null) _pending[storeKey] = saved.future;
+      if (saved != null) _pending[pendingKey] = saved.future;
       try {
         // The HTTP sink pauses upstream when the decoder is busy. Send the
         // first bytes promptly without flushing on every network packet.
@@ -840,8 +871,8 @@ class CinemaMediaCache extends ChangeNotifier {
       } finally {
         if (saved != null) {
           if (!saved.isCompleted) saved.complete(null);
-          if (identical(_pending[storeKey], saved.future)) {
-            _pending.remove(storeKey);
+          if (identical(_pending[pendingKey], saved.future)) {
+            _pending.remove(pendingKey);
           }
         }
         token.cancel();
@@ -975,9 +1006,15 @@ class CinemaMediaCache extends ChangeNotifier {
     CancelToken? cancel,
     String? titleKey,
     ({int width, int height})? playingSize,
+    CinemaMediaRoutingPolicy routingPolicy = CinemaMediaRoutingPolicy.configured,
   }) async {
     if (!preferences.enabled || preferences.nextSeconds == 0) return;
-    final opened = await open(url, headers, titleKey: titleKey);
+    final opened = await open(
+      url,
+      headers,
+      titleKey: titleKey,
+      routingPolicy: routingPolicy,
+    );
     if (opened == null) return;
     final session = opened.session;
     session._timer?.cancel();
@@ -996,7 +1033,11 @@ class CinemaMediaCache extends ChangeNotifier {
         _background++;
         late final ({String text, Uri uri}) document;
         try {
-          document = await transport.document(uri, headers, cancel: token);
+          document = await session._transport.document(
+            uri,
+            headers,
+            cancel: token,
+          );
         } finally {
           _background--;
           if (identical(session._token, token)) session._token = null;
@@ -1253,6 +1294,7 @@ class CinemaMediaCache extends ChangeNotifier {
   void dispose() {
     _historyStore?.removeListener(_historyChanged);
     _disposed = true;
+    _directTransport?.dio.close(force: true);
     unawaited(shutdown());
     super.dispose();
   }

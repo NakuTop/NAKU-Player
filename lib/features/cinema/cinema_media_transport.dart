@@ -15,22 +15,34 @@ import 'package:kazumi/request/core/network_config.dart';
 
 /// Bounded, proxy-aware requests shared by probes and the persistent HLS cache.
 class CinemaMediaTransport {
-  factory CinemaMediaTransport.direct() {
-    const config = NetworkConfig(followSystemProxy: false, enableLog: false);
-    return CinemaMediaTransport(
-      dio: Dio(
+  static const _directConfig = NetworkConfig(
+    followSystemProxy: false,
+    enableLog: false,
+  );
+
+  factory CinemaMediaTransport.direct({CinemaMediaNetwork? network}) {
+    return CinemaMediaTransport._direct(
+      Dio(
         BaseOptions(
-          connectTimeout: config.connectTimeout,
-          receiveTimeout: config.receiveTimeout,
+          connectTimeout: _directConfig.connectTimeout,
+          receiveTimeout: _directConfig.receiveTimeout,
         ),
-      )..httpClientAdapter = config.createAdapter(),
+      )..httpClientAdapter = _directConfig.createAdapter(),
+      network,
     );
   }
+
   CinemaMediaTransport({Dio? dio, CinemaMediaRouter? router})
     : dio = dio ?? _create(),
-      router = router ?? (dio == null ? CinemaMediaRouter.instance : null);
+      router = router ?? (dio == null ? CinemaMediaRouter.instance : null),
+      _network = null;
+
+  CinemaMediaTransport._direct(this.dio, this._network) : router = null;
+
   final CinemaMediaRouter? router;
   final Dio dio;
+  final CinemaMediaNetwork? _network;
+  int? _observedNetwork;
   static Dio _create() {
     final config = NetworkConfig.forMedia();
     return Dio(
@@ -48,23 +60,37 @@ class CinemaMediaTransport {
     CancelToken? cancel,
     String? range,
     bool metadata = false,
-  }) => router?.active == true
-      ? router!.open(
-          uri,
-          headers,
-          cancel: cancel,
-          range: range,
-          metadata: metadata,
-        )
-      : dio.get<ResponseBody>(
-          uri.toString(),
-          cancelToken: cancel,
-          options: Options(
-            responseType: ResponseType.stream,
-            headers: {...headers, 'Range': ?range},
-            validateStatus: (code) => code != null && code >= 200 && code < 300,
-          ),
-        );
+  }) {
+    if (_network case final network?) {
+      final revision = network.revision;
+      final previous = _observedNetwork;
+      _observedNetwork = revision;
+      if (previous != null && previous != revision) {
+        final previousAdapter = dio.httpClientAdapter;
+        dio.httpClientAdapter = _directConfig.createAdapter();
+        previousAdapter.close();
+      }
+    }
+    if (router?.active == true) {
+      return router!.open(
+        uri,
+        headers,
+        cancel: cancel,
+        range: range,
+        metadata: metadata,
+      );
+    }
+    return dio.get<ResponseBody>(
+      uri.toString(),
+      cancelToken: cancel,
+      options: Options(
+        responseType: ResponseType.stream,
+        headers: {...headers, 'Range': ?range},
+        validateStatus: (code) => code != null && code >= 200 && code < 300,
+      ),
+    );
+  }
+
   Future<Uint8List> bytes(
     Uri uri,
     Map<String, String> headers, {
@@ -177,6 +203,8 @@ class CinemaMediaProbeResult {
     this.width,
     this.height,
     this.bitrate,
+    this.viaProxy,
+    this.networkRevision,
     this.reason = '',
     this.codec = '',
     this.hlsVariants = const [],
@@ -197,6 +225,12 @@ class CinemaMediaProbeResult {
   final int elapsedMs;
   final int? firstByteMs, width, height, bitrate;
   final double? mbps;
+
+  /// Path used for the sample bytes when the transport can identify it.
+  final bool? viaProxy;
+
+  /// Local network revision of a direct-only probe. Configured paths omit it.
+  final int? networkRevision;
   final String reason;
   int get confirmedQualityTier {
     final w = width ?? 0, h = height ?? 0;
@@ -243,34 +277,58 @@ class CinemaMediaProbe {
     this.quick = false,
     this.preferFullHD = false,
     this.allowHlsVariantFallback = false,
+    this.routingPolicy = CinemaMediaRoutingPolicy.configured,
     CinemaMediaProbeCache? cache,
-  }) : transport = transport ?? CinemaMediaTransport(),
+    CinemaMediaNetwork? network,
+  }) : transport =
+           transport ??
+           (routingPolicy == CinemaMediaRoutingPolicy.directOnly
+               ? CinemaMediaTransport.direct(
+                   network: network ?? CinemaMediaNetwork.instance,
+                 )
+               : CinemaMediaTransport()),
+       _network = network ?? CinemaMediaNetwork.instance,
        _results = cache ?? CinemaMediaProbeCache();
   factory CinemaMediaProbe.detail({
     CinemaMediaTransport? transport,
     bool preferFullHD = false,
     bool allowHlsVariantFallback = false,
+    CinemaMediaRoutingPolicy routingPolicy =
+        CinemaMediaRoutingPolicy.configured,
+    CinemaMediaNetwork? network,
   }) => CinemaMediaProbe(
     transport: transport,
     quick: true,
     preferFullHD: preferFullHD,
     allowHlsVariantFallback: allowHlsVariantFallback,
+    routingPolicy: routingPolicy,
     cache: _detailResults,
+    network: network,
   );
   static final _detailResults = CinemaMediaProbeCache();
   final CinemaMediaTransport transport;
+  final CinemaMediaRoutingPolicy routingPolicy;
+  final CinemaMediaNetwork _network;
   final bool quick, preferFullHD, allowHlsVariantFallback;
+  bool get _isDirectOnly =>
+      routingPolicy == CinemaMediaRoutingPolicy.directOnly;
   final CinemaMediaProbeCache _results;
   Map<String, ({DateTime at, CinemaMediaProbeResult result})> get _cache =>
       _results.entries;
-  String _key(String url, Map<String, String> headers, bool hls) {
+  String _key(
+    String url,
+    Map<String, String> headers,
+    bool hls,
+    int? networkRevision,
+  ) {
     final names = headers.keys.toList()..sort();
     return sha256
         .convert(
           utf8.encode(
             jsonEncode([
               url,
-              transport.router?.networkRevision.toString(),
+              routingPolicy.name,
+              networkRevision ?? transport.router?.networkRevision.toString(),
               hls,
               quick,
               preferFullHD,
@@ -290,7 +348,9 @@ class CinemaMediaProbe {
     Duration timeout = const Duration(seconds: 8),
     bool hls = false,
   }) async {
-    final key = _key(url, headers, hls);
+    if (_isDirectOnly) await _network.refresh();
+    final networkRevision = _isDirectOnly ? _network.revision : null;
+    final key = _key(url, headers, hls, networkRevision);
     final cached = _cache.remove(key);
     if (cached != null &&
         cancel?.isCancelled != true &&
@@ -307,8 +367,10 @@ class CinemaMediaProbe {
       cancel: cancel,
       timeout: timeout,
       hls: hls,
+      networkRevision: networkRevision,
     );
-    if (cancel?.isCancelled != true) {
+    if (cancel?.isCancelled != true &&
+        (networkRevision == null || networkRevision == _network.revision)) {
       _cache[key] = (at: DateTime.now(), result: result);
       while (_cache.length > 128) {
         _cache.remove(_cache.keys.first);
@@ -323,6 +385,7 @@ class CinemaMediaProbe {
     CancelToken? cancel,
     required Duration timeout,
     required bool hls,
+    required int? networkRevision,
     _HlsVariantRetry? retry,
   }) async {
     final token = CancelToken(), timer = Stopwatch()..start();
@@ -582,6 +645,12 @@ class CinemaMediaProbe {
         width: width,
         height: height,
         bitrate: bitrate,
+        viaProxy: switch (response.extra['cinemaRoute']) {
+          '直连' => false,
+          '代理' => true,
+          _ => _isDirectOnly ? false : null,
+        },
+        networkRevision: networkRevision,
         codec: codec,
         qualityEvidence: evidence,
         hlsVariants: List.unmodifiable(selectedVariants.values),
@@ -605,6 +674,7 @@ class CinemaMediaProbe {
           cancel: token,
           timeout: remaining,
           hls: true,
+          networkRevision: networkRevision,
           retry: alternate,
         );
         if (!token.isCancelled &&
@@ -618,6 +688,7 @@ class CinemaMediaProbe {
         playlistRead: playlistRead,
         ok: false,
         elapsedMs: timer.elapsedMilliseconds,
+        networkRevision: networkRevision,
         hasUhdVariant: hasUhdVariant,
         reason: token.isCancelled
             ? '测速超时或已取消'

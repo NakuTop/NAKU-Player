@@ -429,6 +429,8 @@ class CinemaPlaybackCatalogue {
   }
 
   bool isLoading(CinemaTitle title) => _pending.containsKey(title.key);
+  void retryFailedDetails() => errors.clear();
+
   Iterable<CinemaTitle> get unread => variants.where(
     (title) =>
         !_loaded.containsKey(title.key) && !errors.containsKey(title.key),
