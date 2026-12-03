@@ -161,7 +161,13 @@ class CinemaMediaTransport {
 enum CinemaQualityEvidence { unknown, manifest, videoHeader }
 
 enum CinemaMediaStage {
-  playlist('播放清单'), segment('视频分片'), file('视频文件'), startup('起播'), firstFrame('首帧'), playback('播放中');
+  playlist('播放清单'),
+  segment('视频分片'),
+  file('视频文件'),
+  startup('起播'),
+  firstFrame('首帧'),
+  playback('播放中');
+
   const CinemaMediaStage(this.label);
   final String label;
 }
@@ -177,6 +183,7 @@ class CinemaMediaProbeResult {
     this.width,
     this.height,
     this.bitrate,
+    this.viaProxy,
     this.reason = '',
     this.codec = '',
     this.hlsVariants = const [],
@@ -197,6 +204,9 @@ class CinemaMediaProbeResult {
   final int elapsedMs;
   final int? firstByteMs, width, height, bitrate;
   final double? mbps;
+
+  /// Path observed while reading the sample bytes, when reported by the router.
+  final bool? viaProxy;
   final String reason;
   int get confirmedQualityTier {
     final w = width ?? 0, h = height ?? 0;
@@ -224,7 +234,11 @@ class CinemaMediaProbeResult {
                 : mbps! * 1000000 > bitrate! * 1.3 * CinemaPlaybackBufferPolicy(rate).rate
                 ? ' · 码率余量充足'
                 : ' · 码率余量偏低'}'
-      : [if (playlistRead) '清单可读', if (stage != null) stage!.label, reason].join(' · ');
+      : [
+          if (playlistRead) '清单可读',
+          if (stage != null) stage!.label,
+          reason,
+        ].join(' · ');
 }
 
 /// Reads actual media bytes, not the catalogue API. Samples are capped at 2 MiB
@@ -585,6 +599,11 @@ class CinemaMediaProbe {
         width: width,
         height: height,
         bitrate: bitrate,
+        viaProxy: switch (response.extra['cinemaRoute']) {
+          '直连' => false,
+          '代理' => true,
+          _ => null,
+        },
         codec: codec,
         qualityEvidence: evidence,
         hlsVariants: List.unmodifiable(selectedVariants.values),
@@ -601,7 +620,13 @@ class CinemaMediaProbe {
           alternate != null &&
           remaining > Duration.zero &&
           error is DioException &&
-          const {403, 404, 410, 444, 451}.contains(error.response?.statusCode)) {
+          const {
+            403,
+            404,
+            410,
+            444,
+            451,
+          }.contains(error.response?.statusCode)) {
         final result = await _measure(
           url,
           headers,

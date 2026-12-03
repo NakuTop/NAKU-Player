@@ -69,6 +69,35 @@ void main() {
   }
 
   test(
+    'Feifan HTTPS upgrade preserves its existing identity and settings',
+    () async {
+      final feifan = customSource.copyWith(
+        id: 'maccms-feifan',
+        url: 'http://ffzy5.tv/api.php/provide/vod/',
+      );
+      final custom = customSource.copyWith(
+        url: 'http://ffzy5.tv/api.php/provide/vod/custom',
+      );
+      await writeLegacy(legacyLibrary([custom, feifan]));
+      final store = CinemaStore(
+        file: file,
+        sourcePacks: [cinemaFeifanHttpsPack],
+      );
+      addTearDown(store.dispose);
+      await store.load();
+      expect(store.lastError, isNull);
+      expect(store.sources.first.toJson(), custom.toJson());
+      expect(
+        store.sources.last.toJson(),
+        feifan.copyWith(url: 'https://ffzy5.tv/api.php/provide/vod').toJson(),
+      );
+      expect(store.history.single.positionSeconds, 123);
+      final raw = jsonDecode(await file.readAsString()) as Map;
+      expect(raw['appliedSourcePacks'], contains(cinemaFeifanHttpsPack.id));
+    },
+  );
+
+  test(
     'withdraws 3.2.14 preset once and preserves source order and library',
     () async {
       const retired = CinemaSource(

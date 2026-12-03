@@ -96,6 +96,9 @@ CinemaPlaybackCandidate? cinemaBestRegularCandidate(
       continue;
     }
     if (fastest != null) {
+      final path = _mediaPathPriority(
+        result,
+      ).compareTo(_mediaPathPriority(fastest));
       final quality = result.confirmedQualityTier.compareTo(
         fastest.confirmedQualityTier,
       );
@@ -103,8 +106,10 @@ CinemaPlaybackCandidate? cinemaBestRegularCandidate(
       final latency = (result.firstByteMs ?? result.elapsedMs).compareTo(
         fastest.firstByteMs ?? fastest.elapsedMs,
       );
-      if (quality < 0 ||
-          quality == 0 && (rate < 0 || rate == 0 && latency >= 0)) {
+      if (path < 0 ||
+          path == 0 &&
+              (quality < 0 ||
+                  quality == 0 && (rate < 0 || rate == 0 && latency >= 0))) {
         continue;
       }
     }
@@ -113,6 +118,13 @@ CinemaPlaybackCandidate? cinemaBestRegularCandidate(
   }
   return best;
 }
+
+int _mediaPathPriority(CinemaMediaProbeResult result) =>
+    switch (result.viaProxy) {
+      true => 0,
+      false when result.confirmedQualityTier > 0 => 2,
+      _ => 1,
+    };
 
 /// Compare successful media reads. Exact ties retain catalogue order.
 CinemaPlaybackCandidate? cinemaBestConfirmedCandidate(
@@ -136,6 +148,10 @@ CinemaPlaybackCandidate? cinemaBestConfirmedCandidate(
             ar.confirmedQualityTier,
           );
           if (preferSpeed) {
+            final path = _mediaPathPriority(
+              br,
+            ).compareTo(_mediaPathPriority(ar));
+            if (path != 0) return path;
             if (rate != 0) return rate;
             if (quality != 0) return quality;
           }

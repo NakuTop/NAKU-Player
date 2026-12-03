@@ -57,6 +57,49 @@ CinemaMediaProbeResult result(double speed, {bool ok = true}) =>
     CinemaMediaProbeResult(ok: ok, elapsedMs: 20, firstByteMs: 10, mbps: speed);
 
 void main() {
+  test(
+    'regular direct video wins over proxy video and prefers full HD within direct',
+    () {
+      final proxy = candidate(0);
+      final direct = candidate(2, juliang: false);
+      final directHD = candidate(2);
+      CinemaMediaProbeResult measured(
+        int height,
+        bool viaProxy,
+        double speed,
+      ) => CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 20,
+        mbps: speed,
+        width: height == 1080 ? 1920 : 1280,
+        height: height,
+        viaProxy: viaProxy,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+      final results = {
+        proxy.key: measured(1080, true, 50),
+        direct.key: measured(720, false, 10),
+        directHD.key: measured(1080, false, 6),
+      };
+      expect(
+        cinemaBestRegularCandidate([proxy, direct], results: results),
+        direct,
+      );
+      expect(
+        cinemaBestRegularCandidate([direct, proxy, directHD], results: results),
+        directHD,
+      );
+      expect(
+        cinemaBestConfirmedCandidate(
+          [proxy, direct],
+          results: results,
+          preferSpeed: true,
+        ),
+        direct,
+      );
+    },
+  );
+
   test('user order beats provider names and later-source speed', () {
     final a = CinemaRouteMeasurement(candidate(0), result(900));
     final b = CinemaRouteMeasurement(candidate(2, juliang: false), result(2));
