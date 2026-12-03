@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
@@ -36,7 +37,15 @@ class CinemaDetailComparison extends ChangeNotifier {
          sources: sources,
          repository: repository,
        ),
-       _probe = probe ?? CinemaMediaProbe.detail(preferFullHD: preferFullHD),
+       _probe =
+           probe ??
+           CinemaMediaProbe.detail(
+             preferFullHD: preferFullHD,
+             allowHlsVariantFallback:
+                 preferFullHD &&
+                 !NakuDevice.isTV &&
+                 (Platform.isMacOS || Platform.isAndroid),
+           ),
        _ownsProbe = probe == null,
        _initialTitle = title;
 

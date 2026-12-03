@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kazumi/features/cinema/cinema_media_cache.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
+import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
 import 'package:pointycastle/block/aes.dart';
 import 'package:pointycastle/block/modes/cbc.dart';
 import 'package:pointycastle/api.dart';
@@ -27,6 +30,7 @@ void main() {
   final hits = <String, int>{};
   final ranges = <String, String?>{};
   var sent = 0;
+  var deniedStatus = 403;
   late Uint8List tailMp4;
   final aesKey = Uint8List.fromList(List.generate(16, (i) => i + 1));
   Uint8List encrypted(int sequence) {
@@ -51,6 +55,7 @@ void main() {
   String url(String path) => 'http://127.0.0.1:${server.port}$path';
   setUp(() async {
     sent = 0;
+    deniedStatus = 403;
     hits.clear();
     ranges.clear();
     tailMp4 = Uint8List.fromList([
@@ -77,6 +82,27 @@ void main() {
               '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nhd.m3u8\n',
             );
           }
+          return;
+        }
+        if (path == '/regional-master.m3u8') {
+          request.response.write(
+            '#EXTM3U\n'
+            '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="中文",URI="audio.m3u8"\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160,AUDIO="audio"\n'
+            'uhd.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=5000000,RESOLUTION=1920x1080,AUDIO="audio"\n'
+            'regional-1080.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,AUDIO="audio"\n'
+            'regional-720.m3u8\n',
+          );
+          return;
+        }
+        if (path == '/regional-1080.m3u8') {
+          request.response.write('#EXTM3U\n#EXTINF:10,\nregional-denied.ts\n');
+          return;
+        }
+        if (path == '/regional-denied.ts') {
+          request.response.statusCode = deniedStatus;
           return;
         }
         if (path == '/aes.key') {
@@ -164,6 +190,120 @@ void main() {
     await server.close(force: true);
   });
   const headers = {'X-Session': 'local-fixture'};
+  test(
+    'ordinary probe can measure the alternate after a rendition is denied',
+    () async {
+      final probe = CinemaMediaProbe.detail(
+        transport: CinemaMediaTransport(dio: dio),
+        preferFullHD: true,
+        allowHlsVariantFallback: true,
+      );
+      final result = await probe.measure(url('/regional-master.m3u8'), headers);
+      expect(result.ok, isTrue);
+      expect(result.confirmedQualityTier, 720);
+      expect(result.hlsFallbackSource, Uri.parse(url('/regional-master.m3u8')));
+      expect(result.hlsVariants, [Uri.parse(url('/regional-720.m3u8'))]);
+      expect(hits['/regional-master.m3u8'], 1);
+      expect(hits['/regional-denied.ts'], 1);
+      expect(hits['/uhd.m3u8'], isNull);
+    },
+  );
+
+  test(
+    'ordinary fallback serves the measured video and its separate audio',
+    () async {
+      final upstream = CinemaMediaTransport(dio: dio);
+      final source = Uri.parse(url('/regional-master.m3u8'));
+      final measured = await CinemaMediaProbe.detail(
+        transport: upstream,
+        preferFullHD: true,
+        allowHlsVariantFallback: true,
+      ).measure(source.toString(), headers);
+      final directory = await Directory.systemTemp.createTemp(
+        'measured-ordinary-hls-',
+      );
+      final cache = CinemaMediaCache(directory: directory, transport: upstream);
+      final client = HttpClient();
+      addTearDown(() async {
+        client.close(force: true);
+        await cache.shutdown();
+        cache.dispose();
+        await directory.delete(recursive: true);
+      });
+      await cache.configure(const CinemaCachePreferences(enabled: false));
+      final opened = (await cache.open(
+        source.toString(),
+        headers,
+        hls: true,
+        manifestPolicy: (manifest, base) async {
+          final variants = cinemaHlsVariants(manifest, base);
+          expect(
+            cinemaMeasuredFallbackHlsVariant(
+              variants,
+              source.resolve('different.m3u8'),
+              base,
+              measured,
+            ),
+            isNull,
+          );
+          expect(
+            cinemaMeasuredFallbackHlsVariant(
+              variants,
+              source,
+              source.resolve('different-master.m3u8'),
+              measured,
+            ),
+            isNull,
+          );
+          final selected = cinemaMeasuredFallbackHlsVariant(
+            variants,
+            source,
+            base,
+            measured,
+          );
+          return selected == null
+              ? manifest
+              : cinemaTVSelectHlsVariant(manifest, base, selected.uri);
+        },
+      ))!;
+      Future<String> read(String address) async {
+        final request = await client.getUrl(Uri.parse(address));
+        final response = await request.close();
+        expect(response.statusCode, 200);
+        return response.transform(utf8.decoder).join();
+      }
+
+      final manifest = await read(opened.url);
+      expect(manifest, contains('RESOLUTION=1280x720,AUDIO="audio"'));
+      expect(manifest, isNot(contains('1920x1080')));
+      expect(manifest, isNot(contains('3840x2160')));
+      final audio = RegExp(
+        r'#EXT-X-MEDIA:[^\n]*URI="([^"]+)"',
+      ).firstMatch(manifest)![1]!;
+      final video = manifest
+          .split('\n')
+          .firstWhere((line) => line.startsWith('http'));
+      await read(audio);
+      await read(video);
+      expect(hits['/audio.m3u8'], 1);
+      expect(hits['/regional-720.m3u8'], 2);
+      expect(hits['/regional-1080.m3u8'], 1);
+      await opened.session.close();
+    },
+  );
+
+  test('regular variant retry does not run on a transient failure', () async {
+    deniedStatus = 503;
+    final result = await CinemaMediaProbe.detail(
+      transport: CinemaMediaTransport(dio: dio),
+      preferFullHD: true,
+      allowHlsVariantFallback: true,
+    ).measure(url('/regional-master.m3u8'), headers);
+    expect(result.ok, isFalse);
+    expect(result.reason, 'HTTP 503');
+    expect(result.hlsFallbackSource, isNull);
+    expect(hits['/regional-720.m3u8'], isNull);
+  });
   test(
     '1080p detail reads only the HD rendition and leaves UHD-only masters for an explicit click',
     () async {

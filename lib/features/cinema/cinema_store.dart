@@ -15,13 +15,23 @@ class CinemaSourcePack {
     required this.id,
     required this.sources,
     this.removedSourceIds = const [],
+    this.sourceUrlUpgrades = const {},
     this.backupVersion = '0.3.0',
   });
 
   final String id;
   final List<CinemaSource> sources;
   final List<String> removedSourceIds;
+  final Map<String, (String, String)> sourceUrlUpgrades;
   final String backupVersion;
+
+  CinemaSource upgradeUrl(CinemaSource source) {
+    final upgrade = sourceUrlUpgrades[source.id];
+    if (upgrade == null || _canonicalUrl(source.url) != _canonicalUrl(upgrade.$1)) {
+      return source;
+    }
+    return source.copyWith(url: upgrade.$2);
+  }
 }
 
 /// Restores only the removed work, once, without replacing newer user activity.
@@ -147,6 +157,12 @@ class CinemaStore extends ChangeNotifier {
             sourceMaps.removeWhere(
               (s) => pack.removedSourceIds.contains(s['id']),
             );
+            for (final (index, source) in sources.indexed) {
+              final upgraded = pack.upgradeUrl(source);
+              if (identical(upgraded, source)) continue;
+              sources[index] = upgraded;
+              sourceMaps[index] = {...sourceMaps[index], 'url': upgraded.url};
+            }
             final ids = sources.map((source) => source.id).toSet();
             final urls = sources
                 .map((source) => _canonicalUrl(source.url))
@@ -1246,7 +1262,10 @@ const cinemaRuyiSource = CinemaSource(
 List<CinemaSource> _initialCinemaSources() {
   final profile = PersonalDefaults.current.sources;
   if (profile.isEmpty) return bundledCinemaSources;
-  final sources = profile.map(CinemaSource.fromJson).toList();
+  final sources = profile
+      .map(CinemaSource.fromJson)
+      .map(cinemaFeifanHttpsPack.upgradeUrl)
+      .toList();
   for (final preset in [
     if (Platform.isMacOS || Platform.isAndroid) cinemaRuyiSource,
     if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
@@ -1324,7 +1343,7 @@ const cinema110SourcePack = CinemaSourcePack(
       id: 'maccms-feifan',
       name: '非凡影视',
       kind: CinemaSourceKind.maccms,
-      url: 'http://ffzy5.tv/api.php/provide/vod',
+      url: _feifanHttpsUrl,
       description: '第三方电影 / 剧集目录',
     ),
     CinemaSource(
@@ -1335,6 +1354,16 @@ const cinema110SourcePack = CinemaSourcePack(
       description: '第三方电影 / 剧集目录',
     ),
   ],
+);
+
+const _feifanHttpsUrl = 'https://ffzy5.tv/api.php/provide/vod';
+const cinemaFeifanHttpsPack = CinemaSourcePack(
+  id: 'cinema-feifan-https',
+  backupVersion: '3.2.57',
+  sources: [],
+  sourceUrlUpgrades: {
+    'maccms-feifan': ('http://ffzy5.tv/api.php/provide/vod', _feifanHttpsUrl),
+  },
 );
 
 const cinemaZuidSourcePack = CinemaSourcePack(
@@ -1375,6 +1404,7 @@ final bundledCinemaSourcePacks = List<CinemaSourcePack>.unmodifiable([
   if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
     cinemaFilmLibraryPack,
   cinemaLiangziSourcePack,
+  cinemaFeifanHttpsPack,
 ]);
 
 /// Public third-party catalogues verified on 2026-10-08. Availability and quality

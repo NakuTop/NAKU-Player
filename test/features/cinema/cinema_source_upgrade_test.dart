@@ -68,6 +68,76 @@ void main() {
     return encoded;
   }
 
+  const oldFeifan = CinemaSource(
+    id: 'maccms-feifan',
+    name: '非凡影视',
+    kind: CinemaSourceKind.maccms,
+    url: 'http://ffzy5.tv/api.php/provide/vod/',
+    enabled: false,
+    requestHeaders: {'Referer': 'https://example.net/'},
+  );
+
+  test(
+    'upgrades the built-in Feifan address without rewriting other settings',
+    () async {
+      final raw = legacyLibrary([customSource, oldFeifan]);
+      (raw['sources'] as List)[1]['customNote'] = 'keep';
+      final original = await writeLegacy(raw);
+      final store = CinemaStore(
+        file: file,
+        sourcePacks: [cinemaFeifanHttpsPack],
+      );
+      addTearDown(store.dispose);
+      await store.load();
+
+      expect(store.sources.map((s) => s.id), ['my-source', oldFeifan.id]);
+      final migrated = store.sources.last;
+      expect(migrated.url, 'https://ffzy5.tv/api.php/provide/vod');
+      expect(migrated.enabled, isFalse);
+      expect(migrated.requestHeaders, oldFeifan.requestHeaders);
+      expect(store.history.single.positionSeconds, 123);
+      expect(store.favorites.single.key, favorite.key);
+      expect(
+        await File('${file.path}.pre-3.2.57.bak').readAsString(),
+        original,
+      );
+
+      final saved = jsonDecode(await file.readAsString()) as Map;
+      expect((saved['sources'] as List)[1]['customNote'], 'keep');
+      expect(
+        bundledCinemaSources.firstWhere((s) => s.id == oldFeifan.id).url,
+        migrated.url,
+      );
+    },
+  );
+
+  test(
+    'Feifan migration respects a custom address and a deleted preset',
+    () async {
+      final modified = oldFeifan.copyWith(url: 'http://ffzy5.tv/custom/');
+      final similar = oldFeifan.copyWith(id: 'other-feifan');
+      for (final sources in [
+        [modified, similar],
+        [similar],
+      ]) {
+        await writeLegacy(legacyLibrary(sources));
+        final store = CinemaStore(
+          file: file,
+          sourcePacks: [cinemaFeifanHttpsPack],
+        );
+        try {
+          await store.load();
+          expect(
+            store.sources.map((s) => s.toJson()),
+            sources.map((s) => s.toJson()),
+          );
+        } finally {
+          store.dispose();
+        }
+      }
+    },
+  );
+
   test(
     'withdraws 3.2.14 preset once and preserves source order and library',
     () async {
