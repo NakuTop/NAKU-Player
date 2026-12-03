@@ -4402,7 +4402,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             (original != null && widget.originalFrameSignal != null) ||
             (widget.castHandoff && playback.player is CinemaTVNativePlayer))) {
       if (original == null) {
-        playback.firstFrameTimeout ??= const Duration(seconds: 30);
+        playback.firstFrameTimeout ??= Duration(
+          seconds: _ordinaryDirect &&
+                  !_requireMeasuredFullHD &&
+                  _hasShowAlternative(_selection, verified: true)
+              ? 12
+              : 30,
+        );
         _syncFirstFrameTimeout(playback);
       }
       return;
@@ -4441,8 +4447,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         (_usesMacCinemaLayout || NakuDevice.isTV) &&
         widget.videoSurfaceBuilder == null &&
         !playback.firstFrameRendered) {
-      playback.firstFrameTimeout =
-          Duration(seconds: _hasShowAlternative(_selection) ? 12 : 30);
+      playback.firstFrameTimeout = Duration(
+        seconds: _hasShowAlternative(_selection, verified: true) ? 12 : 30,
+      );
       _syncFirstFrameTimeout(playback);
     }
     playback.bufferMonitor.start();
