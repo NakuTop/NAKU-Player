@@ -465,6 +465,11 @@ class SettingsKeys {
     false,
     group: SettingGroup.proxy,
   );
+  static const mediaFallbackProxy = SettingKey<String>(
+    'mediaFallbackProxy',
+    String.fromEnvironment('NAKU_MEDIA_FALLBACK_PROXY'),
+    group: SettingGroup.proxy,
+  );
   static const proxyEnable = SettingKey<bool>(
     _SettingBoxKey.proxyEnable,
     false,
@@ -698,6 +703,7 @@ class SettingsKeys {
     backgroundPlayback,
     mediaDirectConnection,
     mediaAutoRouting,
+    mediaFallbackProxy,
     proxyEnable,
     proxyConfigured,
     proxyUrl,

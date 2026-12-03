@@ -23,21 +23,31 @@ class CinemaShowEpisode {
     r'(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)',
   );
   static final _issue = RegExp(r'第\s*(\d{1,3})\s*期');
+  static final _providerOrdinal = RegExp(
+    r'^第\s*\d+\s*集[\s:·._-]*(?=(?:第\s*)?(?:19|20)\d{6}(?!\d))',
+  );
+  static final _repeatedIssue = RegExp(r'(第(\d{1,3})期)(?:\s*第\2期)+');
   static final _pure = RegExp('纯享版?|純享版?');
-  static final _extra = RegExp('加更|加长版|加長版|会员版|會員版');
+  static final _extra = RegExp('加更|加长版|加長版|会员版|會員版|沉浸版|[抢搶][鲜鮮]');
   static final _special = RegExp(
     '先导|先導|花絮|特辑|特輯|幕后|幕後|回顾|回顧|预告|預告|彩蛋|番外|尝鲜|体验篇',
   );
   static String searchText(String raw) => cinemaIdentityTypography(raw)
       .replaceAllMapped(RegExp(r'第\s*([零〇一二两兩三四五六七八九十\d]+)\s*期'), (m) {
         final n = int.tryParse(m[1]!) ?? cinemaSeasonNumber(m[1]!);
-        return n == null ? m[0]! : '第${n}期';
+        return n == null ? m[0]! : '第$n期';
       })
       .replaceAllMapped(
         RegExp(r'((?:19|20)\d{2})[-./年](\d{1,2})[-./月](\d{1,2})日?'),
         (m) => '${m[1]}${m[2]!.padLeft(2, '0')}${m[3]!.padLeft(2, '0')}',
       );
-  late final _normalized = searchText(text);
+  late final _normalized = searchText(text)
+      .replaceFirst(_providerOrdinal, '')
+      .replaceAllMapped(_repeatedIssue, (m) => m[1]!);
+  late final matchingLabel = _normalized
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
   late final day = _date.stringMatch(_normalized) ?? '';
   late final issue = _issue.firstMatch(_normalized)?[1] ?? '';
   late final section = _pure.hasMatch(text)
@@ -51,14 +61,14 @@ class CinemaShowEpisode {
       : CinemaShowSection.main;
 
   late final _rest = _normalized
-      .replaceFirst(RegExp(r'^第\d+集(?=(?:19|20)\d{6})'), '')
       .replaceFirst(_date, '')
       .replaceFirst(_issue, '')
       .replaceAll(_pure, '')
       .trim();
   late final part =
-      RegExp(r'^[第期\s:：·（）()]*([上中下])(?=$|[\s:：·.（）()])')
-          .firstMatch(_rest)?[1] ??
+      RegExp(
+        r'^[第期\s:：·（）()]*([上中下])(?=$|[\s:：·.（）()])',
+      ).firstMatch(_rest)?[1] ??
       '';
   late final clip = _rest
       .replaceFirst(RegExp(r'^(?:第期|期)'), '')
@@ -81,10 +91,12 @@ class CinemaShowEpisode {
   String get pureKey => '${day.isEmpty ? '期$issue' : day}/$clip';
   bool sameClip(CinemaShowEpisode other) {
     if (!namedPure || !other.namedPure || clip != other.clip) return false;
-    if (part.isNotEmpty && other.part.isNotEmpty && part != other.part)
+    if (part.isNotEmpty && other.part.isNotEmpty && part != other.part) {
       return false;
-    if (issue.isNotEmpty && other.issue.isNotEmpty && issue != other.issue)
+    }
+    if (issue.isNotEmpty && other.issue.isNotEmpty && issue != other.issue) {
       return false;
+    }
     if (day.isNotEmpty && other.day.isNotEmpty) return day == other.day;
     return slot.isNotEmpty && slot == other.slot;
   }

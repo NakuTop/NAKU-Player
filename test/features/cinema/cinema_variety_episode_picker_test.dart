@@ -111,6 +111,98 @@ void main() {
       false,
     );
   });
+  test(
+    'provider numbering preserves both broadcast halves and excludes edits',
+    () {
+      final numbered = guide('numbered', ['第4期上', '第5期下']);
+      final numberedDates = guide('numberedDates', [
+        '第 16 集 20261105第4期上',
+        '第 26 集 20261112第5期第5期下',
+        '第 27 集 20261113第5期第6期下',
+        '第 29 集 20261113沉浸版第5期下',
+        '第 31 集 20261114抢鲜版第5期下',
+      ]);
+      final dates = guide('dates', [
+        '20261105上',
+        '20261105下',
+        '20261112下',
+        '20261113下',
+        '20261114下',
+      ]);
+      final variants = [numbered, numberedDates, dates];
+      final choices = CinemaShowGuide().build(variants, source);
+      expect(
+        choices
+            .where((row) => row.info.section == CinemaShowSection.extra)
+            .length,
+        2,
+      );
+      final catalog = CinemaPlaybackCatalogue(
+        title: numbered,
+        source: source(numbered),
+        variants: variants,
+        sources: variants.map(source),
+        repository: CinemaRepository(),
+      );
+      for (final (index, datedIndex) in [(0, 0), (1, 2)]) {
+        expect(
+          catalog
+              .matching(
+                CinemaPlaybackCandidate(
+                  title: numbered,
+                  source: source(numbered),
+                  routeIndex: 0,
+                  episodeIndex: index,
+                ),
+              )
+              .map((match) => (match.source.id, match.episodeIndex)),
+          unorderedEquals([
+            ('numbered', index),
+            ('numberedDates', index),
+            ('dates', datedIndex),
+          ]),
+        );
+      }
+    },
+  );
+  test('only same-route named cuts can corroborate a date-only broadcast', () {
+    final numbered = guide('numbered', ['第3期下', '第5期下']);
+    final dated = guide('withCuts', [
+      '20261025下',
+      '20261025第3期下纯享·游戏',
+      '20261108下',
+      '20261108第5期下纯享·游戏',
+    ]);
+    final unrelated = guide('unrelated', ['20261024下', '20261108上']);
+    final unsupported = guide('noBroadcastCut', ['20261024第3期下纯享·游戏']);
+    final directEvidence = guide('numberedDate', ['20261109第5期下']);
+    final variants = [numbered, dated, unrelated, unsupported, directEvidence];
+    final catalog = CinemaPlaybackCatalogue(
+      title: numbered,
+      source: source(numbered),
+      variants: variants,
+      sources: variants.map(source),
+      repository: CinemaRepository(),
+    );
+    for (final (index, corroborated) in [
+      (0, ('withCuts', 0)),
+      (1, ('numberedDate', 0)),
+    ]) {
+      expect(
+        catalog
+            .matching(
+              CinemaPlaybackCandidate(
+                title: numbered,
+                source: source(numbered),
+                routeIndex: 0,
+                episodeIndex: index,
+              ),
+            )
+            .map((match) => (match.source.id, match.episodeIndex)),
+        unorderedEquals([('numbered', index), corroborated]),
+      );
+    }
+  });
   testWidgets(
     'filters, cross-section search and selections keep original source indexes',
     (tester) async {

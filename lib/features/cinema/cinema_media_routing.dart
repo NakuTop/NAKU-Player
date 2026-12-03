@@ -33,13 +33,15 @@ class CinemaMediaRouter {
     this.clientFactory,
     this.networkIdentity,
     this.probeTimeout = const Duration(seconds: 6),
+    this.preferDirect = false,
   });
-  static final instance = CinemaMediaRouter();
+  static final instance = CinemaMediaRouter(preferDirect: Platform.isMacOS);
   final NetworkConfig Function()? configuration;
   final bool Function()? enabled;
   final Dio Function(CinemaMediaRoute)? clientFactory;
   final Duration probeTimeout;
   final Object Function()? networkIdentity;
+  final bool preferDirect;
   Object? _observedNetwork;
   Object get networkRevision =>
       networkIdentity?.call() ??
@@ -74,9 +76,38 @@ class CinemaMediaRouter {
     }
   }
 
+  static Uri? parseMediaFallbackProxy(String value) {
+    final address = value.trim();
+    final uri = Uri.tryParse(
+      address.contains('://') ? address : 'http://$address',
+    );
+    if (uri == null ||
+        uri.scheme != 'http' ||
+        !uri.hasPort ||
+        uri.port < 1 ||
+        uri.port > 65535 ||
+        uri.host.isEmpty ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        (uri.path.isNotEmpty && uri.path != '/') ||
+        RegExp(r'[\s/@]').hasMatch(uri.host)) {
+      return null;
+    }
+    return Uri(scheme: 'http', host: uri.host, port: uri.port);
+  }
+
   NetworkConfig get _config {
     if (configuration != null) return configuration!();
     try {
+      if (preferDirect && active) {
+        final proxy = parseMediaFallbackProxy(
+          GStorage.getSetting(SettingsKeys.mediaFallbackProxy),
+        );
+        if (proxy != null) {
+          return NetworkConfig(proxyHost: proxy.host, proxyPort: proxy.port);
+        }
+      }
       return NetworkConfig.fromSettings();
     } catch (_) {
       return const NetworkConfig();
@@ -157,9 +188,12 @@ class CinemaMediaRouter {
   }) async {
     final done = Completer<CinemaMediaRoute>();
     final tokens = [CancelToken(), CancelToken()];
+    const direct = CinemaMediaRoute(null);
+    final viaProxy = CinemaMediaRoute(proxy);
+    final fallback = preferDirect ? direct : viaProxy;
     var remaining = 2;
     final timeout = Timer(probeTimeout, () {
-      if (!done.isCompleted) done.complete(CinemaMediaRoute(proxy));
+      if (!done.isCompleted) done.complete(fallback);
     });
     Future<void> probe(CinemaMediaRoute route, CancelToken token) async {
       final watch = Stopwatch()..start();
@@ -215,17 +249,30 @@ class CinemaMediaRouter {
       } finally {
         remaining--;
         if (remaining == 0 && !done.isCompleted) {
-          done.complete(CinemaMediaRoute(proxy));
+          done.complete(fallback);
         }
       }
     }
 
-    unawaited(probe(const CinemaMediaRoute(null), tokens[0]));
-    unawaited(probe(CinemaMediaRoute(proxy), tokens[1]));
+    var proxyStarted = false;
+    void startProxy() {
+      if (done.isCompleted || proxyStarted) return;
+      proxyStarted = true;
+      unawaited(probe(viaProxy, tokens[1]));
+    }
+
+    // Skip the proxy request when the direct media read finishes quickly.
+    // If it stalls, give the proxy a chance without waiting for a full timeout.
+    final proxyTimer = preferDirect
+        ? Timer(const Duration(milliseconds: 400), startProxy)
+        : null;
+    unawaited(probe(direct, tokens[0]).then((_) => startProxy()));
+    if (!preferDirect) startProxy();
     try {
       return await done.future;
     } finally {
       timeout.cancel();
+      proxyTimer?.cancel();
       for (final token in tokens) {
         token.cancel('route comparison complete');
       }
@@ -281,6 +328,7 @@ class CinemaMediaRouter {
             cancel.whenCancel.then<CinemaMediaRoute>((e) => throw e),
           ]);
     final proxy = _proxyFor(uri);
+    final key = _key(uri, proxy, metadata: metadata);
     var chosen = route;
     final requestWatch = Stopwatch()..start();
     Response<ResponseBody> response;
@@ -295,25 +343,34 @@ class CinemaMediaRouter {
         );
     try {
       response = await get(route);
-    } on DioException catch (e) {
-      if (active && const {403, 444}.contains(e.response?.statusCode)) {
-        _choices.remove(_key(uri, proxy, metadata: metadata));
+    } on DioException catch (e, stack) {
+      final refused = const {403, 444}.contains(e.response?.statusCode);
+      if (active && refused) {
+        _choices.remove(key);
       }
       if (!active ||
-          !_transientFailure(e) ||
+          !(_transientFailure(e) || preferDirect && refused) ||
           proxy == null ||
+          cancel?.isCancelled == true ||
           LogvarConfiguration.isPrivateHost(uri.host)) {
         rethrow;
       }
       invalidate(uri);
       chosen = CinemaMediaRoute(route.proxy == null ? proxy : null);
       requestWatch.reset();
-      response = await get(chosen);
-      _choices[_key(uri, proxy, metadata: metadata)] = _Choice(
-        chosen,
-        DateTime.now(),
-        0,
-      );
+      try {
+        response = await get(chosen);
+      } on DioException {
+        // The source fallback uses the original refusal status. A dead proxy
+        // must not turn it into a generic timeout.
+        if (refused && cancel?.isCancelled != true) {
+          Error.throwWithStackTrace(e, stack);
+        }
+        rethrow;
+      }
+      if (key == _key(uri, proxy, metadata: metadata)) {
+        _choices[key] = _Choice(chosen, DateTime.now(), 0);
+      }
     }
     response.extra['cinemaRoute'] = chosen.label;
     final original = response.data!;
@@ -326,7 +383,7 @@ class CinemaMediaRouter {
           bytes += part.length;
           yield part;
         }
-        final choice = _choices[_key(uri, proxy, metadata: metadata)];
+        final choice = _choices[key];
         if (choice != null &&
             watch.elapsed.inSeconds >= 2 &&
             bytes > 32768 &&

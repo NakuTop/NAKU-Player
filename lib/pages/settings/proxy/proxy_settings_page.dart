@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:kazumi/features/cinema/cinema_media_routing.dart';
 import 'package:kazumi/request/core/dio_factory.dart';
+import 'package:kazumi/request/core/network_config.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:kazumi/bean/settings/network_mirror_settings.dart';
 import 'package:kazumi/bean/settings/settings_detail_scaffold.dart';
 import 'package:kazumi/bean/settings/settings_list.dart';
+import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'package:kazumi/services/network/proxy_manager.dart';
 import 'package:kazumi/services/storage/storage.dart';
 
@@ -17,6 +19,49 @@ class ProxySettingsPage extends StatefulWidget {
 }
 
 class _ProxySettingsPageState extends State<ProxySettingsPage> {
+  Future<void> _editMediaFallbackProxy() async {
+    var address = GStorage.getSetting(SettingsKeys.mediaFallbackProxy);
+    final form = GlobalKey<FormState>();
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('影视备用代理'),
+        content: Form(
+          key: form,
+          child: TextFormField(
+            initialValue: address,
+            onChanged: (value) => address = value.trim(),
+            decoration: const InputDecoration(hintText: 'http://主机:端口'),
+            keyboardType: TextInputType.url,
+            validator: (_) =>
+                address.isEmpty ||
+                    CinemaMediaRouter.parseMediaFallbackProxy(address) != null
+                ? null
+                : '请输入有效的 HTTP 代理地址和端口',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              if (form.currentState!.validate()) {
+                Navigator.pop(context, address);
+              }
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (result == null) return;
+    await GStorage.putSetting(SettingsKeys.mediaFallbackProxy, result);
+    CinemaMediaRouter.instance.close();
+    if (mounted) setState(() {});
+  }
+
   Future<void> _setProxyEnabled(bool value) async {
     if (value && !GStorage.getSetting(SettingsKeys.proxyConfigured)) {
       KazumiDialog.showToast(message: '请先在代理配置中完成测试');
@@ -34,6 +79,9 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
   @override
   Widget build(BuildContext context) {
     final proxyEnabled = GStorage.getSetting(SettingsKeys.proxyEnable);
+    final mediaFallback = CinemaMediaRouter.parseMediaFallbackProxy(
+      GStorage.getSetting(SettingsKeys.mediaFallbackProxy),
+    );
     return SettingsDetailScaffold(
       title: const Text('网络设置'),
       body: SettingsList(
@@ -46,8 +94,20 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
                 SettingsTile.switchTile(
                   leading: Icons.alt_route_rounded,
                   title: const Text('影视自动选择直连 / 代理'),
-                  description: const Text(
-                    '比较真实媒体片段，按片源及 CDN 记住较快路径；连接失败或持续变慢时重新比较。NAS 局域网保持直连。',
+                  description: ValueListenableBuilder<int>(
+                    valueListenable: MacOSSystemProxy.changes,
+                    builder: (context, revision, _) {
+                      if (mediaFallback != null) {
+                        return const Text('优先直连，失败时尝试影视备用代理');
+                      }
+                      if (NetworkConfig.fromSettings().hasProxy) {
+                        return const Text('优先直连，失败时尝试播放器代理');
+                      }
+                      if (MacOSSystemProxy.hasHTTPProxy) {
+                        return const Text('优先直连，失败时尝试 macOS 系统代理');
+                      }
+                      return const Text('当前仅直连，可在 macOS 或下方配置代理');
+                    },
                   ),
                   initialValue: GStorage.getSetting(
                     SettingsKeys.mediaAutoRouting,
@@ -60,6 +120,15 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
                     CinemaMediaRouter.instance.close();
                     if (mounted) setState(() {});
                   },
+                ),
+              if (Theme.of(context).platform == TargetPlatform.macOS)
+                SettingsTile(
+                  leading: Icons.route_outlined,
+                  title: const Text('影视备用代理'),
+                  description: Text(
+                    mediaFallback == null ? '未配置' : mediaFallback.authority,
+                  ),
+                  onPressed: (_) => _editMediaFallbackProxy(),
                 ),
               SettingsTile.switchTile(
                 leading: Icons.video_settings_rounded,

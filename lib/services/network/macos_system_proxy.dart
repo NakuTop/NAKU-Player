@@ -67,11 +67,18 @@ abstract final class MacOSSystemProxy {
 
   static bool _enabled(Object? value) => value == 1 || value == true;
 
+  static bool get hasHTTPProxy =>
+      _endpointForScheme('https') != null || _endpointForScheme('http') != null;
+
   static Uri? proxyFor(Uri url) {
     if (!['http', 'https'].contains(url.scheme) || _bypasses(url.host)) {
       return null;
     }
-    final prefix = url.scheme == 'https' ? 'HTTPS' : 'HTTP';
+    return _endpointForScheme(url.scheme);
+  }
+
+  static Uri? _endpointForScheme(String scheme) {
+    final prefix = scheme == 'https' ? 'HTTPS' : 'HTTP';
     if (!_enabled(_settings['${prefix}Enable'])) return null;
     final host = _settings['${prefix}Proxy']?.toString() ?? '';
     final port = int.tryParse(_settings['${prefix}Port']?.toString() ?? '');
@@ -91,8 +98,7 @@ abstract final class MacOSSystemProxy {
   }
 
   static String get description {
-    if (_enabled(_settings['HTTPEnable']) ||
-        _enabled(_settings['HTTPSEnable'])) {
+    if (hasHTTPProxy) {
       return '跟随 macOS 系统代理 · 保留证书校验';
     }
     if (_enabled(_settings['ProxyAutoConfigEnable'])) {
