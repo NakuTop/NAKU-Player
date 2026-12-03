@@ -19,49 +19,6 @@ class ProxySettingsPage extends StatefulWidget {
 }
 
 class _ProxySettingsPageState extends State<ProxySettingsPage> {
-  Future<void> _editMediaFallbackProxy() async {
-    var address = GStorage.getSetting(SettingsKeys.mediaFallbackProxy);
-    final form = GlobalKey<FormState>();
-    final result = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('影视备用代理'),
-        content: Form(
-          key: form,
-          child: TextFormField(
-            initialValue: address,
-            onChanged: (value) => address = value.trim(),
-            decoration: const InputDecoration(hintText: 'http://主机:端口'),
-            keyboardType: TextInputType.url,
-            validator: (_) =>
-                address.isEmpty ||
-                    CinemaMediaRouter.parseMediaFallbackProxy(address) != null
-                ? null
-                : '请输入有效的 HTTP 代理地址和端口',
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (form.currentState!.validate()) {
-                Navigator.pop(context, address);
-              }
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    if (result == null) return;
-    await GStorage.putSetting(SettingsKeys.mediaFallbackProxy, result);
-    CinemaMediaRouter.instance.close();
-    if (mounted) setState(() {});
-  }
-
   Future<void> _setProxyEnabled(bool value) async {
     if (value && !GStorage.getSetting(SettingsKeys.proxyConfigured)) {
       KazumiDialog.showToast(message: '请先在代理配置中完成测试');
@@ -79,9 +36,6 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
   @override
   Widget build(BuildContext context) {
     final proxyEnabled = GStorage.getSetting(SettingsKeys.proxyEnable);
-    final mediaFallback = CinemaMediaRouter.parseMediaFallbackProxy(
-      GStorage.getSetting(SettingsKeys.mediaFallbackProxy),
-    );
     return SettingsDetailScaffold(
       title: const Text('网络设置'),
       body: SettingsList(
@@ -93,13 +47,10 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
               if (Theme.of(context).platform == TargetPlatform.macOS)
                 SettingsTile.switchTile(
                   leading: Icons.alt_route_rounded,
-                  title: const Text('影视自动选择直连 / 代理'),
+                  title: const Text('手动播放与下载自动选择连接'),
                   description: ValueListenableBuilder<int>(
                     valueListenable: MacOSSystemProxy.changes,
                     builder: (context, revision, _) {
-                      if (mediaFallback != null) {
-                        return const Text('优先直连，失败时尝试影视备用代理');
-                      }
                       if (NetworkConfig.fromSettings().hasProxy) {
                         return const Text('优先直连，失败时尝试播放器代理');
                       }
@@ -121,15 +72,6 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
                     if (mounted) setState(() {});
                   },
                 ),
-              if (Theme.of(context).platform == TargetPlatform.macOS)
-                SettingsTile(
-                  leading: Icons.route_outlined,
-                  title: const Text('影视备用代理'),
-                  description: Text(
-                    mediaFallback == null ? '未配置' : mediaFallback.authority,
-                  ),
-                  onPressed: (_) => _editMediaFallbackProxy(),
-                ),
               SettingsTile.switchTile(
                 leading: Icons.video_settings_rounded,
                 title: const Text('视频直连'),
@@ -137,7 +79,7 @@ class _ProxySettingsPageState extends State<ProxySettingsPage> {
                     Theme.of(context).platform != TargetPlatform.macOS ||
                     !GStorage.getSetting(SettingsKeys.mediaAutoRouting),
                 description: const Text(
-                  '视频和下载不经过系统或应用代理；关闭则跟随代理设置。更改在重新播放及新下载请求时生效。',
+                  '手动播放和下载使用直连；关闭时跟随代理设置。',
                 ),
                 initialValue: GStorage.getSetting(
                   SettingsKeys.mediaDirectConnection,

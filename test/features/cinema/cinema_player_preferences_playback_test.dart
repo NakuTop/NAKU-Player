@@ -26,6 +26,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
+import 'package:kazumi/features/cinema/cinema_media_routing.dart';
 import 'package:kazumi/features/cinema/cinema_media_cache.dart';
 import 'package:kazumi/features/cinema/cinema_online_subtitles.dart';
 import 'package:kazumi/features/cinema/cinema_season_subtitle_preferences.dart';
@@ -442,6 +443,8 @@ class _Cache extends CinemaMediaCache {
     CancelToken? cancel,
     String? titleKey,
     ({int width, int height})? playingSize,
+    CinemaMediaRoutingPolicy routingPolicy =
+        CinemaMediaRoutingPolicy.configured,
   }) {
     final request = _Warmup(url, cancel!);
     warmups.add(request);
@@ -541,6 +544,7 @@ void main() {
   late CinemaWatchTogether together;
   final backends = <_Backend>[];
   const channel = MethodChannel('window_manager');
+  const systemNetwork = MethodChannel('yingchuan/network');
   const screenChannel = MethodChannel(
     'dev.leanflutter.plugins/screen_retriever',
   );
@@ -603,6 +607,7 @@ void main() {
       channel,
       (call) async => call.method == 'isFullScreen' ? false : null,
     );
+    messenger.setMockMethodCallHandler(systemNetwork, (_) async => {});
   });
   tearDown(() async {
     messenger.setMockMethodCallHandler(
@@ -612,6 +617,7 @@ void main() {
     windowControls.dispose();
     messenger.setMockMethodCallHandler(visibilityChannel, null);
     messenger.setMockMethodCallHandler(channel, null);
+    messenger.setMockMethodCallHandler(systemNetwork, null);
     messenger.setMockMethodCallHandler(screenChannel, null);
     together.dispose();
     store.dispose();
@@ -1453,7 +1459,8 @@ void main() {
           return _Player(backend);
         },
       );
-      await waitForProbe(tester, probe);
+      await waitForProbe(tester, probe, simultaneous: 1);
+      expect(probe.requests.keys, ['https://fixture.invalid/juliang-backup.mp4']);
       probe.complete();
       await tester.pumpAndSettle();
       expect(attempted.take(2), [

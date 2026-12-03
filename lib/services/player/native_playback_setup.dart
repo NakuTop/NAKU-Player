@@ -6,7 +6,7 @@ import 'windows_playback_policy.dart';
 import 'package:kazumi/features/cinema/cinema_playback_buffer.dart';
 
 /// Native and Dart downloads must use the same explicit connection choice.
-/// Never disable certificate checks or silently bypass a configured proxy.
+/// An explicit direct policy applies only to this playback instance.
 Future<void> configureNativePlayback(
   NativePlayer player,
   Uri media, {
@@ -15,23 +15,26 @@ Future<void> configureNativePlayback(
   int? bufferBytes,
   double playbackRate = 1,
   bool automaticRoute = false,
+  CinemaMediaRoutingPolicy routingPolicy = CinemaMediaRoutingPolicy.configured,
   Map<String, String> mediaHeaders = const {},
 }) async {
   final config = NetworkConfig.forMedia();
   final router = CinemaMediaRouter.instance;
   final loopback = const ['localhost', '127.0.0.1', '::1'].contains(media.host);
-  final automatic = automaticRoute && router.active
+  final directOnly = routingPolicy == CinemaMediaRoutingPolicy.directOnly;
+  final automatic = !directOnly && automaticRoute && router.active
       ? await router.select(media, mediaHeaders)
       : null;
   if (!isCurrent()) return;
   final properties = <String, String>{
-    'http-proxy': loopback
+    'http-proxy': loopback || directOnly
         ? ''
         : automatic != null
         ? automatic.proxy?.toString() ?? ''
         : config.proxyForUri(media)?.toString() ?? '',
     // An HLS loopback request can include the bounded network-path comparison.
-    'network-timeout': automaticRoute && loopback && router.active
+    'network-timeout':
+        !directOnly && automaticRoute && loopback && router.active
         ? '30'
         : '10',
     'tls-verify': 'yes',

@@ -13,6 +13,8 @@ import 'cinema_repository.dart';
 import 'cinema_route_probe.dart';
 import 'cinema_source_priority.dart';
 import 'cinema_media_transport.dart';
+import 'cinema_media_routing.dart';
+import 'cinema_nas_media.dart';
 
 /// A detail-screen session. Closing it cancels all media reads, and late
 /// catalogue results cannot change a newer screen or a manual selection.
@@ -41,6 +43,11 @@ class CinemaDetailComparison extends ChangeNotifier {
            probe ??
            CinemaMediaProbe.detail(
              preferFullHD: preferFullHD,
+             routingPolicy: !NakuDevice.isTV &&
+                     (Platform.isMacOS || Platform.isAndroid) &&
+                     source.id != cinemaNASSource.id
+                 ? CinemaMediaRoutingPolicy.directOnly
+                 : CinemaMediaRoutingPolicy.configured,
              allowHlsVariantFallback:
                  preferFullHD &&
                  !NakuDevice.isTV &&
@@ -67,6 +74,7 @@ class CinemaDetailComparison extends ChangeNotifier {
   CancelToken? _token;
   Completer<void>? _wake;
   bool _disposed = false, running = false, _again = false, _paused = false;
+  int? _networkRevision;
   List<CinemaPlaybackCandidate> get candidates => _anchor == null
       ? const []
       : catalogue
@@ -247,14 +255,28 @@ class CinemaDetailComparison extends ChangeNotifier {
 
   Future<void> start({bool refresh = false}) async {
     if (_disposed) return;
+    if (refresh) _paused = false;
+    if (_paused) return;
+    if (_probe.routingPolicy == CinemaMediaRoutingPolicy.directOnly) {
+      final network = CinemaMediaNetwork.instance;
+      await network.refresh();
+      if (_disposed || _paused) return;
+      if (_networkRevision != null && _networkRevision != network.revision) {
+        if (running) {
+          _resumeAfterCancellation = true;
+          _token?.cancel('网络已切换');
+        }
+        catalogue.retryFailedDetails();
+        refresh = true;
+      }
+      _networkRevision = network.revision;
+    }
     if (refresh) {
-      _paused = false;
       _probe.invalidate();
       results.clear();
       _checked.clear();
       _quickResults.clear();
     }
-    if (_paused) return;
     if (running) {
       _again = true;
       if (_wake?.isCompleted == false) _wake!.complete();
@@ -442,6 +464,7 @@ class CinemaDetailComparison extends ChangeNotifier {
       }
     }
   }
+
 
   CinemaPlaybackCandidate? _initialCandidate() {
     for (final variant in [

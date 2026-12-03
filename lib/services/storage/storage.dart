@@ -184,11 +184,8 @@ class GStorage {
       collectibles = await _openBoxSafe<CollectedBangumi>('collectibles');
       histories = await _openBoxSafe<History>('histories');
       _setting = await _openBoxSafe<dynamic>('setting');
-      const mediaProxy = SettingsKeys.mediaFallbackProxy;
-      if (Platform.isMacOS &&
-          mediaProxy.defaultValue.isNotEmpty &&
-          !_setting.containsKey(mediaProxy.name)) {
-        await _setting.put(mediaProxy.name, mediaProxy.defaultValue);
+      if (_setting.containsKey('mediaFallbackProxy')) {
+        await _setting.delete('mediaFallbackProxy');
       }
       collectChanges = await _openBoxSafe<CollectedBangumiChange>(
         'collectchanges',
@@ -347,7 +344,6 @@ class GStorage {
     final machinePaths = {
       SettingsKeys.downloadDirectory.name,
       SettingsKeys.downloadDirectoryBookmark.name,
-      SettingsKeys.mediaFallbackProxy.name,
     };
     return {
       for (final key in _setting.keys.whereType<String>())
@@ -401,8 +397,7 @@ class GStorage {
           ),
         )
         ..remove(SettingsKeys.downloadDirectory.name)
-        ..remove(SettingsKeys.downloadDirectoryBookmark.name)
-        ..remove(SettingsKeys.mediaFallbackProxy.name),
+        ..remove(SettingsKeys.downloadDirectoryBookmark.name),
     );
     await _setting.flush();
   }

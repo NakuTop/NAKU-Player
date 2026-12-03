@@ -2,12 +2,80 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart'
+    show MethodChannel, MissingPluginException, PlatformException;
 import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/services/platform/logvar_credential_store.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_tv_media_policy.dart';
+
+enum CinemaMediaRoutingPolicy { configured, directOnly }
+
+/// Identity for ordinary automatic playback. TV keeps its own network policy.
+class CinemaMediaNetwork {
+  CinemaMediaNetwork({this.readAndroidNetwork});
+
+  static final instance = CinemaMediaNetwork();
+  static const _device = MethodChannel('naku/device');
+
+  final Future<String?> Function()? readAndroidNetwork;
+  String? _androidNetwork;
+  int _androidRevision = 0;
+  DateTime? _lastRead;
+  Future<void>? _reading;
+
+  int get revision => Platform.isMacOS && readAndroidNetwork == null
+      ? MacOSSystemProxy.revision
+      : _androidRevision;
+
+  Future<void> refresh({bool force = false}) async {
+    if (Platform.isMacOS && readAndroidNetwork == null) {
+      if (force) await MacOSSystemProxy.initialize();
+      return;
+    }
+    if (readAndroidNetwork == null &&
+        (!Platform.isAndroid || NakuDevice.isTV)) {
+      return;
+    }
+    if (_reading != null) return _reading;
+    final now = DateTime.now();
+    if (!force &&
+        _lastRead != null &&
+        now.difference(_lastRead!) < const Duration(seconds: 1)) {
+      return;
+    }
+    final task = _refreshAndroid();
+    _reading = task;
+    try {
+      await task;
+    } finally {
+      if (identical(_reading, task)) _reading = null;
+    }
+  }
+
+  Future<void> _refreshAndroid() async {
+    try {
+      final identity = readAndroidNetwork != null
+          ? await readAndroidNetwork!()
+          : await _device
+                .invokeMethod<String>('mediaNetworkIdentity')
+                .timeout(const Duration(seconds: 1));
+      _lastRead = DateTime.now();
+      if (identity != null && _androidNetwork != identity) {
+        _androidNetwork = identity;
+        _androidRevision++;
+      }
+    } on MissingPluginException {
+      _lastRead = DateTime.now();
+    } on PlatformException {
+      // Keep the most recent verified identity through a bridge failure.
+    } on TimeoutException {
+      // Missing a sample does not count as a network change.
+    }
+  }
+}
 
 class CinemaMediaRoute {
   const CinemaMediaRoute(this.proxy);
@@ -76,38 +144,9 @@ class CinemaMediaRouter {
     }
   }
 
-  static Uri? parseMediaFallbackProxy(String value) {
-    final address = value.trim();
-    final uri = Uri.tryParse(
-      address.contains('://') ? address : 'http://$address',
-    );
-    if (uri == null ||
-        uri.scheme != 'http' ||
-        !uri.hasPort ||
-        uri.port < 1 ||
-        uri.port > 65535 ||
-        uri.host.isEmpty ||
-        uri.userInfo.isNotEmpty ||
-        uri.hasQuery ||
-        uri.hasFragment ||
-        (uri.path.isNotEmpty && uri.path != '/') ||
-        RegExp(r'[\s/@]').hasMatch(uri.host)) {
-      return null;
-    }
-    return Uri(scheme: 'http', host: uri.host, port: uri.port);
-  }
-
   NetworkConfig get _config {
     if (configuration != null) return configuration!();
     try {
-      if (preferDirect && active) {
-        final proxy = parseMediaFallbackProxy(
-          GStorage.getSetting(SettingsKeys.mediaFallbackProxy),
-        );
-        if (proxy != null) {
-          return NetworkConfig(proxyHost: proxy.host, proxyPort: proxy.port);
-        }
-      }
       return NetworkConfig.fromSettings();
     } catch (_) {
       return const NetworkConfig();

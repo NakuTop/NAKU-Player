@@ -65,27 +65,6 @@ void main() {
   const config = NetworkConfig(proxyHost: '127.0.0.1', proxyPort: 7897);
 
   test(
-    'the playback-only proxy accepts a host and port without credentials',
-    () {
-      expect(
-        CinemaMediaRouter.parseMediaFallbackProxy(
-          'video-relay.example:8800',
-        ).toString(),
-        'http://video-relay.example:8800',
-      );
-      for (final value in [
-        '',
-        'http://user:pass@video-relay.example:8800',
-        'http://video-relay.example:0',
-        'http://video-relay.example:8800/path',
-        'https://video-relay.example:8800',
-      ]) {
-        expect(CinemaMediaRouter.parseMediaFallbackProxy(value), isNull);
-      }
-    },
-  );
-
-  test(
     'macOS direct-first skips the proxy probe when direct video is healthy',
     () async {
       final calls = <({bool proxy, RequestOptions request})>[];
