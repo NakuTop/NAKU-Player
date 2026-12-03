@@ -3,7 +3,6 @@ import 'dart:async';
 import 'cinema_catalog_categories.dart';
 import 'cinema_grouping.dart';
 import 'cinema_models.dart';
-import 'cinema_media_identity.dart';
 import 'cinema_movie_versions.dart';
 import 'cinema_repository.dart';
 import 'cinema_seasons.dart';
@@ -168,22 +167,16 @@ int? cinemaMatchPlaybackEpisode({
       return _matchingCuts(current, episodes).firstOrNull;
     }
     if (cinemaVarietyEdition.hasMatch(current.title.title) !=
-        cinemaVarietyEdition.hasMatch(target.title))
+        cinemaVarietyEdition.hasMatch(target.title)) {
       return null;
-    String label(String s) => cinemaIdentityTypography(s)
-        .toLowerCase()
-        .replaceAll(RegExp(r'\s+'), '')
-        .replaceFirst(RegExp(r'^第\d+集(?=(?:19|20)\d{6})'), '')
-        .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
-    final name = label(current.episode.name);
-    final edition = CinemaShowEpisode(current.episode.name).section;
+    }
+    final name = show.matchingLabel;
     return name.isEmpty
         ? null
-        : unique(
-            (e) =>
-                CinemaShowEpisode(e.name).section == edition &&
-                label(e.name) == name,
-          );
+        : unique((e) {
+            final other = CinemaShowEpisode(e.name);
+            return other.section == show.section && other.matchingLabel == name;
+          });
   }
   final number = cinemaPlaybackEpisodeCoordinate(
     current.title,
@@ -216,6 +209,57 @@ int? cinemaMatchPlaybackEpisode({
     return cinemaPreferredEpisode(target, routeIndex);
   }
   return null;
+}
+
+({Set<String> dates, Set<String> issues}) _broadcastEvidence(
+  CinemaShowEpisode selected,
+  Iterable<CinemaTitle> titles,
+) {
+  final explicit = <({String day, String issue})>{};
+  final corroborated = <({String day, String issue})>{};
+  for (final title in titles) {
+    for (final route in title.routes) {
+      final labels = route.episodes
+          .map((episode) => CinemaShowEpisode(episode.name))
+          .where((item) => item.part == selected.part && item.day.isNotEmpty)
+          .toList();
+      final dateOnly = {
+        for (final item in labels)
+          if (item.plainBroadcast && item.issue.isEmpty) item.day,
+      };
+      for (final item in labels) {
+        if (item.issue.isEmpty) continue;
+        final coordinate = (day: item.day, issue: item.issue);
+        if (item.plainBroadcast) {
+          explicit.add(coordinate);
+        } else if (item.namedPure &&
+            item.part.isNotEmpty &&
+            dateOnly.contains(item.day)) {
+          // A named cut can corroborate a date-only broadcast on this route.
+          corroborated.add(coordinate);
+        }
+      }
+    }
+  }
+  final explicitDates = explicit.map((item) => item.day).toSet();
+  final explicitIssues = explicit.map((item) => item.issue).toSet();
+  final coordinates = {
+    ...explicit,
+    for (final item in corroborated)
+      if (!explicitDates.contains(item.day) &&
+          !explicitIssues.contains(item.issue))
+        item,
+  };
+  return (
+    dates: {
+      for (final item in coordinates)
+        if (item.issue == selected.issue) item.day,
+    },
+    issues: {
+      for (final item in coordinates)
+        if (item.day == selected.day) item.issue,
+    },
+  );
 }
 
 /// An unlabeled half cannot disambiguate two identically named performances.
@@ -470,8 +514,9 @@ class CinemaPlaybackCatalogue {
     if (mapped == null) return const [];
     current = mapped;
     if (_matchedAnchor?.key == current.key &&
-        identical(_matchedAnchor?.title, current.title))
+        identical(_matchedAnchor?.title, current.title)) {
       return List.of(_matchedRows);
+    }
     final result = <CinemaPlaybackCandidate>[];
     final clip = cinemaVarietyCategory(current.title.category)
         ? CinemaShowEpisode(
@@ -479,27 +524,17 @@ class CinemaPlaybackCatalogue {
             bonusCollection: cinemaVarietyEdition.hasMatch(current.title.title),
           )
         : null;
-    final dates = <String>{}, issues = <String>{};
-    if (clip?.plainBroadcast == true) {
-      for (final work in _loaded.values.where(
-        (t) =>
-            cinemaVarietyCategory(t.category) &&
-            !cinemaVarietyEdition.hasMatch(t.title),
-      )) {
-        for (final route in work.routes) {
-          for (final e in route.episodes) {
-            final b = CinemaShowEpisode(e.name);
-            if (!b.plainBroadcast ||
-                b.part != clip!.part ||
-                b.day.isEmpty ||
-                b.issue.isEmpty)
-              continue;
-            if (b.issue == clip.issue) dates.add(b.day);
-            if (b.day == clip.day) issues.add(b.issue);
-          }
-        }
-      }
-    }
+    final (:dates, :issues) = clip?.plainBroadcast == true
+        ? _broadcastEvidence(
+            clip!,
+            _loaded.values.where(
+              (t) =>
+                  cinemaVarietyCategory(t.category) &&
+                  !cinemaVarietyEdition.hasMatch(t.title) &&
+                  cinemaSamePlaybackWork(current.title, t),
+            ),
+          )
+        : (dates: const <String>{}, issues: const <String>{});
     for (final variant in variants) {
       final title = loaded(variant);
       if (title == null) continue;

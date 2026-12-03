@@ -7832,16 +7832,26 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             target: title,
             routeIndex: route,
           );
-    if (episode == null) {
+    final broadcastMatch =
+        episode == null &&
+            current != null &&
+            cinemaVarietyCategory(current.title.category)
+        ? _catalogue
+              .matching(current)
+              .where((c) => c.title.key == title.key && c.routeIndex == route)
+              .singleOrNull
+        : null;
+    final selectedEpisode = episode ?? broadcastMatch?.episodeIndex;
+    if (selectedEpisode == null) {
       _selectForManual(title, route);
       return;
     }
     unawaited(
       _playEpisode(
         route,
-        episode,
-        title: title,
-        source: _catalogue.sourceFor(title),
+        selectedEpisode,
+        title: broadcastMatch?.title ?? title,
+        source: broadcastMatch?.source ?? _catalogue.sourceFor(title),
         resumeAt: position,
       ),
     );
