@@ -39,6 +39,7 @@ import 'package:kazumi/features/cinema/cinema_player_preferences.dart';
 import 'package:kazumi/features/cinema/cinema_ratings.dart';
 import 'package:kazumi/features/cinema/cinema_ratings_panel.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
+import 'package:kazumi/features/cinema/cinema_show_picker.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/cinema_watch_together.dart';
 import 'package:kazumi/features/cinema/cinema_video_gestures.dart';
@@ -648,6 +649,7 @@ void main() {
     CinemaMediaCache? cache,
     int? initialPosition,
     CinemaHistory? resumeHistory,
+    CinemaShowPlaylist? showPlaylist,
     bool castHandoff = false,
     CinemaTitle? selectedTitle,
     CinemaSource? selectedSource,
@@ -701,6 +703,7 @@ void main() {
       mediaCache: cache,
       initialPositionSeconds: initialPosition,
       resumeHistory: resumeHistory,
+      showPlaylist: showPlaylist,
       offlinePaths: offlinePaths,
       source: selectedSource ?? _source,
       store: store,
@@ -3203,6 +3206,78 @@ void main() {
       await unmount(tester);
     },
   );
+
+  for (final (section, first, second) in [('正片', 0, 2), ('加更', 1, 3)]) {
+    testWidgets('variety $section keeps its play order after switching routes', (
+      tester,
+    ) async {
+      const episodes = [
+        CinemaEpisode(name: '第1期上', url: 'https://fixture.invalid/main1.mp4'),
+        CinemaEpisode(name: '第1期加更', url: 'https://fixture.invalid/extra1.mp4'),
+        CinemaEpisode(name: '第2期上', url: 'https://fixture.invalid/main2.mp4'),
+        CinemaEpisode(name: '第2期加更', url: 'https://fixture.invalid/extra2.mp4'),
+      ];
+      final show = CinemaTitle(
+        id: _title.id,
+        sourceId: _source.id,
+        title: '旅行节目',
+        category: '大陆综艺',
+        routes: [
+          const CinemaRoute(name: 'mp4', episodes: episodes),
+          CinemaRoute(
+            name: 'backup mp4',
+            episodes: [
+              CinemaEpisode(
+                name: episodes[first].name,
+                url: 'https://fixture.invalid/backup.mp4',
+              ),
+              const CinemaEpisode(
+                name: '第1期花絮',
+                url: 'https://fixture.invalid/special.mp4',
+              ),
+            ],
+          ),
+        ],
+      );
+      final rows = CinemaShowGuide().build([show], (_) => _source);
+      final selected = rows.singleWhere(
+        (row) => row.candidate.episode == episodes[first],
+      );
+      await mount(
+        tester,
+        {'autoPlayNext': true},
+        initialEpisode: first,
+        selectedTitle: show,
+        showPlaylist: CinemaShowPlaylist.select(rows, selected),
+        failFirst: true,
+        renderToolbar: true,
+      );
+      expect(backends.last.opened!.uri, 'https://fixture.invalid/backup.mp4');
+      final next = find.widgetWithIcon(IconButton, Icons.skip_next_rounded);
+      final previous = find.widgetWithIcon(
+        IconButton,
+        Icons.skip_previous_rounded,
+      );
+      expect(tester.widget<IconButton>(previous).onPressed, isNull);
+      await tester.ensureVisible(next);
+      await tester.tap(next);
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, episodes[second].url);
+      expect(tester.widget<IconButton>(next).onPressed, isNull);
+      await tester.ensureVisible(previous);
+      await tester.tap(previous);
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, episodes[first].url);
+      backends.last.complete();
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, episodes[second].url);
+      final lastPlayer = backends.last;
+      lastPlayer.complete();
+      await tester.pumpAndSettle();
+      expect(backends.last, same(lastPlayer));
+      await unmount(tester);
+    });
+  }
 
   testWidgets(
     'narrow player keeps episodes and extra controls reachable without overflow',

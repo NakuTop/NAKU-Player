@@ -937,6 +937,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     CinemaMediaProbeResult? measuredQuality,
     OriginalSelection? initialOriginal,
     OriginalLookup? initialOriginalLookup,
+    CinemaShowPlaylist? showPlaylist,
   }) {
     unawaited(
       Navigator.of(context)
@@ -964,6 +965,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     measuredQuality: measuredQuality,
                     initialOriginal: initialOriginal,
                     initialOriginalLookup: initialOriginalLookup,
+                    showPlaylist: showPlaylist,
                     originalEngine: widget.originalEngine,
                     originalSearch: widget.originalSearch,
                     initialPositionSeconds: initialPositionSeconds,
@@ -2403,6 +2405,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             original,
             originalLookup,
             qualityMode,
+            showPlaylist,
           ) {
             Navigator.pop(context);
             _playTitle(
@@ -2420,6 +2423,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               measuredQuality: quality,
               initialOriginal: original,
               initialOriginalLookup: originalLookup,
+              showPlaylist: showPlaylist,
               resumeHistory: restoreTVSources ? resume : null,
               initialPositionSeconds:
                   historyEpisode != null &&
@@ -3745,6 +3749,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     _,
                     _,
                     _,
+                    showPlaylist,
                   ) {
                     Navigator.of(detailsContext).pop();
                     _playTitle(
@@ -3754,6 +3759,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       episode,
                       variants,
                       manualRouteSelection: manual,
+                      showPlaylist: showPlaylist,
                     );
                   },
             ),
@@ -6106,6 +6112,7 @@ class _TitleDetails extends StatefulWidget {
     OriginalSelection?,
     OriginalLookup?,
     CinemaPlaybackQuality?,
+    CinemaShowPlaylist?,
   )
   onPlay;
   @override
@@ -6275,6 +6282,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     bool manual, {
     OriginalSelection? original,
     CinemaPlaybackQuality? qualityMode,
+    CinemaShowPlaylist? showPlaylist,
   }) {
     _comparison.pause();
     source = title.sourceId == originalCatalogSource.id
@@ -6338,6 +6346,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                     ? CinemaPlaybackQuality.fullHD
                     : CinemaPlaybackQuality.ultraHD)
               : null),
+      showPlaylist,
     );
   }
 
@@ -6802,6 +6811,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaPlaybackCandidate route, {
     OriginalSelection? original,
     CinemaPlaybackQuality? qualityMode,
+    CinemaShowPlaylist? showPlaylist,
   }) {
     _playCompared(
       route.title,
@@ -6812,6 +6822,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _variantChosen || _routeChosen,
       original: original,
       qualityMode: qualityMode,
+      showPlaylist: showPlaylist,
     );
   }
 
@@ -7179,7 +7190,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
-  void _playChosenEpisode(CinemaPlaybackCandidate choice) {
+  void _playChosenEpisode(
+    CinemaPlaybackCandidate choice, {
+    CinemaShowPlaylist? showPlaylist,
+  }) {
     final best = _variantChosen || _routeChosen ? null : _recommended;
     // Preserve a known measurement for this episode only.
     if (best != null &&
@@ -7189,10 +7203,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
               routeIndex: best.routeIndex,
             ) ==
             best.episodeIndex) {
-      _playQuality(best);
+      _playQuality(best, showPlaylist: showPlaylist);
     } else {
       _playQuality(
         choice,
+        showPlaylist: showPlaylist,
         qualityMode:
             choice.source.id == originalCatalogSource.id ||
                 _comparison.isUltraHD(choice)
@@ -7271,9 +7286,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (_episodesExpanded && showChoices.isNotEmpty)
           CinemaShowPicker(
             choices: showChoices,
-            select: (choice) {
+            select: (playlist) {
               setState(() => _episodesExpanded = false);
-              _playChosenEpisode(choice);
+              _playChosenEpisode(playlist.current, showPlaylist: playlist);
             },
           ),
         if (_episodesExpanded && episodes.isNotEmpty)

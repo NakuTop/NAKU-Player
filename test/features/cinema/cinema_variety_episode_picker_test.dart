@@ -206,7 +206,7 @@ void main() {
   testWidgets(
     'filters, cross-section search and selections keep original source indexes',
     (tester) async {
-      CinemaPlaybackCandidate? selected;
+      CinemaShowPlaylist? selected;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -217,12 +217,18 @@ void main() {
       await tester.tap(find.widgetWithText(ChoiceChip, '纯享'));
       await tester.pumpAndSettle();
       await tester.tap(find.textContaining('猜地名').last);
-      expect(selected!.episode.name, contains('猜地名'));
+      expect(selected!.current.episode.name, contains('猜地名'));
       await tester.enterText(find.byType(TextField), '第七期 辨方向');
       await tester.pumpAndSettle();
       expect(find.byType(ListTile), findsOneWidget);
       await tester.tap(find.byType(ListTile));
-      expect(selected!.episode.url, 'https://dated.example/1');
+      expect(selected!.current.episode.url, 'https://dated.example/1');
+      expect(selected!.section, CinemaShowSection.pure);
+      expect(
+        selected!.step(1)!.current.episode.name,
+        contains('猜地名'),
+        reason: 'A search result keeps the full section as its play order.',
+      );
       await tester.tap(find.widgetWithText(ChoiceChip, '正片'));
       await tester.pumpAndSettle();
       expect(find.text('没有匹配的期数或片段'), findsOneWidget);

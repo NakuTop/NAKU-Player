@@ -17,6 +17,76 @@ class CinemaShowChoice {
   String label = '';
 }
 
+/// The selected section in guide order, independent of the active media route.
+class CinemaShowPlaylist {
+  const CinemaShowPlaylist._(this._rows, this._index);
+
+  factory CinemaShowPlaylist.select(
+    Iterable<CinemaShowChoice> choices,
+    CinemaShowChoice selected,
+  ) {
+    final section = List<CinemaShowChoice>.unmodifiable(
+      choices.where((row) => row.info.section == selected.info.section),
+    );
+    return CinemaShowPlaylist._(section, section.indexOf(selected));
+  }
+
+  factory CinemaShowPlaylist.forPlayback(
+    CinemaPlaybackCandidate current,
+    List<CinemaShowChoice> guide,
+  ) {
+    final selected = CinemaShowChoice(current);
+    final matches = <(String, int), int?>{};
+    final row =
+        guide.where((row) => row.candidate.key == current.key).firstOrNull ??
+        guide.where((row) {
+          if (row.info.section != selected.info.section) return false;
+          final c = row.candidate;
+          return matches.putIfAbsent(
+                (c.title.key, c.routeIndex),
+                () => cinemaMatchPlaybackEpisode(
+                  current: current,
+                  target: c.title,
+                  routeIndex: c.routeIndex,
+                ),
+              ) ==
+              c.episodeIndex;
+        }).singleOrNull;
+    if (row != null) return CinemaShowPlaylist.select(guide, row);
+
+    // Resuming an episode that the merged guide doesn't represent still uses
+    // the correct section on its own route.
+    final seen = {current.episode.url};
+    final local = [
+      for (final (index, episode) in current.route.episodes.indexed)
+        if (index == current.episodeIndex)
+          selected
+        else if (episode.url.isNotEmpty && seen.add(episode.url))
+          CinemaShowChoice(
+            CinemaPlaybackCandidate(
+              title: current.title,
+              source: current.source,
+              routeIndex: current.routeIndex,
+              episodeIndex: index,
+            ),
+          ),
+    ];
+    return CinemaShowPlaylist.select(local, selected);
+  }
+
+  final List<CinemaShowChoice> _rows;
+  final int _index;
+  CinemaPlaybackCandidate get current => _rows[_index].candidate;
+  CinemaShowSection get section => _rows[_index].info.section;
+
+  CinemaShowPlaylist? step(int offset) {
+    final index = _index + offset;
+    return index < 0 || index >= _rows.length
+        ? null
+        : CinemaShowPlaylist._(_rows, index);
+  }
+}
+
 class CinemaShowGuide {
   List<CinemaTitle> _titles = [];
   int? _road;
@@ -163,17 +233,19 @@ class CinemaShowPicker extends StatefulWidget {
     required this.select,
     this.reverse = false,
     this.current,
+    this.initialSection = CinemaShowSection.main,
   });
   final List<CinemaShowChoice> choices;
-  final ValueChanged<CinemaPlaybackCandidate> select;
+  final ValueChanged<CinemaShowPlaylist> select;
   final bool reverse;
   final CinemaPlaybackCandidate? current;
+  final CinemaShowSection initialSection;
   @override
   State<CinemaShowPicker> createState() => _CinemaShowPickerState();
 }
 
 class _CinemaShowPickerState extends State<CinemaShowPicker> {
-  CinemaShowSection? _section = CinemaShowSection.main;
+  late CinemaShowSection? _section = widget.initialSection;
   String _query = '';
   final _input = TextEditingController();
   final _scroll = ScrollController();
@@ -301,7 +373,9 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
-                    onTap: () => widget.select(rows[i].candidate),
+                    onTap: () => widget.select(
+                      CinemaShowPlaylist.select(widget.choices, rows[i]),
+                    ),
                   ),
                 ),
               ),

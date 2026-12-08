@@ -95,6 +95,7 @@ import 'cinema_playback_candidates.dart';
 import 'cinema_series_episodes.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_show_picker.dart';
+import 'cinema_variety_episode.dart';
 import 'cinema_repository.dart';
 import 'cinema_store.dart';
 import 'cinema_player_preferences.dart';
@@ -301,6 +302,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.manualRouteSelection = false,
     this.initialOriginal,
     this.initialOriginalLookup,
+    this.showPlaylist,
     this.originalEngine,
     this.originalSearch,
     this.originalFrameSignal,
@@ -337,6 +339,7 @@ class CinemaPlayerPage extends StatefulWidget {
   final bool manualRouteSelection;
   final OriginalSelection? initialOriginal;
   final OriginalLookup? initialOriginalLookup;
+  final CinemaShowPlaylist? showPlaylist;
   @visibleForTesting
   final CinemaOriginalEngine? originalEngine;
   @visibleForTesting
@@ -826,6 +829,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   late CinemaTitle _title = widget.title;
   late CinemaSource _source = widget.source;
+  CinemaShowPlaylist? _showPlaylist;
   late final CinemaPlaybackCatalogue _catalogue = CinemaPlaybackCatalogue(
     title: widget.title,
     source: widget.source,
@@ -1561,6 +1565,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     bool initial = false,
     bool resumeSavedRoute = false,
     bool? playWhenReady,
+    CinemaShowPlaylist? showPlaylist,
   }) async {
     if (_closing) return;
     _ordinaryNetworkRetry?.cancel();
@@ -1576,6 +1581,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       return;
     }
+    _showPlaylist =
+        showPlaylist ??
+        (initial ? widget.showPlaylist : null) ??
+        (cinemaVarietyCategory(anchor.title.category) ||
+                cinemaVarietyCategory(widget.title.category)
+            ? CinemaShowPlaylist.forPlayback(anchor, _showChoices(anchor))
+            : null);
     final offset =
         resumeAt ??
         _positionForEpisode(
@@ -1923,11 +1935,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       : _route!.episodes[_episodeIndex];
   CinemaPlaybackCandidate? _adjacentEpisode(int step) {
     final current = _selection;
-    if (_requiresEpisodeSelection ||
-        current == null ||
-        cinemaHasMovieVersions(_title, _routeIndex)) {
-      return null;
-    }
+    if (_requiresEpisodeSelection || current == null) return null;
+    final playlist = _showPlaylist;
+    if (playlist != null) return playlist.step(step)?.current;
+    if (cinemaHasMovieVersions(_title, _routeIndex)) return null;
     CinemaPlaybackCandidate at(CinemaPlaybackCandidate source, int index) =>
         CinemaPlaybackCandidate(
           title: source.title,
@@ -5134,11 +5145,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         playback.player.state.buffering ||
         !CinemaPlaybackBufferPolicy(
           _rate,
-        ).mayWarmNext(playback.position, playback.player.state.buffer) ||
-        _episodeIndex + 1 >= _route!.episodes.length) {
+        ).mayWarmNext(playback.position, playback.player.state.buffer)) {
       return;
     }
-    final episode = _route!.episodes[_episodeIndex + 1];
+    final playlist = _showPlaylist;
+    final CinemaEpisode episode;
+    if (playlist == null) {
+      if (_episodeIndex + 1 >= _route!.episodes.length) return;
+      episode = _route!.episodes[_episodeIndex + 1];
+    } else {
+      final next = playlist.step(1);
+      if (next == null) return;
+      final local = _showEpisodeOnCurrentRoute(next);
+      if (local == null) return;
+      episode = local.episode;
+    }
     // Only already-resolved direct streams are warmed; a background resolver
     // must not open webviews or execute the next episode's page during playback.
     if (!cinemaUsesDirectMedia(_source, _route!, episode)) return;
@@ -5606,16 +5627,46 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _requiresEpisodeSelection) {
       return;
     }
-    final target = _adjacentEpisode(delta);
+    final playlist = _showPlaylist?.step(delta);
+    final target = playlist == null
+        ? _adjacentEpisode(delta)
+        : (_manualRouteSelection
+                  ? _showEpisodeOnCurrentRoute(playlist)
+                  : null) ??
+              _catalogue.rebased(playlist.current) ??
+              playlist.current;
     if (target != null) {
       unawaited(
         _startPlayback(
           anchor: target,
           resumeAt: 0,
           playWhenReady: _pendingPlayIntent,
+          showPlaylist: playlist,
         ),
       );
     }
+  }
+
+  CinemaPlaybackCandidate? _showEpisodeOnCurrentRoute(
+    CinemaShowPlaylist playlist,
+  ) {
+    final current = _selection;
+    if (current == null) return null;
+    final index = cinemaMatchPlaybackEpisode(
+      current: playlist.current,
+      target: current.title,
+      routeIndex: current.routeIndex,
+    );
+    if (index == null) return null;
+    final target = CinemaPlaybackCandidate(
+      title: current.title,
+      source: current.source,
+      routeIndex: current.routeIndex,
+      episodeIndex: index,
+    );
+    return CinemaShowChoice(target).info.section == playlist.section
+        ? target
+        : null;
   }
 
   void _changeSpeed(int direction) {
@@ -8023,21 +8074,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   final _playerShowGuide = CinemaShowGuide();
 
-  Widget _episodePanel({bool embedded = false}) {
-    final choices = _playerShowGuide.build(
-      [
-        if (widget.offlinePaths == null &&
-            cinemaVarietyCategory(_title.category)) ...[
-          _title,
-          if (!_manualRouteSelection)
+  List<CinemaShowChoice> _showChoices(CinemaPlaybackCandidate current) =>
+      _playerShowGuide.build(
+        [
+          current.title,
+          if (!_manualRouteSelection && widget.offlinePaths == null)
             for (final v in _catalogue.variants)
-              if (v.key != _title.key && v.sourceId != 'douban-discovery')
+              if (v.key != current.title.key && v.sourceId != 'douban-discovery')
                 ?_catalogue.loaded(v),
         ],
-      ],
-      _catalogue.sourceFor,
-      road: _manualRouteSelection ? _routeIndex : null,
-    );
+        _catalogue.sourceFor,
+        road: _manualRouteSelection || widget.offlinePaths != null
+            ? current.routeIndex
+            : null,
+      );
+
+  Widget _episodePanel({bool embedded = false}) {
+    final current = _selection;
+    final playlist = _showPlaylist;
+    final choices = widget.offlinePaths == null &&
+            current != null &&
+            (playlist != null || cinemaVarietyCategory(_title.category))
+        ? _showChoices(current)
+        : const <CinemaShowChoice>[];
     final route = _route;
     final best = _probingRoutes ? null : _bestMeasuredRoute;
     final currentEpisodeKey = GlobalKey();
@@ -8092,9 +8151,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           CinemaShowPicker(
             choices: choices,
             reverse: _reverseEpisodes,
-            current: _selection,
-            select: (c) =>
-                unawaited(_startPlayback(anchor: c, playWhenReady: true)),
+            current: playlist?.current ?? current,
+            initialSection: playlist?.section ?? CinemaShowSection.main,
+            select: (playlist) => unawaited(
+              _startPlayback(
+                anchor: playlist.current,
+                playWhenReady: true,
+                showPlaylist: playlist,
+              ),
+            ),
           ),
         Row(
           children: [
