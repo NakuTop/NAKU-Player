@@ -19,6 +19,7 @@ import 'package:kazumi/request/core/network_config.dart';
 import 'cinema_logvar_client.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_bilibili_xml_window.dart';
+import 'cinema_variety_episode.dart';
 
 const cinemaDirectDanmakuProviders = {
   'youku': '优酷',
@@ -26,6 +27,13 @@ const cinemaDirectDanmakuProviders = {
   'qiyi': '爱奇艺',
   'imgo': '芒果TV',
   'bilibili1': 'Bilibili',
+};
+const _siteHosts = {
+  'youku': {'v.youku.com'},
+  'qq': {'v.qq.com', 'm.v.qq.com'},
+  'qiyi': {'www.iqiyi.com', 'm.iqiyi.com'},
+  'imgo': {'www.mgtv.com', 'm.mgtv.com'},
+  'bilibili1': {'www.bilibili.com', 'm.bilibili.com', 'bilibili.com'},
 };
 
 /// Extract only public page identifiers. No NAS URL, local file, signed media
@@ -39,20 +47,10 @@ Uri cinemaDirectDanmakuPage(String value) {
       value.length > 2048) {
     throw const FormatException('弹幕平台链接无效');
   }
-  final host = uri.host.toLowerCase();
-  const hosts = {
-    'v.qq.com',
-    'm.v.qq.com',
-    'v.youku.com',
-    'www.iqiyi.com',
-    'm.iqiyi.com',
-    'www.mgtv.com',
-    'm.mgtv.com',
-    'www.bilibili.com',
-    'm.bilibili.com',
-    'bilibili.com',
-  };
-  if (!hosts.contains(host)) throw const FormatException('弹幕平台不受支持');
+  final host = uri.host == 'w.mgtv.com' ? 'www.mgtv.com' : uri.host;
+  if (!_siteHosts.values.any((hosts) => hosts.contains(host))) {
+    throw const FormatException('弹幕平台不受支持');
+  }
   var path = uri.path;
   if (host == 'v.youku.com' && path == '/video') {
     final id = uri.queryParameters['vid'] ?? '';
@@ -64,12 +62,27 @@ Uri cinemaDirectDanmakuPage(String value) {
   if (path.length > 512 || path.length < 4 || path.contains('..')) {
     throw const FormatException('弹幕视频编号无效');
   }
-  return Uri(scheme: 'https', host: host, path: path);
+  final page = uri.queryParameters['p'];
+  final multipart =
+      _siteHosts['bilibili1']!.contains(host) &&
+      path.startsWith('/video/') &&
+      RegExp(r'^[1-9]\d{0,2}$').hasMatch(page ?? '');
+  return Uri(
+    scheme: 'https',
+    host: host,
+    path: path,
+    queryParameters: multipart ? {'p': page!} : null,
+  );
 }
 
-class _PublicEpisode {
-  const _PublicEpisode(this.site, this.url);
-  final String site, url;
+String? _cataloguePage(Object? value, String site) {
+  if (value is! String) return null;
+  try {
+    final page = cinemaDirectDanmakuPage(value);
+    return _siteHosts[site]!.contains(page.host) ? page.toString() : null;
+  } on FormatException {
+    return null;
+  }
 }
 
 class CinemaDirectDanmakuComments {
@@ -200,10 +213,12 @@ class CinemaDirectDanmakuClient implements CinemaDanmakuMatcher {
     Dio? dio,
     this.initialPosition = 0,
     this.providers,
+    this.catalogueSearch,
   }) : _dio = dio ?? DioFactory.createForConfig(_networkConfig());
   final Dio _dio;
   final double initialPosition;
   final Set<String>? providers;
+  final Future<List<dynamic>> Function(String)? catalogueSearch;
   final _timelines = <CinemaDanmakuTimeline>[];
   bool _closed = false;
   static NetworkConfig _networkConfig() {
@@ -306,15 +321,167 @@ class CinemaDirectDanmakuClient implements CinemaDanmakuMatcher {
       throw const FormatException('公开片名或集数无效');
     }
     onProgress?.call('正在查找 ${query.label} 的平台弹幕');
-    final keyword = query.showEpisode == null && query.series && query.season > 1
-        ? '$title 第${query.season}季'
-        : cinemaMediaBaseTitle(title);
-    List raw = const [];
-    // The public catalogue can return code=0 with an empty longData from a
-    // stale edge cache. Retry that response once with a fresh cache key; never
-    // loosen title/year identity or substitute short videos to fill the gap.
-    for (var attempt = 0; attempt < 2; attempt++) {
+    final terms = {
+      ...query.searchTerms,
+      if (query.season > 1) cinemaMediaBaseTitle(title),
+    };
+    final triedPages = <String>{};
+    var failed = false;
+    CinemaLogvarSelection? emptyWindow;
+    for (final keyword in terms) {
       _check(cancelToken);
+      List<dynamic> raw;
+      try {
+        raw =
+            await (catalogueSearch?.call(keyword) ??
+                searchCatalogue(keyword, cancelToken));
+      } catch (_) {
+        _check(cancelToken);
+        failed = true;
+        continue;
+      }
+      _check(cancelToken);
+      final matches = <({CinemaLogvarWork work, Map row})>[];
+      for (final row in raw.take(100).whereType<Map>()) {
+        final aliases = row['titlealias'];
+        final work = CinemaLogvarWork(
+          id: int.tryParse('${row['id']}') ?? 1,
+          title: '${row['titleTxt'] ?? ''}',
+          type: '${row['cat_name'] ?? ''}',
+          year: cinemaCatalogYear('${row['year'] ?? ''}'),
+          source: '360kan',
+          aliases: [
+            if (aliases is String) ...cinemaTitleAliases(aliases),
+            if (aliases is List) ...aliases.whereType<String>(),
+            if (row['titleTxt'] == '后宫甄嬛传') '甄嬛传',
+          ],
+        );
+        if (cinemaLogvarWorkMatches(query, work)) {
+          matches.add((work: work, row: row));
+        }
+      }
+      if (query.year.isEmpty &&
+          matches
+                  .map((r) => r.work.year)
+                  .where((v) => v.isNotEmpty)
+                  .toSet()
+                  .length >
+              1) {
+        throw const FormatException('找到不同年份的同名作品，未自动加载以免匹配错误');
+      }
+      if (!query.series) {
+        final dub = cinemaMediaDub(title);
+        int rank(CinemaLogvarWork work) =>
+            cinemaMediaDub(work.title) == dub ? 0 : 1;
+        matches.sort((a, b) => rank(a.work).compareTo(rank(b.work)));
+      }
+      for (final site in cinemaDirectDanmakuProviders.keys.where(
+        (id) => providers?.contains(id) ?? true,
+      )) {
+        final listed = matches.where(
+          (candidate) => _siteListed(candidate.row, site),
+        );
+        final visited = <String>{};
+        final pages = <String, CinemaLogvarWork>{};
+        for (final candidate in listed.take(4)) {
+          _check(cancelToken);
+          final row = candidate.row;
+          final key = jsonEncode([
+            site,
+            row['en_id'],
+            row['id'],
+            candidate.work.title,
+            candidate.work.year,
+            _siteValue(row['playlinks'], site),
+          ]);
+          if (!visited.add(key)) continue;
+          try {
+            final page = await _episode(row, site, query, cancelToken);
+            if (page != null) pages[page] = candidate.work;
+          } catch (_) {
+            _check(cancelToken);
+            failed = true;
+          }
+        }
+        // Matching releases can expose different edits. Do not use an
+        // arbitrary row when the provider still has two possible episodes.
+        final options = pages.length <= 1
+            ? pages.entries.toList()
+            : <MapEntry<String, CinemaLogvarWork>>[];
+        if (pages.length > 1 && !query.series) {
+          final dub = cinemaMediaDub(title);
+          final same = pages.entries
+              .where((page) => cinemaMediaDub(page.value.title) == dub)
+              .toList();
+          final others = pages.entries
+              .where((page) => cinemaMediaDub(page.value.title) != dub)
+              .toList();
+          if (same.length == 1) {
+            options.add(same.single);
+            if (others.length == 1) options.add(others.single);
+          }
+        }
+        for (final page in options) {
+          if (!triedPages.add(page.key)) continue;
+          try {
+            onProgress?.call(
+              '正在获取${cinemaDirectDanmakuProviders[site]} · ${query.episodeLabel}弹幕',
+            );
+            final comments = await loadPage(
+              page.key,
+              token: cancelToken,
+              episodeNumber: query.series && query.showEpisode == null
+                  ? query.episode
+                  : null,
+            );
+            if (comments.entries.isEmpty && comments.timeline == null) continue;
+            final selection = CinemaLogvarSelection(
+              page.value,
+              CinemaLogvarEpisode(
+                query.episode,
+                query.episodeLabel,
+                query.episode,
+              ),
+              comments.entries,
+              comments.duration,
+              provider: cinemaDirectDanmakuProviders[site]!,
+              partial: comments.partial,
+              timeline: comments.timeline,
+              windowStart: comments.windowStart,
+              windowEnd: comments.windowEnd,
+            );
+            if (comments.entries.isEmpty) {
+              emptyWindow ??= selection;
+              continue;
+            }
+            for (final other in _timelines) {
+              if (!identical(other, comments.timeline)) other.close();
+            }
+            return selection;
+          } catch (_) {
+            _check(cancelToken);
+            failed = true;
+          }
+        }
+      }
+    }
+    if (emptyWindow != null) {
+      for (final other in _timelines) {
+        if (!identical(other, emptyWindow.timeline)) other.close();
+      }
+      return emptyWindow;
+    }
+    if (failed) throw const FormatException('平台弹幕暂时不可用，下次播放会自动重试');
+    return null;
+  }
+
+  Future<List<dynamic>> searchCatalogue(
+    String keyword,
+    CancelToken? token,
+  ) async {
+    // Some edge caches return a valid but empty longData. Retry that specific
+    // response once with a fresh cache key.
+    for (var attempt = 0; attempt < 2; attempt++) {
       final response = await _json(
         'https://api.so.360kan.com/index',
         query: {
@@ -326,208 +493,185 @@ class CinemaDirectDanmakuClient implements CinemaDanmakuMatcher {
           'tab': 'all',
           if (attempt > 0) '_': '${DateTime.now().microsecondsSinceEpoch}',
         },
-        token: cancelToken,
+        token: token,
       );
-      final data = response['data'];
-      final rows = data is Map && data['longData'] is Map
-          ? data['longData']['rows']
-          : null;
-      raw = rows is List ? rows : const [];
-      if (raw.isNotEmpty) break;
-      if (attempt == 0) onProgress?.call('正在复查平台电影与剧集目录');
-    }
-    final matches = <({CinemaLogvarWork work, Map row})>[];
-    for (final row in raw.take(100)) {
-      if (row is! Map) continue;
-      final work = CinemaLogvarWork(
-        id: int.tryParse('${row['id']}') ?? 1,
-        title: '${row['titleTxt'] ?? ''}',
-        type: '${row['cat_name'] ?? ''}',
-        year: '${row['year'] ?? ''}',
-        source: '360kan',
-      );
-      // Official long/short title, kept explicit rather than fuzzy substring matching.
-      final canonical = work.title == '后宫甄嬛传' && title == '甄嬛传'
-          ? CinemaLogvarWork(
-              id: work.id,
-              title: title,
-              type: work.type,
-              year: work.year,
-            )
-          : work;
-      if (cinemaLogvarWorkMatches(query, canonical)) {
-        matches.add((work: work, row: row));
+      final code = response['code'], data = response['data'];
+      if (code != null && '$code' != '0' ||
+          data is! Map ||
+          !data.containsKey('longData')) {
+        throw const FormatException('弹幕目录暂时不可用');
       }
+      final longData = data['longData'];
+      final rows = longData is Map ? longData['rows'] : null;
+      if (rows is List && rows.isNotEmpty) return rows;
     }
-    final dub = cinemaMediaDub(title);
-    if (!query.series) {
-      int rank(CinemaLogvarWork work) =>
-          cinemaMediaDub(work.title) == dub ? 0 : 1;
-      matches.sort((a, b) => rank(a.work).compareTo(rank(b.work)));
-    }
-    if (query.year.isEmpty &&
-        matches
-                .map((r) => r.work.year)
-                .where((v) => v.isNotEmpty)
-                .toSet()
-                .length >
-            1) {
-      throw const FormatException('找到不同年份的同名作品，未自动加载以免匹配错误');
-    }
-    var failed = false;
-    CinemaLogvarSelection? emptyWindow;
-    for (final candidate in matches.take(3)) {
-      // Prefer a lightweight native JSON source; fall back to another exact work.
-      final links = candidate.row['playlinks'];
-      for (final site in cinemaDirectDanmakuProviders.keys.where(
-        (id) => providers?.contains(id) ?? true,
-      )) {
-        _check(cancelToken);
-        if (links is! Map ||
-            !(links[site] is String || query.showEpisode != null && links[site] is List)) continue;
-        try {
-          final page = await _episode(candidate.row, site, query, cancelToken);
-          if (page == null) continue;
-          onProgress?.call(
-            '正在获取${cinemaDirectDanmakuProviders[site]} · ${query.episodeLabel}弹幕',
-          );
-          final comments = await loadPage(
-            page.url,
-            token: cancelToken,
-            episodeNumber: query.series && query.showEpisode == null ? query.episode : null,
-          );
-          if (comments.entries.isEmpty && comments.timeline == null) continue;
-          final selection = CinemaLogvarSelection(
-            candidate.work,
-            CinemaLogvarEpisode(
-              query.episode,
-              query.episodeLabel,
-              query.episode,
-            ),
-            comments.entries,
-            comments.duration,
-            provider: cinemaDirectDanmakuProviders[site]!,
-            partial: comments.partial,
-            timeline: comments.timeline,
-            windowStart: comments.windowStart,
-            windowEnd: comments.windowEnd,
-          );
-          if (comments.entries.isEmpty) {
-            emptyWindow ??= selection;
-            continue;
-          }
-          for (final other in _timelines) {
-            if (!identical(other, comments.timeline)) other.close();
-          }
-          return selection;
-        } catch (e) {
-          _check(cancelToken);
-          failed = true;
-        }
-      }
-    }
-    if (emptyWindow != null) {
-      for (final other in _timelines) {
-        if (!identical(other, emptyWindow.timeline)) other.close();
-      }
-      return emptyWindow;
-    }
-    if (failed) throw const FormatException('已找到作品，平台弹幕暂时不可用；下次播放会自动重试');
-    return null;
+    return const [];
   }
 
-  Future<_PublicEpisode?> _episode(
+  static Object? _siteValue(Object? sites, String site) =>
+      sites is Map ? sites[site] : null;
+
+  static bool _siteListed(Map row, String site) =>
+      _siteValue(row['playlinks'], site) != null ||
+      row['seriesSite'] == site ||
+      _siteValue(row['playlinks_year'], site) != null;
+
+  String? _listedEpisode(
+    Object? value,
+    String site,
+    CinemaLogvarQuery query, {
+    bool numberedOnly = false,
+  }) {
+    if (value is! List || value.isEmpty) return null;
+    final rows = [
+      for (final item in value)
+        (
+          page: _cataloguePage(item is Map ? item['url'] : item, site),
+          title: item is Map ? '${item['name'] ?? item['title'] ?? ''}' : '',
+          number: item is Map
+              ? int.tryParse(
+                      '${item['playlink_num'] ?? item['episode'] ?? ''}',
+                    ) ??
+                    int.tryParse(
+                      RegExp(
+                            r'^cont_out_\d+_\d+_(\d+)$',
+                          ).firstMatch('${item['c']}')?[1] ??
+                          '',
+                    )
+              : null,
+        ),
+    ];
+    final labelled = rows.any(
+      (row) => row.number != null || row.title.isNotEmpty,
+    );
+    final matches = labelled
+        ? rows
+              .where((row) => query.matchesEpisode(row.title, row.number))
+              .toList()
+        : numberedOnly || query.episode > rows.length
+        ? []
+        : [rows[query.episode - 1]];
+    if (matches.length != 1) return null;
+    final page = matches.single.page;
+    return page != null && rows.where((row) => row.page == page).length == 1
+        ? page
+        : null;
+  }
+
+  Future<String?> _episode(
     Map row,
     String site,
     CinemaLogvarQuery query,
     CancelToken? token,
   ) async {
-    if (!query.series) return _PublicEpisode(site, '${row['playlinks'][site]}');
-    String? fromList(dynamic list) {
-      if (list is! List) return null;
-      if (query.episode > list.length) return null;
-      final item = list[query.episode - 1];
-      final value = item is Map ? item['url'] : item;
-      if (value is! String || !value.startsWith('http')) return null;
-      final normalized = cinemaDirectDanmakuPage(value);
-      // Some catalogues repeat a series landing page for every episode.
-      if (list.where((e) {
-            final v = e is Map ? e['url'] : e;
-            if (v is! String || !v.startsWith('http')) return false;
-            try {
-              return cinemaDirectDanmakuPage(v) == normalized;
-            } catch (_) {
-              return false;
-            }
-          }).length >
-          1) {
-        return null;
-      }
-      return value;
-    }
-
-    if (query.showEpisode case final show?) {
-      final id = '${row['en_id'] ?? ''}';
-      final links = row['playlinks'] as Map;
-      String? varietyPage(dynamic rows) {
-        if (rows is! List) return null;
-        final urls = <String>{};
-        for (final entry in rows.whereType<Map>()) {
-          final label = '${entry['pubdate'] ?? ''} ${entry['name'] ?? entry['title'] ?? ''}'.trim();
-          final url = entry['url'];
-          if (url is String && url.startsWith('https://') && query.matchesEpisode(label)) urls.add(url);
-        }
-        return urls.length == 1 ? urls.single : null;
-      }
-      if (RegExp(r'^[a-zA-Z0-9_-]{1,80}$').hasMatch(id)) {
-        final yearsBySite = row['playlinks_year'];
-        final available = yearsBySite is Map ? yearsBySite[site] : null;
-        final years = show.day.isNotEmpty ? [show.day.substring(0, 4)] :
-            available is List && available.isNotEmpty
-            ? available.map((year) => year.toString()).where((year) => RegExp(r'^\d{4}$').hasMatch(year)).toSet()
-            : [query.year];
-        final catalogue = <dynamic>[];
-        for (final year in years) {
-          final detail = await _json('https://api.web.360kan.com/v1/detail',
-              query: {'cat': '${row['cat_id'] ?? 3}', 'id': id, 'site': site,
-                if (year.isNotEmpty) 'year': year}, token: token);
-          final data = detail['data'];
-          if (data is Map && data['defaultepisode'] is List) catalogue.addAll(data['defaultepisode'] as List);
-        }
-        if (catalogue.isNotEmpty) {
-          final url = varietyPage(catalogue);
-          return url == null ? null : _PublicEpisode(site, url);
-        }
-      }
-      final url = varietyPage(links[site]);
-      return url == null ? null : _PublicEpisode(site, url);
-    }
-    if (row['seriesSite'] == site) {
-      final direct = fromList(row['seriesPlaylinks']);
-      if (direct != null) return _PublicEpisode(site, direct);
-    }
-    final cat = '${row['cat_id'] ?? (row['cat_name'] == '动漫' ? 4 : 2)}';
+    final links = _siteValue(row['playlinks'], site);
+    if (!query.series) return _cataloguePage(links, site);
     final id = '${row['en_id'] ?? ''}';
-    if (!RegExp(r'^[a-zA-Z0-9_-]{1,80}$').hasMatch(id)) return null;
-    final response = await _json(
-      'https://api.so.360kan.com/episodesv2',
-      query: {
-        'v_ap': '1',
-        's': jsonEncode([
-          {'cat_id': cat, 'ent_id': id, 'site': site},
-        ]),
-      },
-      token: token,
-    );
-    final rows = response['data'];
-    if (rows is List && rows.isNotEmpty && rows.first is Map) {
-      final series = rows.first['seriesHTML'];
-      if (series is Map) {
-        final value = fromList(
-          series['seriesPlaylinks'] ?? series['series_playlinks'],
-        );
-        if (value != null) return _PublicEpisode(site, value);
+    final validId = RegExp(r'^[a-zA-Z0-9_-]{1,80}$').hasMatch(id);
+    if (query.showEpisode case final show?) {
+      Set<String> varietyPages(Object? rows) {
+        if (rows is! List) return {};
+        final pages = <String>{}, namedPages = <String>{};
+        for (final entry in rows.whereType<Map>()) {
+          final page = _cataloguePage(entry['url'], site);
+          if (page == null) continue;
+          final name = '${entry['name'] ?? entry['title'] ?? ''}';
+          final date = '${entry['pubdate'] ?? ''}';
+          if (!query.matchesBroadcast(
+            name,
+            date: date,
+            collection: '${row['titleTxt'] ?? ''}',
+          )) {
+            continue;
+          }
+          pages.add(page);
+          final clip = show.clip;
+          if (clip.isNotEmpty &&
+              cinemaPunctuationKey(clip) ==
+                  cinemaPunctuationKey(CinemaShowEpisode(name).clip)) {
+            namedPages.add(page);
+          }
+        }
+        return namedPages.isNotEmpty ? namedPages : pages;
       }
+
+      final inline = varietyPages(links);
+      if (inline.length == 1 || !validId) {
+        return inline.length == 1 ? inline.single : null;
+      }
+      final available = _siteValue(row['playlinks_year'], site);
+      final years = show.day.isNotEmpty
+          ? [show.day.substring(0, 4)]
+          : {
+                  query.year,
+                  if (available is List)
+                    ...available.map((year) => cinemaCatalogYear('$year')),
+                }
+                .where((year) => RegExp(r'^(?:19|20)\d{2}$').hasMatch(year))
+                .take(3)
+                .toList();
+      Object? failure;
+      final results = await Future.wait([
+        for (final year in years.isEmpty ? [''] : years)
+          () async {
+            try {
+              final response = await _json(
+                'https://api.web.360kan.com/v1/detail',
+                query: {
+                  'cat': '${row['cat_id'] ?? 3}',
+                  'id': id,
+                  'site': site,
+                  if (year.isNotEmpty) 'year': year,
+                },
+                token: token,
+              );
+              final data = response['data'];
+              return varietyPages(data is Map ? data['defaultepisode'] : null);
+            } catch (error) {
+              _check(token);
+              failure = error;
+              return <String>{};
+            }
+          }(),
+      ]);
+      final pages = {for (final result in results) ...result};
+      if (pages.isEmpty && failure != null) throw failure!;
+      return pages.length == 1 ? pages.single : null;
+    }
+    final inline = _listedEpisode(
+      row['seriesSite'] == site ? row['seriesPlaylinks'] : links,
+      site,
+      query,
+    );
+    if (inline != null || !validId) return inline;
+    final cat = '${row['cat_id'] ?? (row['cat_name'] == '动漫' ? 4 : 2)}';
+    Object? listError;
+    try {
+      final response = await _json(
+        'https://api.so.360kan.com/episodesv2',
+        query: {
+          'v_ap': '1',
+          's': jsonEncode([
+            {'cat_id': cat, 'ent_id': id, 'site': site},
+          ]),
+        },
+        token: token,
+      );
+      final rows = response['data'];
+      if (rows is List && rows.isNotEmpty && rows.first is Map) {
+        final series = rows.first['seriesHTML'];
+        if (series is Map) {
+          final page = _listedEpisode(
+            series['seriesPlaylinks'] ?? series['series_playlinks'],
+            site,
+            query,
+          );
+          if (page != null) return page;
+        }
+      }
+    } catch (error) {
+      _check(token);
+      listError = error;
     }
     final start = ((query.episode - 1) ~/ 200) * 200 + 1;
     final detail = await _json(
@@ -541,21 +685,13 @@ class CinemaDirectDanmakuClient implements CinemaDanmakuMatcher {
       },
       token: token,
     );
-    final d = detail['data'];
-    final episodes = d is Map && d['allepidetail'] is Map
-        ? d['allepidetail'][site]
-        : null;
-    final choices = episodes is List
-        ? episodes
-              .whereType<Map>()
-              .where(
-                (e) => int.tryParse('${e['playlink_num']}') == query.episode,
-              )
-              .toList()
-        : <Map>[];
-    return choices.length == 1 && choices.single['url'] is String
-        ? _PublicEpisode(site, choices.single['url'])
-        : null;
+    final data = detail['data'];
+    final episodes = _siteValue(
+      data is Map ? data['allepidetail'] : null,
+      site,
+    );
+    if (episodes == null && listError != null) throw listError;
+    return _listedEpisode(episodes, site, query, numberedOnly: true);
   }
 
   /// Public for platform diagnostics; normal playback uses validated catalogue matching.
@@ -1017,7 +1153,10 @@ class CinemaDirectDanmakuClient implements CinemaDanmakuMatcher {
   ) async {
     final client = BilibiliDanmakuClient(dio: _dio);
     final video = await client.video(page.toString(), cancelToken: token);
-    final choices = episodeNumber == null
+    final hasExactPage =
+        page.queryParameters.containsKey('p') ||
+        RegExp(r'^/bangumi/play/ep\d+').hasMatch(page.path);
+    final choices = episodeNumber == null || hasExactPage
         ? [video.pages[video.selectedIndex]]
         : video.pages.where((p) => p.episodeNumber == episodeNumber).toList();
     if (choices.length != 1) {

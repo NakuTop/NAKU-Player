@@ -13,18 +13,23 @@ enum CinemaShowSection {
 }
 
 class CinemaShowEpisode {
-  CinemaShowEpisode(String raw, {bool bonusCollection = false})
-    : text = cinemaIdentityTypography(raw).trim(),
-      _bonus = bonusCollection;
+  CinemaShowEpisode(
+    String raw, {
+    bool bonusCollection = false,
+    String broadcastDate = '',
+  }) : text = cinemaIdentityTypography(raw).trim(),
+       _broadcastDate = broadcastDate,
+       _bonus = bonusCollection;
 
   final String text;
   final bool _bonus;
+  final String _broadcastDate;
   static final _date = RegExp(
     r'(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)',
   );
   static final _issue = RegExp(r'第\s*(\d{1,3})\s*期');
   static final _providerOrdinal = RegExp(
-    r'^第\s*\d+\s*集[\s:·._-]*(?=(?:第\s*)?(?:19|20)\d{6}(?!\d))',
+    r'^第\s*\d+\s*集[\s:·._-]*(?=(?:第\s*)?(?:\d{1,3}\s*期|(?:19|20)\d{6}(?!\d)))',
   );
   static final _repeatedIssue = RegExp(r'(第(\d{1,3})期)(?:\s*第\2期)+');
   static final _pure = RegExp('纯享版?|純享版?');
@@ -48,7 +53,10 @@ class CinemaShowEpisode {
       .toLowerCase()
       .replaceAll(RegExp(r'\s+'), '')
       .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
-  late final day = _date.stringMatch(_normalized) ?? '';
+  late final day =
+      _date.stringMatch(_normalized) ??
+      _date.stringMatch(searchText(_broadcastDate)) ??
+      '';
   late final issue = _issue.firstMatch(_normalized)?[1] ?? '';
   late final section = _pure.hasMatch(text)
       ? CinemaShowSection.pure
@@ -67,13 +75,15 @@ class CinemaShowEpisode {
       .trim();
   late final part =
       RegExp(
-        r'^[第期\s:：·（）()]*([上中下])(?=$|[\s:：·.（）()])',
+        r'^[第期\s:：·（）()]*([上中下])(?:半[场場期]|篇|集|部)?(?=$|[\s:：·.（）()_-])',
       ).firstMatch(_rest)?[1] ??
       '';
   late final clip = _rest
       .replaceFirst(RegExp(r'^(?:第期|期)'), '')
       .replaceFirst(
-        part.isEmpty ? RegExp(r'(?!)') : RegExp('^[\\s:：·（）()]*$part'),
+        part.isEmpty
+            ? RegExp(r'(?!)')
+            : RegExp('^[\\s:：·（）()]*$part(?:半[场場期]|篇|集|部)?'),
         '',
       )
       .replaceAll(RegExp(r'^[\s:：·.（）()_-]+|[\s:：·.（）()_-]+$'), '')

@@ -60,6 +60,139 @@ Map<String, dynamic> series({
 
 void main() {
   test(
+    'falls back to a known alias and uses explicit episode labels',
+    () async {
+      final adapter = _Adapter((request) {
+        if (request.uri.path == '/index') {
+          if (request.queryParameters['kw'] == '西方世界 第2季') {
+            return catalogue([series(title: '西方世界 第一季')]);
+          }
+          expect(request.queryParameters['kw'], 'Westworld 第2季');
+          return catalogue([
+            series(
+              title: 'Westworld 第二季',
+              links: [
+                {
+                  'name': '第2集预告',
+                  'episode': 2,
+                  'url': 'https://v.qq.com/x/cover/fixture/trailer00021.html',
+                },
+                {
+                  'name': '第3集',
+                  'episode': 2,
+                  'url': 'https://v.qq.com/x/cover/fixture/episode00003.html',
+                },
+                {
+                  'name': '第２集',
+                  'episode': 3,
+                  'url': 'https://v.qq.com/x/cover/fixture/episode00002.html',
+                },
+              ],
+            ),
+          ]);
+        }
+        expect(request.uri.path, contains('episode00002'));
+        if (request.uri.path.contains('/base/')) {
+          return {
+            'segment_index': {
+              '0': {'segment_name': 't/v1/0/30000'},
+            },
+          };
+        }
+        return {
+          'barrage_list': [
+            {'time_offset': '2000', 'content': '第二集'},
+          ],
+        };
+      });
+      final client = CinemaDirectDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      final result = await client.match(
+        CinemaLogvarQuery.parse(
+          '西方世界 第２季',
+          aliases: 'Westworld / 西部世界',
+          category: '美剧',
+          episodeName: '第２集',
+          year: '2024',
+        ),
+      );
+      expect(result?.entries.single.message, '第二集');
+      expect(
+        adapter.requests.where((request) => request.uri.path == '/index'),
+        hasLength(2),
+      );
+    },
+  );
+
+  test(
+    'numbered detail catalogue survives a failed series directory',
+    () async {
+      final adapter = _Adapter((request) {
+        if (request.uri.path == '/index') return catalogue([series(links: [])]);
+        if (request.uri.path == '/episodesv2') {
+          return ResponseBody.fromString('', 503);
+        }
+        if (request.uri.path == '/v1/detail') {
+          return {
+            'data': {
+              'allepidetail': {
+                'qq': [
+                  {
+                    'playlink_num': '2',
+                    'url': 'https://v.qq.com/x/cover/fixture/episode00002.html',
+                  },
+                  {
+                    'playlink_num': '1',
+                    'url': 'https://v.qq.com/x/cover/fixture/episode00001.html',
+                  },
+                ],
+              },
+            },
+          };
+        }
+        expect(request.uri.path, contains('episode00002'));
+        if (request.uri.path.contains('/base/')) {
+          return {
+            'segment_index': {
+              '0': {'segment_name': 't/v1/0/30000'},
+            },
+          };
+        }
+        return {
+          'barrage_list': [
+            {'time_offset': '2000', 'content': '备用目录第二集'},
+          ],
+        };
+      });
+      final client = CinemaDirectDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      final result = await client.match(
+        const CinemaLogvarQuery(title: '自写剧', series: true, episode: 2),
+      );
+      expect(result?.entries.single.message, '备用目录第二集');
+    },
+  );
+
+  test('platform page normalization retains only the Bilibili part number', () {
+    expect(
+      cinemaDirectDanmakuPage(
+        'https://www.bilibili.com/video/BV12345678?p=3&token=removed',
+      ).toString(),
+      'https://www.bilibili.com/video/BV12345678?p=3',
+    );
+    expect(
+      cinemaDirectDanmakuPage(
+        'https://w.mgtv.com/b/123456/123456.html?trace=removed',
+      ).toString(),
+      'https://www.mgtv.com/b/123456/123456.html',
+    );
+  });
+
+  test(
     'dub labels normalize the lookup and prefer the same dubbed movie',
     () async {
       for (final edition in ['普通话版', '国语版', '粤语版']) {

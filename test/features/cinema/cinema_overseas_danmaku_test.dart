@@ -124,7 +124,7 @@ Object _aiFixture(RequestOptions o) {
 }
 
 Object _rrFixture(RequestOptions o) {
-  if (o.uri.host == 'api.pleasfun.com') {
+  if (o.uri.path.contains('/search/')) {
     return {
       'code': '0000',
       'data': {
@@ -360,6 +360,85 @@ void main() {
     },
   );
   test(
+    'aiyifan finds a confirmed alias and deduplicates the exact episode ID',
+    () async {
+      final terms = <String>[];
+      final adapter = _Adapter((o) {
+        if (o.uri.path.endsWith('GetTitleGetData')) {
+          final term = jsonDecode(o.data as String)['SearchCriteria'] as String;
+          terms.add(term);
+          if (term.startsWith('样例剧')) {
+            return _ok([
+              {'mediaKey': 'other', 'title': '样例剧第一季'},
+            ]);
+          }
+        }
+        if (o.uri.path.endsWith('VideoChooseGather')) {
+          final requested = jsonDecode(o.data as String);
+          expect(requested['mediaKey'], 'work1');
+          return _ok([
+            {'episodeKey': 'e2', 'episodeTitle': '02', 'uniqueID': 202},
+            {'episodeKey': 'e2', 'episodeTitle': '第2集', 'uniqueID': 202},
+            {'episodeKey': 'trailer', 'episodeTitle': '预告', 'uniqueID': 999},
+          ]);
+        }
+        return _aiFixture(o);
+      });
+      final client = CinemaOverseasDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      final result = await client.matchAiyifan(
+        const CinemaLogvarQuery(
+          title: '样例剧',
+          aliases: ['Sample Drama'],
+          series: true,
+          season: 2,
+          episode: 2,
+          year: '2024',
+        ),
+      );
+      expect(result?.work.title, '样例剧第二季');
+      expect(result?.entries.single.message, '第二集');
+      expect(terms, ['样例剧 第2季', '样例剧', 'Sample Drama 第2季']);
+      expect(
+        adapter.calls.where((o) => o.uri.path.endsWith('briefsearch')).length,
+        1,
+      );
+    },
+  );
+
+  test('aiyifan does not treat a standalone trailer as the film', () async {
+    final adapter = _Adapter((o) {
+      if (o.uri.path.endsWith('GetTitleGetData')) {
+        return _ok([
+          {'mediaKey': 'work1', 'title': '样例电影', 'mediaType': '电影'},
+        ]);
+      }
+      if (o.uri.path.endsWith('VideoChooseGather')) {
+        return _ok([
+          {'episodeTitle': '预告', 'uniqueID': 999},
+        ]);
+      }
+      return _aiFixture(o);
+    });
+    final client = CinemaOverseasDanmakuClient(
+      dio: Dio()..httpClientAdapter = adapter,
+    );
+    addTearDown(client.close);
+    expect(
+      await client.matchAiyifan(
+        const CinemaLogvarQuery(title: '样例电影', year: '2024'),
+      ),
+      isNull,
+    );
+    expect(
+      adapter.calls.any((o) => o.uri.path.endsWith('GetBarrages')),
+      isFalse,
+    );
+  });
+
+  test(
     'aiyifan does not use site insertion date as release year or choose a remake',
     () async {
       var comments = 0;
@@ -451,6 +530,116 @@ void main() {
       );
     },
   );
+  test(
+    'renren skips unrelated directory rows and keeps alternate verified title searches',
+    () async {
+      final searches = <(String, String)>[];
+      final adapter = _Adapter((o) {
+        if (o.uri.path.contains('/search/')) {
+          final term = o.uri.queryParameters['keywords']!;
+          searches.add((o.uri.host, term));
+          if (o.uri.host == 'api.cluuid.cn' &&
+              term.startsWith('Sample Drama')) {
+            return {
+              'code': '0000',
+              'data': [
+                {'id': 11, 'title': '样例剧第二季', 'year': 2024, 'classify': 'TV'},
+              ],
+            };
+          }
+          return {
+            'code': '0000',
+            'data': {
+              'seasonList': [
+                {'id': 12, 'title': '样例剧第一季', 'year': 2020, 'classify': 'TV'},
+              ],
+            },
+          };
+        }
+        if (o.uri.path.endsWith('/details')) {
+          expect(o.uri.queryParameters['seriesId'], '11');
+        }
+        return _rrFixture(o);
+      });
+      final client = CinemaOverseasDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      final result = await client.matchRenren(
+        const CinemaLogvarQuery(
+          title: '样例剧',
+          aliases: ['Sample Drama'],
+          series: true,
+          season: 2,
+          episode: 2,
+          year: '2024',
+        ),
+      );
+      expect(result?.entries.single.message, '第二集弹幕');
+      expect(searches, [
+        ('api.pleasfun.com', '样例剧 第2季'),
+        ('api.cluuid.cn', '样例剧 第2季'),
+        ('api.pleasfun.com', '样例剧'),
+        ('api.cluuid.cn', '样例剧'),
+        ('api.pleasfun.com', 'Sample Drama 第2季'),
+        ('api.cluuid.cn', 'Sample Drama 第2季'),
+      ]);
+    },
+  );
+
+  test(
+    'renren tries another comment host after a 404 or an empty response',
+    () async {
+      final adapter = _Adapter((o) {
+        if (o.uri.host == 'static-dm.qwdjapp.com') {
+          return ResponseBody.fromString('', 404);
+        }
+        if (o.uri.host == 'static-dm.lequkeji.com') return [];
+        return _rrFixture(o);
+      });
+      final client = CinemaOverseasDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      final result = await client.matchRenren(query);
+      expect(result?.entries.single.message, '第二集弹幕');
+      expect(
+        adapter.calls
+            .where((o) => o.uri.path.endsWith('/sid2'))
+            .map((o) => o.uri.host),
+        [
+          'static-dm.qwdjapp.com',
+          'static-dm.lequkeji.com',
+          'static-dm.rrmj.plus',
+        ],
+      );
+    },
+  );
+
+  test(
+    'renren reports inaccessible comment hosts as a retryable failure',
+    () async {
+      final adapter = _Adapter((o) {
+        if (o.uri.host.startsWith('static-dm.')) {
+          return ResponseBody.fromString(
+            '',
+            o.uri.host == 'static-dm.qwdjapp.com' ? 404 : 503,
+          );
+        }
+        return _rrFixture(o);
+      });
+      final client = CinemaOverseasDanmakuClient(
+        dio: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(client.close);
+      await expectLater(client.matchRenren(query), throwsFormatException);
+      expect(
+        adapter.calls.where((o) => o.uri.path.endsWith('/sid2')).length,
+        3,
+      );
+    },
+  );
+
   test(
     'renren cannot match a generic English alias to the wrong season',
     () async {

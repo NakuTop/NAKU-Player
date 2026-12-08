@@ -2513,6 +2513,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             episodeName: _subtitleNameForEpisode(episode),
             fallbackEpisode: episodeIndex + 1,
             year: selectedTitle.year,
+            aliases: selectedTitle.aliases,
           ),
         );
         candidate.subtitleAutoSync = CinemaSubtitleAutoSync(
@@ -3477,6 +3478,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         episodeName: _subtitleEpisodeName,
         fallbackEpisode: _episodeIndex + 1,
         year: _title.year,
+        aliases: _title.aliases,
       ),
     );
     if (mounted) setState(() {});

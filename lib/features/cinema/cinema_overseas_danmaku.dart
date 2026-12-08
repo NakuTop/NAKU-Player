@@ -158,7 +158,7 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
         bytes.add(part);
       }
       _check(token);
-      if (response.statusCode == 404) return const [];
+      if (response.statusCode == 404) return null;
       final raw = bytes.takeBytes();
       if (response.statusCode == 403) {
         final text = utf8.decode(raw, allowMalformed: true);
@@ -286,28 +286,53 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
     }
   }
 
-  bool _matches(
+  Iterable<String> _searchTerms(CinemaLogvarQuery query) sync* {
+    final terms = query.searchTerms.toList(growable: false);
+    if (terms.isEmpty) return;
+    final base = query.title.trim();
+    yield* <String>{
+      terms.first,
+      if (base.length >= 2 &&
+          base.length <= 160 &&
+          !RegExp(r'[/\\\r\n]').hasMatch(base))
+        base,
+      ...terms.skip(1),
+    };
+  }
+
+  Map? _selectEpisode(
     CinemaLogvarQuery query,
-    CinemaLogvarWork work, [
-    Iterable<String> aliases = const [],
-  ]) {
-    if (cinemaLogvarWorkMatches(query, work)) return true;
-    final season = CinemaLogvarQuery.parse(work.title, category: '电视剧').season;
-    for (final alias in aliases) {
-      if (cinemaLogvarWorkMatches(
-        query,
-        CinemaLogvarWork(
-          id: work.id,
-          title: query.series ? '$alias 第$season季' : alias,
-          type: work.type,
-          source: work.source,
-          year: work.year,
-        ),
-      )) {
-        return true;
-      }
+    List<Map> rows, {
+    required String Function(Map) identity,
+    required String Function(Map) title,
+    required String collection,
+    int? Function(Map)? number,
+  }) {
+    final matches = <String, Map>{};
+    for (final row in rows) {
+      final key = identity(row), label = title(row);
+      if (!_identifier(key)) continue;
+      final exact = query.showEpisode != null
+          ? query.matchesBroadcast(
+              label,
+              date: '${row['pubdate'] ?? row['publishDate'] ?? ''}',
+              collection: collection,
+            )
+          : query.matchesEpisode(
+              label,
+              query.series ? number?.call(row) : query.episode,
+            );
+      if (exact) matches.putIfAbsent(key, () => row);
     }
-    return false;
+    if (matches.length == 1) return matches.values.single;
+    if (query.series || query.showEpisode != null) return null;
+    final main = matches.values.where(
+      (row) => RegExp(
+        r'^(?:正片|全片|完整版|feature film)$',
+        caseSensitive: false,
+      ).hasMatch(title(row)),
+    );
+    return main.length == 1 ? main.single : null;
   }
 
   List<({CinemaLogvarWork work, Map row})> _unambiguous(
@@ -331,11 +356,7 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
     String provider,
   ) => CinemaLogvarSelection(
     work,
-    CinemaLogvarEpisode(
-      _id(episodeId),
-      q.episodeLabel,
-      q.episode,
-    ),
+    CinemaLogvarEpisode(_id(episodeId), q.episodeLabel, q.episode),
     entries,
     0,
     provider: provider,
@@ -471,75 +492,108 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
   }) async {
     _check(cancelToken);
     onProgress?.call('正在查找爱一帆 · ${query.label}');
-    final data = await _aiCall(
-      'api/List/GetTitleGetData',
-      cancelToken,
-      body: {'SearchCriteria': query.title},
-    );
-    final rows = _rows(_map(data['data'])['list']);
-    final years = await _aiYears(query.title, cancelToken);
-    final matches = <({CinemaLogvarWork work, Map row})>[];
-    for (final row in rows.take(60)) {
-      final key = '${row['mediaKey'] ?? row['mediaId'] ?? ''}';
-      if (!_identifier(key)) continue;
-      final work = CinemaLogvarWork(
-        id: _id(key),
-        title: _text(row['title']),
-        type: '${row['mediaType'] ?? row['contentType'] ?? ''}',
-        year: years[key] ?? '',
-        source: 'aiyifan',
-      );
-      if (_matches(query, work)) matches.add((work: work, row: row));
-    }
-    for (final candidate in _unambiguous(query, matches)) {
-      _check(cancelToken);
-      final media = '${candidate.row['mediaKey'] ?? candidate.row['mediaId']}';
-      final response = await _aiCall(
-        'api/Video/VideoChooseGather',
+    final attempted = <int>{};
+    for (final term in _searchTerms(query)) {
+      final data = await _aiCall(
+        'api/List/GetTitleGetData',
         cancelToken,
-        body: {'mediaKey': media},
+        body: {'SearchCriteria': term},
       );
-      final eps = _rows(_map(response['data'])['list']);
-      final matching = eps
-          .where(
-            (e) =>
-                query.matchesEpisode(_text(e['episodeTitle'] ?? e['title'])), 
-          )
-          .toList();
-      final Map? ep = query.series
-          ? matching.length == 1
-                ? matching.single
-                : null
-          : eps.length == 1
-          ? eps.single
-          : null;
-      if (ep == null) continue;
-      var video = '${ep['uniqueID'] ?? ''}', type = '${ep['videoType'] ?? 1}';
-      if (!_identifier(video)) {
-        final key = '${ep['episodeKey'] ?? ''}';
+      final rows = _rows(_map(data['data'])['list']);
+      final matches = <({CinemaLogvarWork work, Map row})>[];
+      final found = <String>{};
+      for (final row in rows.take(60)) {
+        final key = '${row['mediaKey'] ?? row['mediaId'] ?? ''}';
         if (!_identifier(key)) continue;
-        final detail = await _aiCall(
-          'api/Video/VideoDetails',
-          cancelToken,
-          params: {'mediaKey': media, 'videoType': type, 'episodeKey': key},
+        final work = CinemaLogvarWork(
+          id: _id(key),
+          title: _text(row['title']),
+          type: '${row['mediaType'] ?? row['contentType'] ?? ''}',
+          source: 'aiyifan',
         );
-        final info = _map(_map(detail['data'])['detailInfo']);
-        video = '${info['uniqueID'] ?? ''}';
-        type = '${info['videoType'] ?? type}';
+        if (cinemaLogvarWorkMatches(query, work) && found.add(key)) {
+          matches.add((work: work, row: row));
+        }
       }
-      if (!_identifier(video) || !RegExp(r'^\d{1,3}$').hasMatch(type)) continue;
-      final comments = await _aiCall(
-        'api/Video/GetBarrages',
-        cancelToken,
-        params: {'mediaKey': media, 'videoId': video, 'videoType': type},
-      );
-      final entries = await _parseComments(
-        _rows(_map(comments['data'])['list']),
-        cancelToken,
-      );
-      if (entries.isNotEmpty) {
-        return _selection(query, candidate.work, video, entries, '爱一帆');
+      if (matches.every((value) => attempted.contains(value.work.id))) continue;
+      // The app's postTime is the date the listing was added, not the release.
+      final years = await _aiYears(term, cancelToken);
+      final verified = <({CinemaLogvarWork work, Map row})>[];
+      for (final candidate in matches) {
+        final old = candidate.work, row = candidate.row;
+        final work = CinemaLogvarWork(
+          id: old.id,
+          title: old.title,
+          type: old.type,
+          year: years['${row['mediaKey'] ?? row['mediaId']}'] ?? '',
+          source: old.source,
+        );
+        if (cinemaLogvarWorkMatches(query, work)) {
+          verified.add((work: work, row: row));
+        }
       }
+      final eligible = _unambiguous(query, verified);
+      if (verified.isNotEmpty && eligible.isEmpty) return null;
+      for (final candidate in eligible) {
+        if (!attempted.add(candidate.work.id)) continue;
+        final result = await _aiSelection(query, candidate, cancelToken);
+        if (result != null) return result;
+      }
+    }
+    return null;
+  }
+
+  Future<CinemaLogvarSelection?> _aiSelection(
+    CinemaLogvarQuery query,
+    ({CinemaLogvarWork work, Map row}) candidate,
+    CancelToken? cancelToken,
+  ) async {
+    _check(cancelToken);
+    final media = '${candidate.row['mediaKey'] ?? candidate.row['mediaId']}';
+    final response = await _aiCall(
+      'api/Video/VideoChooseGather',
+      cancelToken,
+      body: {'mediaKey': media},
+    );
+    final eps = _rows(_map(response['data'])['list']);
+    final ep = _selectEpisode(
+      query,
+      eps,
+      identity: (row) {
+        final video = '${row['uniqueID'] ?? ''}';
+        return _identifier(video) ? video : '${row['episodeKey'] ?? ''}';
+      },
+      title: (row) => _text(row['episodeTitle'] ?? row['title']),
+      collection: candidate.work.title,
+    );
+    if (ep == null) return null;
+    var video = '${ep['uniqueID'] ?? ''}', type = '${ep['videoType'] ?? 1}';
+    final videoType = RegExp(r'^\d{1,3}$');
+    if (!videoType.hasMatch(type)) return null;
+    if (!_identifier(video)) {
+      final key = '${ep['episodeKey'] ?? ''}';
+      if (!_identifier(key)) return null;
+      final detail = await _aiCall(
+        'api/Video/VideoDetails',
+        cancelToken,
+        params: {'mediaKey': media, 'videoType': type, 'episodeKey': key},
+      );
+      final info = _map(_map(detail['data'])['detailInfo']);
+      video = '${info['uniqueID'] ?? ''}';
+      type = '${info['videoType'] ?? type}';
+    }
+    if (!_identifier(video) || !videoType.hasMatch(type)) return null;
+    final comments = await _aiCall(
+      'api/Video/GetBarrages',
+      cancelToken,
+      params: {'mediaKey': media, 'videoId': video, 'videoType': type},
+    );
+    final entries = await _parseComments(
+      _rows(_map(comments['data'])['list']),
+      cancelToken,
+    );
+    if (entries.isNotEmpty) {
+      return _selection(query, candidate.work, video, entries, '爱一帆');
     }
     return null;
   }
@@ -597,8 +651,12 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
     return _map(data['data']);
   }
 
-  Future<List<Map>> _rrSearch(String title, CancelToken? token) async {
-    final result = <Map>[];
+  Future<List<({CinemaLogvarWork work, Map row})>> _rrSearch(
+    CinemaLogvarQuery query,
+    String title,
+    Set<int> attempted,
+    CancelToken? token,
+  ) async {
     var validResponse = false;
     for (final host in ['api.pleasfun.com', 'api.cluuid.cn']) {
       _check(token);
@@ -633,6 +691,7 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
         if (response['code'] != '0000') continue;
         validResponse = true;
         final data = response['data'];
+        final result = <Map>[];
         if (data is List) result.addAll(_rows(data));
         if (data is Map) {
           result.addAll(_rows(data['seasonList']));
@@ -641,13 +700,36 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
             result.addAll(_rows(series['seasonList']));
           }
         }
-        if (result.isNotEmpty) break;
+        final matches = <({CinemaLogvarWork work, Map row})>[];
+        final seen = <String>{};
+        for (final row in result.take(100)) {
+          final id = '${row['id'] ?? ''}';
+          if (!_identifier(id)) continue;
+          final work = CinemaLogvarWork(
+            id: _id(id),
+            title: [
+              row['title'],
+              row['alias'],
+              row['name'],
+            ].map(_text).firstWhere((v) => v.isNotEmpty, orElse: () => ''),
+            year: '${row['year'] ?? ''}',
+            type: '${row['classify'] ?? row['cat'] ?? ''}',
+            source: 'renren',
+            aliases: _rrAliases(row).toList(growable: false),
+          );
+          if (cinemaLogvarWorkMatches(query, work) && seen.add(id)) {
+            matches.add((work: work, row: row));
+          }
+        }
+        if (matches.any((entry) => !attempted.contains(entry.work.id))) {
+          return matches;
+        }
       } catch (_) {
         _check(token);
       }
     }
     if (!validResponse) throw const FormatException('人人视频目录暂时无法连接');
-    return result;
+    return const [];
   }
 
   Iterable<String> _rrAliases(Map row) sync* {
@@ -673,114 +755,107 @@ class CinemaOverseasDanmakuClient implements CinemaDanmakuMatcher {
   }) async {
     _check(cancelToken);
     onProgress?.call('正在查找人人视频 · ${query.label}');
-    final rows = await _rrSearch(query.title, cancelToken);
-    final matches = <({CinemaLogvarWork work, Map row})>[];
-    final seen = <String>{};
-    for (final row in rows.take(100)) {
-      final id = '${row['id'] ?? ''}';
-      if (!_identifier(id) || !seen.add(id)) continue;
-      final work = CinemaLogvarWork(
-        id: _id(id),
-        title: [
-          row['title'],
-          row['alias'],
-          row['name'],
-        ].map(_text).firstWhere((v) => v.isNotEmpty, orElse: () => ''),
-        year: '${row['year'] ?? ''}',
-        type: '${row['classify'] ?? row['cat'] ?? ''}',
-        source: 'renren',
-      );
-      if (_matches(query, work, _rrAliases(row))) {
-        matches.add((work: work, row: row));
+    final attempted = <int>{};
+    for (final term in _searchTerms(query)) {
+      final matches = await _rrSearch(query, term, attempted, cancelToken);
+      final eligible = _unambiguous(query, matches);
+      if (matches.isNotEmpty && eligible.isEmpty) return null;
+      for (final candidate in eligible) {
+        if (!attempted.add(candidate.work.id)) continue;
+        final result = await _rrSelection(query, candidate, cancelToken);
+        if (result != null) return result;
       }
     }
-    for (final candidate in _unambiguous(query, matches)) {
-      _check(cancelToken);
-      final series = '${candidate.row['id']}';
-      final params = <String, dynamic>{
-        'isAgeLimit': 'false',
-        'seriesId': series,
-        'episodeId': '',
-        'clarity': 'HD',
-        'caption': '0',
-        'hevcOpen': '1',
-      };
-      final detail = await _rrTv('/qwtv/drama/details', params, cancelToken);
-      final info = _map(detail['dramaInfo']);
-      final work = CinemaLogvarWork(
-        id: candidate.work.id,
-        title: candidate.work.title,
-        year: '${info['year'] ?? candidate.work.year}',
-        type: '${info['dramaType'] ?? candidate.work.type}',
-        source: 'renren',
-      );
-      if (!_matches(query, work, [
-        ..._rrAliases(candidate.row),
+    return null;
+  }
+
+  Future<CinemaLogvarSelection?> _rrSelection(
+    CinemaLogvarQuery query,
+    ({CinemaLogvarWork work, Map row}) candidate,
+    CancelToken? cancelToken,
+  ) async {
+    _check(cancelToken);
+    final series = '${candidate.row['id']}';
+    final params = <String, dynamic>{
+      'isAgeLimit': 'false',
+      'seriesId': series,
+      'episodeId': '',
+      'clarity': 'HD',
+      'caption': '0',
+      'hevcOpen': '1',
+    };
+    final detail = await _rrTv('/qwtv/drama/details', params, cancelToken);
+    final info = _map(detail['dramaInfo']);
+    final work = CinemaLogvarWork(
+      id: candidate.work.id,
+      title: candidate.work.title,
+      year: '${info['year'] ?? candidate.work.year}',
+      type: '${info['dramaType'] ?? candidate.work.type}',
+      source: 'renren',
+      aliases: [
+        ...candidate.work.aliases,
+        _text(info['title']),
         _text(info['enName']),
-      ])) {
-        continue;
-      }
-      final episodes = _rows(detail['episodeList']);
-      final matching = episodes
-          .where(
-            (e) =>
-                query.matchesEpisode(_text(e['title']), int.tryParse('${e['episodeNo']}')),
-          )
-          .toList();
-      final Map? ep = query.series
-          ? matching.length == 1
-                ? matching.single
-                : null
-          : episodes.length == 1
-          ? episodes.single
-          : null;
-      if (ep == null || !_identifier('${ep['sid'] ?? ''}')) continue;
-      final sid = '${ep['sid']}';
-      Map episodeDetail = detail;
-      if (query.series) {
-        episodeDetail = await _rrTv('/qwtv/drama/details', {
-          ...params,
-          'episodeId': sid,
-        }, cancelToken);
-      }
-      final watch = _map(episodeDetail['watchInfo']);
-      final play = _map(watch['m3u8'] ?? watch['tria4kPlayInfo']);
-      final leadInMs = double.tryParse('${play['startingLength'] ?? 0}') ?? 0;
-      List<Map>? comments;
-      final path = '/v1/produce/danmu/EPISODE/$sid';
-      for (final host in [
-        'static-dm.qwdjapp.com',
-        'static-dm.lequkeji.com',
-        'static-dm.rrmj.plus',
-      ]) {
-        try {
-          final response = await _request(
-            Uri.https(host, path).toString(),
-            token: cancelToken,
-            headers: _rrHeaders(path, {}),
-            allow404: true,
-          );
-          if (response is List) {
-            comments = _rows(response);
-            break;
-          }
-          if (response is Map && response['data'] is List) {
-            comments = _rows(response['data']);
-            break;
-          }
-        } catch (_) {
-          _check(cancelToken);
+      ],
+    );
+    if (!cinemaLogvarWorkMatches(query, work)) return null;
+    final ep = _selectEpisode(
+      query,
+      _rows(detail['episodeList']),
+      identity: (row) => '${row['sid'] ?? ''}',
+      title: (row) => _text(row['title']),
+      collection: work.title,
+      number: (row) => int.tryParse('${row['episodeNo']}'),
+    );
+    if (ep == null) return null;
+    final sid = '${ep['sid']}';
+    Map episodeDetail = detail;
+    if (query.series) {
+      episodeDetail = await _rrTv('/qwtv/drama/details', {
+        ...params,
+        'episodeId': sid,
+      }, cancelToken);
+    }
+    final watch = _map(episodeDetail['watchInfo']);
+    final play = _map(watch['m3u8'] ?? watch['tria4kPlayInfo']);
+    final leadInMs = double.tryParse('${play['startingLength'] ?? 0}') ?? 0;
+    final path = '/v1/produce/danmu/EPISODE/$sid';
+    var answered = false, failed = false;
+    for (final host in [
+      'static-dm.qwdjapp.com',
+      'static-dm.lequkeji.com',
+      'static-dm.rrmj.plus',
+    ]) {
+      try {
+        final response = await _request(
+          Uri.https(host, path).toString(),
+          token: cancelToken,
+          headers: _rrHeaders(path, {}),
+          allow404: true,
+        );
+        if (response == null) continue;
+        final data = response is Map ? response['data'] : response;
+        if (data is! List) {
+          failed = true;
+          continue;
         }
+        final entries = await _parseComments(
+          _rows(data),
+          cancelToken,
+          renren: true,
+          leadInSeconds: max(0, leadInMs) / 1000,
+        );
+        answered = true;
+        if (entries.isNotEmpty) {
+          return _selection(query, work, sid, entries, '人人视频');
+        }
+      } catch (_) {
+        _check(cancelToken);
+        failed = true;
       }
-      final entries = await _parseComments(
-        comments ?? [],
-        cancelToken,
-        renren: true,
-        leadInSeconds: max(0, leadInMs) / 1000,
-      );
-      if (entries.isNotEmpty) {
-        return _selection(query, work, sid, entries, '人人视频');
-      }
+    }
+    if (failed && !answered) {
+      throw const FormatException('人人视频弹幕暂时无法连接');
     }
     return null;
   }

@@ -21,8 +21,10 @@ class CinemaLogvarQuery {
     this.episode = 1,
     this.year = '',
     this.showEpisode,
+    this.aliases = const [],
   });
   final String title, year;
+  final List<String> aliases;
   final CinemaShowEpisode? showEpisode;
   final bool series;
   final int season, episode;
@@ -33,7 +35,10 @@ class CinemaLogvarQuery {
     String episodeName = '',
     int fallbackEpisode = 1,
     String year = '',
+    String aliases = '',
   }) {
+    title = cinemaIdentityTypography(title);
+    episodeName = cinemaIdentityTypography(episodeName);
     final parsed = CinemaSubtitleQuery.parse(
       title,
       category: category,
@@ -41,37 +46,124 @@ class CinemaLogvarQuery {
       fallbackEpisode: fallbackEpisode,
     );
     final show = cinemaVarietyCategory(category)
-        ? CinemaShowEpisode(episodeName, bonusCollection: cinemaVarietyEdition.hasMatch(title))
+        ? CinemaShowEpisode(
+            episodeName,
+            bonusCollection: cinemaVarietyEdition.hasMatch(title),
+          )
         : null;
+    final releaseYear =
+        RegExp(r'(?:19|20)\d{2}').firstMatch(year)?.group(0) ?? '';
+    final name = cinemaCleanWorkTitle(
+      show == null
+          ? title
+          : title.replaceFirst(cinemaVarietyEdition, '').trim(),
+      releaseYear,
+    );
+    final namedSeason = cinemaSeasonName(name);
     return CinemaLogvarQuery(
       showEpisode: show,
-      title: show == null ? parsed.title : parsed.title.replaceFirst(cinemaVarietyEdition, '').trim(),
-      series: parsed.type == 'series',
-      season: parsed.season,
-      episode: int.tryParse(show?.issue ?? '') ?? (show == null ? parsed.episode : 1),
-      year: RegExp(r'(?:19|20)\d{2}').firstMatch(year)?.group(0) ?? '',
+      title:
+          namedSeason?.work ??
+          (show == null
+              ? parsed.title
+              : parsed.title.replaceFirst(cinemaVarietyEdition, '').trim()),
+      series: parsed.type == 'series' || namedSeason != null,
+      season: namedSeason?.number ?? parsed.season,
+      episode: show == null
+          ? cinemaLogvarEpisodeNumber(episodeName) ?? parsed.episode
+          : int.tryParse(show.issue) ?? 1,
+      year: releaseYear,
+      aliases: cinemaTitleAliases(aliases).toList(growable: false),
     );
+  }
+
+  Iterable<String> get searchTerms sync* {
+    final seen = <String>{};
+    for (final name in [
+      title,
+      ...aliases,
+      ...cinemaWorkSearchQueries(
+        title,
+      ).where((name) => _workKey(name, year) == _workKey(title, year)),
+    ]) {
+      final raw = cinemaCleanWorkTitle(name, year);
+      final explicit = _season(raw);
+      if (explicit != null && (!series || explicit != season)) continue;
+      final cleaned = cinemaMediaBaseTitle(
+        showEpisode == null
+            ? raw
+            : raw.replaceFirst(cinemaVarietyEdition, '').trim(),
+      );
+      if (cleaned.length < 2 ||
+          cleaned.length > 160 ||
+          RegExp(r'[/\\\r\n]').hasMatch(cleaned)) {
+        continue;
+      }
+      final term = series && season > 1 && explicit == null
+          ? '$cleaned 第$season季'
+          : cleaned;
+      if (seen.add(term)) yield term;
+      if (seen.length >= 4) break;
+    }
   }
 
   bool matchesEpisode(String label, [int? number]) {
     final wanted = showEpisode;
-    if (wanted == null) return number == episode || cinemaLogvarEpisodeNumber(label) == episode;
-    final other = CinemaShowEpisode(label);
-    if (wanted.section != other.section || wanted.part != other.part) return false;
-    if (wanted.day.isNotEmpty && other.day.isNotEmpty && wanted.day != other.day) return false;
-    if (wanted.issue.isNotEmpty && other.issue.isNotEmpty && wanted.issue != other.issue) return false;
-    if (wanted.section != CinemaShowSection.main) {
-      if (wanted.clip != other.clip) return false;
+    if (wanted == null) {
+      return !_extra(label) &&
+          (_season(label) == null || _season(label) == season) &&
+          (cinemaLogvarEpisodeNumber(label) ?? number) == episode;
     }
-    if (wanted.day.isNotEmpty && wanted.day == other.day ||
-        wanted.issue.isNotEmpty && wanted.issue == other.issue) return true;
-    return wanted.text.isNotEmpty &&
-        CinemaShowEpisode.searchText(wanted.text) == CinemaShowEpisode.searchText(label);
+    return matchesBroadcast(label);
   }
 
-  String get episodeLabel => showEpisode?.text ?? (series ? '第${episode}集' : '正片');
+  bool matchesBroadcast(
+    String label, {
+    String date = '',
+    String collection = '',
+  }) {
+    final wanted = showEpisode;
+    if (wanted == null) return false;
+    final other = CinemaShowEpisode(
+      label,
+      broadcastDate: date,
+      bonusCollection: cinemaVarietyEdition.hasMatch(collection),
+    );
+    if (wanted.section != other.section || wanted.part != other.part) {
+      return false;
+    }
+    if (wanted.day.isNotEmpty &&
+        other.day.isNotEmpty &&
+        wanted.day != other.day) {
+      return false;
+    }
+    if (wanted.issue.isNotEmpty &&
+        other.issue.isNotEmpty &&
+        wanted.issue != other.issue) {
+      return false;
+    }
+    if (wanted.section == CinemaShowSection.extra &&
+        _broadcastEdition(wanted.text) != _broadcastEdition(other.text)) {
+      return false;
+    }
+    if (wanted.section != CinemaShowSection.main) {
+      final clip = cinemaPunctuationKey(wanted.clip);
+      if (clip.isEmpty || clip != cinemaPunctuationKey(other.clip)) {
+        return false;
+      }
+    }
+    return wanted.day.isNotEmpty && wanted.day == other.day ||
+        wanted.issue.isNotEmpty && wanted.issue == other.issue;
+  }
 
-  String get label => showEpisode != null ? '$title · ${showEpisode!.text}' : series ? '$title · 第 $season 季 第 $episode 集' : title;
+  String get episodeLabel =>
+      showEpisode?.text ?? (series ? '第$episode集' : '正片');
+
+  String get label => showEpisode != null
+      ? '$title · ${showEpisode!.text}'
+      : series
+      ? '$title · 第 $season 季 第 $episode 集'
+      : title;
 }
 
 class CinemaLogvarWork {
@@ -81,9 +173,11 @@ class CinemaLogvarWork {
     this.type = '',
     this.source = '',
     this.year = '',
+    this.aliases = const [],
   });
   final int id;
   final String title, type, source, year;
+  final List<String> aliases;
 }
 
 class CinemaLogvarEpisode {
@@ -165,7 +259,10 @@ int? _number(String? value) {
 }
 
 int? _season(String title) {
-  final chinese = RegExp(r'第\s*([零一二两三四五六七八九十百\d]+)\s*季').firstMatch(title);
+  title = cinemaIdentityTypography(title);
+  final named = cinemaSeasonName(title);
+  if (named != null) return named.number;
+  final chinese = RegExp(r'第\s*([零一二两兩三四五六七八九十百\d]+)\s*季').firstMatch(title);
   if (chinese != null) return _number(chinese[1]);
   return int.tryParse(
     RegExp(
@@ -176,6 +273,18 @@ int? _season(String title) {
   );
 }
 
+String _broadcastEdition(String label) {
+  if (RegExp(r'沉浸').hasMatch(label)) return '沉浸';
+  if (RegExp(r'[抢搶][鲜鮮]').hasMatch(label)) return '抢鲜';
+  if (RegExp(
+    r'[会會][员員](?:\s*plus)?版|加[长長]版',
+    caseSensitive: false,
+  ).hasMatch(label)) {
+    return '加长';
+  }
+  return '加更';
+}
+
 bool _extra(String title) => RegExp(
   r'预告|預告|花絮|特辑|特輯|幕后|幕後|解说|解說|片段|抢先看|搶先看|trailer|teaser|behind.the.scenes',
   caseSensitive: false,
@@ -183,10 +292,11 @@ bool _extra(String title) => RegExp(
 
 int? cinemaLogvarEpisodeNumber(String title) {
   if (_extra(title)) return null;
-  final cn = RegExp(r'第\s*([零一二两三四五六七八九十百\d]+)\s*[集话話]').firstMatch(title);
-  if (cn != null) return _number(cn[1]);
+  title = cinemaIdentityTypography(title);
+  final cn = RegExp(r'第\s*([零一二两兩三四五六七八九十百\d]+)\s*[集话話]').firstMatch(title);
+  if (cn != null) return _number(cn[1]!.replaceAll('兩', '两'));
   final code = RegExp(
-    r'(?:\bS\d{1,2}[ ._-]*|(?:^|[^a-z0-9]))E(\d{1,4})(?!\d)',
+    r'(?:\bS\d{1,2}[ ._-]*|(?:^|[^a-z0-9]))(?:E|EP(?:ISODE)?[ ._-]*)(\d{1,4})(?!\d)',
     caseSensitive: false,
   ).firstMatch(title);
   if (code != null) return int.tryParse(code[1]!);
@@ -196,24 +306,26 @@ int? cinemaLogvarEpisodeNumber(String title) {
   return int.tryParse(numeric?[1] ?? '');
 }
 
-String _cleanTitle(
-  String value,
-) => cinemaMediaBaseTitle(CinemaSubtitleQuery.parse(value).title)
-    .replaceAll(
-      RegExp(r'\s*from\s+[a-z0-9_&.-]+\s*$', caseSensitive: false),
-      '',
-    )
-    .replaceAll(RegExp(r'【(?:电影|電影|电视剧|電視劇|动漫|動畫|综艺|綜藝|纪录片|紀錄片)】'), '')
-    .replaceAll(RegExp(r'^\s*(?:【[^】]{1,40}】|\[[^\]]{1,40}\])\s*'), '')
-    .replaceAll(
-      RegExp(
-        r'[（(]\s*(?:(?:19|20)\d{2}|电影|電影|电视剧|電視劇|国语|國語|普通话|粵語|粤语|原声|原聲|中字|高清|超清|4K|1080P|720P)\s*[）)]',
-        caseSensitive: false,
-      ),
-      '',
-    )
-    .toLowerCase()
-    .replaceAll(RegExp(r'[^a-z0-9\u3400-\u9fff]'), '');
+String _workKey(String value, String year) {
+  final title = cinemaIdentityTypography(value);
+  final withoutSeason =
+      cinemaSeasonName(title)?.work ?? CinemaSubtitleQuery.parse(title).title;
+  final clean = withoutSeason
+      .replaceAll(
+        RegExp(r'\s*from\s+[a-z0-9_&.-]+\s*$', caseSensitive: false),
+        '',
+      )
+      .replaceAll(RegExp(r'【(?:电影|電影|电视剧|電視劇|动漫|動畫|综艺|綜藝|纪录片|紀錄片)】'), '')
+      .replaceAll(RegExp(r'^\s*(?:【[^】]{1,40}】|\[[^\]]{1,40}\])\s*'), '')
+      .replaceAll(
+        RegExp(
+          r'[（(]\s*(?:(?:19|20)\d{2}|电影|電影|电视剧|電視劇|国语|國語|普通话|粵語|粤语|原声|原聲|中字|高清|超清|4K|1080P|720P)\s*[）)]',
+          caseSensitive: false,
+        ),
+        '',
+      );
+  return cinemaWorkTitleKey(clean, year);
+}
 
 bool cinemaLogvarWorkMatches(CinemaLogvarQuery query, CinemaLogvarWork work) {
   if (_extra(work.title) ||
@@ -223,11 +335,17 @@ bool cinemaLogvarWorkMatches(CinemaLogvarQuery query, CinemaLogvarWork work) {
       ).hasMatch('${work.source} ${work.title}')) {
     return false;
   }
-  final candidateTitle = query.showEpisode == null ? work.title :
-      work.title.replaceFirst(cinemaVarietyEdition, '');
-  if (_cleanTitle(query.title) != _cleanTitle(candidateTitle)) return false;
-  if (query.showEpisode?.section == CinemaShowSection.main && cinemaVarietyEdition.hasMatch(work.title)) return false;
-  final candidateSeason = _season(work.title);
+  final candidateTitle = query.showEpisode == null
+      ? work.title
+      : work.title.replaceFirst(cinemaVarietyEdition, '');
+  if (query.showEpisode?.section == CinemaShowSection.main &&
+      cinemaVarietyEdition.hasMatch(work.title)) {
+    return false;
+  }
+  final candidateYear = cinemaCatalogYear(work.year);
+  final candidateSeason = _season(
+    cinemaCleanWorkTitle(candidateTitle, candidateYear),
+  );
   if (query.series && (candidateSeason ?? 1) != query.season) return false;
   if (!query.series && candidateSeason != null) return false;
   final movie = RegExp(
@@ -240,11 +358,25 @@ bool cinemaLogvarWorkMatches(CinemaLogvarQuery query, CinemaLogvarWork work) {
   ).hasMatch(work.type);
   if (query.series && movie || !query.series && series) return false;
   if (query.year.isNotEmpty &&
-      work.year.isNotEmpty &&
-      query.year != work.year) {
+      RegExp(r'^(?:19|20)\d{2}$').hasMatch(candidateYear) &&
+      query.year != candidateYear) {
     return false;
   }
-  return true;
+  Set<String> names(Iterable<String> titles) => {
+    for (final name in titles)
+      if (!_extra(name) &&
+          (_season(name) == null || _season(name) == query.season))
+        _workKey(
+          query.showEpisode == null
+              ? name
+              : name.replaceFirst(cinemaVarietyEdition, ''),
+          query.year,
+        ),
+  }..remove('');
+  return names([
+    query.title,
+    ...query.aliases,
+  ]).intersection(names([candidateTitle, ...work.aliases])).isNotEmpty;
 }
 
 /// Independent LogVar transport: no official credentials, redirects or logging
@@ -420,12 +552,20 @@ class CinemaLogvarClient implements CinemaDanmakuMatcher {
         onProgress?.call('正在核对 ${work.title} 的分集');
         final catalogue = await episodes(work.id, cancelToken: cancelToken);
         final choices = query.series
-            ? catalogue.where((e) => query.showEpisode == null ? e.number == query.episode : query.matchesEpisode(e.title, e.number)).toList()
+            ? catalogue
+                  .where(
+                    (e) => query.showEpisode == null
+                        ? e.number == query.episode
+                        : query.matchesEpisode(e.title, e.number),
+                  )
+                  .toList()
             : catalogue.length == 1
             ? catalogue
             : catalogue
                   .where(
-                    (e) => _cleanTitle(e.title) == _cleanTitle(query.title),
+                    (e) =>
+                        _workKey(e.title, query.year) ==
+                        _workKey(query.title, query.year),
                   )
                   .toList();
         if (choices.isEmpty || (query.series && choices.length != 1)) continue;

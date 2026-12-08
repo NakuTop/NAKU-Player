@@ -89,13 +89,17 @@ class CinemaMultiSourceDanmakuClient
   final _batches = <CancelToken>{};
   bool _closed = false;
 
-  CinemaDanmakuMatcher _client(String id) =>
+  CinemaDanmakuMatcher _client(
+    String id,
+    Future<List<dynamic>> Function(String)? catalogueSearch,
+  ) =>
       _sourceFactory?.call(id) ??
       (id == 'renren' || id == 'aiyifan'
           ? _OverseasSource(id)
           : CinemaDirectDanmakuClient(
               initialPosition: initialPosition,
               providers: {id},
+              catalogueSearch: catalogueSearch,
             ));
 
   @override
@@ -130,6 +134,16 @@ class CinemaMultiSourceDanmakuClient
     final ids = cinemaSelectableDanmakuSources.keys
         .where(sources.contains)
         .toList();
+    final catalogue =
+        _sourceFactory == null &&
+            ids.any(cinemaDirectDanmakuProviders.containsKey)
+        ? CinemaDirectDanmakuClient()
+        : null;
+    final lookups = <String, Future<List<dynamic>>>{};
+    Future<List<dynamic>> search(String term) => lookups.putIfAbsent(
+      term,
+      () => catalogue!.searchCatalogue(term, batch),
+    );
     Future<void> worker() async {
       while (cursor < ids.length) {
         check();
@@ -139,7 +153,7 @@ class CinemaMultiSourceDanmakuClient
         );
         late final CinemaDanmakuMatcher client;
         try {
-          client = _client(id);
+          client = _client(id, catalogue == null ? null : search);
         } catch (_) {
           check();
           onSource(
@@ -210,6 +224,7 @@ class CinemaMultiSourceDanmakuClient
       linked = null;
       _batches.remove(batch);
       batch.cancel('弹幕批次结束');
+      catalogue?.close();
     }
   }
 

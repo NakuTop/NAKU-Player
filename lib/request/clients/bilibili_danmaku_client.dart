@@ -257,7 +257,7 @@ class BilibiliDanmakuClient {
     if (detail is! Map) throw const FormatException('无法读取 B 站视频资料');
     final list = detail[ugc ? 'pages' : 'episodes'];
     final pages = <BilibiliDanmakuPage>[];
-    var selection = 0;
+    int? selection;
     if (list is List) {
       for (final item in list.take(1000)) {
         if (item is! Map || item['cid'] is! int || item['cid'] <= 0) continue;
@@ -283,13 +283,13 @@ class BilibiliDanmakuClient {
         );
       }
     }
-    if (pages.isEmpty || (ugc && link.page > pages.length)) {
+    if (pages.isEmpty || ((ugc || link.kind == 'ep') && selection == null)) {
       throw const FormatException('未找到这个视频的分集弹幕');
     }
     return BilibiliDanmakuVideo(
       '${detail['title'] ?? 'Bilibili 视频'}',
       pages,
-      selection,
+      selection ?? 0,
     );
   }
 

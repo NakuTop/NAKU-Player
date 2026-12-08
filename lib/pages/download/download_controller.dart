@@ -845,6 +845,7 @@ abstract class _DownloadController with Store {
           episodeName: episode.episodeName,
           fallbackEpisode: episode.episodeNumber,
           year: title.year,
+          aliases: title.aliases,
         ),
         client: CinemaMultiSourceDanmakuClient(),
         cancelToken: cancel,
