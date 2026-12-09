@@ -3579,7 +3579,7 @@ void main() {
       expect(tester.widget<Text>(loadStatus).data, '正在加载视频');
       expect(find.text('启用视频直连并重试'), findsNothing);
       expect(find.text('取消'), findsNothing);
-      expect(find.byTooltip('取消加载').hitTestable(), findsOneWidget);
+      expect(find.byTooltip('取消加载'), findsNothing);
       expect(find.byTooltip('返回片库').hitTestable(), findsOneWidget);
       expect(entrance.debugLoadStage, CinemaPlayerLoadStage.opening);
       final openingExtent = entrance.debugLampExtent;
@@ -3672,42 +3672,6 @@ void main() {
     },
   );
 
-  testWidgets('Mac cinema cancel exposes retry and starts a new generation', (
-    tester,
-  ) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    await mount(tester, {}, stallFirst: true);
-    await tester.pump(const Duration(milliseconds: 600));
-    final entrance = tester.state<CinemaPlayerEntranceState>(
-      find.byType(CinemaPlayerEntrance),
-    );
-    expect(entrance.debugPhase, 'waiting');
-    await tester.tap(find.byTooltip('取消加载').hitTestable());
-    await tester.pump();
-    expect(entrance.debugPhase, 'cancelled');
-    expect(find.text('已取消加载').hitTestable(), findsOneWidget);
-    expect(find.byTooltip('取消加载'), findsNothing);
-    expect(find.text('选集与片源').hitTestable(), findsOneWidget);
-    expect(find.text('重试').hitTestable(), findsOneWidget);
-    expect(find.byTooltip('返回片库').hitTestable(), findsOneWidget);
-    await tester.tap(find.text('重试').hitTestable());
-    await tester.pumpAndSettle();
-    expect(backends, hasLength(2));
-    expect(backends.first.state.playing, isFalse);
-    // Subtitle persistence uses real disk I/O; media is already paused while
-    // its existing asynchronous cleanup finishes.
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 30)),
-    );
-    await tester.pump();
-    expect(backends.first.disposed, isTrue);
-    expect(backends.last.state.playing, isTrue);
-    expect(entrance.debugPhase, 'complete');
-    await unmount(tester);
-    debugDefaultTargetPlatformOverride = null;
-  });
-
   testWidgets(
     'Mac return closes the television before one pop and saves history',
     (tester) async {
@@ -3781,23 +3745,61 @@ void main() {
     },
   );
 
-  for (final scenario in ['loading', 'reduced']) {
+  for (final scenario in [
+    'loading',
+    'narrow loading',
+    'fullscreen loading',
+    'reduced',
+  ]) {
     testWidgets(
-      'Mac return during $scenario skips exit animation without hanging',
+      'Mac return during $scenario closes playback in one action',
       (tester) async {
         debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
         addTearDown(() => debugDefaultTargetPlatformOverride = null);
         final observer = _PopObserver();
+        final loading = scenario != 'reduced';
+        var fullscreen = false;
+        void fullscreenEvent(bool value) {
+          fullscreen = value;
+          unawaited(messenger.handlePlatformMessage(
+            channel.name,
+            const StandardMethodCodec().encodeMethodCall(
+              MethodCall('onEvent', {
+                'eventName': value ? 'enter-full-screen' : 'leave-full-screen',
+              }),
+            ),
+            (_) {},
+          ));
+        }
+        if (scenario == 'fullscreen loading') {
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            if (call.method == 'isFullScreen') return fullscreen;
+            if (call.method == 'setFullScreen') {
+              fullscreenEvent((call.arguments as Map)['isFullScreen'] as bool);
+            }
+            return null;
+          });
+        }
         await mount(
           tester,
           {if (scenario == 'reduced') 'playerDisableAnimations': true},
           renderToolbar: true,
           withLibraryRoute: true,
           navigatorObserver: observer,
-          stallFirst: scenario == 'loading',
+          stallFirst: loading,
+          viewport: Size(scenario == 'narrow loading' ? 720 : 1200, 900),
         );
-        if (scenario == 'loading') {
-          await tester.tap(find.byTooltip('返回片库'));
+        if (scenario == 'fullscreen loading') {
+          fullscreenEvent(true);
+          await tester.pump();
+          expect(find.byType(CinemaRatingsPanel), findsNothing);
+        }
+        if (loading) {
+          final back = find.byTooltip('返回片库').hitTestable();
+          expect(back, findsOneWidget);
+          expect(find.byTooltip('取消加载'), findsNothing);
+          expect(find.text('取消'), findsNothing);
+          await tester.tap(back);
         } else {
           unawaited(
             tester.state<NavigatorState>(find.byType(Navigator)).maybePop(),
@@ -3817,7 +3819,8 @@ void main() {
         expect(find.text('测试片库'), findsOneWidget);
         expect(find.byType(CinemaPlayerPage), findsNothing);
         expect(observer.pops, 1);
-        expect(backends, hasLength(1));
+        expect(backends.single.disposed, isTrue);
+        expect(fullscreen, isFalse);
         await unmount(tester);
         debugDefaultTargetPlatformOverride = null;
       },

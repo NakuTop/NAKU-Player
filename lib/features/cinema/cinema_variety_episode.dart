@@ -1,4 +1,6 @@
 import 'cinema_media_identity.dart';
+import 'cinema_models.dart';
+import 'cinema_seasons.dart';
 
 /// A provider's edition label describes a collection. The individual item
 /// is more specific: a bonus collection can contain pure cuts and previews.
@@ -17,13 +19,32 @@ class CinemaShowEpisode {
     String raw, {
     bool bonusCollection = false,
     String broadcastDate = '',
+    String routeName = '',
+    String collectionEdition = '',
   }) : text = cinemaIdentityTypography(raw).trim(),
        _broadcastDate = broadcastDate,
+       _routeName = routeName,
+       _collectionEdition = collectionEdition,
        _bonus = bonusCollection;
+
+  factory CinemaShowEpisode.forRoute(
+    CinemaTitle title,
+    CinemaRoute route,
+    CinemaEpisode episode,
+  ) => CinemaShowEpisode(
+    episode.name,
+    routeName: cinemaIdentityTypography(route.name),
+    collectionEdition:
+        cinemaVarietyEdition.stringMatch(
+          cinemaIdentityTypography(title.title),
+        ) ??
+        '',
+  );
 
   final String text;
   final bool _bonus;
   final String _broadcastDate;
+  final String _routeName, _collectionEdition;
   static final _date = RegExp(
     r'(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)',
   );
@@ -33,7 +54,10 @@ class CinemaShowEpisode {
   );
   static final _repeatedIssue = RegExp(r'(第(\d{1,3})期)(?:\s*第\2期)+');
   static final _pure = RegExp('纯享版?|純享版?');
-  static final _extra = RegExp('加更|加长版|加長版|会员版|會員版|沉浸版|[抢搶][鲜鮮]');
+  static final _extra = RegExp(
+    r'加更|加长版|加長版|(?:会员|會員|VIP)\s*(?:Plus\s*)?版|沉浸版|[抢搶][鲜鮮]|下饭版|下飯版|精[编編]版',
+    caseSensitive: false,
+  );
   static final _special = RegExp(
     '先导|先導|花絮|特辑|特輯|幕后|幕後|回顾|回顧|预告|預告|彩蛋|番外|尝鲜|体验篇',
   );
@@ -58,15 +82,20 @@ class CinemaShowEpisode {
       _date.stringMatch(searchText(_broadcastDate)) ??
       '';
   late final issue = _issue.firstMatch(_normalized)?[1] ?? '';
-  late final section = _pure.hasMatch(text)
-      ? CinemaShowSection.pure
-      : _extra.hasMatch(text)
-      ? CinemaShowSection.extra
-      : _special.hasMatch(text)
-      ? CinemaShowSection.special
-      : _bonus
-      ? CinemaShowSection.extra
-      : CinemaShowSection.main;
+  static CinemaShowSection? _markedSection(String text) {
+    if (_pure.hasMatch(text)) return CinemaShowSection.pure;
+    if (_special.hasMatch(text)) return CinemaShowSection.special;
+    if (_extra.hasMatch(text)) return CinemaShowSection.extra;
+    return null;
+  }
+
+  late final section =
+      _markedSection(text) ??
+      _markedSection(_routeName) ??
+      _markedSection(_collectionEdition) ??
+      (_bonus || _collectionEdition.isNotEmpty
+          ? CinemaShowSection.extra
+          : CinemaShowSection.main);
 
   late final _rest = _normalized
       .replaceFirst(_date, '')
@@ -99,14 +128,15 @@ class CinemaShowEpisode {
       clip.isEmpty &&
       (day.isNotEmpty || issue.isNotEmpty);
   String get pureKey => '${day.isEmpty ? '期$issue' : day}/$clip';
+  bool compatibleSlot(CinemaShowEpisode other) =>
+      section == other.section &&
+      (issue.isEmpty || other.issue.isEmpty || issue == other.issue) &&
+      (day.isEmpty || other.day.isEmpty || day == other.day) &&
+      (part.isEmpty || other.part.isEmpty || part == other.part) &&
+      (!namedPure || !other.namedPure || clip == other.clip);
+
   bool sameClip(CinemaShowEpisode other) {
-    if (!namedPure || !other.namedPure || clip != other.clip) return false;
-    if (part.isNotEmpty && other.part.isNotEmpty && part != other.part) {
-      return false;
-    }
-    if (issue.isNotEmpty && other.issue.isNotEmpty && issue != other.issue) {
-      return false;
-    }
+    if (!namedPure || !other.namedPure || !compatibleSlot(other)) return false;
     if (day.isNotEmpty && other.day.isNotEmpty) return day == other.day;
     return slot.isNotEmpty && slot == other.slot;
   }

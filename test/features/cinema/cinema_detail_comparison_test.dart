@@ -93,6 +93,52 @@ class Probe extends CinemaMediaProbe {
 
 void main() {
   test(
+    'a main show waits for a broadcast instead of choosing a bonus',
+    () async {
+      CinemaTitle show(CinemaSource provider, String route, String episode) =>
+          CinemaTitle(
+            id: 'show',
+            sourceId: provider.id,
+            title: '周末旅行 第四季',
+            category: '大陆综艺',
+            year: '2026',
+            routes: [
+              CinemaRoute(
+                name: route,
+                episodes: [
+                  CinemaEpisode(name: episode, url: '${provider.url}/HD.m3u8'),
+                ],
+              ),
+            ],
+          );
+      final extra = show(first, '加更版 HLS', '第4期');
+      final main = show(second, 'HLS', '第4期');
+      final probe = Probe();
+      final comparison = CinemaDetailComparison(
+        title: extra,
+        source: first,
+        variants: [],
+        sources: [first, second],
+        repository: Repository(),
+        probe: probe,
+        preferFullHD: true,
+      );
+      addTearDown(comparison.dispose);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await comparison.start();
+      expect(probe.calls, isEmpty);
+      expect(comparison.recommended, isNull);
+      comparison.addVariants([main]);
+      await comparison.start();
+      while (comparison.running) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(probe.calls, ['${second.url}/HD.m3u8']);
+      expect(comparison.measuredRecommendation?.title.key, main.key);
+    },
+  );
+
+  test(
     'the fastest measured full HD wins even if another full HD provider is in the first batch',
     () async {
       final sources = List.generate(

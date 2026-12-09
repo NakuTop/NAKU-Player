@@ -7,11 +7,7 @@ import 'cinema_seasons.dart';
 import 'cinema_variety_episode.dart';
 
 class CinemaShowChoice {
-  CinemaShowChoice(this.candidate)
-    : info = CinemaShowEpisode(
-        candidate.episode.name,
-        bonusCollection: cinemaVarietyEdition.hasMatch(candidate.title.title),
-      );
+  CinemaShowChoice(this.candidate) : info = candidate.showEpisode;
   final CinemaPlaybackCandidate candidate;
   final CinemaShowEpisode info;
   String label = '';
@@ -38,7 +34,13 @@ class CinemaShowPlaylist {
     final selected = CinemaShowChoice(current);
     final matches = <(String, int), int?>{};
     final row =
-        guide.where((row) => row.candidate.key == current.key).firstOrNull ??
+        guide
+            .where(
+              (row) =>
+                  row.candidate.key == current.key &&
+                  row.info.compatibleSlot(selected.info),
+            )
+            .firstOrNull ??
         guide.where((row) {
           if (row.info.section != selected.info.section) return false;
           final c = row.candidate;
@@ -258,10 +260,12 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
 
   bool _isCurrent(CinemaShowChoice row) {
     final c = widget.current;
-    return c != null &&
+    if (c == null) return false;
+    final selected = c.showEpisode;
+    return row.info.compatibleSlot(selected) &&
         (row.candidate.key == c.key ||
             row.candidate.episode.url == c.episode.url ||
-            row.info.sameClip(CinemaShowEpisode(c.episode.name)));
+            row.info.sameClip(selected));
   }
 
   void _locate(CinemaShowChoice row) {
@@ -289,11 +293,12 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
 
   @override
   Widget build(BuildContext context) {
-    final available = widget.choices.map((c) => c.info.section).toSet();
-    if (available.isEmpty) return const SizedBox.shrink();
-    final type = _section == null || available.contains(_section)
-        ? _section
-        : available.first;
+    final type = _section;
+    final available = {
+      widget.initialSection,
+      ?type,
+      ...widget.choices.map((c) => c.info.section),
+    };
     final q = CinemaShowEpisode.searchText(_query).trim().toLowerCase();
     final terms = q.split(RegExp(r"\s+"));
     // Typing searches every section, including clips outside the current tab.
@@ -351,9 +356,11 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
             ],
           ),
           if (rows.isEmpty)
-            const Padding(
-              padding: EdgeInsets.all(12),
-              child: Text('没有匹配的期数或片段'),
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(
+                q.isEmpty && type != null ? '暂无${type.label}' : '没有匹配的期数或片段',
+              ),
             )
           else
             SizedBox(

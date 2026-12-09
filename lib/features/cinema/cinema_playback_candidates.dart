@@ -25,6 +25,8 @@ class CinemaPlaybackCandidate {
   final int episodeIndex;
   CinemaRoute get route => title.routes[routeIndex];
   CinemaEpisode get episode => route.episodes[episodeIndex];
+  CinemaShowEpisode get showEpisode =>
+      CinemaShowEpisode.forRoute(title, route, episode);
   // A late season projection can give an old index to a different episode.
   // Keep probe/attempt results scoped to media without logging its signed URL.
   String get key =>
@@ -74,12 +76,23 @@ CinemaPlaybackCandidate? cinemaRefreshedRoute(
   final matches = <CinemaPlaybackCandidate>[];
   final urls = <CinemaPlaybackCandidate>[];
   final label = _episodeName(saved.episode.name);
+  final show =
+      cinemaVarietyCategory(old.category) ||
+          cinemaVarietyCategory(fresh.category)
+      ? saved.showEpisode
+      : null;
   final local = saved.episode.seasonEpisode == null
       ? null
       : cinemaPlaybackEpisodeCoordinate(old, saved.episode);
   for (final (road, route) in fresh.routes.indexed) {
     if (route.name.trim() != saved.route.name.trim()) continue;
     for (final (index, episode) in route.episodes.indexed) {
+      if (show != null &&
+          !show.compatibleSlot(
+            CinemaShowEpisode.forRoute(fresh, route, episode),
+          )) {
+        continue;
+      }
       if (saved.episode.url.isNotEmpty && episode.url == saved.episode.url) {
         urls.add(
           CinemaPlaybackCandidate(
@@ -145,7 +158,8 @@ int? cinemaMatchPlaybackEpisode({
       routeIndex >= target.routes.length) {
     return null;
   }
-  final episodes = target.routes[routeIndex].episodes;
+  final route = target.routes[routeIndex];
+  final episodes = route.episodes;
   int? unique(bool Function(CinemaEpisode) matches) {
     final indexes = [
       for (var i = 0; i < episodes.length; i++)
@@ -154,28 +168,31 @@ int? cinemaMatchPlaybackEpisode({
     return indexes.length == 1 ? indexes.single : null;
   }
 
+  final show =
+      cinemaVarietyCategory(current.title.category) ||
+          cinemaVarietyCategory(target.category)
+      ? current.showEpisode
+      : null;
+  bool sameMedia(CinemaEpisode e) =>
+      e.url == current.episode.url &&
+      (show == null ||
+          show.compatibleSlot(CinemaShowEpisode.forRoute(target, route, e)));
   if (current.episode.url.isNotEmpty) {
-    final urls = episodes.where((e) => e.url == current.episode.url).length;
+    final urls = episodes.where(sameMedia).length;
     if (urls > 0) {
-      return urls == 1 ? unique((e) => e.url == current.episode.url) : null;
+      return urls == 1 ? unique(sameMedia) : null;
     }
   }
-  if (cinemaVarietyCategory(current.title.category) ||
-      cinemaVarietyCategory(target.category)) {
-    final show = CinemaShowEpisode(current.episode.name);
+  if (show != null) {
     if (show.section == CinemaShowSection.pure) {
-      return _matchingCuts(current, episodes).firstOrNull;
-    }
-    if (cinemaVarietyEdition.hasMatch(current.title.title) !=
-        cinemaVarietyEdition.hasMatch(target.title)) {
-      return null;
+      return _matchingCuts(current, target, route).firstOrNull;
     }
     final name = show.matchingLabel;
     return name.isEmpty
         ? null
         : unique((e) {
-            final other = CinemaShowEpisode(e.name);
-            return other.section == show.section && other.matchingLabel == name;
+            final other = CinemaShowEpisode.forRoute(target, route, e);
+            return show.compatibleSlot(other) && other.matchingLabel == name;
           });
   }
   final number = cinemaPlaybackEpisodeCoordinate(
@@ -220,7 +237,7 @@ int? cinemaMatchPlaybackEpisode({
   for (final title in titles) {
     for (final route in title.routes) {
       final labels = route.episodes
-          .map((episode) => CinemaShowEpisode(episode.name))
+          .map((episode) => CinemaShowEpisode.forRoute(title, route, episode))
           .where((item) => item.part == selected.part && item.day.isNotEmpty)
           .toList();
       final dateOnly = {
@@ -265,23 +282,30 @@ int? cinemaMatchPlaybackEpisode({
 /// An unlabeled half cannot disambiguate two identically named performances.
 List<int> _matchingCuts(
   CinemaPlaybackCandidate current,
-  List<CinemaEpisode> episodes,
+  CinemaTitle target,
+  CinemaRoute route,
 ) {
-  final from = CinemaShowEpisode(current.episode.name);
+  final from = current.showEpisode;
   if (!from.namedPure) return [];
+  final episodes = route.episodes;
+  final labels = episodes
+      .map((episode) => CinemaShowEpisode.forRoute(target, route, episode))
+      .toList();
   final compatible = <int, CinemaShowEpisode>{
-    for (final (index, episode) in episodes.indexed)
-      if (CinemaShowEpisode(episode.name) case final to when from.sameClip(to))
-        index: to,
+    for (final (index, to) in labels.indexed)
+      if (from.sameClip(to)) index: to,
   };
   if (compatible.isEmpty) return [];
   final parts = <String>{
-    for (final ep in [...current.route.episodes, ...episodes])
-      if (CinemaShowEpisode(ep.name) case final item
-          when item.clip == from.clip &&
-              (from.day.isNotEmpty && item.day == from.day ||
-                  from.issue.isNotEmpty && item.issue == from.issue) &&
-              item.part.isNotEmpty)
+    for (final item in [
+      ...labels,
+      for (final ep in current.route.episodes)
+        CinemaShowEpisode.forRoute(current.title, current.route, ep),
+    ])
+      if (item.clip == from.clip &&
+          (from.day.isNotEmpty && item.day == from.day ||
+              from.issue.isNotEmpty && item.issue == from.issue) &&
+          item.part.isNotEmpty)
         item.part,
   };
   return [
@@ -513,18 +537,17 @@ class CinemaPlaybackCatalogue {
   List<CinemaPlaybackCandidate> _matchedRows = const [];
   List<CinemaPlaybackCandidate> matching(CinemaPlaybackCandidate current) {
     final mapped = rebased(current);
-    if (mapped == null) return const [];
-    current = mapped;
+    if (mapped == null && !cinemaVarietyCategory(current.title.category)) {
+      return const [];
+    }
+    current = mapped ?? current;
     if (_matchedAnchor?.key == current.key &&
         identical(_matchedAnchor?.title, current.title)) {
       return List.of(_matchedRows);
     }
     final result = <CinemaPlaybackCandidate>[];
     final clip = cinemaVarietyCategory(current.title.category)
-        ? CinemaShowEpisode(
-            current.episode.name,
-            bonusCollection: cinemaVarietyEdition.hasMatch(current.title.title),
-          )
+        ? current.showEpisode
         : null;
     final (:dates, :issues) = clip?.plainBroadcast == true
         ? _broadcastEvidence(
@@ -558,7 +581,8 @@ class CinemaPlaybackCatalogue {
             cinemaSamePlaybackWork(current.title, title)) {
           final alternatives = [
             for (final (i, e) in title.routes[route].episodes.indexed)
-              if (CinemaShowEpisode(e.name) case final to
+              if (CinemaShowEpisode.forRoute(title, title.routes[route], e)
+                  case final to
                   when to.plainBroadcast &&
                       to.part == clip!.part &&
                       (clip.day.isEmpty ||
@@ -590,7 +614,8 @@ class CinemaPlaybackCatalogue {
                 if (moreCuts)
                   ..._matchingCuts(
                     current,
-                    title.routes[route].episodes,
+                    title,
+                    title.routes[route],
                   ).where((i) => i != matched),
               ];
 

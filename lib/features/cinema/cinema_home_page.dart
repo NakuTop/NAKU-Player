@@ -1,4 +1,5 @@
 import 'cinema_seasons.dart' show cinemaVarietyEdition;
+import 'cinema_variety_episode.dart' show CinemaShowEpisode, CinemaShowSection;
 import 'cinema_source_glow.dart';
 import 'cinema_poster_lift.dart';
 import 'cinema_original_engine.dart';
@@ -6681,6 +6682,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   int _playSelectionTicket = 0;
+  bool get _preferMainShow =>
+      _comparison.preferMainShow && !_variantChosen && !_routeChosen;
 
   Future<void> _selectAndPlayVariant(CinemaTitle variant) async {
     if (widget.store.sourceById(variant.sourceId)?.enabled != true) return;
@@ -6738,8 +6741,25 @@ class _TitleDetailsState extends State<_TitleDetails> {
     AsyncSnapshot<CinemaTitle> snapshot, {
     bool originalRequested = false,
   }) {
-    final selection = _originalEngine.preferred(_originalLookup?.matches);
     final anchor = _originalAnchor;
+    final originalRoute = anchor?.routes.elementAtOrNull(_originalRoad);
+    final originalEpisode = originalRoute?.episodes.elementAtOrNull(
+      _originalEpisode,
+    );
+    final originalMatchesSection =
+        !_preferMainShow ||
+        anchor == null ||
+        originalRoute == null ||
+        originalEpisode == null ||
+        CinemaShowEpisode.forRoute(
+              anchor,
+              originalRoute,
+              originalEpisode,
+            ).section ==
+            CinemaShowSection.main;
+    final selection = originalMatchesSection
+        ? _originalEngine.preferred(_originalLookup?.matches)
+        : null;
     final catalogue4K = _compactQuality ? _streaming4K : null;
     final streaming = catalogue4K == null
         ? null
@@ -6749,6 +6769,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         : null;
     if (regular == null &&
         snapshot.hasData &&
+        !_preferMainShow &&
         widget.historyEpisode == null &&
         title.sourceId != originalCatalogSource.id) {
       final road = _preferredRoad(title);
@@ -7286,6 +7307,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (_episodesExpanded && showChoices.isNotEmpty)
           CinemaShowPicker(
             choices: showChoices,
+            initialSection: _preferMainShow
+                ? CinemaShowSection.main
+                : showChoices.first.info.section,
             select: (playlist) {
               setState(() => _episodesExpanded = false);
               _playChosenEpisode(playlist.current, showPlaylist: playlist);

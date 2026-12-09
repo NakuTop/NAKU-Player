@@ -15,6 +15,8 @@ import 'cinema_source_priority.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_media_routing.dart';
 import 'cinema_nas_media.dart';
+import 'cinema_seasons.dart';
+import 'cinema_variety_episode.dart';
 
 /// A detail-screen session. Closing it cancels all media reads, and late
 /// catalogue results cannot change a newer screen or a manual selection.
@@ -32,6 +34,10 @@ class CinemaDetailComparison extends ChangeNotifier {
     this.initialEpisode = 0,
     CinemaPlaybackCandidate? historyEpisode,
   }) : _anchor = historyEpisode,
+       preferMainShow =
+           historyEpisode == null &&
+           cinemaVarietyCategory(title.category) &&
+           !cinemaVarietyEdition.hasMatch(title.title),
        catalogue = CinemaPlaybackCatalogue(
          title: title,
          source: source,
@@ -59,7 +65,7 @@ class CinemaDetailComparison extends ChangeNotifier {
   final void Function(CinemaSource, CinemaMediaProbeResult)? onMeasured;
   final CinemaPlaybackCatalogue catalogue;
   final CinemaMediaProbe _probe;
-  final bool _ownsProbe, preferFullHD;
+  final bool _ownsProbe, preferFullHD, preferMainShow;
   static const _quickParallelism = 2;
   // A master playlist, a variant playlist and its first video sample are
   // separate requests. Give the sample time to confirm the advertised size.
@@ -367,7 +373,11 @@ class CinemaDetailComparison extends ChangeNotifier {
           });
         }
         final previous = _anchor;
-        _anchor = (previous == null ? null : catalogue.rebased(previous)) ??
+        _anchor =
+            (previous == null ? null : catalogue.rebased(previous)) ??
+            (previous != null && cinemaVarietyCategory(previous.title.category)
+                ? previous
+                : null) ??
             _initialCandidate();
         final additions = CinemaRouteProbeBatch.plan(
           fairCandidates().where((c) => !_checked.contains(c.key)),
@@ -465,7 +475,6 @@ class CinemaDetailComparison extends ChangeNotifier {
     }
   }
 
-
   CinemaPlaybackCandidate? _initialCandidate() {
     for (final variant in [
       _initialTitle,
@@ -483,6 +492,26 @@ class CinemaDetailComparison extends ChangeNotifier {
         0,
         title.routes[route].episodes.length - 1,
       );
+      if (preferMainShow) {
+        for (final index in {route, ...title.routes.asMap().keys}) {
+          final items = title.routes[index].episodes;
+          for (final item in {
+            if (index == route) episode,
+            ...items.asMap().keys,
+          }) {
+            final candidate = CinemaPlaybackCandidate(
+              title: title,
+              source: catalogue.sourceFor(title),
+              routeIndex: index,
+              episodeIndex: item,
+            );
+            if (candidate.showEpisode.section == CinemaShowSection.main) {
+              return candidate;
+            }
+          }
+        }
+        continue;
+      }
       return CinemaPlaybackCandidate(
         title: title,
         source: catalogue.sourceFor(title),

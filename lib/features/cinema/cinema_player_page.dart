@@ -145,6 +145,10 @@ import 'cinema_optical_glass.dart';
             .firstOrNull;
   if (preserved == null) return null;
   final oldNumber = cinemaPlaybackEpisodeCoordinate(scopedSaved, preserved);
+  final show = cinemaVarietyCategory(scopedSaved.category) ||
+          cinemaVarietyCategory(current.category)
+      ? CinemaShowEpisode.forRoute(scopedSaved, oldRoute, preserved)
+      : null;
   final byUrl = <({int routeIndex, int episodeIndex})>[];
   final byName = <({int routeIndex, int episodeIndex})>[];
   for (var route = 0; route < current.routes.length; route++) {
@@ -154,6 +158,16 @@ import 'cinema_optical_glass.dart';
       episode++
     ) {
       final candidate = current.routes[route].episodes[episode];
+      if (show != null &&
+          !show.compatibleSlot(
+            CinemaShowEpisode.forRoute(
+              current,
+              current.routes[route],
+              candidate,
+            ),
+          )) {
+        continue;
+      }
       final selection = (routeIndex: route, episodeIndex: episode);
       if (oldEpisode.url.isNotEmpty && candidate.url == oldEpisode.url) {
         byUrl.add(selection);
@@ -162,7 +176,8 @@ import 'cinema_optical_glass.dart';
           oldEpisode.name.trim().isNotEmpty &&
           current.routes[route].name.trim() == oldRoute.name.trim() &&
           (candidate.name.trim() == preserved.name.trim() ||
-              oldNumber.season != null &&
+              show == null &&
+                  oldNumber.season != null &&
                   oldNumber.episode != null &&
                   oldNumber == cinemaPlaybackEpisodeCoordinate(current, candidate))) {
         byName.add(selection);
@@ -1009,11 +1024,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       widget.offlinePaths == null &&
       !_usesNASPlayback;
 
-  bool get _usesMacCinemaLayout =>
+  bool get _usesMacDesktopPlayer =>
       defaultTargetPlatform == TargetPlatform.macOS &&
       !NakuDevice.isTV &&
-      widget.mobileControls != true &&
-      MediaQuery.sizeOf(context).width >= 980;
+      widget.mobileControls != true;
+  bool get _usesMacCinemaLayout =>
+      _usesMacDesktopPlayer && MediaQuery.sizeOf(context).width >= 980;
   Timer? _volumeSaveTimer;
   final _volumePersistence = CinemaVolumePersistence();
   bool _pip = false, _pipChanging = false;
@@ -5817,6 +5833,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _recoveryTimer?.cancel();
     _syncTVActivity();
     _recoveryTimer = null;
+    _resolver.cancel();
+    if (_usesMacDesktopPlayer && _playback?.firstFrameRendered != true) {
+      _loadTimer?.cancel();
+      _recoveryProbe?.cancel('退出播放');
+      _cancelRouteProbe();
+      _closeOriginal();
+    }
     // Silence the existing backend first, retaining its final video texture for
     // the CRT contraction. The backend is disposed by the same cleanup below.
     try {
@@ -5834,7 +5857,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _pip = false;
     }
     await _together.detachPlayback(_syncOwner);
-    _resolver.cancel();
     await _saveVolume();
     await _persistProgress();
     try {
@@ -6229,40 +6251,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               SizedBox(
                 key: const ValueKey('cinema-mac-player-viewport'),
                 height: box.maxHeight,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    _videoSurface(),
-                    if (_loading ||
-                        _error != null ||
-                        (_playback?.ready == true &&
-                            _playback?.firstFrameRendered != true))
-                      Positioned(
-                        top: MediaQuery.paddingOf(context).top + 12,
-                        left: 16,
-                        child: IconButton.filledTonal(
-                          tooltip: '返回片库',
-                          onPressed: _leave,
-                          icon: const Icon(Icons.arrow_back_rounded),
-                        ),
-                      ),
-                    if (!_closing &&
-                        _error == null &&
-                        (_loading ||
-                            (_playback?.ready == true &&
-                                _playback?.firstFrameRendered != true)))
-                      Positioned(
-                        top: MediaQuery.paddingOf(context).top + 12,
-                        right: 16,
-                        child: IconButton(
-                          tooltip: '取消加载',
-                          onPressed: _cancelLoading,
-                          color: Colors.white70,
-                          icon: const Icon(Icons.close_rounded, size: 20),
-                        ),
-                      ),
-                  ],
-                ),
+                child: _videoSurface(),
               ),
               ColoredBox(
                 color: const Color(0xFF09090B),
@@ -6802,6 +6791,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     builder: (context, constraints) {
       final wide = constraints.maxWidth >= 850;
       final nativeCinema = (_usesMacCinemaLayout || NakuDevice.isTV) && !_pip;
+      final macDesktop = _usesMacDesktopPlayer && !_pip;
       final mobile = _usesMobileControls;
       final playback = _playback;
       final entranceGeneration = _generation;
@@ -6809,10 +6799,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           (!Platform.isMacOS || widget.videoSurfaceBuilder != null)) {
         _observeNativeFirstFrame(playback);
       }
-      final waitingForFirstFrame =
-          nativeCinema &&
-          playback?.ready == true &&
-          playback?.firstFrameRendered != true;
+      final awaitingPicture =
+          playback?.ready == true && playback?.firstFrameRendered != true;
+      final waitingForFirstFrame = nativeCinema && awaitingPicture;
       final television = NakuDevice.isTV;
       final mountTVHUD = television && _tvControlsVisible &&
           !_loading && _error == null && playback != null;
@@ -7681,12 +7670,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                             ],
                           ),
                           const SizedBox(height: 12),
-                          if (_loading || waitingForFirstFrame)
-                            TextButton(
-                              onPressed: _cancelLoading,
-                              child: const Text('取消'),
-                            )
-                          else if (_episode != null)
+                          if (_loading || waitingForFirstFrame) ...[
+                            if (!macDesktop)
+                              TextButton(
+                                onPressed: _cancelLoading,
+                                child: const Text('取消'),
+                              ),
+                          ] else if (_episode != null)
                             Wrap(
                               spacing: 12,
                               runSpacing: 8,
@@ -7718,6 +7708,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     ),
                   ),
                 ),
+            // Keep the same exit available when fullscreen bypasses the
+            // immersive page or the desktop controls have not mounted yet.
+            if (macDesktop &&
+                (nativeCinema || _fullscreen) &&
+                (_loading || awaitingPicture || _error != null))
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + 12,
+                left: 16,
+                child: IconButton.filledTonal(
+                  tooltip: '返回片库',
+                  onPressed: _closing ? null : _leave,
+                  icon: const Icon(Icons.arrow_back_rounded),
+                ),
+              ),
           ],
         ),
       );

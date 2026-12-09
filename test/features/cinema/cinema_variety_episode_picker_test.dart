@@ -4,6 +4,8 @@ import 'package:kazumi/features/cinema/cinema_show_picker.dart';
 import 'package:kazumi/features/cinema/cinema_variety_episode.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
+import 'package:kazumi/features/cinema/cinema_player_page.dart'
+    show cinemaResumeSelection;
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 
 CinemaSource source(CinemaTitle t) => CinemaSource(
@@ -54,6 +56,94 @@ final catalogue = CinemaPlaybackCatalogue(
   repository: CinemaRepository(),
 );
 void main() {
+  test(
+    'a missing main episode cannot match a bonus route or reuse its URL',
+    () {
+      final main = guide('numbered', ['第8期上']);
+      final selected = CinemaPlaybackCandidate(
+        title: main,
+        source: source(main),
+        routeIndex: 0,
+        episodeIndex: 0,
+      );
+      CinemaRoute route(String name, String label) => CinemaRoute(
+        name: name,
+        episodes: [CinemaEpisode(name: label, url: selected.episode.url)],
+      );
+      final mixed = guide('mixed', []).copyWith(
+        routes: [
+          route('加更版 HLS', '第8期上'),
+          route('HLS', '第8期上：会员版预告'),
+          route('HLS', '第9期上'),
+        ],
+      );
+      final newMain = guide('new-main', ['第八期上']);
+      final catalogue = CinemaPlaybackCatalogue(
+        title: main,
+        source: source(main),
+        variants: [mixed],
+        sources: [source(main), source(mixed), source(newMain)],
+        repository: CinemaRepository(),
+      );
+      expect(catalogue.matching(selected).map((c) => c.title.key), [main.key]);
+      final shifted = main.copyWith(routes: mixed.routes);
+      expect(cinemaRefreshedRoute(selected, shifted), isNull);
+      expect(
+        cinemaResumeSelection(
+          shifted,
+          CinemaHistory(
+            title: main,
+            routeIndex: 0,
+            episodeIndex: 0,
+            positionSeconds: 15,
+            durationSeconds: 90,
+            updatedAt: DateTime(2026),
+          ),
+        ),
+        isNull,
+      );
+      catalogue.addVariants([newMain]);
+      expect(
+        catalogue.matching(selected).map((c) => c.title.key),
+        unorderedEquals([main.key, newMain.key]),
+      );
+    },
+  );
+
+  testWidgets('a bonus-only catalogue holds the main tab empty', (
+    tester,
+  ) async {
+    final extra = guide('extra-only', ['第8期']).copyWith(
+      routes: [
+        const CinemaRoute(
+          name: '加更版 m3u8',
+          episodes: [
+            CinemaEpisode(name: '第8期', url: 'https://extra.example/8.m3u8'),
+          ],
+        ),
+      ],
+    );
+    final choices = CinemaShowGuide().build([extra], source);
+    expect(choices.single.info.section, CinemaShowSection.extra);
+    CinemaShowPlaylist? chosen;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CinemaShowPicker(
+            choices: choices,
+            select: (value) => chosen = value,
+          ),
+        ),
+      ),
+    );
+    expect(find.text('暂无正片'), findsOneWidget);
+    expect(find.byType(ListTile), findsNothing);
+    await tester.tap(find.widgetWithText(ChoiceChip, '加更'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(ListTile));
+    expect(chosen!.section, CinemaShowSection.extra);
+  });
+
   test(
     'same-name cuts are resolved by segment, date and part across editions',
     () {
