@@ -3613,14 +3613,14 @@ void main() {
       await tester.pump();
       expect(entrance.debugPhase, 'complete');
       expect(backends, [backend]);
-      final chooser = find.byKey(const ValueKey('cinema-mac-work-chooser'));
+      final chooser = find.byKey(const ValueKey('cinema-mac-episode-chooser'));
       expect(tester.getTopLeft(chooser).dy, greaterThanOrEqualTo(900));
       expect(chooser.hitTestable(), findsNothing);
       expect(find.text('在线搜索字幕'), findsNothing);
       expect(find.text('保存截图'), findsNothing);
       expect(find.text('NAS 用户配对'), findsNothing);
-      expect(find.text('选集与片源'), findsOneWidget);
-      await tester.tap(find.byTooltip('选集与片源'));
+      expect(find.byTooltip('选集').hitTestable(), findsOneWidget);
+      await tester.tap(find.byTooltip('片源').hitTestable());
       await tester.pumpAndSettle();
       for (var route = 0; route < 3; route++) {
         expect(
@@ -3628,8 +3628,9 @@ void main() {
           findsOneWidget,
         );
       }
-      expect(find.text('第1集'), findsOneWidget);
-      expect(find.text('第2集'), findsOneWidget);
+      expect(find.text('第1集'), findsNothing);
+      expect(find.text('第2集'), findsNothing);
+      expect(find.text('重新测速'), findsOneWidget);
       await tester.tap(find.byType(CloseButton).last);
       await tester.pumpAndSettle();
       expect(backends, [backend]);
@@ -3659,8 +3660,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         find.byKey(ValueKey('playback-route:${_title.key}:2')),
-        findsOneWidget,
+        findsNothing,
       );
+      expect(find.text('重新测速'), findsNothing);
       expect(find.text('第2集'), findsOneWidget);
       await tester.tap(find.byType(CloseButton).last);
       await tester.pumpAndSettle();
@@ -3671,6 +3673,160 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     },
   );
+
+  for (final fullscreen in [false, true]) {
+    testWidgets('Mac pickers isolate episode and source at 440px, fullscreen=$fullscreen', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      await mount(
+        tester, {}, viewport: const Size(440, 820), renderToolbar: true,
+      );
+      if (fullscreen) {
+        final done = Completer<void>();
+        messenger.handlePlatformMessage(
+          channel.name,
+          const StandardMethodCodec().encodeMethodCall(
+            const MethodCall('onEvent', {'eventName': 'enter-full-screen'}),
+          ),
+          (_) => done.complete(),
+        );
+        await done.future;
+        await tester.pumpAndSettle();
+      }
+
+      await tester.tap(find.byTooltip('片源').hitTestable());
+      await tester.pumpAndSettle();
+      final unmatched = find.byKey(ValueKey('playback-route:${_title.key}:2'));
+      expect(tester.widget<ChoiceChip>(unmatched).onSelected, isNull);
+      expect(find.text('第2集'), findsNothing);
+      await backends.single.seek(const Duration(seconds: 87));
+      await backends.single.pause();
+      await tester.pump();
+      await tester.tap(find.byKey(ValueKey('playback-route:${_title.key}:1')));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloseButton), findsNothing);
+      expect(backends.last.opened!.uri, endsWith('/backup.mp4'));
+      expect(backends.last.opened!.start, const Duration(seconds: 87));
+      expect(find.byTooltip('选集').hitTestable(), findsOneWidget);
+      expect(backends.last.state.playing, isFalse);
+
+      await tester.tap(find.byTooltip('片源').hitTestable());
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('playback-route:${_title.key}:0')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('选集').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('重新测速'), findsNothing);
+      expect(unmatched, findsNothing);
+      await tester.tap(find.widgetWithText(OutlinedButton, '第2集'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CloseButton), findsNothing);
+      expect(backends.last.opened!.uri, endsWith('/2.mp4'));
+      expect(tester.takeException(), isNull);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
+  testWidgets('Mac lists movie editions under sources and keeps split films under episodes', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final movie = _title.copyWith(category: '剧情片', routes: [
+      CinemaRoute(name: '普通线路', episodes: [
+        for (final version in ['HD', '4K', 'TC'])
+          CinemaEpisode(name: version, url: 'https://fixture.invalid/$version.mp4'),
+      ]),
+    ]);
+    await mount(tester, {}, selectedTitle: movie, renderToolbar: true);
+    expect(find.byTooltip('选集'), findsNothing);
+    await backends.single.seek(const Duration(seconds: 92));
+    await tester.tap(find.byTooltip('片源'));
+    await tester.pumpAndSettle();
+    final version = find.byKey(ValueKey('playback-version:${movie.key}:0:1'));
+    expect(find.text('Fixture · 普通线路 · TC'), findsOneWidget);
+    await tester.tap(version);
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/4K.mp4'));
+    expect(backends.last.opened!.start, const Duration(seconds: 92));
+    final playingEdition = backends.last;
+    await tester.tap(find.byTooltip('片源'));
+    await tester.pumpAndSettle();
+    await tester.tap(version);
+    await tester.pumpAndSettle();
+    expect(backends.last, same(playingEdition));
+    expect(find.byType(CloseButton), findsNothing);
+    await unmount(tester);
+
+    final multipart = movie.copyWith(routes: [
+      CinemaRoute(name: '上下集', episodes: [
+        for (final (index, part) in ['上集', '下集'].indexed)
+          CinemaEpisode(name: part, url: 'https://fixture.invalid/part-$index.mp4'),
+      ]),
+    ]);
+    await mount(tester, {}, selectedTitle: multipart, renderToolbar: true);
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '下集'));
+    await tester.pumpAndSettle();
+    final secondPart = backends.last;
+    expect(secondPart.opened!.uri, endsWith('/part-1.mp4'));
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '下集'));
+    await tester.pumpAndSettle();
+    expect(backends.last, same(secondPart));
+    expect(find.byType(CloseButton), findsNothing);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('Mac variety pickers keep extras and source navigation independent', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final show = _title.copyWith(category: '大陆综艺', routes: [
+      for (final source in ['A', 'B'])
+        CinemaRoute(name: source, episodes: [
+          for (var issue = 1; issue <= 2; issue++)
+            for (final section in ['正片', '加更'])
+              CinemaEpisode(
+                name: '第$issue期$section',
+                url: 'https://fixture.invalid/$source/$issue-${section == '正片' ? 'main' : 'extra'}.mp4',
+              ),
+        ]),
+      const CinemaRoute(name: '正片', episodes: [
+        CinemaEpisode(name: '第1期正片', url: 'https://fixture.invalid/1.mp4'),
+      ]),
+    ]);
+    await mount(tester, {}, selectedTitle: show, renderToolbar: true);
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, '加更'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.descendant(
+      of: find.byType(CinemaShowPicker), matching: find.byType(ListTile),
+    ).first);
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/A/1-extra.mp4'));
+
+    await tester.tap(find.byTooltip('片源'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CinemaShowPicker), findsNothing);
+    final mainOnly = find.byKey(ValueKey('playback-route:${show.key}:2'));
+    expect(tester.widget<ChoiceChip>(mainOnly).onSelected, isNull);
+    await tester.tap(find.byKey(ValueKey('playback-route:${show.key}:1')));
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/B/1-extra.mp4'));
+    await tester.tap(find.byTooltip('下一集'));
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/B/2-extra.mp4'));
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '加更')).selected, isTrue);
+    await tester.tap(find.byType(CloseButton).last);
+    await tester.pumpAndSettle();
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
 
   testWidgets(
     'Mac return closes the television before one pop and saves history',

@@ -94,6 +94,7 @@ import 'package:kazumi/utils/media.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_series_episodes.dart';
 import 'cinema_catalog_categories.dart';
+import 'cinema_aggregate_catalog.dart' show CinemaAggregateKind, cinemaMatchesAggregateKind;
 import 'cinema_show_picker.dart';
 import 'cinema_variety_episode.dart';
 import 'cinema_repository.dart';
@@ -1338,11 +1339,28 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void onWindowLeaveFullScreen() => _fullscreenChanged(false);
 
   bool get _canChooseSource => widget.offlinePaths == null && !_usesNASPlayback;
+  bool get _canChooseEpisode {
+    if (!_usesMacDesktopPlayer) return true;
+    if (_showPlaylist != null || cinemaVarietyCategory(_title.category)) return true;
+    final route = _route;
+    if (route == null || route.episodes.isEmpty) return false;
+    if (!_canChooseSource) return route.episodes.length > 1;
+    if (cinemaMatchesAggregateKind(_title, CinemaAggregateKind.series)) return true;
+    return !cinemaHasMovieVersions(_title, _routeIndex) &&
+        (route.episodes.length > 1 ||
+            !cinemaMatchesAggregateKind(_title, CinemaAggregateKind.movies));
+  }
+
   Future<void> _showSourcePicker() {
     _discovering ??= _discoverRoutes();
-    Widget choices(BuildContext _) => ValueListenableBuilder<int>(
+    Widget choices(BuildContext sheet) => ValueListenableBuilder<int>(
       valueListenable: _panelRevision,
-      builder: (_, _, _) => _episodePanel(),
+      builder: (_, _, _) => _usesMacDesktopPlayer
+          ? SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: _sourceControls(onChosen: () => Navigator.pop(sheet)),
+            )
+          : _episodePanel(),
     );
     if (NakuDevice.isTV) {
       return showCinemaTVPanel<void>(
@@ -1364,6 +1382,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }
 
   Future<void> _showEpisodes() {
+    if (!_canChooseEpisode) return Future.value();
     if (_original != null) _discovering ??= _discoverRoutes();
     if (NakuDevice.isTV) {
       final episodes = _route?.episodes ?? const <CinemaEpisode>[];
@@ -1392,7 +1411,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         height: MediaQuery.sizeOf(sheetContext).height * .78,
         child: ValueListenableBuilder<int>(
           valueListenable: _panelRevision,
-          builder: (_, _, _) => _episodePanel(),
+          builder: (_, _, _) => _episodePanel(
+            includeSources: !_usesMacDesktopPlayer,
+            onChosen: _usesMacDesktopPlayer
+                ? () => Navigator.pop(sheetContext)
+                : null,
+          ),
         ),
       ),
     );
@@ -3701,7 +3725,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ),
               if (widget.offlinePaths == null && !_usesNASPlayback)
                 action('播放线路测速', Icons.network_check, () {
-                  _showEpisodes();
+                  _showSourcePicker();
                   _probeRoutes();
                 }),
               if (_canRetryDirect)
@@ -3770,7 +3794,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       entry('下载选集', Icons.download_outlined, _downloadCurrent),
                     entry('NAS 用户配对', Icons.people_outline, () => showCinemaSyncSheet(context, coordinator: _together)),
                     if (widget.offlinePaths == null && !_usesNASPlayback)
-                      entry('播放线路测速', Icons.network_check, () { _showEpisodes(); _probeRoutes(); }),
+                      entry('播放线路测速', Icons.network_check, () { _showSourcePicker(); _probeRoutes(); }),
                     if (_canRetryDirect) entry('启用视频直连并重试', Icons.refresh, _retryDirect),
                   ]),
               ]);
@@ -5044,6 +5068,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           episodeIndex: _episodeIndex,
         );
 
+  Future<void> _readSourceRoutes(CinemaTitle variant) async {
+    final pending = _catalogue.load(variant, retry: true);
+    setState(() {});
+    try {
+      await pending;
+    } catch (_) {
+      // The catalogue exposes the error on this source's retry button.
+    } finally {
+      if (mounted && !_closing) setState(() {});
+    }
+  }
+
   Future<void> _loadAndSwitchVariant(CinemaTitle variant) async {
     _preparePlayerEntrance(selectionChanged: true);
 
@@ -5282,6 +5318,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
+  bool get _playWhenSwitchingSource {
+    final playback = _playback;
+    if (NakuDevice.isTV && playback?.player.state.buffering == true) {
+      return _pendingPlayIntent;
+    }
+    if (playback == null || !playback.opened) return _preferences.autoPlay;
+    return _together.session.waitingForBuffer
+        ? _together.session.intendedPlaying
+        : playback.player.state.playing;
+  }
+
   Future<void> _useBestRoute(
     CinemaRouteMeasurement best, {
     bool automatic = false,
@@ -5290,13 +5337,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (automatic && NakuDevice.isTV && _tvSheetOpen) return;
     if (!automatic) _manualRouteSelection = true;
     final position = _positionForEpisode(_routeIndex, _episodeIndex);
-    final play = NakuDevice.isTV && _playback?.player.state.buffering == true
-        ? _pendingPlayIntent
-        : _playback?.opened == true
-        ? (_together.session.waitingForBuffer
-              ? _together.session.intendedPlaying
-              : _playback!.player.state.playing)
-        : _preferences.autoPlay;
     final candidate = best.candidate;
     await _playEpisode(
       candidate.routeIndex,
@@ -5304,7 +5344,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       title: candidate.title,
       source: candidate.source,
       resumeAt: position,
-      playWhenReady: play,
+      playWhenReady: _playWhenSwitchingSource,
       automatic: automatic,
       selectionNotice: automatic ? '已自动选择本次最佳线路，保留播放进度' : '已使用本次推荐线路',
     );
@@ -6223,8 +6263,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
                 children: [
                   _mainColumn(),
-                  const SizedBox(height: 24),
-                  _episodePanel(embedded: true),
+                  if (!_usesMacDesktopPlayer) ...[
+                    const SizedBox(height: 24),
+                    _episodePanel(embedded: true),
+                  ],
                 ],
               );
             },
@@ -6235,7 +6277,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }
 
   /// The first viewport is the cinema. Metadata stays below it in the same
-  /// scroll view; selecting a route still uses the existing bottom sheet.
+  /// scroll view, with separate episode and source inspectors.
   Widget _macCinemaPlayer() => Theme(
     data: CinemaTheme.of(context),
     child: Scaffold(
@@ -6277,7 +6319,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         ),
         const SizedBox(height: 12),
       ],
-      if (includeVideo && Platform.isAndroid && !NakuDevice.isTV)
+      if (_usesMacDesktopPlayer) ...[
+        Wrap(
+          spacing: 8,
+          children: [
+            if (_canChooseEpisode) TextButton.icon(
+              key: const ValueKey('cinema-mac-episode-chooser'),
+              onPressed: _showEpisodes,
+              icon: const Icon(Icons.playlist_play_rounded, size: 20),
+              label: const Text('选集'),
+            ),
+            if (_canChooseSource)
+              TextButton.icon(
+                key: const ValueKey('cinema-mac-source-chooser'),
+                onPressed: _showSourcePicker,
+                icon: const Icon(Icons.alt_route_rounded, size: 20),
+                label: const Text('片源'),
+              ),
+          ],
+        ),
+        if (includeVideo) _playbackTools(),
+      ] else if (includeVideo && Platform.isAndroid && !NakuDevice.isTV)
         Wrap(
           spacing: 8,
           children: [
@@ -6295,14 +6357,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           ],
         )
       else if (includeVideo)
-        _playbackTools()
-      else
-        TextButton.icon(
-          key: const ValueKey('cinema-mac-work-chooser'),
-          onPressed: _showEpisodes,
-          icon: const Icon(Icons.playlist_play_rounded, size: 20),
-          label: const Text('选集与片源'),
-        ),
+        _playbackTools(),
       const SizedBox(height: 20),
       if (includeVideo &&
           !_backgroundMacRouting &&
@@ -6874,6 +6929,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     style: const TextStyle(fontSize: 14, color: Colors.white),
                   ),
                 ),
+                if (macDesktop) ...[
+                  if (_canChooseEpisode) IconButton(
+                    tooltip: '选集',
+                    onPressed: _showEpisodes,
+                    icon: const Icon(Icons.playlist_play_rounded),
+                  ),
+                  if (_canChooseSource)
+                    IconButton(
+                      tooltip: '片源',
+                      onPressed: _showSourcePicker,
+                      icon: const Icon(Icons.alt_route_rounded),
+                    ),
+                ],
                 if (mobile) ...[
                   if (compactMobileHeader)
                     IconButton(
@@ -7279,21 +7347,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                                   .picture_in_picture_alt_outlined,
                                             ),
                                           ),
-                                          IconButton(
-                                            constraints:
-                                                const BoxConstraints.tightFor(
-                                                  width: 36,
-                                                  height: 40,
-                                                ),
-                                            padding: EdgeInsets.zero,
-                                            tooltip: nativeCinema
-                                                ? '选集与片源'
-                                                : '线路 / 选集',
-                                            onPressed: _showEpisodes,
-                                            icon: const Icon(
-                                              Icons.playlist_play_rounded,
+                                          if (!macDesktop)
+                                            IconButton(
+                                              constraints:
+                                                  const BoxConstraints.tightFor(
+                                                    width: 36,
+                                                    height: 40,
+                                                  ),
+                                              padding: EdgeInsets.zero,
+                                              tooltip: '线路 / 选集',
+                                              onPressed: _showEpisodes,
+                                              icon: const Icon(
+                                                Icons.playlist_play_rounded,
+                                              ),
                                             ),
-                                          ),
                                         ],
                                         IconButton(
                                           constraints:
@@ -7650,11 +7717,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                             runSpacing: 8,
                             alignment: WrapAlignment.center,
                             children: [
-                              OutlinedButton.icon(
+                              if (_canChooseEpisode) OutlinedButton.icon(
                                 onPressed: _showEpisodes,
                                 icon: const Icon(Icons.playlist_play),
-                                label: Text(nativeCinema ? '选集与片源' : '线路 / 选集'),
+                                label: Text(macDesktop ? '选集' : '线路 / 选集'),
                               ),
+                              if (macDesktop && _canChooseSource)
+                                OutlinedButton.icon(
+                                  onPressed: _showSourcePicker,
+                                  icon: const Icon(Icons.alt_route_rounded),
+                                  label: const Text('片源'),
+                                ),
                               if (_canRetryDirect)
                                 OutlinedButton.icon(
                                   onPressed: _retryDirect,
@@ -7875,7 +7948,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     unawaited(_advanceAfterFailure('手动换线未找到可接续的线路。', explicit: true));
   }
 
-  void _switchLoadedRoute(CinemaTitle title, int route) {
+  void _switchLoadedRoute(
+    CinemaTitle title,
+    int route, {
+    CinemaPlaybackCandidate? matched,
+  }) {
     if (_closing) return;
     _manualRouteSelection = true;
     _automaticProbePending = false;
@@ -7888,18 +7965,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _original == null &&
             title.key == _title.key &&
             route == _routeIndex &&
+            (matched == null || matched.episodeIndex == _episodeIndex) &&
             !_requiresEpisodeSelection)) {
       return;
     }
     final current = _selection;
     final position = _positionForEpisode(_routeIndex, _episodeIndex);
-    final episode = current == null
-        ? null
-        : cinemaMatchPlaybackEpisode(
-            current: current,
-            target: title,
-            routeIndex: route,
-          );
+    final episode = matched?.episodeIndex ??
+        (current == null
+            ? null
+            : cinemaMatchPlaybackEpisode(
+                current: current,
+                target: title,
+                routeIndex: route,
+              ));
     final broadcastMatch =
         episode == null &&
             current != null &&
@@ -7921,6 +8000,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         title: broadcastMatch?.title ?? title,
         source: broadcastMatch?.source ?? _catalogue.sourceFor(title),
         resumeAt: position,
+        playWhenReady: matched == null ? null : _playWhenSwitchingSource,
       ),
     );
   }
@@ -7958,10 +8038,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     CinemaTitle title,
     int route, {
     bool recommended = false,
+    int? episodeIndex,
   }) {
     final selection = _selection;
     if (selection == null) return '';
-    final index = cinemaMatchPlaybackEpisode(
+    final index = episodeIndex ?? cinemaMatchPlaybackEpisode(
       current: selection,
       target: title,
       routeIndex: route,
@@ -7973,7 +8054,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         : '\n${recommended ? '本次最佳 · ' : ''}${result.labelForRate(_rate)}';
   }
 
-  Widget _routeRecommendation({bool compact = false}) {
+  Widget _routeRecommendation({bool compact = false, VoidCallback? onChosen}) {
     final best = _bestMeasuredRoute;
     return Container(
       key: ValueKey(
@@ -8063,7 +8144,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             Padding(
               padding: const EdgeInsets.only(top: 8),
               child: FilledButton.icon(
-                onPressed: () => _useBestRoute(best),
+                onPressed: () {
+                  onChosen?.call();
+                  _useBestRoute(best);
+                },
                 icon: const Icon(Icons.bolt, size: 18),
                 label: const Text('使用推荐线路'),
               ),
@@ -8093,7 +8177,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : null,
       );
 
-  Widget _episodePanel({bool embedded = false}) {
+  Widget _episodePanel({
+    bool embedded = false,
+    bool includeSources = true,
+    VoidCallback? onChosen,
+  }) {
     final current = _selection;
     final playlist = _showPlaylist;
     final choices = widget.offlinePaths == null &&
@@ -8102,7 +8190,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         ? _showChoices(current)
         : const <CinemaShowChoice>[];
     final route = _route;
-    final best = _probingRoutes ? null : _bestMeasuredRoute;
     final currentEpisodeKey = GlobalKey();
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -8157,14 +8244,151 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             reverse: _reverseEpisodes,
             current: playlist?.current ?? current,
             initialSection: playlist?.section ?? CinemaShowSection.main,
-            select: (playlist) => unawaited(
-              _startPlayback(
-                anchor: playlist.current,
-                playWhenReady: true,
-                showPlaylist: playlist,
-              ),
-            ),
+            select: (playlist) {
+              onChosen?.call();
+              if (onChosen != null && current != null &&
+                  _playback?.ready == true &&
+                  _showEpisodeOnCurrentRoute(playlist)?.key == current.key) {
+                return;
+              }
+              unawaited(
+                _startPlayback(
+                  anchor: playlist.current,
+                  playWhenReady: true,
+                  showPlaylist: playlist,
+                ),
+              );
+            },
           ),
+        if (includeSources) ...[
+          _sourceControls(),
+          const SizedBox(height: 20),
+        ],
+        if (route == null || route.episodes.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 28),
+            child: Text('暂时没有集数', style: TextStyle(color: _muted)),
+          )
+        else if (choices.isEmpty)
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final index in List.generate(
+                route.episodes.length,
+                (i) => _reverseEpisodes ? route.episodes.length - 1 - i : i,
+              ))
+                SizedBox(
+                  width: embedded ? 130 : 118,
+                  child: OutlinedButton(
+                    key: _isSelectedEpisode(index) ? currentEpisodeKey : null,
+                    onPressed: () {
+                      onChosen?.call();
+                      if (onChosen != null && _playback?.ready == true &&
+                          _isSelectedEpisode(index)) return;
+                      unawaited(_selectEpisode(_routeIndex, index));
+                    },
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 14,
+                      ),
+                      backgroundColor: _isSelectedEpisode(index)
+                          ? _copper.withValues(alpha: 0.12)
+                          : _surface,
+                      foregroundColor: _isSelectedEpisode(index)
+                          ? _copper
+                          : _text,
+                      side: BorderSide(
+                        color: _isSelectedEpisode(index) ? _copper : _line,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(7),
+                      ),
+                    ),
+                    child: Text(
+                      route.episodes[index].name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        const SizedBox(height: 26),
+        Text(
+          _preferences.privateMode ? '隐身模式已开启，本次不会保存观看记录。' : '播放进度会自动保存在这台电脑。',
+          style: const TextStyle(color: _muted, fontSize: 11, height: 1.7),
+        ),
+      ],
+    );
+    return embedded
+        ? content
+        : SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(22, 24, 22, 24),
+            child: content,
+          );
+  }
+
+  Widget _sourceControls({VoidCallback? onChosen}) {
+    final best = _probingRoutes ? null : _bestMeasuredRoute;
+    final current = _selection;
+    // Keep manual switching on a confirmed match for the currently playing clip.
+    final sameEpisode = <(String, int), CinemaPlaybackCandidate>{};
+    if (onChosen != null && current != null) {
+      for (final candidate in _catalogue.matching(current)) {
+        sameEpisode.putIfAbsent(
+          (candidate.title.key, candidate.routeIndex),
+          () => candidate,
+        );
+      }
+    }
+    Widget routeChip(CinemaTitle detail, int route, {int? version}) {
+      final road = detail.routes[route];
+      final source = _catalogue.sourceFor(detail);
+      final match = sameEpisode[(detail.key, route)];
+      final available = onChosen == null || current == null || match != null ||
+          version != null &&
+              cinemaHasMovieVersions(current.title, current.routeIndex) &&
+              cinemaSamePlaybackWork(current.title, detail);
+      final target = version == null ? match : CinemaPlaybackCandidate(
+        title: detail, source: source, routeIndex: route, episodeIndex: version,
+      );
+      final selected = _original == null && _title.key == detail.key &&
+          _routeIndex == route && (version == null || _episodeIndex == version);
+      final recommended = best?.candidate.title.key == detail.key &&
+          best?.candidate.routeIndex == route &&
+          (version == null || best?.candidate.episodeIndex == version);
+      final label = [
+        source.name, road.name,
+        if (version != null) road.episodes[version].name,
+        if (!available) '缺本集',
+      ].join(' · ');
+      return ChoiceChip(
+        key: ValueKey(version == null ? 'playback-route:${detail.key}:$route'
+            : 'playback-version:${detail.key}:$route:$version'),
+        label: Text(
+          '$label${_routeProbeLabel(detail, route, recommended: recommended, episodeIndex: version)}',
+          style: const TextStyle(fontSize: 11),
+        ),
+        selected: selected,
+        avatar: recommended ? Icon(Icons.workspace_premium, color: _copper, size: 18) : null,
+        side: recommended ? BorderSide(
+          color: _copper.withValues(alpha: _refinedPalette ? .3 : 1),
+          width: _refinedPalette ? 1 : 1.5,
+        ) : null,
+        onSelected: available ? (_) {
+          onChosen?.call();
+          _switchLoadedRoute(detail, route, matched: target);
+        } : null,
+        selectedColor: _copper.withValues(alpha: _refinedPalette ? .12 : .25),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
         Row(
           children: [
             const Text('播放线路', style: TextStyle(color: _muted, fontSize: 12)),
@@ -8205,7 +8429,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             },
           ),
           if (_probingRoutes || _probeStatus != null || best != null) ...[
-            _routeRecommendation(compact: true),
+            _routeRecommendation(compact: true, onChosen: onChosen),
             const SizedBox(height: 12),
           ],
         ],
@@ -8233,6 +8457,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     overflow: TextOverflow.ellipsis,
                   ),
                   onTap: () {
+                    onChosen?.call();
+                    if (onChosen != null && _playback?.ready == true &&
+                        _original?.edition.hash == edition.hash) return;
                     _triedOriginals.clear();
                     _originalAttempts.clear();
                     _pinnedOriginalVersion = true;
@@ -8246,6 +8473,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                           _routeIndex,
                           _episodeIndex,
                         ),
+                        playWhenReady:
+                            onChosen == null ? null : _playWhenSwitchingSource,
                         original: (matches: matches, edition: edition),
                       ),
                     );
@@ -8292,40 +8521,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               runSpacing: 7,
               children: [
                 for (var i = 0; i < detail.routes.length; i++)
-                  ChoiceChip(
-                    key: ValueKey('playback-route:${detail.key}:$i'),
-                    label: Text(
-                      '${_catalogue.sourceFor(detail).name} · ${detail.routes[i].name}${_routeProbeLabel(detail, i, recommended: best?.candidate.title.key == detail.key && best?.candidate.routeIndex == i)}',
-                      style: const TextStyle(fontSize: 11),
-                    ),
-                    selected:
-                        _original == null &&
-                        _title.key == detail.key &&
-                        _routeIndex == i,
-                    avatar:
-                        best?.candidate.title.key == detail.key &&
-                            best?.candidate.routeIndex == i
-                        ? Icon(
-                            Icons.workspace_premium,
-                            color: _copper,
-                            size: 18,
-                          )
-                        : null,
-                    side:
-                        best?.candidate.title.key == detail.key &&
-                            best?.candidate.routeIndex == i
-                        ? BorderSide(
-                            color: _copper.withValues(
-                              alpha: _refinedPalette ? .3 : 1,
-                            ),
-                            width: _refinedPalette ? 1 : 1.5,
-                          )
-                        : null,
-                    onSelected: (_) => _switchLoadedRoute(detail, i),
-                    selectedColor: _copper.withValues(
-                      alpha: _refinedPalette ? .12 : .25,
-                    ),
-                  ),
+                  if (onChosen != null && detail.routes[i].episodes.length > 1 &&
+                      cinemaHasMovieVersions(detail, i))
+                    for (var version = 0; version < detail.routes[i].episodes.length; version++)
+                      routeChip(detail, i, version: version)
+                  else
+                    routeChip(detail, i),
                 if (detail.routes.isEmpty)
                   Text(
                     '${_catalogue.sourceFor(detail).name}：暂无线路',
@@ -8337,7 +8538,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             OutlinedButton(
               onPressed: _catalogue.isLoading(variant)
                   ? null
-                  : () => _loadAndSwitchVariant(variant),
+                  : onChosen == null
+                      ? () => _loadAndSwitchVariant(variant)
+                      : () => _readSourceRoutes(variant),
               child: Text(
                 '${_catalogue.sourceFor(variant).name} · ${_catalogue.isLoading(variant)
                     ? '读取中'
@@ -8349,67 +8552,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             ),
           const SizedBox(height: 8),
         ],
-        const SizedBox(height: 20),
-        if (route == null || route.episodes.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 28),
-            child: Text('暂时没有集数', style: TextStyle(color: _muted)),
-          )
-        else if (choices.isEmpty)
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final index in List.generate(
-                route.episodes.length,
-                (i) => _reverseEpisodes ? route.episodes.length - 1 - i : i,
-              ))
-                SizedBox(
-                  width: embedded ? 130 : 118,
-                  child: OutlinedButton(
-                    key: _isSelectedEpisode(index) ? currentEpisodeKey : null,
-                    onPressed: () => _selectEpisode(_routeIndex, index),
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 14,
-                      ),
-                      backgroundColor: _isSelectedEpisode(index)
-                          ? _copper.withValues(alpha: 0.12)
-                          : _surface,
-                      foregroundColor: _isSelectedEpisode(index)
-                          ? _copper
-                          : _text,
-                      side: BorderSide(
-                        color: _isSelectedEpisode(index) ? _copper : _line,
-                      ),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(7),
-                      ),
-                    ),
-                    child: Text(
-                      route.episodes[index].name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        const SizedBox(height: 26),
-        Text(
-          _preferences.privateMode ? '隐身模式已开启，本次不会保存观看记录。' : '播放进度会自动保存在这台电脑。',
-          style: const TextStyle(color: _muted, fontSize: 11, height: 1.7),
-        ),
       ],
     );
-    return embedded
-        ? content
-        : SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(22, 24, 22, 24),
-            child: content,
-          );
   }
 
   Widget _tag(String label, {bool accent = false}) => Container(
