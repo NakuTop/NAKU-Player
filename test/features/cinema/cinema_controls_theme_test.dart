@@ -65,6 +65,82 @@ class _Toolbar extends StatelessWidget {
 }
 
 void main() {
+  testWidgets(
+    'desktop seek preview tracks hover and drag without seeking until release',
+    (tester) async {
+      final backend = _Backend()
+        ..state = const PlayerState(duration: Duration(minutes: 2));
+      final video = _VideoState(_Player(backend));
+      final contextNotifier = DisposeSafeNotifier<BuildContext?>(null);
+      final parameters = ValueNotifier(
+        VideoViewParameters(
+          width: null,
+          height: null,
+          fit: BoxFit.contain,
+          fill: Colors.black,
+          alignment: Alignment.center,
+          aspectRatio: null,
+          filterQuality: FilterQuality.low,
+          controls: NoVideoControls,
+          subtitleViewConfiguration: const SubtitleViewConfiguration(),
+        ),
+      );
+      final seeks = <Duration>[];
+      final theme = MaterialDesktopVideoControlsThemeData(
+        visibleOnMount: true,
+        controlsHoverDuration: const Duration(seconds: 1),
+        controlsTransitionDuration: Duration.zero,
+        shiftSubtitlesOnControlsVisibilityChange: false,
+        seekBarPreviewBuilder: (_, time) => Text('预览 ${time.inSeconds} 秒'),
+        onSeek: seeks.add,
+        automaticallyImplySkipNextButton: false,
+        automaticallyImplySkipPreviousButton: false,
+        bottomButtonBar: const [],
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MaterialDesktopVideoControlsTheme(
+            normal: theme,
+            fullscreen: theme,
+            child: VideoStateInheritedWidget(
+              state: video,
+              contextNotifier: contextNotifier,
+              videoViewParametersNotifier: parameters,
+              child: MaterialDesktopVideoControls(video),
+            ),
+          ),
+        ),
+      );
+      final bar = tester.getRect(find.byType(MaterialDesktopSeekBar));
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: const Offset(5, 200));
+      await mouse.moveTo(bar.center);
+      await tester.pumpAndSettle();
+      expect(find.text('预览 60 秒'), findsOneWidget);
+      expect(seeks, isEmpty);
+      await tester.pump(const Duration(seconds: 2));
+      expect(find.text('预览 60 秒').hitTestable(), findsNothing);
+      expect(find.text('预览 60 秒'), findsOneWidget);
+
+      await mouse.down(bar.center);
+      await mouse.moveBy(const Offset(100, 0));
+      await tester.pump();
+      expect(find.text('预览 60 秒'), findsNothing);
+      expect(seeks, isEmpty);
+      await mouse.up();
+      await tester.pumpAndSettle();
+      expect(seeks.single, greaterThan(const Duration(minutes: 1)));
+      await mouse.moveTo(const Offset(5, 200));
+      await tester.pump();
+      expect(find.textContaining('预览'), findsNothing);
+      await mouse.removePointer();
+      await tester.pumpWidget(const SizedBox());
+      contextNotifier.dispose();
+      parameters.dispose();
+      await backend.dispose();
+    },
+  );
+
   testWidgets('an open speed menu survives desktop controls hiding', (
     tester,
   ) async {

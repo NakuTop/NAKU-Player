@@ -349,29 +349,50 @@ class CinemaOriginalSearch {
     final aliases = {local, ...cinemaTitleAliases(t.aliases)};
     String key(String name) => cinemaWorkTitleKey(name, t.year);
     final known = aliases.map(key).toSet();
-    final exact = {
-      for (final c in found)
-        if (c.identityVerified &&
-            (t.doubanId.isEmpty ||
-                t.doubanId == c.id ||
-                c.id.startsWith('wikidata:') && t.year == c.year) &&
-            (t.year.isEmpty ||
-                c.year == t.year ||
-                (t.doubanId == c.id &&
-                    c.kind == 'movie' &&
-                    ((int.tryParse(t.year) ?? 0) -
-                                (int.tryParse(c.year) ?? -100))
-                            .abs() ==
-                        1)) &&
-            [
-              c.title,
-              c.originalTitle,
-              ...cinemaTitleAliases(c.aliases),
-            ].any((n) => known.contains(key(n))))
-          c.id: c,
-    };
-    if (exact.length > 1) return null;
-    final entry = exact.values.firstOrNull;
+    final imdb = t.subtitleImdbId;
+    final exact = <CinemaDiscoveryTitle>[];
+    for (final c in found) {
+      if (!c.identityVerified) continue;
+      final sameSubject = t.doubanId.isNotEmpty && t.doubanId == c.id;
+      final sameImdb = imdb.isNotEmpty && imdb == c.imdbId;
+      if (imdb.isNotEmpty && c.imdbId.isNotEmpty && !sameImdb ||
+          t.doubanId.isNotEmpty &&
+              !sameSubject &&
+              !c.id.startsWith('wikidata:')) {
+        continue;
+      }
+      final nearPremiere =
+          c.kind == 'movie' &&
+          ((int.tryParse(t.year) ?? 0) - (int.tryParse(c.year) ?? -100))
+                  .abs() ==
+              1;
+      final sameYear =
+          t.year.isEmpty ||
+          t.year == c.year ||
+          (sameSubject || sameImdb) && nearPremiere;
+      if (!sameYear) continue;
+      if (sameSubject ||
+          sameImdb ||
+          [
+            c.title,
+            c.originalTitle,
+            ...cinemaTitleAliases(c.aliases),
+          ].any((n) => known.contains(key(n)))) {
+        exact.add(c);
+      }
+    }
+    final subject = exact.where((c) => c.id == t.doubanId).firstOrNull;
+    final ids = exact.map((c) => c.imdbId).where((id) => id.isNotEmpty).toSet();
+    final sameIdentity =
+        exact.map((c) => c.id).toSet().length <= 1 ||
+        ids.length == 1 && exact.every((c) => c.imdbId.isNotEmpty);
+    final entry = subject ?? (sameIdentity ? exact.firstOrNull : null);
+    if (entry == null && exact.isNotEmpty) return null;
+    final peers = exact.where(
+      (c) =>
+          c.id == entry?.id ||
+          entry?.imdbId.isNotEmpty == true && c.imdbId == entry?.imdbId,
+    );
     var season =
         localSeason?.number ??
         cinemaSeasonName(entry?.originalTitle ?? '')?.number ??
@@ -403,9 +424,9 @@ class CinemaOriginalSearch {
     }
     final names = <String>{};
     for (final n in [
-      if (entry != null) entry.originalTitle,
+      for (final c in peers) c.originalTitle,
       ...aliases,
-      if (entry != null) ...cinemaTitleAliases(entry.aliases),
+      for (final c in peers) ...[c.title, ...cinemaTitleAliases(c.aliases)],
     ]) {
       final clean = (cinemaSeasonName(n)?.work ?? n)
           .replaceFirst(RegExp(r'\s*[(（](?:台|臺|港|大陆|中国大陆)[）)]$'), '')
@@ -414,14 +435,15 @@ class CinemaOriginalSearch {
     }
     final years = {
       for (final y in [
-        entry?.year,
-        entry?.seriesPremiere,
+        for (final c in peers) ...[c.year, c.seriesPremiere],
         t.year,
         t.originalReference?.premiere,
       ])
-        if (y != null && RegExp(r'^(?:19|20)\d{2}$').hasMatch(y)) y,
+        if (y != null && RegExp(r'^(?:18|19|20)\d{2}$').hasMatch(y)) y,
     };
-    if (names.isEmpty || (!series && years.isEmpty)) return null;
+    final releaseId = entry?.imdbId.isNotEmpty == true ? entry!.imdbId : imdb;
+    if (names.isEmpty || !series && years.isEmpty && releaseId.isEmpty)
+      return null;
     if (series &&
         season! > 1 &&
         localSeason != null &&
@@ -459,9 +481,7 @@ class CinemaOriginalSearch {
     return OriginalWork(
       names: sorted,
       years: years,
-      imdbId: parseCinemaImdbId(
-        entry?.imdbId.isNotEmpty == true ? entry!.imdbId : t.subtitleImdbId,
-      ),
+      imdbId: releaseId,
       episodeCount: entry?.episodeCount ?? 0,
       doubanId: t.doubanId.isNotEmpty
           ? t.doubanId
@@ -586,6 +606,9 @@ class CinemaOriginalSearch {
         orElse: () => primary,
       );
       final coordinate = work.series ? 'S${s}E$e' : '2160p';
+      final broadQuery = work.series
+          ? '$internationalName S$s'
+          : '$internationalName ${work.years.firstOrNull ?? '4K'}';
       final datedFirstSeason =
           work.season == 1 &&
               cinemaSeasonName(cinemaCleanWorkTitle(t.title, t.year)) == null
@@ -596,29 +619,34 @@ class CinemaOriginalSearch {
           if (work.imdbId.isNotEmpty) work.imdbId,
           '$internationalName ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
         })
-          collect(Uri.https('apibay.org', '/q.php', {'q': searchWords(query)}), '', (row) {
-            if (!{
-              '201',
-              '202',
-              '205',
-              '207',
-              '208',
-              '209',
-              '211',
-              '212',
-            }.contains('${row['category']}'))
-              return null;
-            final id = parseCinemaImdbId(row['imdb']);
-            if (id.isNotEmpty && work.imdbId.isNotEmpty && id != work.imdbId)
-              return null;
-            return _originalEdition(
-              work,
-              name: row['name'],
-              infoHash: row['info_hash'],
-              seeds: row['seeders'],
-              size: int.tryParse('${row['size']}'),
-            );
-          }),
+          collect(
+            Uri.https('apibay.org', '/q.php', {'q': searchWords(query)}),
+            '',
+            (row) {
+              if (!{
+                '201',
+                '202',
+                '205',
+                '207',
+                '208',
+                '209',
+                '211',
+                '212',
+              }.contains('${row['category']}'))
+                return null;
+              final id = parseCinemaImdbId(row['imdb']);
+              if (id.isNotEmpty && work.imdbId.isNotEmpty && id != work.imdbId)
+                return null;
+              return _originalEdition(
+                work,
+                name: row['name'],
+                infoHash: row['info_hash'],
+                seeds: row['seeders'],
+                size: int.tryParse('${row['size']}'),
+                verifiedIdentity: id.isNotEmpty && id == work.imdbId,
+              );
+            },
+          ),
         if (chineseName != null) byName('$chineseName $coordinate 中字', true),
         byName('$internationalName $coordinate CHS', false),
         if (datedFirstSeason != null)
@@ -643,13 +671,21 @@ class CinemaOriginalSearch {
               Uri.https('nyaa.si', '/', {
                 'page': 'rss',
                 'c': '1_0',
-                'q': searchWords(work.series ? '$name S$s 2160p' : '$name 2160p'),
+                'q': searchWords(
+                  work.series ? '$name S$s 2160p' : '$name 2160p',
+                ),
               }),
               'torrents',
               (row) => parseOriginalIndexRow(work, row, knaben: false),
             ),
         batch(primary),
         for (final alias in work.names.skip(1).take(2)) batch(alias),
+        // Dated restorations often say 4K, UHD, or a pixel size instead of
+        // 2160p. These narrower title/year lookups run before the ID indexes
+        // settle so a slow provider cannot swallow the fallback window.
+        for (final knaben in [true, false]) byName(broadQuery, knaben),
+        if (!work.series && work.years.isNotEmpty)
+          byName('$internationalName 4K', true),
         if (work.imdbId.isNotEmpty) ...[
           collect(
             Uri.https('therarbg.com', '/api/v1/title/${work.imdbId}/'),
@@ -663,6 +699,7 @@ class CinemaOriginalSearch {
                 seeds: row['seeders'],
                 size: int.tryParse('${row['size']}'),
                 magnet: row['magnet'],
+                verifiedIdentity: true,
               );
             },
           ),
@@ -713,20 +750,9 @@ class CinemaOriginalSearch {
                   : '/stream/movie/${work.imdbId}.json',
             ),
             'streams',
-            (row) => parseOriginalStream(work, row),
+            (row) => parseOriginalStream(work, row, verifiedIdentity: true),
           ),
       ]);
-      if (accepting && rows.isEmpty) {
-        await Future.wait([
-          for (final knaben in [true, false])
-            byName(
-              work.series
-                  ? '${work.names.first} S$s'
-                  : '${work.names.first} ${work.years.first}',
-              knaben,
-            ),
-        ]);
-      }
     }
 
     try {
@@ -886,7 +912,11 @@ final _streamSize = RegExp(
 );
 final _streamSeeds = RegExp(r'👤\s*(\d+)');
 
-OriginalEdition? parseOriginalStream(OriginalWork work, Map row) {
+OriginalEdition? parseOriginalStream(
+  OriginalWork work,
+  Map row, {
+  bool verifiedIdentity = false,
+}) {
   if (['url', 'externalUrl', 'ytId'].any(row.containsKey)) return null;
   final hints = row['behaviorHints'];
   if (hints is! Map || hints['filename'] is! String) return null;
@@ -901,6 +931,13 @@ OriginalEdition? parseOriginalStream(OriginalWork work, Map row) {
   }
   final filename = path.replaceAll('\\', '/').split('/').last;
   if (!originalVideoFilename(filename)) return null;
+  // An ID-scoped index may label the tier separately from the release name.
+  // Stream dimensions must still be verified by the player before playback.
+  final tagged4K =
+      verifiedIdentity &&
+      row['name'] is String &&
+      originalQualityLabel(row['name'] as String) &&
+      !originalLowerResolution(details.split('\n').first);
   int? size = hints['videoSize'] is int ? hints['videoSize'] as int : null;
   if (size == null || size <= 0) {
     final match = _streamSize.firstMatch(details);
@@ -913,7 +950,7 @@ OriginalEdition? parseOriginalStream(OriginalWork work, Map row) {
     size = (amount * (1 << (10 * unit))).round();
   }
   var release = filename;
-  if (work.series && work.matchRelease(filename) == null) {
+  if (work.series && work.matchRelease(filename, tagged4K: tagged4K) == null) {
     if (originalLowerResolution(path)) return null;
     final stem = filename.substring(0, filename.lastIndexOf('.'));
     final marker = originalEpisode(stem);
@@ -931,7 +968,7 @@ OriginalEdition? parseOriginalStream(OriginalWork work, Map row) {
       details.split('\n').first,
     ];
     final parent = contexts
-        .where((n) => work.matchRelease(n) != null)
+        .where((n) => work.matchRelease(n, tagged4K: tagged4K) != null)
         .firstOrNull;
     if (parent == null) return null;
     final candidate = OriginalEdition(
@@ -967,6 +1004,8 @@ OriginalEdition? parseOriginalStream(OriginalWork work, Map row) {
             .any(originalChineseSubtitles),
     size: size,
     seeds: int.tryParse(_streamSeeds.firstMatch(details)?[1] ?? ''),
+    verifiedIdentity: verifiedIdentity,
+    tagged4K: tagged4K,
   );
 }
 
@@ -979,6 +1018,8 @@ OriginalEdition? _originalEdition(
   Object? magnet,
   Object? trackerSources,
   bool subtitleHint = false,
+  bool verifiedIdentity = false,
+  bool tagged4K = false,
 }) {
   final hash = infoHash is String ? infoHash.toLowerCase() : '';
   if (name is! String ||
@@ -988,7 +1029,11 @@ OriginalEdition? _originalEdition(
       !RegExp(r'^[a-f0-9]{40}$').hasMatch(hash)) {
     return null;
   }
-  final pack = work.matchRelease(name);
+  final pack = work.matchRelease(
+    name,
+    verifiedIdentity: verifiedIdentity,
+    tagged4K: tagged4K,
+  );
   if (pack == null) return null;
   final raw = magnet;
   final trackers = <String>{};

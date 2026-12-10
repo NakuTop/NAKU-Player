@@ -623,7 +623,9 @@ class CinemaOriginalEngine {
 
       final head = Uint8List(n);
       int used = 0;
-      bool inspected = false;
+      int nextInspection = 16 << 10;
+      CinemaVideoMetadata? earlyVideo;
+      CinemaOriginalPayload? earlyPayload;
       CinemaMkvLayout? layout;
       Uint8List? cluster;
       Future<Object?>? media;
@@ -653,22 +655,41 @@ class CinemaOriginalEngine {
         }
         head.setAll(used, bytes);
         used += bytes.length;
-        if (!inspected && used >= 16 * 1024) {
-          inspected = true;
+        if (used >= nextInspection) {
+          while (nextInspection <= used) {
+            nextInspection *= 2;
+          }
           warmIndex();
+          if (!stream._measurePayload && layout == null) {
+            final prefix = Uint8List.sublistView(head, 0, used);
+            final payload = cinemaOriginalPayload(prefix, stream.file.length);
+            if (payload != null &&
+                payload.offset >= 0 &&
+                used - payload.offset >= 64 << 10) {
+              earlyVideo = cinemaVideoMetadata(prefix);
+              if (earlyVideo != null) earlyPayload = payload;
+            }
+          }
         }
-        if (layout != null) break;
+        if (layout != null || earlyPayload != null) break;
       }
-      if (layout == null && used != n) throw const FormatException('节点未送达完整首段');
-      if (layout == null) warmIndex();
+      if (layout == null && earlyPayload == null) {
+        if (used != n) throw const FormatException('节点未送达完整首段');
+        warmIndex();
+      }
       final readFailure = await media;
       if (readFailure != null) throw readFailure;
       final leading = layout, first = cluster;
       final prefix = Uint8List.sublistView(head, 0, used);
-      final metadata = cinemaVideoMetadata(prefix);
-      final payload = stream._measurePayload
-          ? cinemaOriginalPayload(leading?.header ?? prefix, stream.file.length)
-          : null;
+      final metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
+      final payload =
+          earlyPayload ??
+          (stream._measurePayload
+              ? cinemaOriginalPayload(
+                  leading?.header ?? prefix,
+                  stream.file.length,
+                )
+              : null);
       stream._duration = payload?.duration;
       final mkv =
           used >= 4 &&
@@ -707,7 +728,7 @@ class CinemaOriginalEngine {
           indexSpans: cinemaMatroskaStartupRanges(
             leading?.header ?? prefix,
             stream.file.length,
-            n,
+            used,
           ),
         );
         if (cancel.isCancelled || stream._closed) {

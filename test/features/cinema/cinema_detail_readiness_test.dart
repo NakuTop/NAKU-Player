@@ -173,6 +173,7 @@ class _DetailProbe extends CinemaMediaProbe {
   final bool fasterSecond, fasterFirst, verified;
   final measuredUrls = <String>[];
   Completer<void>? gate;
+  Completer<void>? firstSourceGate;
   _DetailProbe({
     this.fasterSecond = false,
     this.fasterFirst = false,
@@ -188,6 +189,9 @@ class _DetailProbe extends CinemaMediaProbe {
   }) async {
     measuredUrls.add(url);
     if (gate != null) await gate!.future;
+    if (url.contains('ready-a') && firstSourceGate != null) {
+      await firstSourceGate!.future;
+    }
     return CinemaMediaProbeResult(
       ok: true,
       elapsedMs: 180,
@@ -524,10 +528,11 @@ void main() {
 
   for (final mode in ['开始观看', '常规画质', '原画']) {
     testWidgets(
-      'detail compares every source quietly and opens the displayed choice ($mode)',
+      'detail uses the first sustainable full HD and opens the displayed choice ($mode)',
       (tester) async {
         final index = Completer<Object?>();
-        final probe = _DetailProbe(fasterSecond: true);
+        final probe = _DetailProbe(fasterSecond: true)
+          ..firstSourceGate = Completer<void>();
         addTearDown(() => probe.transport.dio.close(force: true));
         CinemaPlayerPage? opened;
         await mount(
@@ -603,6 +608,7 @@ void main() {
         );
         expect(opened!.manualRouteSelection, isFalse);
         expect(opened!.source.id, 'ready-b');
+        probe.firstSourceGate!.complete();
         expect(
           opened!.initialOriginal?.edition.hash,
           mode == '原画' ? 'a' * 40 : null,

@@ -9,7 +9,8 @@ import 'cinema_catalog_categories.dart';
 import 'cinema_variety_episode.dart';
 
 /// Discover additional compatible variants without blocking the initial detail.
-/// Three source requests at a time; errors leave other sources usable.
+/// Errors leave other sources usable. Playback may search different
+/// providers concurrently without multiplying the requests to one API.
 Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   required CinemaTitle anchor,
   required List<CinemaTitle> known,
@@ -20,6 +21,7 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   void Function(CinemaSource source)? onSourceChecked,
   Duration? maxDuration,
   bool fillAvailableSlots = false,
+  bool parallelSources = false,
 }) async* {
   if (anchor.isDirectMedia) return;
   CinemaTitle classify(CinemaTitle item) {
@@ -83,7 +85,10 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   final end = maxDuration == null ? null : DateTime.now().add(maxDuration);
   var subscribed = true;
   bool active() => subscribed && isCurrent();
-  Future<List<CinemaTitle>> fetch(CinemaSource source) async {
+  Future<List<CinemaTitle>> fetch(
+    CinemaSource source,
+    void Function(List<CinemaTitle>) publish,
+  ) async {
     final result = <CinemaTitle>[];
     try {
       final perSource = DateTime.now().add(const Duration(seconds: 18));
@@ -112,12 +117,20 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
             result.addAll(
               found.items.where((t) => t.sourceId == source.id).map(classify),
             );
+            if (parallelSources && active()) {
+              final partial = matches();
+              if (partial.isNotEmpty) publish(partial);
+            }
           } catch (error) {
             pages[query] = 0;
             failure ??= error;
           }
         }
-        if (matches().any((t) => cinemaVariantQuality(t) > 0)) break;
+        final matched = matches();
+        if (matched.any((t) => cinemaVariantQuality(t) > 0) ||
+            parallelSources && matched.any((t) => t.routes.isNotEmpty)) {
+          break;
+        }
       }
       if (!active()) return result;
       if (failure != null) {
@@ -133,26 +146,45 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
     }
   }
 
-  final pending = <int, Future<(int, List<CinemaTitle>)>>{};
+  final pending = <int>{};
   final results = List<List<CinemaTitle>>.generate(choices.length, (_) => []);
+  var changed = false;
+  var updated = Completer<void>();
+  void wake() {
+    if (!updated.isCompleted) updated.complete();
+  }
   var next = 0;
+  final parallelism = parallelSources ? choices.length : 3;
   try {
     while (active()) {
+      updated = Completer<void>();
       final startMore = fillAvailableSlots || pending.isEmpty;
-      while (startMore && next < choices.length && pending.length < 3) {
+      while (startMore && next < choices.length && pending.length < parallelism) {
         if (end != null && !DateTime.now().isBefore(end)) {
           onSourceError?.call(choices[next], TimeoutException('本轮片源检查已到时限'));
           next = choices.length;
           break;
         }
         final index = next++;
-        pending[index] = fetch(choices[index]).then((items) => (index, items));
+        pending.add(index);
+        unawaited(fetch(choices[index], (items) {
+          results[index] = items;
+          changed = true;
+          wake();
+        }).then<void>((items) {
+          results[index] = items;
+          pending.remove(index);
+          changed = true;
+          wake();
+        }));
       }
-      if (pending.isEmpty) return;
-      final (index, items) = await Future.any(pending.values);
-      pending.remove(index);
-      if (!active()) return;
-      results[index] = items;
+      if (!changed) {
+        if (pending.isEmpty) return;
+        await updated.future;
+        if (!active()) return;
+        if (!changed) continue;
+      }
+      changed = false;
       // Completion order controls when results appear, never source priority.
       final grouped = groupCinemaTitles([
         anchor,

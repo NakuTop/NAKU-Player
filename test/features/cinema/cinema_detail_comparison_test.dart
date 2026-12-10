@@ -58,8 +58,10 @@ class Repository extends CinemaRepository {
 class Probe extends CinemaMediaProbe {
   Probe() : super(transport: CinemaMediaTransport(dio: Dio()));
   final calls = <String>[];
+  final tokens = <CancelToken>[];
   Completer<CinemaMediaProbeResult>? blocker;
   CinemaMediaProbeResult Function(String)? respond;
+  final byUrl = <String, Completer<CinemaMediaProbeResult>>{};
   @override
   Future<CinemaMediaProbeResult> measure(
     String url,
@@ -69,6 +71,8 @@ class Probe extends CinemaMediaProbe {
     bool hls = false,
   }) async {
     calls.add(url);
+    if (cancel != null) tokens.add(cancel);
+    if (byUrl[url] case final pending?) return pending.future;
     if (blocker != null) return blocker!.future;
     if (respond != null) return respond!(url);
     return CinemaMediaProbeResult(
@@ -92,6 +96,51 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  test('detail probes each provider and stops as soon as a sustained full HD arrives', () async {
+    final sources = List.generate(6, (i) => first.copyWith(id: 'race-$i'));
+    final probe = Probe();
+    for (final source in sources) {
+      probe.byUrl['https://${source.id}.example/HD.m3u8'] = Completer();
+    }
+    final comparison = CinemaDetailComparison(
+      title: movie(sources.first),
+      source: sources.first,
+      variants: sources.map(movie),
+      sources: sources,
+      repository: Repository(),
+      probe: probe,
+      preferFullHD: true,
+      fastStart: true,
+    );
+    addTearDown(comparison.dispose);
+    addTearDown(() => probe.transport.dio.close(force: true));
+    final result = comparison.start();
+    await Future<void>.delayed(Duration.zero);
+    expect(probe.calls.length, sources.length);
+    final slowTokens = probe.tokens.toList();
+    const low = CinemaMediaProbeResult(
+      ok: true, elapsedMs: 5, mbps: 30, width: 1280, height: 720,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+    );
+    const notSustainable = CinemaMediaProbeResult(
+      ok: true, elapsedMs: 8, mbps: 5, bitrate: 6000000,
+      width: 1920, height: 1080,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+    );
+    probe.byUrl.values.first.complete(low);
+    probe.byUrl.values.elementAt(1).complete(notSustainable);
+    await Future<void>.delayed(Duration.zero);
+    expect(slowTokens.last.isCancelled, isFalse);
+    probe.byUrl.values.last.complete(const CinemaMediaProbeResult(
+      ok: true, elapsedMs: 15, mbps: 25, bitrate: 8000000,
+      width: 1920, height: 1080,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+    ));
+    await result;
+    expect(comparison.measuredRecommendation?.source.id, sources.last.id);
+    expect(probe.tokens.every((token) => token.isCancelled), isTrue);
+  });
+
   test(
     'a main show waits for a broadcast instead of choosing a bonus',
     () async {

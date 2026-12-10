@@ -1884,6 +1884,61 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     },
   );
+  for (final (platform, television) in [
+    (TargetPlatform.macOS, false),
+    (TargetPlatform.android, false),
+    (TargetPlatform.android, true),
+  ]) {
+    testWidgets('full HD starts before the remaining probes complete on $platform / TV=$television', (tester) async {
+      await enableMacSources(tester);
+      debugDefaultTargetPlatformOverride = platform;
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = television;
+      addTearDown(() => NakuDevice.isTV = wasTV);
+      final probe = _Probe();
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await mount(
+        tester,
+        {},
+        selectedTitle: juliangTitle,
+        selectedSource: juliangSource,
+        variants: [fallbackTitle()],
+        autoBest: true,
+        qualityMode: CinemaPlaybackQuality.fullHD,
+        probe: probe,
+      );
+      const winning = 'https://fixture.invalid/1.mp4';
+      for (var i = 0; i < 25 && !probe.requests.containsKey(winning); i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      final slow = probe.requests.entries
+          .firstWhere((entry) => entry.key.endsWith('/juliang.mp4'));
+      expect(slow.value.isCompleted, isFalse);
+      expect(backends, isEmpty);
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(probe.calls, unorderedEquals(probe.requests.keys));
+      final startupTokens = probe.tokens.toSet();
+      probe.requests[winning]!.complete(const CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 25,
+        mbps: 24,
+        bitrate: 8000000,
+        width: 1920,
+        height: 1080,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      ));
+      for (var i = 0; i < 25 && (backends.isEmpty || backends.last.opened == null); i++) {
+        await tester.pump(const Duration(milliseconds: 40));
+      }
+      expect(backends.last.opened?.uri, winning);
+      expect(startupTokens, isNotEmpty);
+      expect(startupTokens.every((token) => token.isCancelled), isTrue);
+      expect(slow.value.isCompleted, isFalse);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
   for (final fromOriginal in [false, true]) {
     testWidgets(
       'automatic full HD waits for a faster peer after a confirmed full HD (from original: $fromOriginal)',
@@ -1953,6 +2008,15 @@ void main() {
               : null,
           initialPosition: 50,
           probe: probe,
+          playerFactory: (config) {
+            final backend = _Backend(
+              config,
+              videoWidth: 1920,
+              videoHeight: 1080,
+            );
+            backends.add(backend);
+            return _Player(backend);
+          },
         );
         for (
           var i = 0;

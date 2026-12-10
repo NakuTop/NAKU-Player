@@ -43,6 +43,11 @@ public class VideoOutputManager: NSObject {
     )
   }
 
+  func previewImage(handle: Int64, completion: @escaping (Data?) -> Void) {
+    guard let output = videoOutputs[handle] else { completion(nil); return }
+    output.previewImage(completion: completion)
+  }
+
   public func destroy(
     handle: Int64,
     completion: @escaping () -> Void

@@ -58,6 +58,7 @@ class CinemaDiscoveryTitle {
     genres: genres,
     area: area,
     doubanId: parseCinemaDoubanId(id),
+    imdbId: imdbId,
     sourceDoubanScore: score,
     category: kind == 'tv' ? '电视剧' : (kind == 'movie' ? '电影' : ''),
   );
@@ -96,6 +97,7 @@ class CinemaDiscoveryTitle {
         : type;
     return CinemaDiscoveryTitle(
       id: id,
+      imdbId: parseCinemaImdbId(json['imdb_id'] ?? json['imdbId']),
       title: title,
       originalTitle: textValue(json['sub_title'] ?? json['original_title']),
       episodeCount: episodes,
@@ -498,7 +500,42 @@ class CinemaSearchDiscoveryRepository {
     String keyword,
     String subjectId,
     String year,
-  ) async {
+  ) {
+    if (subjectId.isEmpty || cinemaSeasonName(keyword) != null) {
+      return _searchOriginalNamesByName(keyword, subjectId, year);
+    }
+    final direct = _hydrate(
+      [CinemaDiscoveryTitle(id: subjectId, title: keyword)],
+      null,
+      limit: 1,
+    );
+    final byName = _searchOriginalNamesByName(keyword, subjectId, year, direct);
+    return Future.any([
+      byName,
+      direct.then((titles) {
+        final movie = titles.singleOrNull;
+        if (movie != null &&
+            movie.identityVerified &&
+            movie.kind == 'movie' &&
+            (year.isEmpty ||
+                ((int.tryParse(year) ?? 0) - (int.tryParse(movie.year) ?? -100))
+                        .abs() <=
+                    1) &&
+            (movie.imdbId.isNotEmpty ||
+                RegExp(r'[a-zA-Z]').hasMatch(movie.originalTitle))) {
+          return CinemaSearchDiscovery(titles: titles);
+        }
+        return byName;
+      }),
+    ]);
+  }
+
+  Future<CinemaSearchDiscovery> _searchOriginalNamesByName(
+    String keyword,
+    String subjectId,
+    String year, [
+    Future<List<CinemaDiscoveryTitle>>? direct,
+  ]) async {
     final season = cinemaSeasonName(keyword);
     if (season != null) {
       try {
@@ -571,13 +608,15 @@ class CinemaSearchDiscoveryRepository {
       }
     }
     if (subjectId.isNotEmpty) {
-      final direct = await _hydrate(
-        [CinemaDiscoveryTitle(id: subjectId, title: keyword)],
-        null,
-        limit: 1,
-      );
-      if (direct.any(hasReleaseName)) {
-        return CinemaSearchDiscovery(titles: direct);
+      final known =
+          await (direct ??
+              _hydrate(
+                [CinemaDiscoveryTitle(id: subjectId, title: keyword)],
+                null,
+                limit: 1,
+              ));
+      if (known.any(hasReleaseName)) {
+        return CinemaSearchDiscovery(titles: known);
       }
     }
     try {
@@ -1123,7 +1162,7 @@ class CinemaSearchDiscoveryRepository {
           if (found == null) continue;
           output[index] = CinemaDiscoveryTitle(
             id: found.id,
-            imdbId: original.imdbId,
+            imdbId: found.imdbId.isEmpty ? original.imdbId : found.imdbId,
             title: found.title,
             originalTitle: found.originalTitle.isEmpty
                 ? original.originalTitle

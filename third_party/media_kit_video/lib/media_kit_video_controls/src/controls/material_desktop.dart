@@ -139,6 +139,15 @@ class MaterialDesktopVideoControlsThemeData {
   /// Height of the seek bar [Container].
   final double seekBarContainerHeight;
 
+  /// Builds a passive preview above the seek bar at the hovered or dragged time.
+  final Widget Function(BuildContext, Duration)? seekBarPreviewBuilder;
+
+  /// Horizontal space reserved for the preview, including at timeline edges.
+  final double seekBarPreviewWidth;
+
+  /// Overrides the default seek so hosts can update subtitles and other state.
+  final ValueChanged<Duration>? onSeek;
+
   /// [Color] of the seek bar.
   final Color seekBarColor;
 
@@ -216,6 +225,9 @@ class MaterialDesktopVideoControlsThemeData {
     this.seekBarHeight = 3.2,
     this.seekBarHoverHeight = 5.6,
     this.seekBarContainerHeight = 36.0,
+    this.seekBarPreviewBuilder,
+    this.seekBarPreviewWidth = 200.0,
+    this.onSeek,
     this.seekBarColor = const Color(0x3DFFFFFF),
     this.seekBarHoverColor = const Color(0x3DFFFFFF),
     this.seekBarPositionColor = const Color(0xFFFF0000),
@@ -257,6 +269,9 @@ class MaterialDesktopVideoControlsThemeData {
     double? seekBarHeight,
     double? seekBarHoverHeight,
     double? seekBarContainerHeight,
+    Widget Function(BuildContext, Duration)? seekBarPreviewBuilder,
+    double? seekBarPreviewWidth,
+    ValueChanged<Duration>? onSeek,
     Color? seekBarColor,
     Color? seekBarHoverColor,
     Color? seekBarPositionColor,
@@ -309,6 +324,10 @@ class MaterialDesktopVideoControlsThemeData {
       seekBarHoverHeight: seekBarHoverHeight ?? this.seekBarHoverHeight,
       seekBarContainerHeight:
           seekBarContainerHeight ?? this.seekBarContainerHeight,
+      seekBarPreviewBuilder:
+          seekBarPreviewBuilder ?? this.seekBarPreviewBuilder,
+      seekBarPreviewWidth: seekBarPreviewWidth ?? this.seekBarPreviewWidth,
+      onSeek: onSeek ?? this.onSeek,
       seekBarColor: seekBarColor ?? this.seekBarColor,
       seekBarHoverColor: seekBarHoverColor ?? this.seekBarHoverColor,
       seekBarPositionColor: seekBarPositionColor ?? this.seekBarPositionColor,
@@ -381,6 +400,7 @@ class _MaterialDesktopVideoControlsState
   late bool visible = _theme(context).visibleOnMount;
 
   Timer? _timer;
+  bool _seekPreviewActive = false;
 
   late /* private */ var playlist = controller(context).player.state.playlist;
   late bool buffering = controller(context).player.state.buffering;
@@ -495,7 +515,11 @@ class _MaterialDesktopVideoControlsState
   }
 
   void hide() {
-    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+    if (!mounted ||
+        _seekPreviewActive ||
+        ModalRoute.of(context)?.isCurrent == false) {
+      return;
+    }
     setState(() => visible = false);
     unshiftSubtitle();
   }
@@ -746,6 +770,19 @@ class _MaterialDesktopVideoControlsState
                                             ? const Offset(0.0, 16.0)
                                             : Offset.zero,
                                         child: MaterialDesktopSeekBar(
+                                          onPreviewVisibilityChange: (active) {
+                                            _seekPreviewActive = active;
+                                            if (!mounted) return;
+                                            _timer?.cancel();
+                                            if (!active) {
+                                              _timer = Timer(
+                                                _theme(
+                                                  context,
+                                                ).controlsHoverDuration,
+                                                hide,
+                                              );
+                                            }
+                                          },
                                           onSeekStart: () {
                                             _timer?.cancel();
                                           },
@@ -863,8 +900,14 @@ class MaterialDesktopSeekBar extends StatefulWidget {
   final VoidCallback? onSeekStart;
   final VoidCallback? onSeekEnd;
 
-  const MaterialDesktopSeekBar({Key? key, this.onSeekStart, this.onSeekEnd})
-    : super(key: key);
+  final ValueChanged<bool>? onPreviewVisibilityChange;
+
+  const MaterialDesktopSeekBar({
+    super.key,
+    this.onSeekStart,
+    this.onSeekEnd,
+    this.onPreviewVisibilityChange,
+  });
 
   @override
   MaterialDesktopSeekBarState createState() => MaterialDesktopSeekBarState();
@@ -941,30 +984,39 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
       click = false;
       position = target;
     });
-    controller(context).player.seek(target);
+    final seek = _theme(context).onSeek;
+    if (seek == null) {
+      controller(context).player.seek(target);
+    } else {
+      seek(target);
+    }
+    _updatePreviewVisibility();
   }
 
-  void onHover(PointerHoverEvent e, BoxConstraints constraints) {
-    final percent = e.localPosition.dx / constraints.maxWidth;
+  bool _previewWasVisible = false;
+
+  void _updatePreviewVisibility() {
+    final active =
+        (hover || click) && _theme(context).seekBarPreviewBuilder != null;
+    if (active == _previewWasVisible) return;
+    _previewWasVisible = active;
+    widget.onPreviewVisibilityChange?.call(active);
+  }
+
+  void _hoverAt(Offset local, BoxConstraints constraints) {
     setState(() {
       hover = true;
-      slider = percent.clamp(0.0, 1.0);
+      slider = _fraction(local, constraints);
     });
+    _updatePreviewVisibility();
   }
 
-  void onEnter(PointerEnterEvent e, BoxConstraints constraints) {
-    final percent = e.localPosition.dx / constraints.maxWidth;
-    setState(() {
-      hover = true;
-      slider = percent.clamp(0.0, 1.0);
-    });
-  }
-
-  void onExit(PointerExitEvent e, BoxConstraints constraints) {
+  void onExit() {
     setState(() {
       hover = false;
       if (!click) slider = 0.0;
     });
+    _updatePreviewVisibility();
   }
 
   /// Returns the current playback position in percentage.
@@ -987,6 +1039,19 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
     }
   }
 
+  Widget _preview(BuildContext context, double trackWidth) {
+    final theme = _theme(context);
+    final preview = theme.seekBarPreviewBuilder;
+    if (preview == null) return const SizedBox.shrink();
+    final width = theme.seekBarPreviewWidth.clamp(0.0, trackWidth);
+    return Positioned(
+      bottom: theme.seekBarContainerHeight + 2,
+      left: (trackWidth * slider - width / 2).clamp(0.0, trackWidth - width),
+      width: width,
+      child: IgnorePointer(child: preview(context, duration * slider)),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -995,9 +1060,9 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
       child: LayoutBuilder(
         builder: (context, constraints) => MouseRegion(
           cursor: SystemMouseCursors.click,
-          onHover: (e) => onHover(e, constraints),
-          onEnter: (e) => onEnter(e, constraints),
-          onExit: (e) => onExit(e, constraints),
+          onHover: (e) => _hoverAt(e.localPosition, constraints),
+          onEnter: (e) => _hoverAt(e.localPosition, constraints),
+          onExit: (_) => onExit(),
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
             onTapUp: (event) {
@@ -1011,6 +1076,7 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
                 click = true;
                 slider = _fraction(event.localPosition, constraints);
               });
+              _updatePreviewVisibility();
             },
             onHorizontalDragUpdate: (event) => setState(() {
               slider = _fraction(event.localPosition, constraints);
@@ -1020,6 +1086,7 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
               if (!click) return;
               widget.onSeekEnd?.call();
               setState(() => click = false);
+              _updatePreviewVisibility();
             },
             child: Container(
               color: const Color(0x00000000),
@@ -1082,6 +1149,8 @@ class MaterialDesktopSeekBarState extends State<MaterialDesktopSeekBar> {
                       ),
                     ),
                   ),
+                  if (duration > Duration.zero && (hover || click))
+                    _preview(context, constraints.maxWidth),
                 ],
               ),
             ),

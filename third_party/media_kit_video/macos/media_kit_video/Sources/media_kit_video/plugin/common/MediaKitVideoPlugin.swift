@@ -58,6 +58,13 @@ public class MediaKitVideoPlugin: NSObject, FlutterPlugin {
       handleCreateMethodCall(call.arguments, result)
     case "VideoOutputManager.SetSize":
       handleSetSizeMethodCall(call.arguments, result)
+    case "VideoOutputManager.PreviewImage":
+      guard let value = call.arguments as? String, let handle = Int64(value) else {
+        result(nil); return
+      }
+      videoOutputManager.previewImage(handle: handle) { data in
+        result(data.map { FlutterStandardTypedData(bytes: $0) })
+      }
     case "VideoOutputManager.Dispose":
       handleDisposeMethodCall(call.arguments, result)
     case "Utils.EnterNativeFullscreen":

@@ -1710,8 +1710,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       }
     }
 
+    final parallel = Platform.isMacOS || Platform.isAndroid;
     await Future.wait(
-      List.generate(sources.length.clamp(0, 3), (_) => worker()),
+      List.generate(parallel ? sources.length : sources.length.clamp(0, 3),
+          (_) => worker()),
     );
   }
 
@@ -1742,8 +1744,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         state.discoveryMessage = discovery.message;
         state.discoveryLoading = false;
       });
-      // Resolve at most two suggested Chinese titles, with three source requests
-      // in flight. Original source search and its pagination remain independent.
+      // The initial query and its pagination remain independent of aliases.
       for (final query in discovery.queries) {
         if (!current()) return;
         await _searchInPool(sources, current, (source) async {
@@ -6137,6 +6138,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     preferFullHD:
         _compactQuality ||
         (NakuDevice.isTV && widget.source.id != cinemaNASSource.id),
+    fastStart: Platform.isMacOS || Platform.isAndroid,
     initialRoute: _initialResume?.routeIndex ?? 0,
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
@@ -6411,6 +6413,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           anchor: widget.title,
           known: _variants,
           fillAvailableSlots: true,
+          parallelSources: Platform.isMacOS || Platform.isAndroid,
           sources: widget.store.enabledSources,
           repository: widget.repository,
           isCurrent: () => mounted && !_disposing,

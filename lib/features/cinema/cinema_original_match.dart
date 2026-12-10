@@ -6,7 +6,7 @@ String originalNameKey(String s) => cinemaIdentityTypography(
 ).toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]', unicode: true), '');
 
 final _quality = RegExp(
-  r'(?:^|[^a-z0-9])(?:2160p|4k|uhd)(?![a-z0-9])|超高清',
+  r'(?:^|[^a-z0-9])(?:2160[ ._-]*p|4[ ._-]*k|uhd|(?:3840|4096)\s*[x×]\s*\d{3,4})(?![a-z0-9])|超高清',
   caseSensitive: false,
 );
 final _unsuitable = RegExp(
@@ -19,6 +19,10 @@ final _lowerResolution = RegExp(
   caseSensitive: false,
 );
 final _year = RegExp(r'(?<!\d)((?:18|19|20)\d{2})(?!\d)');
+final _filmQualifier = RegExp(
+  r'(?:[\s._\[\]【】()-]+(?:digitally[\s._-]+)?(?:remastered|restored|remaster|restoration|修复版|修復版|重制版|重製版)[\s._\[\]【】()-]*)$',
+  caseSensitive: false,
+);
 const _digits = r'[0-9零一二两兩三四五六七八九十百]+';
 final _scope = RegExp(
   r'(?<![a-z0-9])(?:s(?:eason[ ._-]*)?(\d{1,2})(?:[ ._-]*e(?:pisode[ ._-]*)?(\d{1,4}))?|(\d{1,2})x(\d{1,4}))(?![a-z0-9])|第\s*(' +
@@ -82,6 +86,7 @@ String _episodeIdentity(String text) {
 bool originalVideoFilename(String name) => _video.hasMatch(name);
 bool originalExcludedRelease(String name) => _unsuitable.hasMatch(name);
 bool originalLowerResolution(String name) => _lowerResolution.hasMatch(name);
+bool originalQualityLabel(String name) => _quality.hasMatch(name);
 
 int? originalNumber(String? s) {
   if (s == null || s.isEmpty) return null;
@@ -167,7 +172,11 @@ class OriginalWork {
 
   /// Match work identity before ranking. A season pack still needs a unique
   /// member from its real manifest before it can be played.
-  bool? matchRelease(String name) {
+  bool? matchRelease(
+    String name, {
+    bool verifiedIdentity = false,
+    bool tagged4K = false,
+  }) {
     name = _episodeIdentity(cinemaIdentityTypography(name));
     final range = _seasonRange.firstMatch(name);
     if (range != null) {
@@ -179,7 +188,7 @@ class OriginalWork {
       }
       name = name.replaceRange(range.start, range.end, 'S$season');
     }
-    if (!_quality.hasMatch(name) ||
+    if (!(tagged4K || _quality.hasMatch(name)) ||
         _lowerResolution.hasMatch(name) ||
         _unsuitable.hasMatch(name) ||
         _multiple.hasMatch(name) ||
@@ -192,12 +201,22 @@ class OriginalWork {
     final scopes = _scope.allMatches(name).toList();
     if (!series) {
       if (scopes.isNotEmpty) return null;
+      String beforeQualifier(String prefix) =>
+          prefix.replaceFirst(_filmQualifier, '');
       for (final y in _year.allMatches(name)) {
         if (years.contains(y[1]) &&
-            _matchesPrefix(name.substring(0, y.start))) {
+            _matchesPrefix(beforeQualifier(name.substring(0, y.start)))) {
           return false;
         }
       }
+      if (!verifiedIdentity) return null;
+      final quality = _quality.firstMatch(name);
+      final prefix = beforeQualifier(
+        name
+            .substring(0, quality?.start ?? name.length)
+            .replaceFirst(_video, ''),
+      );
+      if (_matchesPrefix(prefix)) return false;
       return null;
     }
     if (scopes.isEmpty && season == 1) {

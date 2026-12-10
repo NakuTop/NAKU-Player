@@ -82,6 +82,49 @@ CinemaSearchDiscoveryRepository _repository(
 
 void main() {
   test(
+    'a stable movie subject resolves while its name index is stalled',
+    () async {
+      final nameSearch = Completer<Object>();
+      final adapter = _Adapter((request) {
+        if (request.uri.host == 'www.wikidata.org') return nameSearch.future;
+        if (request.path.endsWith('/movie/1234567')) {
+          return {
+            ..._title('1234567', title: '家乡旧河'),
+            'original_title': 'Old River',
+            'imdb_id': 'tt7654321',
+            'year': '1979',
+          };
+        }
+        return [];
+      });
+      try {
+        final result = await _repository(adapter)
+            .originalNames(
+              '旧河',
+              subject: const CinemaTitle(
+                id: 'title',
+                sourceId: 'archive',
+                title: '旧河',
+                doubanId: '1234567',
+                year: '1979',
+                category: '电影',
+              ),
+            )
+            .timeout(const Duration(seconds: 1));
+        expect(result.single.originalTitle, 'Old River');
+        expect(result.single.metadata.imdbId, 'tt7654321');
+        expect(
+          adapter.calls.any(
+            (request) => request.uri.host == 'www.wikidata.org',
+          ),
+          isTrue,
+        );
+      } finally {
+        nameSearch.complete({'search': []});
+      }
+    },
+  );
+  test(
     'original-name cache keeps same-named remakes separate and retrieves the selected subject ID',
     () async {
       CinemaDoubanAccess.resetForTesting();

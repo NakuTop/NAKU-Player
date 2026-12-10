@@ -1,4 +1,6 @@
 import CoreGraphics
+import CoreImage
+import CoreVideo
 import Foundation
 
 #if canImport(Flutter)
@@ -68,6 +70,32 @@ public class VideoOutput: NSObject {
 
     disposed = true
     disposeTextureId()
+  }
+
+  // Expose only the tiny, already rendered preview texture. The main player
+  // never copies a full-resolution image or changes its render state.
+  private static let previewImageContext = CIContext(options: [.useSoftwareRenderer: true])
+
+  func previewImage(completion: @escaping (Data?) -> Void) {
+    worker.enqueue {
+      guard !self.disposed else {
+        DispatchQueue.main.async { completion(nil) }
+        return
+      }
+      var data: Data?
+      let params = MPVHelpers.getVideoOutParams(self.handle)
+      if let width = self.width, width <= 256,
+        let height = self.height, height <= 160,
+        params.dw > 0, params.dh > 0,
+        self.publishedSize.width > 0,
+        let unmanaged = self.texture?.copyPixelBuffer() {
+        let image = CIImage(cvPixelBuffer: unmanaged.takeRetainedValue())
+        if let space = CGColorSpace(name: CGColorSpace.sRGB) {
+          data = Self.previewImageContext.jpegRepresentation(of: image, colorSpace: space)
+        }
+      }
+      DispatchQueue.main.async { completion(data) }
+    }
   }
 
   public func setSize(width: Int64?, height: Int64?) {
@@ -205,6 +233,8 @@ public class VideoOutput: NSObject {
     private var videoSize: CGSize {
         // fixed size
         if width != nil && height != nil {
+            let params = MPVHelpers.getVideoOutParams(handle)
+            guard params.dw > 0 && params.dh > 0 else { return .zero }
             return CGSize(
                 width: Double(width!),
                 height: Double(height!)

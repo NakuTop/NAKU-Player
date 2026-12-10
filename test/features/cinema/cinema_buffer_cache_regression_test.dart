@@ -167,6 +167,44 @@ void main() {
   }
 
   test(
+    'timeline preview shares cached segment bytes and respects buffering',
+    () async {
+      final opened = (await cache.open(
+        url('vod.m3u8'),
+        const {},
+        backgroundPrefetchAllowed: false,
+      ))!;
+      await read(opened.url);
+      final at = const Duration(milliseconds: 3400);
+      expect(
+        await opened.session.previewSegment(at, allowFetch: false),
+        isNull,
+      );
+      expect(hits['/seg.ts'], isNull);
+      opened.session.update(Duration.zero, buffering: true);
+      expect(await opened.session.previewSegment(at, allowFetch: true), isNull);
+      expect(hits['/seg.ts'], isNull);
+
+      opened.session.update(Duration.zero, buffering: false);
+      opened.session.backgroundPrefetchAllowed = true;
+      final segment = await opened.session.previewSegment(at, allowFetch: true);
+      expect(segment?.offset, at);
+      expect(segment?.url.scheme, 'file');
+      expect(await File.fromUri(segment!.url).readAsBytes(), data);
+      expect(hits['/seg.ts'], 1);
+
+      final cached = await opened.session.previewSegment(
+        const Duration(seconds: 7),
+        allowFetch: false,
+      );
+      expect(cached?.url, segment.url);
+      expect(cached?.offset, const Duration(seconds: 7));
+      expect(hits['/seg.ts'], 1);
+      await opened.session.close();
+    },
+  );
+
+  test(
     'TV initial prefetch suspension leaves manifest and requested segments available',
     () async {
       final opened = (await cache.open(

@@ -17,6 +17,7 @@ import 'cinema_media_routing.dart';
 import 'cinema_nas_media.dart';
 import 'cinema_seasons.dart';
 import 'cinema_variety_episode.dart';
+import 'cinema_tv_media_policy.dart';
 
 /// A detail-screen session. Closing it cancels all media reads, and late
 /// catalogue results cannot change a newer screen or a manual selection.
@@ -30,6 +31,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     CinemaMediaProbe? probe,
     this.onMeasured,
     this.preferFullHD = false,
+    this.fastStart = false,
     this.initialRoute = 0,
     this.initialEpisode = 0,
     CinemaPlaybackCandidate? historyEpisode,
@@ -65,7 +67,7 @@ class CinemaDetailComparison extends ChangeNotifier {
   final void Function(CinemaSource, CinemaMediaProbeResult)? onMeasured;
   final CinemaPlaybackCatalogue catalogue;
   final CinemaMediaProbe _probe;
-  final bool _ownsProbe, preferFullHD, preferMainShow;
+  final bool _ownsProbe, preferFullHD, preferMainShow, fastStart;
   static const _quickParallelism = 2;
   // A master playlist, a variant playlist and its first video sample are
   // separate requests. Give the sample time to confirm the advertised size.
@@ -77,6 +79,7 @@ class CinemaDetailComparison extends ChangeNotifier {
   final pending = <String>{};
   final _checked = <String>{};
   CinemaPlaybackCandidate? _anchor;
+  CinemaPlaybackCandidate? _fastWinner;
   CancelToken? _token;
   Completer<void>? _wake;
   bool _disposed = false, running = false, _again = false, _paused = false;
@@ -135,8 +138,19 @@ class CinemaDetailComparison extends ChangeNotifier {
     final options = preferFullHD
         ? candidates.where((c) => !isUltraHD(c)).toList()
         : candidates;
+    final early = options.where((c) => c.key == _fastWinner?.key).firstOrNull;
+    if (early != null) return early;
     if (preferFullHD || Platform.isWindows) {
-      final regular = cinemaBestRegularCandidate(options, results: results);
+      final regular =
+          (fastStart
+              ? cinemaBestRegularCandidate(
+                  options,
+                  results: results,
+                  supported: (result) =>
+                      _supported(result) && cinemaSustainableStartup(result),
+                )
+              : null) ??
+          cinemaBestRegularCandidate(options, results: results);
       if (regular != null || preferFullHD) return regular;
     }
     return cinemaBestConfirmedCandidate(
@@ -152,6 +166,9 @@ class CinemaDetailComparison extends ChangeNotifier {
         results: results,
         preferSpeed: Platform.isMacOS || Platform.isAndroid,
       );
+
+  bool _supported(CinemaMediaProbeResult result) =>
+      !NakuDevice.isTV || CinemaTVMediaEnvironment.instance.supports(result);
 
   CinemaPlaybackCandidate? forVariant(CinemaTitle title) {
     final options = candidates.where((c) => c.title.key == title.key);
@@ -282,6 +299,7 @@ class CinemaDetailComparison extends ChangeNotifier {
       results.clear();
       _checked.clear();
       _quickResults.clear();
+      _fastWinner = null;
     }
     if (running) {
       _again = true;
@@ -290,6 +308,9 @@ class CinemaDetailComparison extends ChangeNotifier {
     }
     running = true;
     final token = _token = CancelToken();
+    final media = CancelToken();
+    unawaited(token.whenCancel.then((_) => media.cancel()));
+    final race = fastStart && preferFullHD && !refresh;
     bool current() => !_disposed && !_paused && !token.isCancelled;
     final tasks = <Future<void>>{};
     final requested = <String>{};
@@ -299,6 +320,7 @@ class CinemaDetailComparison extends ChangeNotifier {
         ? _quickResults
         : <String, CinemaMediaProbeResult>{};
     var loading = 0, measuring = 0;
+    final measuringSources = <String>{}, readingSources = <String>{};
     void wake() {
       if (_wake?.isCompleted == false) _wake!.complete();
     }
@@ -359,8 +381,11 @@ class CinemaDetailComparison extends ChangeNotifier {
             requested.add(title.key);
             continue;
           }
-          if (loading >= 3) continue;
+          if (race ? readingSources.contains(title.sourceId) : loading >= 3) {
+            continue;
+          }
           requested.add(title.key);
+          readingSources.add(title.sourceId);
           loading++;
           launch(() async {
             try {
@@ -369,6 +394,7 @@ class CinemaDetailComparison extends ChangeNotifier {
               // A slow or failed catalogue must not hold up the other sources.
             } finally {
               loading--;
+              readingSources.remove(title.sourceId);
             }
           });
         }
@@ -379,18 +405,23 @@ class CinemaDetailComparison extends ChangeNotifier {
                 ? previous
                 : null) ??
             _initialCandidate();
-        final additions = CinemaRouteProbeBatch.plan(
-          fairCandidates().where((c) => !_checked.contains(c.key)),
-          limit: candidates.length,
-        );
+        final additions = race && _fastWinner != null
+            ? const <CinemaRouteProbeTarget>[]
+            : CinemaRouteProbeBatch.plan(
+                fairCandidates().where((c) => !_checked.contains(c.key)),
+                limit: candidates.length,
+              );
         for (final next in additions) {
           final existing = targets[next.identity];
           final target = existing ?? next;
           if (existing == null && !completed.containsKey(next.identity)) {
-            if (preferFullHD &&
-                measuring + queued.length >= _quickParallelism) {
+            final sourceIds = next.candidates.map((c) => c.source.id).toSet();
+            if (race
+                ? sourceIds.any(measuringSources.contains)
+                : preferFullHD && measuring + queued.length >= _quickParallelism) {
               continue;
             }
+            measuringSources.addAll(sourceIds);
             targets[next.identity] = next;
             queued.add(next);
           } else if (existing != null) {
@@ -406,14 +437,18 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           }
         }
-        while (measuring < 3 && queued.isNotEmpty && current()) {
+        while ((race || measuring < 3) &&
+            queued.isNotEmpty &&
+            current() &&
+            !media.isCancelled) {
           final target = queued.removeAt(0);
+          final sourceIds = target.candidates.map((c) => c.source.id).toSet();
           measuring++;
           launch(() async {
             try {
               await CinemaRouteProbeBatch(_probe).run(
                 [target],
-                cancel: token,
+                cancel: media,
                 budget: preferFullHD
                     ? _quickTimeout
                     : const Duration(seconds: 10),
@@ -421,7 +456,7 @@ class CinemaDetailComparison extends ChangeNotifier {
                     ? _quickTimeout
                     : const Duration(seconds: 9),
                 onResult: (_, result) {
-                  if (!current()) return;
+                  if (!current() || media.isCancelled) return;
                   completed[target.identity] = result;
                   final sources = {for (final c in target.candidates) c.source.id: c.source};
                   for (final source in sources.values) {
@@ -431,10 +466,19 @@ class CinemaDetailComparison extends ChangeNotifier {
                     results[c.key] = result;
                     pending.remove(c.key);
                   }
+                  if (race &&
+                      result.confirmedQualityTier == 1080 &&
+                      _supported(result) &&
+                      cinemaSustainableStartup(result)) {
+                    _fastWinner = target.candidates.first;
+                    media.cancel('已找到可持续的 1080p 线路');
+                  }
                   notifyListeners();
                 },
               );
-              if (current() && !completed.containsKey(target.identity)) {
+              if (current() &&
+                  !media.isCancelled &&
+                  !completed.containsKey(target.identity)) {
                 final result = CinemaMediaProbeResult(
                   ok: false,
                   elapsedMs: preferFullHD
@@ -450,6 +494,7 @@ class CinemaDetailComparison extends ChangeNotifier {
               }
             } finally {
               measuring--;
+              measuringSources.removeAll(sourceIds);
             }
           });
         }

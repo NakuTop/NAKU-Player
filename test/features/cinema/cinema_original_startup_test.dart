@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
-import 'cinema_video_metadata_test.dart' show metadataMp4;
+import 'cinema_video_metadata_test.dart' show metadataBox, metadataMp4;
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
@@ -47,6 +47,65 @@ class _RangeEngine extends CinemaOriginalEngine {
 }
 
 void main() {
+  test(
+    'a selected 4K stream opens before the rest of its head arrives',
+    () async {
+      final file = Uint8List.fromList([
+        ...metadataBox('ftyp', 'isom0000'.codeUnits),
+        ...metadataMp4(width: 3840, height: 2160),
+        ...metadataBox('mdat', Uint8List(512 << 10)),
+      ]);
+      final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      const available = 96 << 10;
+      final continueRead = Completer<void>();
+      final stream = OriginalStream(
+        Uri.parse('http://127.0.0.1:${origin.port}/original.mp4'),
+        const {},
+        OriginalFile(1, 'Open Film 2160p.mp4', file.length),
+        () async {},
+      );
+      origin.listen((request) async {
+        final header = request.headers.value('range')!;
+        final bounds = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(header)!;
+        final start = int.parse(bounds[1]!);
+        final end = int.parse(bounds[2]!) + 1;
+        try {
+          request.response
+            ..statusCode = HttpStatus.partialContent
+            ..contentLength = end - start
+            ..headers.set(
+              'Content-Range',
+              'bytes $start-${end - 1}/${file.length}',
+            );
+          if (start == 0 && end > available) {
+            request.response.add(Uint8List.sublistView(file, 0, available));
+            await request.response.flush();
+            await continueRead.future;
+            request.response.add(Uint8List.sublistView(file, available, end));
+          } else {
+            request.response.add(Uint8List.sublistView(file, start, end));
+          }
+          await request.response.close();
+        } on IOException {
+          // The head reader may cancel its range once enough media arrives.
+        }
+      });
+      try {
+        final video = await CinemaOriginalEngine().readOriginalHead(
+          stream,
+          CancelToken(),
+          const Duration(seconds: 2),
+        );
+        expect((video?.width, video?.height), (3840, 2160));
+        expect(stream.hasPrimedMedia, isTrue);
+        expect(stream.url, isNot(stream.originalUrl));
+      } finally {
+        continueRead.complete();
+        await stream.close();
+        await origin.close(force: true);
+      }
+    },
+  );
   test(
     'hedged startup reports real file/byte events and retires a failed reader',
     () async {

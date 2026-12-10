@@ -74,6 +74,9 @@ class NativeVideoController extends PlatformVideoController {
         height = configuration.height {
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) => lock.synchronized(() async {
+        // A playback preview requests a fixed surface. Keep dimensions fixed
+        // when media parameters are learned instead of allocating a 4K texture.
+        if (this.width != null && this.height != null) return;
         if ([0, null].contains(event.dw) || [0, null].contains(event.dh)) {
           return;
         }

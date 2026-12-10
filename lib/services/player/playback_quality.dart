@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -35,6 +37,8 @@ class PlaybackQualityPreferences {
     'scale': fineScaling ? 'ewa_lanczossharp' : 'bilinear',
     'cscale': fineScaling ? 'spline36' : 'bilinear',
     'dscale': fineScaling ? 'mitchell' : 'bilinear',
+    // The GPU debander adds grain even over an encoded pure-black frame.
+    if (Platform.isMacOS) 'deband-grain': '0',
     'deband': fineScaling ? 'yes' : 'no',
     'video-sync': smoothMotion ? 'display-resample' : 'audio',
     'tscale': 'oversample',

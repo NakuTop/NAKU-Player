@@ -5,9 +5,114 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
 import 'package:kazumi/features/cinema/cinema_original_stream_view.dart';
+import 'package:kazumi/features/cinema/cinema_search_discovery.dart';
 import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 
 void main() {
+  test(
+    'dated searches find archive releases while other indexes are parked',
+    () async {
+      final stalled = Completer<Object?>();
+      const subject = CinemaTitle(
+        id: '1979',
+        sourceId: 'archive',
+        title: 'Old River',
+        year: '1979',
+        category: '电影',
+      );
+      final lookup = CinemaOriginalSearch(
+        identity: (_) async => [],
+        get: (uri) async {
+          if (uri.host != 'api.knaben.org' ||
+              uri.queryParameters['q'] != 'Old River 1979')
+            return stalled.future;
+          return {
+            'hits': [
+              for (final (name, hash) in [
+                ('Old River Remastered (1979) 3840×1608', 'a'),
+                ('Old River (1979) 4 K', 'b'),
+                ('Old River (1988) 4K', 'c'),
+                ('Old River (1979) UHD 1080p', 'd'),
+                ('Old River II (1979) 4K', 'e'),
+              ])
+                {
+                  'title': name,
+                  'hash': hash * 40,
+                  'category': 'Movies',
+                  'bytes': 4000000000,
+                  'seeders': 1,
+                },
+            ],
+          };
+        },
+      ).find(subject, '正片');
+      try {
+        await lookup.ready.timeout(const Duration(seconds: 1));
+        expect(lookup.done, isFalse);
+        expect(
+          lookup.matches!.editions.map((e) => e.hash),
+          unorderedEquals(['a' * 40, 'b' * 40]),
+        );
+      } finally {
+        stalled.complete({});
+        await lookup.finished;
+      }
+    },
+  );
+
+  test(
+    'verified crosswalks combine their release names and reject remakes',
+    () async {
+      const primary = CinemaDiscoveryTitle(
+        id: '1234567',
+        imdbId: 'tt7654321',
+        title: '旧河',
+        originalTitle: 'Old River',
+        year: '1979',
+        identityVerified: true,
+      );
+      const crosswalk = CinemaDiscoveryTitle(
+        id: 'wikidata:Q123456',
+        imdbId: 'tt7654321',
+        title: '家乡旧河',
+        originalTitle: 'Rivière ancienne',
+        year: '1979',
+        identityVerified: true,
+      );
+      final subject = primary.metadata.copyWith(year: '');
+      expect(subject.imdbId, 'tt7654321');
+      final queries = <String>{};
+      final lookup = CinemaOriginalSearch(
+        identity: (_) async => [primary, crosswalk],
+        get: (uri) async {
+          queries.add(uri.queryParameters['q'] ?? uri.path);
+          if (uri.host != 'torrentio.strem.fun') return {};
+          return {
+            'streams': [
+              for (final (name, hash) in [
+                ('Old River.mkv', 'a'),
+                ('Rivière ancienne.mkv', 'b'),
+                ('Old River (2004).mkv', 'c'),
+                ('Old River.1080p.mkv', 'd'),
+              ])
+                {
+                  'name': 'Index\n4K',
+                  'infoHash': hash * 40,
+                  'behaviorHints': {'filename': name, 'videoSize': 4000000000},
+                },
+            ],
+          };
+        },
+      ).find(subject, '正片');
+      await lookup.finished;
+      expect(queries, contains('/stream/movie/tt7654321.json'));
+      expect(lookup.matches!.work.years, {'1979'});
+      expect(
+        lookup.matches!.editions.map((e) => e.hash),
+        unorderedEquals(['a' * 40, 'b' * 40]),
+      );
+    },
+  );
   test(
     'an unnumbered drama gets dated and format-specific index searches',
     () async {

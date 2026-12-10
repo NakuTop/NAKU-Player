@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_player_preferences.dart';
 import 'package:kazumi/services/player/playback_lifecycle.dart';
@@ -72,6 +74,15 @@ void main() {
         const PlaybackQualityPreferences().properties['interpolation'],
         'no',
       );
+    },
+  );
+
+  test(
+    'Mac fine scaling keeps debanding without adding grain to black frames',
+    () {
+      const quality = PlaybackQualityPreferences(fineScaling: true);
+      expect(quality.properties['deband'], 'yes');
+      expect(quality.properties['deband-grain'], Platform.isMacOS ? '0' : null);
     },
   );
 

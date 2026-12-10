@@ -106,6 +106,66 @@ class CinemaCacheSession {
   final Map<String, _Resource> _resources = {};
   final Map<String, String> _ids = {};
   final Map<String, List<_Segment>> _playlists = {};
+  final Map<String, List<_Segment>> _previewPlaylists = {};
+
+  /// A standalone video segment for the preview decoder. Share the normal
+  /// cache and yield speculative reads to foreground playback.
+  Future<({Uri url, Duration offset})?> previewSegment(
+    Duration position, {
+    required bool allowFetch,
+  }) async {
+    if (closed || !cache.preferences.enabled) return null;
+    final seconds = position.inMilliseconds / 1000;
+    _Segment? uncached;
+    for (final playlist in _previewPlaylists.values.toList()) {
+      var low = 0, high = playlist.length;
+      while (low < high) {
+        final middle = (low + high) ~/ 2;
+        if (playlist[middle].start + playlist[middle].duration <= seconds) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      if (low == playlist.length) continue;
+      final segment = playlist[low];
+      final key = cache._key(segment.uri, headers, segment.range);
+      final file = await cache._cached(key, this);
+      if (closed) return null;
+      if (file != null) return _previewInput(segment, file, seconds);
+      uncached ??= segment;
+    }
+    if (uncached == null || !allowFetch || buffering) return null;
+    final key = _pendingKey(
+      cache._key(uncached.uri, headers, uncached.range),
+      _networkRevision,
+    );
+    final pending = cache._pending[key];
+    final file = pending != null
+        ? await pending.timeout(
+            const Duration(milliseconds: 250),
+            onTimeout: () => null,
+          )
+        : await cache._fetch(
+            this,
+            uncached,
+            byteLimit: 6 * 1024 * 1024,
+            timeout: const Duration(milliseconds: 1250),
+          );
+    return closed || file == null
+        ? null
+        : _previewInput(uncached, file, seconds);
+  }
+
+  ({Uri url, Duration offset}) _previewInput(
+    _Segment segment,
+    File file,
+    double seconds,
+  ) => (
+    url: file.uri,
+    offset: Duration(milliseconds: ((seconds - segment.start) * 1000).round()),
+  );
+
   bool closed = false, buffering = false, prefetching = false;
   bool _backgroundPrefetchAllowed;
   @visibleForTesting
@@ -458,6 +518,7 @@ class CinemaMediaCache extends ChangeNotifier {
     CinemaCacheSession session,
     _Segment segment, {
     int byteLimit = 32 * 1024 * 1024,
+    Duration? timeout,
   }) async {
     final key = _key(segment.uri, session.headers, segment.range);
     final cached = await _cached(key, session);
@@ -473,6 +534,15 @@ class CinemaMediaCache extends ChangeNotifier {
       _background++;
       final token = session._token = CancelToken();
       session._fetchKey = pendingKey;
+      final deadline = timeout == null
+          ? null
+          : Timer(timeout, () {
+              // The main decoder can adopt preview traffic under the usual
+              // cache handoff. Only cap the deadline while it is speculative.
+              if (!_promoted.containsKey(pendingKey)) {
+                token.cancel('进度预览读取超时');
+              }
+            });
       try {
         final data = await session._transport.bytes(
           segment.uri,
@@ -500,6 +570,7 @@ class CinemaMediaCache extends ChangeNotifier {
       } catch (_) {
         return null;
       } finally {
+        deadline?.cancel();
         _background--;
         _pending.remove(pendingKey);
         if (identical(session._token, token)) session._token = null;
@@ -611,7 +682,12 @@ class CinemaMediaCache extends ChangeNotifier {
         if (request.method == 'GET' && !resource.rendition) {
           session._observeAdTimeline(resource.uri, selected);
         }
-        final rewritten = _rewrite(session, document.uri, selected);
+        final rewritten = _rewrite(
+          session,
+          document.uri,
+          selected,
+          allowsVideoPreview: !resource.rendition,
+        );
         response.headers.contentType = ContentType(
           'application',
           'vnd.apple.mpegurl',
@@ -881,7 +957,12 @@ class CinemaMediaCache extends ChangeNotifier {
     }
   }
 
-  String _rewrite(CinemaCacheSession session, Uri base, String text) {
+  String _rewrite(
+    CinemaCacheSession session,
+    Uri base,
+    String text, {
+    bool allowsVideoPreview = false,
+  }) {
     final lines = text.split('\n'), out = <String>[], segments = <_Segment>[];
     double time = 0, duration = 0;
     String? range;
@@ -927,7 +1008,17 @@ class CinemaMediaCache extends ChangeNotifier {
       }
     }
     if (!master && !live) {
-      session._playlists[base.toString()] = segments;
+      final key = base.toString();
+      session._playlists[key] = segments;
+      // Encrypted segments and fMP4 segments requiring an init map cannot
+      // be opened by themselves. Keep the time preview useful for those.
+      if (allowsVideoPreview &&
+          !text.contains('#EXT-X-KEY:') &&
+          !text.contains('#EXT-X-MAP:')) {
+        session._previewPlaylists[key] = segments;
+      } else {
+        session._previewPlaylists.remove(key);
+      }
       _protectionRevision++;
     }
     return out.join('\n');

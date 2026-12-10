@@ -27,6 +27,24 @@ class CinemaRouteMeasurement {
           result.bitrate! * 1.3 * CinemaPlaybackBufferPolicy(playbackRate).rate;
 }
 
+/// A fast response wins only when its measured media can sustain playback.
+bool cinemaSustainableStartup(
+  CinemaMediaProbeResult result, {
+  double playbackRate = 1,
+}) {
+  final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
+  final speed = result.mbps;
+  final bitrate = result.bitrate;
+  // Progressive files do not always expose bitrate in their initial bytes.
+  final minimumMbps = bitrate != null && bitrate > 0
+      ? bitrate * 1.3 / 1000000
+      : result.confirmedQualityTier >= 1080 ? 8.0 : 4.0;
+  return result.ok &&
+      speed != null &&
+      speed.isFinite &&
+      speed >= minimumMbps * rate;
+}
+
 /// Rank successful video reads by sustainable bandwidth, then actual speed and
 /// response time. Exact ties retain catalogue/user order. Source labels never
 /// supply a synthetic speed or quality score.

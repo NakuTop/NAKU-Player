@@ -339,7 +339,7 @@ void main() {
   );
 
   testWidgets(
-    'three rolling workers start the next source while the first is still pending',
+    'all providers start in parallel and the first results appear independently',
     (tester) async {
       repository.delayedKeywords.add('异步查询');
       await mount(tester);
@@ -348,8 +348,10 @@ void main() {
         'pipeline-0',
         'pipeline-1',
         'pipeline-2',
+        'pipeline-3',
+        'pipeline-4',
       ]);
-      expect(repository.active, 3);
+      expect(repository.active, 5);
       repository.complete(1, '异步查询');
       await tester.pump();
       expect(repository.searches.map((r) => r.source), [
@@ -357,6 +359,7 @@ void main() {
         'pipeline-1',
         'pipeline-2',
         'pipeline-3',
+        'pipeline-4',
       ]);
       expect(
         repository
@@ -364,12 +367,12 @@ void main() {
             .isCompleted,
         isFalse,
       );
-      expect(repository.peakActive, 3);
+      expect(repository.peakActive, 5);
       expect(card('pipeline-1', '异步查询'), findsOneWidget);
       repository.complete(2, '异步查询');
       await tester.pump();
       expect(repository.searches.last.source, 'pipeline-4');
-      expect(repository.peakActive, 3);
+      expect(repository.peakActive, 5);
       for (final i in [0, 3, 4]) {
         repository.complete(i, '异步查询');
       }
@@ -388,18 +391,20 @@ void main() {
       await search(tester, '旧查询', settle: false);
       expect(
         repository.searches.where((r) => r.keyword == '旧查询'),
-        hasLength(3),
+        hasLength(5),
       );
       await search(tester, '新查询');
       expect(find.text('当前结果0'), findsWidgets);
       repository.complete(0, '旧查询');
       repository.complete(1, '旧查询', fail: true);
       repository.complete(2, '旧查询');
+      repository.complete(3, '旧查询');
+      repository.complete(4, '旧查询');
       await tester.pumpAndSettle();
       expect(
         repository.searches.where((r) => r.keyword == '旧查询'),
-        hasLength(3),
-        reason: 'Stale generation must not start its fourth/fifth source.',
+        hasLength(5),
+        reason: 'Stale generation must not launch any supplemental request.',
       );
       expect(
         repository.searches.where((r) => r.keyword == '新查询'),
