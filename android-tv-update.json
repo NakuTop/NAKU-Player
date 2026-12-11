@@ -1,5 +1,62 @@
 [
   {
+    "tag_name": "android-tv-v4.0.2+194",
+    "name": "NAKU Player 4.0.2 · 安卓 TV",
+    "body": "原画播放会从断开的字节位置接续。已看到首帧、视频提前结束时，播放器保留同一集和观看进度，继续尝试原画或实测的 1080p 线路。\n",
+    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v4.0.2%2B194",
+    "published_at": "2026-12-11T15:12:04Z",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "NAKU-TV-4.0.2-Android-universal.apk",
+        "state": "uploaded",
+        "size": 166858402,
+        "digest": "sha256:6513ca5262152f56ec75ec1fc877ddb0e3bc9d64c67ebd1990a7cc190ceea1e9",
+        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.0.2%2B194/NAKU-TV-4.0.2-Android-universal.apk",
+        "build": 194,
+        "deltas": [
+          {
+            "name": "NAKU-TV-193-194.gdiff.gz",
+            "state": "uploaded",
+            "size": 27509877,
+            "digest": "sha256:53277c288f57d31a364841cfd57a5b7eacda7c08357762cb40dbf884f797058d",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.0.2%2B194/NAKU-TV-193-194.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "4.0.1",
+            "base_build": 193,
+            "base_sha256": "c16fe7a4e4c1ecb95e179d63527ea6c0083c86eb01527254ac94f0bc5904c481",
+            "target_sha256": "6513ca5262152f56ec75ec1fc877ddb0e3bc9d64c67ebd1990a7cc190ceea1e9"
+          },
+          {
+            "name": "NAKU-TV-192-194.gdiff.gz",
+            "state": "uploaded",
+            "size": 27509875,
+            "digest": "sha256:e8279bff30755cce517497d28cbfa62a29274eff149042449b2ae6fc1bad5136",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.0.2%2B194/NAKU-TV-192-194.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "4.0.0",
+            "base_build": 192,
+            "base_sha256": "2815642632ef52792333e177caf02d7a68c4cdfe307537f4c830d647945f2760",
+            "target_sha256": "6513ca5262152f56ec75ec1fc877ddb0e3bc9d64c67ebd1990a7cc190ceea1e9"
+          },
+          {
+            "name": "NAKU-TV-191-194.gdiff.gz",
+            "state": "uploaded",
+            "size": 29855784,
+            "digest": "sha256:ca3594e98776c8440ab15621230da91370c34425ac169f31ecd94ca5aa9ff221",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.0.2%2B194/NAKU-TV-191-194.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "3.2.63",
+            "base_build": 191,
+            "base_sha256": "8c5faee403b9dee7a6bd6cccf5878371d7a70a9279ad25fbadd914b844ea9e07",
+            "target_sha256": "6513ca5262152f56ec75ec1fc877ddb0e3bc9d64c67ebd1990a7cc190ceea1e9"
+          }
+        ]
+      }
+    ]
+  },
+  {
     "tag_name": "android-tv-v4.0.1+193",
     "name": "NAKU TV 4.0.1 · 安卓电视",
     "body": "校正电影原画首映年与地区译名，改进正片匹配。支持正式版差分升级。",
@@ -393,63 +450,6 @@
             "base_build": 177,
             "base_sha256": "996e78f6a0f4428b0dc5ea3e7c63884a0557e3176e4ad921d1ec56dc2132fcdd",
             "target_sha256": "948ca6f96c8db253ec10489dd53d195a4640c8a7a0581f78a88337e1c53e0e65"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "tag_name": "android-tv-v3.2.51+179",
-    "name": "NAKU android-tv-v3.2.51+179",
-    "body": "修复原画和 1080p 起播时闪现黑色播放页并反复换线的问题。播放器收到真实画面才结束加载。根据设备的硬件能力选择原画，电视可以使用内置解码器继续播放同一份视频，原画全部失败后会回到同集实测的宽银幕 1080p。",
-    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v3.2.51%2B179",
-    "published_at": "2026-12-02T12:39:00Z",
-    "draft": false,
-    "prerelease": false,
-    "assets": [
-      {
-        "name": "NAKU-TV-3.2.51-Android-universal.apk",
-        "state": "uploaded",
-        "size": 166520447,
-        "digest": "sha256:9877b1df3f1fe1c695c96a07e58d8889523a84699bb17c2bd0716b9196af4c10",
-        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.51%2B179/NAKU-TV-3.2.51-Android-universal.apk",
-        "build": 179,
-        "deltas": [
-          {
-            "name": "NAKU-TV-178-179.gdiff.gz",
-            "state": "uploaded",
-            "size": 29517678,
-            "digest": "sha256:721ee63e1b6323f64037a7b703484f719af9a210b709f5be3307cafdc7071b4d",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.51%2B179/NAKU-TV-178-179.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.50",
-            "base_build": 178,
-            "base_sha256": "46b22e0fc4d278e8a1673e8d310fbd3d0e55ced48dd6b947759be234c414510c",
-            "target_sha256": "9877b1df3f1fe1c695c96a07e58d8889523a84699bb17c2bd0716b9196af4c10"
-          },
-          {
-            "name": "NAKU-TV-177-179.gdiff.gz",
-            "state": "uploaded",
-            "size": 29517683,
-            "digest": "sha256:35d921dcf7986170d640bbb2aee3f7ec51316f7feec7a0db44b3888a8c73d3d2",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.51%2B179/NAKU-TV-177-179.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.49",
-            "base_build": 177,
-            "base_sha256": "996e78f6a0f4428b0dc5ea3e7c63884a0557e3176e4ad921d1ec56dc2132fcdd",
-            "target_sha256": "9877b1df3f1fe1c695c96a07e58d8889523a84699bb17c2bd0716b9196af4c10"
-          },
-          {
-            "name": "NAKU-TV-175-179.gdiff.gz",
-            "state": "uploaded",
-            "size": 29517678,
-            "digest": "sha256:1e9e47b9f9bb40db2d010e2530f285fb74f4f70b5bdcdedb1d19ce2d9713c482",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v3.2.51%2B179/NAKU-TV-175-179.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "3.2.47",
-            "base_build": 175,
-            "base_sha256": "40633f6e0ddd2d3ae6635070c670980c78fa1f9ca054da084d130e20ed474c6b",
-            "target_sha256": "9877b1df3f1fe1c695c96a07e58d8889523a84699bb17c2bd0716b9196af4c10"
           }
         ]
       }
