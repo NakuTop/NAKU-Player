@@ -241,6 +241,15 @@ class _Backend extends PlatformPlayer {
 
   void reportLog(PlayerLog event) => logController.add(event);
 
+  void resetTimelineAtEnd({Duration? reportedDuration}) {
+    state = state.copyWith(
+      position: Duration.zero,
+      duration: reportedDuration ?? state.duration,
+    );
+    if (reportedDuration != null) durationController.add(reportedDuration);
+    positionController.add(Duration.zero);
+  }
+
   void complete() {
     state = state.copyWith(completed: true, playing: false);
     completedController.add(true);
@@ -2177,8 +2186,9 @@ void main() {
         final first = backends.single;
         await first.seek(Duration(seconds: early ? 47 : 1199));
         await tester.pump();
-        if (early) first.durationController.add(const Duration(seconds: 47));
-        first.positionController.add(Duration.zero);
+        first.resetTimelineAtEnd(
+          reportedDuration: early ? const Duration(seconds: 47) : null,
+        );
         await tester.pump();
         first.complete();
         for (
