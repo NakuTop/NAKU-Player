@@ -938,7 +938,14 @@ void main() {
       await mount(
         tester,
         originalSearch: CinemaOriginalSearch(
-          identity: (_) async => [],
+          identity: (_) async => [
+            CinemaDiscoveryTitle(
+              id: '100041',
+              title: _movie.title,
+              year: _movie.year,
+              identityVerified: true,
+            ),
+          ],
           get: (_) async => {
             'hits': [],
             'torrents': [
@@ -995,7 +1002,16 @@ void main() {
       await mount(
         tester,
         originalSearch: CinemaOriginalSearch(
-          identity: (_) async => [],
+          identity: (_) async => tab == 'home'
+              ? [
+                  CinemaDiscoveryTitle(
+                    id: id,
+                    title: providerTitle.title,
+                    year: providerTitle.year,
+                    identityVerified: true,
+                  ),
+                ]
+              : [],
           get: (_) async => {
             'hits': <Object>[],
             'torrents': [

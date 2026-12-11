@@ -391,9 +391,31 @@ class CinemaPlaybackCatalogue {
   late List<CinemaTitle> variants;
   void addVariants(Iterable<CinemaTitle> values) {
     _matchedAnchor = null;
+    final expanded = <String, CinemaTitle>{};
+    for (final incoming in values) {
+      final old = _loaded[incoming.key];
+      if (old == null || !cinemaVarietyCategory(incoming.category)) continue;
+      final oldEpisodes = {
+        for (final route in old.routes)
+          for (final ep in route.episodes) (route.name, ep.name),
+      };
+      final newEpisodes = {
+        for (final route in incoming.routes)
+          for (final ep in route.episodes) (route.name, ep.name),
+      };
+      if (newEpisodes.length > oldEpisodes.length &&
+          newEpisodes.containsAll(oldEpisodes)) {
+        expanded[incoming.key] = incoming;
+        _loaded[incoming.key] = incoming;
+        _scoped.remove(incoming.key);
+      }
+    }
     variants = List.unmodifiable(
       orderCinemaVariants(
-        groupCinemaTitles([_anchor, ...variants, ...values])
+        groupCinemaTitles([
+              for (final item in [_anchor, ...variants, ...values])
+                expanded[item.key] ?? item,
+            ])
             .firstWhere(
               (group) => group.variants.any((item) => item.key == _anchor.key),
             )
@@ -403,7 +425,9 @@ class CinemaPlaybackCatalogue {
       ),
     );
     for (final item in variants) {
-      if (item.routes.isNotEmpty) _loaded.putIfAbsent(item.key, () => item);
+      if (item.routes.isEmpty) continue;
+      final old = _loaded[item.key];
+      if (old == null) _loaded[item.key] = item;
     }
     _updateEpisodeWindow();
   }
@@ -462,7 +486,9 @@ class CinemaPlaybackCatalogue {
 
   Future<CinemaTitle> load(CinemaTitle title, {bool retry = false}) {
     final current = loaded(title);
-    if (current != null) return Future.value(current);
+    if (current != null &&
+        (!retry || sourceFor(title).kind != CinemaSourceKind.maccms))
+      return Future.value(current);
     if (!retry && errors.containsKey(title.key)) {
       return Future.error(CinemaSourceException(errors[title.key]!));
     }

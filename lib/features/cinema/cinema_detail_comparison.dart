@@ -51,7 +51,8 @@ class CinemaDetailComparison extends ChangeNotifier {
            probe ??
            CinemaMediaProbe.detail(
              preferFullHD: preferFullHD,
-             routingPolicy: !NakuDevice.isTV &&
+             routingPolicy:
+                 !NakuDevice.isTV &&
                      (Platform.isMacOS || Platform.isAndroid) &&
                      source.id != cinemaNASSource.id
                  ? CinemaMediaRoutingPolicy.directOnly
@@ -309,6 +310,13 @@ class CinemaDetailComparison extends ChangeNotifier {
     running = true;
     final token = _token = CancelToken();
     final media = CancelToken();
+    final inFlight = <CinemaRouteProbeTarget, CancelToken>{};
+    final raceSlots = NakuDevice.isTV
+        ? 3
+        : Platform.isAndroid
+        ? 4
+        : 6;
+    Timer? reserveExpiry;
     unawaited(token.whenCancel.then((_) => media.cancel()));
     final race = fastStart && preferFullHD && !refresh;
     bool current() => !_disposed && !_paused && !token.isCancelled;
@@ -417,8 +425,10 @@ class CinemaDetailComparison extends ChangeNotifier {
           if (existing == null && !completed.containsKey(next.identity)) {
             final sourceIds = next.candidates.map((c) => c.source.id).toSet();
             if (race
-                ? sourceIds.any(measuringSources.contains)
-                : preferFullHD && measuring + queued.length >= _quickParallelism) {
+                ? sourceIds.any(measuringSources.contains) ||
+                      measuring + queued.length >= raceSlots
+                : preferFullHD &&
+                      measuring + queued.length >= _quickParallelism) {
               continue;
             }
             measuringSources.addAll(sourceIds);
@@ -437,18 +447,21 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           }
         }
-        while ((race || measuring < 3) &&
+        while (measuring < (race ? raceSlots : 3) &&
             queued.isNotEmpty &&
             current() &&
             !media.isCancelled) {
           final target = queued.removeAt(0);
           final sourceIds = target.candidates.map((c) => c.source.id).toSet();
+          final attempt = CancelToken();
+          unawaited(media.whenCancel.then((_) => attempt.cancel()));
+          inFlight[target] = attempt;
           measuring++;
           launch(() async {
             try {
               await CinemaRouteProbeBatch(_probe).run(
                 [target],
-                cancel: media,
+                cancel: attempt,
                 budget: preferFullHD
                     ? _quickTimeout
                     : const Duration(seconds: 10),
@@ -456,9 +469,12 @@ class CinemaDetailComparison extends ChangeNotifier {
                     ? _quickTimeout
                     : const Duration(seconds: 9),
                 onResult: (_, result) {
-                  if (!current() || media.isCancelled) return;
+                  if (!current() || attempt.isCancelled || media.isCancelled)
+                    return;
                   completed[target.identity] = result;
-                  final sources = {for (final c in target.candidates) c.source.id: c.source};
+                  final sources = {
+                    for (final c in target.candidates) c.source.id: c.source,
+                  };
                   for (final source in sources.values) {
                     onMeasured?.call(source, result);
                   }
@@ -467,17 +483,42 @@ class CinemaDetailComparison extends ChangeNotifier {
                     pending.remove(c.key);
                   }
                   if (race &&
+                      _fastWinner == null &&
                       result.confirmedQualityTier == 1080 &&
                       _supported(result) &&
                       cinemaSustainableStartup(result)) {
                     _fastWinner = target.candidates.first;
-                    media.cancel('已找到可持续的 1080p 线路');
+                    // The winner is immediately actionable. Let one active
+                    // alternate CDN finish sampling without delaying playback.
+                    final others = inFlight.entries
+                        .where((e) => !identical(e.key, target))
+                        .toList();
+                    final winnerHost = Uri.tryParse(target.url)?.host;
+                    final reserve =
+                        others
+                            .where(
+                              (e) =>
+                                  Uri.tryParse(e.key.url)?.host != winnerHost,
+                            )
+                            .firstOrNull ??
+                        others.firstOrNull;
+                    for (final entry in others) {
+                      if (!identical(entry.value, reserve?.value))
+                        entry.value.cancel();
+                    }
+                    queued.clear();
+                    if (reserve != null)
+                      reserveExpiry = Timer(
+                        const Duration(milliseconds: 700),
+                        () => reserve.value.cancel(),
+                      );
                   }
                   notifyListeners();
                 },
               );
               if (current() &&
                   !media.isCancelled &&
+                  !attempt.isCancelled &&
                   !completed.containsKey(target.identity)) {
                 final result = CinemaMediaProbeResult(
                   ok: false,
@@ -493,6 +534,7 @@ class CinemaDetailComparison extends ChangeNotifier {
                 }
               }
             } finally {
+              inFlight.remove(target);
               measuring--;
               measuringSources.removeAll(sourceIds);
             }
@@ -503,6 +545,7 @@ class CinemaDetailComparison extends ChangeNotifier {
         await Future.any([_wake!.future, token.whenCancel.then((_) {})]);
       }
     } finally {
+      reserveExpiry?.cancel();
       token.cancel();
       running = false;
       if (identical(_token, token)) _token = null;

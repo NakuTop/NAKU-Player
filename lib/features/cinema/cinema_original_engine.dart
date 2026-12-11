@@ -7,6 +7,7 @@ import 'dart:math';
 import 'dart:typed_data';
 import 'package:dio/dio.dart' show CancelToken;
 import 'cinema_original_match.dart';
+import 'cinema_media_routing.dart';
 import 'cinema_video_metadata.dart';
 import 'cinema_original_stream_view.dart';
 
@@ -90,6 +91,11 @@ class CinemaOriginalEngine {
       helper.isNotEmpty &&
       File(helper).existsSync();
   final _refs = <String, int>{};
+  // File membership belongs to the infohash. Consecutive episodes can use
+  // it after re-registering the torrent; peer health is checked per playback.
+  final _manifests = <String, List<OriginalFile>>{};
+  final _healthy = <(int, String), ({DateTime at, Duration ready})>{};
+
   final _changes = <String, Future<void>>{};
   final _tracks = <String, CinemaVideoMetadata>{};
   Process? _process;
@@ -133,6 +139,26 @@ class CinemaOriginalEngine {
         comparison = (edition.seeds == 0 ? 1 : 0).compareTo(
           best.seeds == 0 ? 1 : 0,
         );
+      }
+      if (comparison == 0) {
+        final now = DateTime.now();
+        Duration? ready(OriginalEdition e) {
+          final sample =
+              _healthy[(CinemaMediaNetwork.instance.revision, e.hash)];
+          return sample != null &&
+                  now.difference(sample.at) < const Duration(minutes: 10)
+              ? sample.ready
+              : null;
+        }
+
+        final measuredReady = ready(edition), previousReady = ready(best);
+        if (measuredReady != null || previousReady != null) {
+          comparison = measuredReady == null
+              ? 1
+              : previousReady == null
+              ? -1
+              : measuredReady.compareTo(previousReady);
+        }
       }
       if (comparison == 0) comparison = edition.compareAvailability(best);
       if (comparison < 0) best = edition;
@@ -383,6 +409,17 @@ class CinemaOriginalEngine {
       });
       check();
       onMetadataRequested?.call();
+      final cached = _manifests[hash];
+      if (cached != null) {
+        final file = originalMainFile(matches.work, edition, cached);
+        if (file != null)
+          return OriginalStream(
+            _base!.resolve('/play/$hash/' + file.id.toString()),
+            const {},
+            file,
+            release,
+          );
+      }
       final watch = Stopwatch()..start();
       while (watch.elapsed < budget) {
         check();
@@ -398,6 +435,11 @@ class CinemaOriginalEngine {
                 if (r['id'] is int && r['path'] is String && r['length'] is int)
                   OriginalFile(r['id'], r['path'], r['length']),
             ];
+            if (files.isNotEmpty && files.length <= 400) {
+              if (_manifests.length >= 32)
+                _manifests.remove(_manifests.keys.first);
+              _manifests[hash] = files;
+            }
             final file = originalMainFile(matches.work, edition, files);
             if (file == null) throw const FormatException('此版本没有能确认的正片或集数');
             // The engine's playback-only endpoint serves active local torrents.
@@ -521,6 +563,16 @@ class CinemaOriginalEngine {
               ? null
               : lease.file.length * 8 / duration.inMicroseconds,
         );
+        if (lease._startup!.confirmed4K && (sample?.bytes ?? 0) > 0) {
+          if (_healthy.length >= 64) _healthy.remove(_healthy.keys.first);
+          _healthy[(
+            CinemaMediaNetwork.instance.revision,
+            choice.edition.hash,
+          )] = (
+            at: DateTime.now(),
+            ready: clock.elapsed,
+          );
+        }
         stageFor(choice, OriginalStartupPhase.openingVideo);
         keep = true;
         result.complete((selection: choice, stream: lease));

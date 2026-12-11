@@ -270,43 +270,40 @@ void main() {
     },
   );
 
-  test(
-    'one completed index resolves the result even if an optional index stalls',
-    () async {
-      const subject = CinemaTitle(
-        id: '1',
-        sourceId: 'film',
-        title: '远山',
-        category: '电影',
-        year: '2025',
-      );
-      final late = Completer<Object?>();
-      final service = CinemaOriginalSearch(
-        lookupBudget: const Duration(milliseconds: 100),
-        identity: (_) async => [],
-        get: (u) async =>
-            u.host == 'api.knaben.org' ? {'hits': []} : late.future,
-      );
-      final lookup = service.find(subject, '正片');
-      await lookup.finished.timeout(const Duration(seconds: 2));
-      expect(lookup.incomplete, isFalse);
-      expect(lookup.matches, isNull);
-      late.complete({
-        'torrents': [
-          {'name': '远山.2025.2160p', 'infohash': 'a' * 40, 'size_bytes': 1024},
-        ],
-      });
-      await Future<void>.delayed(Duration.zero);
-      expect(lookup.done, isTrue);
-      expect(lookup.matches, isNull);
-      final offline = CinemaOriginalSearch(
-        identity: (_) async => [],
-        get: (_) async => null,
-      ).find(subject, '正片');
-      await offline.finished;
-      expect(offline.incomplete, isTrue);
-    },
-  );
+  test('one empty index cannot mark a stalled search complete', () async {
+    const subject = CinemaTitle(
+      id: '1',
+      sourceId: 'film',
+      title: '远山',
+      category: '电影',
+      year: '2025',
+    );
+    final late = Completer<Object?>();
+    final service = CinemaOriginalSearch(
+      lookupBudget: const Duration(milliseconds: 100),
+      identity: (_) async => [],
+      get: (u) async => u.host == 'api.knaben.org' ? {'hits': []} : late.future,
+    );
+    final lookup = service.find(subject, '正片');
+    await lookup.finished.timeout(const Duration(seconds: 2));
+    expect(lookup.incomplete, isTrue);
+    expect(lookup.answeredIndexes, contains("api.knaben.org"));
+    expect(lookup.matches, isNull);
+    late.complete({
+      'torrents': [
+        {'name': '远山.2025.2160p', 'infohash': 'a' * 40, 'size_bytes': 1024},
+      ],
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(lookup.done, isTrue);
+    expect(lookup.matches, isNull);
+    final offline = CinemaOriginalSearch(
+      identity: (_) async => [],
+      get: (_) async => null,
+    ).find(subject, '正片');
+    await offline.finished;
+    expect(offline.incomplete, isTrue);
+  });
 
   test(
     'same open lookup retries a disconnected index and keeps its verified name after a slower local query',
@@ -325,6 +322,7 @@ void main() {
           ),
         ],
         get: (uri) async {
+          if (uri.host == 'apibay.org') return [];
           final query = uri.queryParameters['q'];
           if (query == '星河 2160p' && uri.host == 'api.knaben.org') {
             return slowLocal.future;
@@ -375,6 +373,7 @@ void main() {
       final search = CinemaOriginalSearch(
         identity: (_) => identity.future,
         get: (uri) async {
+          if (uri.host == 'apibay.org') return [];
           if (!uri.queryParameters['q']!.startsWith('Bright River')) {
             return {'hits': [], 'torrents': []};
           }

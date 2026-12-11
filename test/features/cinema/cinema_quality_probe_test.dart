@@ -274,7 +274,8 @@ void main() {
       await read(audio);
       await read(video);
       expect(hits['/audio.m3u8'], 1);
-      expect(hits['/regional-720.m3u8'], 2);
+      // Playback consumes the measured media playlist without a second request.
+      expect(hits['/regional-720.m3u8'], 1);
       expect(hits['/regional-1080.m3u8'], 1);
       await opened.session.close();
     },

@@ -93,6 +93,72 @@ class CinemaShowGuide {
   List<CinemaTitle> _titles = [];
   int? _road;
   List<CinemaShowChoice> _rows = [];
+  List<CinemaShowChoice> _broadcasts(List<List<CinemaShowChoice>> lists) {
+    final rows = lists.expand((list) => list).toList();
+    final days = <(String, String), Set<String>>{};
+    final issues = <(String, String), Set<String>>{};
+    for (final row in rows) {
+      final x = row.info;
+      if (x.day.isNotEmpty && x.issue.isNotEmpty) {
+        (days[(x.edition, x.issue)] ??= {}).add(x.day);
+        (issues[(x.edition, x.day)] ??= {}).add(x.issue);
+      }
+    }
+    final unique =
+        <(String, String, String, String, String), CinemaShowChoice>{};
+    for (final row in rows) {
+      final x = row.info;
+      var day = x.day, issue = x.issue;
+      if (day.isEmpty) {
+        final inferred = days[(x.edition, issue)]?.singleOrNull;
+        if (inferred != null &&
+            issues[(x.edition, inferred)]?.singleOrNull == issue)
+          day = inferred;
+      } else if (issue.isEmpty) {
+        final inferred = issues[(x.edition, day)]?.singleOrNull;
+        if (inferred != null &&
+            days[(x.edition, inferred)]?.singleOrNull == day)
+          issue = inferred;
+      }
+      final unnamed = day.isEmpty && issue.isEmpty;
+      final label = unnamed || x.section == CinemaShowSection.special
+          ? x.matchingLabel
+          : '';
+      final key = (x.edition, day, issue, x.part, label);
+      final old = unique[key];
+      if (old == null ||
+          (cinemaIsSeasonProjection(old.candidate.title) &&
+              !cinemaIsSeasonProjection(row.candidate.title)) ||
+          (old.info.day.isEmpty && x.day.isNotEmpty && x.issue.isNotEmpty)) {
+        unique[key] = row;
+      }
+    }
+    int half(String part) => const ['', '上', '中', '下'].indexOf(part);
+    final ordered = unique.entries.indexed.toList()
+      ..sort((left, right) {
+        final a = left.$2.key, b = right.$2.key;
+        // Incomparable calendars remain in distinct, stable groups.
+        final kindA = a.$3.isNotEmpty
+            ? 0
+            : a.$2.isNotEmpty
+            ? 1
+            : 2;
+        final kindB = b.$3.isNotEmpty
+            ? 0
+            : b.$2.isNotEmpty
+            ? 1
+            : 2;
+        if (kindA != kindB) return kindA.compareTo(kindB);
+        final date = kindA == 0
+            ? int.parse(a.$3).compareTo(int.parse(b.$3))
+            : a.$2.compareTo(b.$2);
+        if (date != 0) return date;
+        final segment = half(a.$4).compareTo(half(b.$4));
+        return segment != 0 ? segment : left.$1.compareTo(right.$1);
+      });
+    return ordered.map((entry) => entry.$2.value).toList();
+  }
+
   List<CinemaShowChoice> build(
     List<CinemaTitle> titles,
     CinemaSource Function(CinemaTitle) source, {
@@ -128,17 +194,7 @@ class CinemaShowGuide {
           .toList();
       if (lists.isEmpty) continue;
       if (type != CinemaShowSection.pure) {
-        // Retain one consistent broadcast guide per section. A season projection can
-        // also contain anonymous provider indexes that are not broadcast numbers.
-        int score(List<CinemaShowChoice> g) =>
-            (cinemaIsSeasonProjection(g.first.candidate.title) ? 0 : 100000) +
-            g.where((e) => e.info.issue.isNotEmpty).length.clamp(0, 999) * 100 +
-            g.length.clamp(0, 99);
-        var guide = lists.first;
-        for (final g in lists.skip(1)) {
-          if (score(g) > score(guide)) guide = g;
-        }
-        result.addAll(guide);
+        result.addAll(_broadcasts(lists));
         continue;
       }
       final named = <String, CinemaShowChoice>{};

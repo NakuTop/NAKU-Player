@@ -20,6 +20,7 @@ import 'package:kazumi/features/cinema/cinema_detail_artwork.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
+import 'package:kazumi/features/cinema/cinema_search_discovery.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
 import 'package:kazumi/features/cinema/cinema_neon_decode.dart';
@@ -631,7 +632,14 @@ void main() {
       await mount(
         tester,
         originalSearch: CinemaOriginalSearch(
-          identity: (_) async => [],
+          identity: (_) async => [
+            const CinemaDiscoveryTitle(
+              id: '1234567',
+              title: '就绪影片',
+              year: '2026',
+              identityVerified: true,
+            ),
+          ],
           get: (_) async => originalResponse,
         ),
         playerPageBuilder: (page) {
@@ -1238,7 +1246,9 @@ void main() {
             of: pill,
             matching: find.byType(CinemaNeonRegion),
           );
-          final pixels = tester.state<CinemaNeonRegionState>(label).debugSnapshot;
+          final pixels = tester
+              .state<CinemaNeonRegionState>(label)
+              .debugSnapshot;
           expect(pixels.filtered, loading);
           if (loading) {
             expect(pixels.pixelSize, inExclusiveRange(1, 10));

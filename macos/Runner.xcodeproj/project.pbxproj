@@ -375,6 +375,7 @@
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				C5F63198A3A7374B2E98B292 /* [CP] Embed Pods Frameworks */,
 				96BBD844B022D4620E588ACE /* Build NAKU Audio Driver */,
+				8621CA740000000000000004 /* Embed original media engine */,
 			);
 			buildRules = (
 			);
@@ -460,6 +461,17 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		8621CA740000000000000004 /* Embed original media engine */ = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/OriginalMedia/package.sh", "$(SRCROOT)/OriginalMedia/supervisor.c", "$(SRCROOT)/OriginalMedia/inherit.plist", "$(SRCROOT)/OriginalMedia/LICENSE-TorrServer");
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/NakuOriginalHost", "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/TorrServer", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/OriginalMedia/LICENSE");
+			name = "Embed original media engine";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "NAKU_LOCAL_SIGN_IDENTITY=\"${EXPANDED_CODE_SIGN_IDENTITY:--}\" \"$SRCROOT/OriginalMedia/package.sh\" \"$TARGET_BUILD_DIR/$WRAPPER_NAME\" \"$PROJECT_DIR/../build/original-media/dist\"\n";
+		};
 		96BBD844B022D4620E588ACE /* Build NAKU Audio Driver */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;

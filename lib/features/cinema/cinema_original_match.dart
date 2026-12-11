@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'cinema_media_identity.dart';
+import 'cinema_variety_episode.dart';
 
 String originalNameKey(String s) => cinemaIdentityTypography(
   s,
@@ -20,7 +21,7 @@ final _lowerResolution = RegExp(
 );
 final _year = RegExp(r'(?<!\d)((?:18|19|20)\d{2})(?!\d)');
 final _filmQualifier = RegExp(
-  r'(?:[\s._\[\]【】()-]+(?:digitally[\s._-]+)?(?:remastered|restored|remaster|restoration|修复版|修復版|重制版|重製版)[\s._\[\]【】()-]*)$',
+  r'(?:[\s._\[\]【】()-]+(?:digitally[\s._-]+)?(?:remastered|restored|remaster|restoration|(?:the[\s._-]+)?final[\s._-]+cut|director(?:[\x27’]?s)?[\s._-]+cut|theatrical[\s._-]+cut|extended[\s._-]+(?:cut|edition)|修复版|修復版|重制版|重製版)[\s._\[\]【】()-]*)$',
   caseSensitive: false,
 );
 const _digits = r'[0-9零一二两兩三四五六七八九十百]+';
@@ -133,6 +134,7 @@ class OriginalWork {
     this.doubanId = '',
     this.imdbId = '',
     this.episodeCount = 0,
+    this.show,
     this.season,
     this.episode,
   }) : keys = names.map(originalNameKey).where((s) => s.isNotEmpty).toSet();
@@ -141,9 +143,50 @@ class OriginalWork {
   final Set<String> keys, years;
   final int? season, episode;
   final int episodeCount;
+  final CinemaShowEpisode? show;
   bool get series => season != null;
-  String get key =>
-      '${(keys.toList()..sort()).join('|')}/${(years.toList()..sort()).join(',')}/$season/$episode';
+  String get key {
+    final base =
+        '${(keys.toList()..sort()).join('|')}/${(years.toList()..sort()).join(',')}/$season/$episode';
+    final broadcast = show;
+    return broadcast == null
+        ? base
+        : [
+            base,
+            broadcast.day,
+            broadcast.issue,
+            broadcast.section.name,
+            broadcast.edition,
+            broadcast.part,
+          ].join('/');
+  }
+
+  bool matchesBroadcast(String text) {
+    final target = show;
+    if (target == null) return false;
+    final mark = RegExp(
+      r'(?:19|20)\d{6}|第\s*[零〇一二两兩三四五六七八九十百\d]+\s*期',
+    ).firstMatch(CinemaShowEpisode.searchText(text));
+    if (mark == null) return false;
+    final label = CinemaShowEpisode(
+      CinemaShowEpisode.searchText(
+        text,
+      ).substring(mark.start).replaceAll(RegExp(r'[._]'), ' '),
+    );
+    if (target.section != label.section ||
+        target.edition != label.edition ||
+        target.part != label.part)
+      return false;
+    if (target.day.isNotEmpty &&
+            label.day.isNotEmpty &&
+            target.day != label.day ||
+        target.issue.isNotEmpty &&
+            label.issue.isNotEmpty &&
+            target.issue != label.issue)
+      return false;
+    return target.day.isNotEmpty && target.day == label.day ||
+        target.issue.isNotEmpty && target.issue == label.issue;
+  }
 
   bool _matchesPrefix(String prefix) {
     var name = originalNameKey(prefix);
@@ -198,13 +241,28 @@ class OriginalWork {
         ).hasMatch(name)) {
       return null;
     }
+    if (show != null) {
+      final normalized = CinemaShowEpisode.searchText(name);
+      final mark = RegExp(r'(?:19|20)\d{6}|第\s*\d+\s*期').firstMatch(normalized);
+      if (mark == null || !matchesBroadcast(normalized)) return null;
+      final prefix = normalized.substring(0, mark.start);
+      final statedSeason = _scope.firstMatch(prefix);
+      if (statedSeason != null && _numbers(statedSeason).season != season)
+        return null;
+      if (!_matchesPrefix(
+        statedSeason == null ? prefix : prefix.substring(0, statedSeason.start),
+      ))
+        return null;
+      if (season != 1 && statedSeason == null && show!.day.isEmpty) return null;
+      return false;
+    }
     final scopes = _scope.allMatches(name).toList();
     if (!series) {
       if (scopes.isNotEmpty) return null;
       String beforeQualifier(String prefix) =>
           prefix.replaceFirst(_filmQualifier, '');
       for (final y in _year.allMatches(name)) {
-        if (years.contains(y[1]) &&
+        if ((years.contains(y[1]) || verifiedIdentity && years.isEmpty) &&
             _matchesPrefix(beforeQualifier(name.substring(0, y.start)))) {
           return false;
         }
@@ -424,6 +482,12 @@ OriginalFile? originalMainFile(
             !_unsuitable.hasMatch(f.path),
       )
       .toList();
+  if (work.show != null) {
+    final files = videos.where(
+      (f) => work.matchesBroadcast(f.path.split('/').last),
+    );
+    return files.singleOrNull;
+  }
   if (!work.series) {
     final main = videos.where((f) => f.length >= 128 * 1024 * 1024);
     return main.length == 1

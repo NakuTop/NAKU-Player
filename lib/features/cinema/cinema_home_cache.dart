@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 import 'dart:isolate';
+import 'cinema_models.dart';
+import 'cinema_filters.dart' show cinemaMatchesKeyword;
 
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
@@ -81,6 +83,62 @@ class CinemaHomeCache {
     } catch (error) {
       lastError = error.toString();
     }
+  }
+
+  final _workIndexes = <String, Map<String, CinemaTitle>>{};
+
+  Map<String, CinemaTitle> _works(CinemaSource source) {
+    final scope = _id(
+      'resource',
+      'work-index-v1/' + jsonEncode(source.toJson()),
+    );
+    if (!_workIndexes.containsKey(scope) && _workIndexes.length >= 40) {
+      _workIndexes.remove(_workIndexes.keys.first);
+    }
+    return _workIndexes.putIfAbsent(
+      scope,
+      () => {
+        for (final row in jsonMaps(_entries[scope]?['items']))
+          if (row['sourceId'] == source.id)
+            row['id'].toString(): CinemaTitle.fromJson(row),
+      },
+    );
+  }
+
+  Iterable<CinemaTitle> searchWorks(
+    Iterable<CinemaSource> sources,
+    String query,
+  ) sync* {
+    for (final source in sources) {
+      yield* _works(
+        source,
+      ).values.where((t) => cinemaMatchesKeyword(t, query)).take(100);
+    }
+  }
+
+  Future<void> indexWorks(
+    CinemaSource source,
+    Iterable<CinemaTitle> titles,
+  ) async {
+    await load();
+    final index = _works(source);
+    var changed = false;
+    for (final t in titles.take(100)) {
+      if (t.sourceId != source.id || t.id.isEmpty) continue;
+      final info = t.copyWith(routes: const []);
+      index.remove(t.id);
+      index[t.id] = info;
+      changed = true;
+    }
+    if (!changed) return;
+    while (index.length > 180) {
+      index.remove(index.keys.first);
+    }
+    await put('resource', 'work-index-v1/' + jsonEncode(source.toJson()), {
+      'items': [
+        for (final t in index.values) t.toJson()..remove('description'),
+      ],
+    });
   }
 
   /// Call [load] before the first paint; reads after that require no disk I/O.

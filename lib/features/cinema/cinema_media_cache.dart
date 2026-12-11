@@ -77,7 +77,8 @@ class CinemaCacheSession {
   final String? titleKey;
   final Map<String, String> headers;
   final CinemaMediaRoutingPolicy routingPolicy;
-  bool get _isDirectOnly => routingPolicy == CinemaMediaRoutingPolicy.directOnly;
+  bool get _isDirectOnly =>
+      routingPolicy == CinemaMediaRoutingPolicy.directOnly;
   CinemaMediaTransport get _transport =>
       _isDirectOnly ? cache._direct : cache.transport;
   int? get _networkRevision =>
@@ -169,7 +170,8 @@ class CinemaCacheSession {
   bool closed = false, buffering = false, prefetching = false;
   bool _backgroundPrefetchAllowed;
   @visibleForTesting
-  bool get prefetchHasForegroundWaiter => cache._promoted.containsKey(_fetchKey);
+  bool get prefetchHasForegroundWaiter =>
+      cache._promoted.containsKey(_fetchKey);
   bool get backgroundPrefetchAllowed => _backgroundPrefetchAllowed;
   set backgroundPrefetchAllowed(bool allowed) {
     if (_backgroundPrefetchAllowed == allowed) return;
@@ -439,7 +441,8 @@ class CinemaMediaCache extends ChangeNotifier {
     String url,
     Map<String, String> headers, {
     bool hls = false,
-    CinemaMediaRoutingPolicy routingPolicy = CinemaMediaRoutingPolicy.configured,
+    CinemaMediaRoutingPolicy routingPolicy =
+        CinemaMediaRoutingPolicy.configured,
     bool detectAds = false,
     String? titleKey,
     Future<String> Function(String manifest, Uri base)? manifestPolicy,
@@ -702,7 +705,8 @@ class CinemaMediaCache extends ChangeNotifier {
       final key = _key(resource.uri, session.headers, range);
       _retain(_pinned, key);
       try {
-        final cacheable = preferences.enabled && resource.persist && _cacheable(resource.uri);
+        final cacheable =
+            preferences.enabled && resource.persist && _cacheable(resource.uri);
         var completeFile = range == null;
         final wholeKey = _key(resource.uri, session.headers, null);
         final canUseWhole =
@@ -723,7 +727,10 @@ class CinemaMediaCache extends ChangeNotifier {
           try {
             cached = await _cached(key, session);
             if (cached == null) {
-              cached = await pending.timeout(prefetchAdoptionTimeout, onTimeout: () => null);
+              cached = await pending.timeout(
+                prefetchAdoptionTimeout,
+                onTimeout: () => null,
+              );
               completeFile = pendingKey == wholePending;
             }
           } finally {
@@ -860,7 +867,7 @@ class CinemaMediaCache extends ChangeNotifier {
     try {
       if (resource.persist) session.networkMediaUri = resource.uri;
       final revision = session._networkRevision;
-      final upstream = await session._transport.stream(
+      final upstream = await session._transport.playbackStream(
         resource.uri,
         session.headers,
         cancel: token,
@@ -1094,7 +1101,8 @@ class CinemaMediaCache extends ChangeNotifier {
     CancelToken? cancel,
     String? titleKey,
     ({int width, int height})? playingSize,
-    CinemaMediaRoutingPolicy routingPolicy = CinemaMediaRoutingPolicy.configured,
+    CinemaMediaRoutingPolicy routingPolicy =
+        CinemaMediaRoutingPolicy.configured,
   }) async {
     if (!preferences.enabled || preferences.nextSeconds == 0) return;
     final opened = await open(

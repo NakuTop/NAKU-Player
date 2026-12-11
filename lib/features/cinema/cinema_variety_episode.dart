@@ -55,7 +55,7 @@ class CinemaShowEpisode {
   static final _repeatedIssue = RegExp(r'(第(\d{1,3})期)(?:\s*第\2期)+');
   static final _pure = RegExp('纯享版?|純享版?');
   static final _extra = RegExp(
-    r'加更|加长版|加長版|(?:会员|會員|VIP)\s*(?:Plus\s*)?版|沉浸版|[抢搶][鲜鮮]|下饭版|下飯版|精[编編]版',
+    r'加更|加长版|加長版|(?:会员|會員|VIP)\s*(?:Plus\s*)?版|沉浸(?:版|[上中下])|[抢搶][鲜鮮]|下饭版|下飯版|精[编編]版',
     caseSensitive: false,
   );
   static final _special = RegExp(
@@ -97,6 +97,20 @@ class CinemaShowEpisode {
           ? CinemaShowSection.extra
           : CinemaShowSection.main);
 
+  // Different edits of one broadcast can be released on the same date.
+  late final edition = switch (section) {
+    CinemaShowSection.extra =>
+      RegExp(r'沉浸|[抢搶][鲜鮮]|下[饭飯]|精[编編]|加[长長]')
+              .firstMatch('$_normalized $_routeName $_collectionEdition')?[0]
+              ?.replaceAll('搶', '抢')
+              .replaceAll('鮮', '鲜')
+              .replaceAll('飯', '饭')
+              .replaceAll('編', '编')
+              .replaceAll('長', '长') ??
+          '加更',
+    CinemaShowSection.special => _special.stringMatch(_normalized) ?? '特辑',
+    _ => section.label,
+  };
   late final _rest = _normalized
       .replaceFirst(_date, '')
       .replaceFirst(_issue, '')
@@ -105,6 +119,9 @@ class CinemaShowEpisode {
   late final part =
       RegExp(
         r'^[第期\s:：·（）()]*([上中下])(?:半[场場期]|篇|集|部)?(?=$|[\s:：·.（）()_-])',
+      ).firstMatch(_rest)?[1] ??
+      RegExp(
+        r'(?:沉浸|[抢搶][鲜鮮]|加更|纯享|純享)(?:版)?[（(\s]*([上中下])(?:[)）\s]|$)',
       ).firstMatch(_rest)?[1] ??
       '';
   late final clip = _rest
@@ -130,6 +147,7 @@ class CinemaShowEpisode {
   String get pureKey => '${day.isEmpty ? '期$issue' : day}/$clip';
   bool compatibleSlot(CinemaShowEpisode other) =>
       section == other.section &&
+      edition == other.edition &&
       (issue.isEmpty || other.issue.isEmpty || issue == other.issue) &&
       (day.isEmpty || other.day.isEmpty || day == other.day) &&
       (part.isEmpty || other.part.isEmpty || part == other.part) &&

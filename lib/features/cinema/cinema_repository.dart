@@ -10,6 +10,7 @@ import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/plugins/plugins.dart';
 
 import 'cinema_models.dart';
+import 'cinema_public_films.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_source_health.dart';
 import 'cinema_seasons.dart';
@@ -360,6 +361,53 @@ class CinemaRepository {
     );
   }
 
+  final _partialSearches =
+      <(String, String, String, int), Set<void Function(List<CinemaTitle>)>>{};
+
+  (String, String, String, int) _queryKey(
+    CinemaSource source,
+    String query,
+    int page,
+  ) {
+    final season = cinemaSeasonName(query);
+    return (
+      source.id,
+      _sourceIdentity(source),
+      season == null ? query : cinemaSeasonQueries(season).first,
+      page,
+    );
+  }
+
+  Future<CinemaPage> searchProgressive(
+    CinemaSource source,
+    String keyword, {
+    int page = 1,
+    required void Function(List<CinemaTitle>) onBatch,
+  }) async {
+    final key = _queryKey(source, cinemaSourceQuery(keyword), page);
+    final listeners = _partialSearches.putIfAbsent(key, () => {});
+    listeners.add(onBatch);
+    try {
+      return await search(source, keyword, page: page);
+    } finally {
+      listeners.remove(onBatch);
+      if (listeners.isEmpty) _partialSearches.remove(key);
+    }
+  }
+
+  void _publishSearch(
+    (String, String, String, int) key,
+    Iterable<CinemaTitle> titles,
+  ) {
+    final listeners = _partialSearches[key];
+    if (listeners == null || listeners.isEmpty) return;
+    final items = titles.toList(growable: false);
+    if (items.isEmpty) return;
+    for (final receive in listeners.toList()) {
+      receive(items);
+    }
+  }
+
   Future<CinemaPage> search(
     CinemaSource source,
     String keyword, {
@@ -403,10 +451,24 @@ class CinemaRepository {
       if (short != null) short.work,
     }.toList();
     Object? failure;
+    final key = _queryKey(source, query, page);
     final results = await Future.wait(
       queries.map((q) async {
         try {
-          return await _search(source, q, page);
+          final found = await _search(source, q, page);
+          _publishSearch(
+            key,
+            q == queries.first
+                ? found.items
+                : found.items.where(
+                    (t) =>
+                        cinemaMatchesWorkQuery(t, query) ||
+                        short != null &&
+                            cinemaVarietyCategory(t.category) &&
+                            cinemaMatchesSeasonQuery(t, short),
+                  ),
+          );
+          return found;
         } catch (error) {
           failure ??= error;
           return null;
@@ -530,10 +592,17 @@ class CinemaRepository {
     int page,
   ) async {
     Object? failure;
+    final queries = cinemaSeasonQueries(season);
+    final key = (source.id, _sourceIdentity(source), queries.first, page);
     final results = await Future.wait(
-      cinemaSeasonQueries(season).map((query) async {
+      queries.map((query) async {
         try {
-          return await _search(source, query, page);
+          final found = await _search(source, query, page);
+          _publishSearch(
+            key,
+            found.items.where((t) => cinemaMatchesSeasonQuery(t, season)),
+          );
+          return found;
         } catch (error) {
           failure ??= error;
           return null;
@@ -891,10 +960,29 @@ class CinemaRepository {
                     u.host.isNotEmpty &&
                     (u.scheme == 'https' || u.scheme == 'http'),
               );
+          final name = cleanCinemaText(entry['vod_name']);
+          final subject = parseCinemaDoubanId(entry['vod_douban_id']);
+          final imdb = parseCinemaImdbId(
+            entry['vod_imdb_id'] ?? entry['imdb_id'],
+          );
+          final year = cinemaCatalogYear(cleanCinemaText(entry['vod_year']));
+          final aliases = cleanCinemaText(entry['vod_sub']);
+          final film = cinemaPublicFilms[subject];
+          final category = cleanCinemaText(entry['type_name']);
+          final verified =
+              film != null &&
+              RegExp(r'电影|電影|片$').hasMatch(category) &&
+              (imdb.isEmpty || imdb == film.$1) &&
+              film.$3.any(
+                (n) => [
+                  name,
+                  ...cinemaTitleAliases(aliases),
+                ].any((a) => cinemaSameSearchTitle(n, a, film.$2)),
+              );
           return CinemaTitle(
             id: textValue(entry['vod_id']),
             sourceId: source.id,
-            title: cleanCinemaText(entry['vod_name']),
+            title: name,
             poster:
                 artwork([
                   'vod_pic',
@@ -907,27 +995,36 @@ class CinemaRepository {
             description: cleanCinemaText(
               entry['vod_content'] ?? entry['vod_blurb'],
             ),
-            category: cleanCinemaText(entry['type_name']),
+            category: category,
             categoryId: textValue(entry['type_id']),
-            year: cinemaCatalogYear(cleanCinemaText(entry['vod_year'])),
+            year: verified ? film.$2 : year,
             remarks: cleanCinemaText(entry['vod_remarks']),
             actors: cleanCinemaText(entry['vod_actor']),
             director: cleanCinemaText(entry['vod_director']),
             area: cleanCinemaText(entry['vod_area']),
             language: cleanCinemaText(entry['vod_lang']),
-            aliases: cleanCinemaText(entry['vod_sub']),
+            aliases: verified
+                ? {
+                    ...cinemaTitleAliases(aliases),
+                    ...film.$3,
+                  }.where((n) => n != name).join(' / ')
+                : aliases,
             durationText: cleanCinemaText(entry['vod_duration']),
             genres: cleanCinemaText(entry['vod_class']),
             sourceHits: parseCinemaSourceHits(entry['vod_hits']),
             sourceUpdatedAt: parseCinemaSourceUpdatedAt(entry['vod_time']),
-            releaseDateText: textValue(entry['vod_pubdate']),
-            doubanId: parseCinemaDoubanId(entry['vod_douban_id']),
+            releaseDateText: textValue(entry['vod_pubdate']).isNotEmpty
+                ? textValue(entry['vod_pubdate'])
+                : verified && year != film.$2
+                ? year
+                : '',
+            doubanId: subject,
             sourceDoubanScore: parseCinemaSourceDoubanScore(
               entry['vod_douban_score'],
             ),
             // These optional IDs require an explicitly named provider field.
             // Never infer them from a title, description, score or arbitrary URL.
-            imdbId: parseCinemaImdbId(entry['vod_imdb_id'] ?? entry['imdb_id']),
+            imdbId: verified ? film.$1 : imdb,
             rottenTomatoesId: parseCinemaRottenTomatoesId(
               entry['vod_rotten_tomatoes_id'] ?? entry['rotten_tomatoes_id'],
             ),

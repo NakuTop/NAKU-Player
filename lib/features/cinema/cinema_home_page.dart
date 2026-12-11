@@ -41,6 +41,7 @@ import 'package:kazumi/modules/download/download_module.dart';
 import 'package:dio/dio.dart';
 import 'cinema_appearance_settings.dart';
 import 'cinema_pane_transition.dart';
+import 'cinema_programme.dart';
 import 'cinema_scroll_activity.dart';
 import 'cinema_catalog_view.dart';
 import 'cinema_settings_page.dart';
@@ -1170,6 +1171,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   void dispose() {
     _tvNASCards?.dispose();
     _tvSessionTimer?.cancel();
+    _previewTimer?.cancel();
     _tvQuery.dispose();
     _tvSearchFocus.dispose();
     _tvSearchResultsNav.dispose();
@@ -1350,7 +1352,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     return null;
   }
 
-  Future<void> _selectSection(_Section value) async {
+  Future<void> _selectSection(_Section value, {bool browse = true}) async {
     _sectionSwipe.value = 0;
     if (value == _Section.favorites || value == _Section.history) {
       unawaited(_nasSync?.refresh());
@@ -1370,7 +1372,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       _showSourceManager = false;
     });
     final state = _catalog;
-    if (!_isCatalog || state.loading) return;
+    if (!browse || !_isCatalog || state.loading) return;
     if (!state.initialized) {
       await _browse();
     } else if (!state.searching &&
@@ -1503,7 +1505,56 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  Timer? _previewTimer;
+  void _previewSearch(TextEditingController field) {
+    _previewTimer?.cancel();
+    if (!_isCatalog ||
+        field.value.composing.isValid && !field.value.composing.isCollapsed)
+      return;
+    final query = field.text.trim(), state = _catalog, section = _section;
+    if (query.isEmpty || query == state.activeKeyword) return;
+    _previewTimer = Timer(const Duration(milliseconds: 60), () {
+      if (!mounted ||
+          !identical(state, _catalog) ||
+          field.text.trim() != query ||
+          query == state.activeKeyword)
+        return;
+      final pool = <CinemaTitle>[
+        ...?_homeCache?.searchWorks(_activeSources, query),
+        ..._store.favorites,
+        ..._store.history.map((h) => h.title),
+        ...state.items,
+      ];
+      final results = mergeCinemaSearchPage(
+        [],
+        pool.where(
+          (t) =>
+              cinemaMatchesKeyword(t, query) &&
+              (t.category.isEmpty ||
+                  _searchCategoryMatches(t.category, section)),
+        ),
+      );
+      if (results.isEmpty) return;
+      if (!state.searching) state.browseSnapshot = _BrowseSnapshot(state);
+      state.discoveryCancel?.cancel();
+      _changed(state, () {
+        state.generation++;
+        state.searching = true;
+        state.activeKeyword = query;
+        state.items = results;
+        state.loading = false;
+        state.itemsContext = null;
+        state.discovery = const CinemaSearchDiscovery();
+        state.discoveryMessage = '';
+        state.sourceStatus.clear();
+        state.searchPages.clear();
+        state.searchMore.clear();
+      });
+    });
+  }
+
   Future<void> _runSearch({bool loadMore = false}) async {
+    _previewTimer?.cancel();
     if (!_isCatalog) return;
     final state = _catalog;
     final section = _section;
@@ -1537,6 +1588,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   for (final catalogue in _catalogs.values) ...catalogue.items,
                   ..._store.favorites,
                   ..._store.history.map((h) => h.title),
+                  ...?_homeCache?.searchWorks(sources, keyword),
                 ]
                 .where(
                   (t) =>
@@ -1575,7 +1627,28 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       (source) async {
         try {
           final page = loadMore ? (state.searchPages[source.id] ?? 1) + 1 : 1;
-          final result = await _repository.search(source, keyword, page: page);
+          final result = await _repository.searchProgressive(
+            source,
+            keyword,
+            page: page,
+            onBatch: (rows) {
+              if (!mounted || generation != state.generation) return;
+              final items = rows
+                  .where(
+                    (t) =>
+                        _ordinaryCategory(t.category) &&
+                        (t.category.isEmpty ||
+                            _searchCategoryMatches(t.category, section)),
+                  )
+                  .map((t) => _withDiscoveryIdentity(t, state.discovery));
+              _changed(
+                state,
+                () => state.items = mergeCinemaSearchPage(state.items, items),
+              );
+            },
+          );
+          if (_homeCache != null)
+            unawaited(_homeCache.indexWorks(source, result.items));
           if (!mounted || generation != state.generation) return;
           _changed(state, () {
             final items = result.items
@@ -1629,20 +1702,21 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               if (!mounted || generation != state.generation) return;
               final incoming = result.items.map((item) => item.key).toSet();
               final anchorKeys = anchors.map((item) => item.key).toSet();
-              final matches = groupCinemaTitles(
-                mergeCinemaSearchPage(anchors, result.items),
-              )
-                  .where(
-                    (group) => group.variants.any(
-                      (item) => anchorKeys.contains(item.key),
-                    ),
-                  )
-                  .expand((group) => group.variants)
-                  .where(
-                    (item) =>
-                        _ordinaryCategory(item.category) &&
-                        incoming.contains(item.key),
-                  );
+              final matches =
+                  groupCinemaTitles(
+                        mergeCinemaSearchPage(anchors, result.items),
+                      )
+                      .where(
+                        (group) => group.variants.any(
+                          (item) => anchorKeys.contains(item.key),
+                        ),
+                      )
+                      .expand((group) => group.variants)
+                      .where(
+                        (item) =>
+                            _ordinaryCategory(item.category) &&
+                            incoming.contains(item.key),
+                      );
               _changed(
                 state,
                 () => state.items = mergeCinemaSearchPage(state.items, matches),
@@ -1662,6 +1736,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Future<void> _exitSearch() async {
+    _previewTimer?.cancel();
     ++_desktopSearchRevision;
     final state = _catalog;
     ++state.generation;
@@ -1712,8 +1787,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
     final parallel = Platform.isMacOS || Platform.isAndroid;
     await Future.wait(
-      List.generate(parallel ? sources.length : sources.length.clamp(0, 3),
-          (_) => worker()),
+      List.generate(
+        parallel ? sources.length : sources.length.clamp(0, 3),
+        (_) => worker(),
+      ),
     );
   }
 
@@ -2713,6 +2790,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                           width: wide ? 330 : 190,
                                           child: TextField(
                                             controller: _search,
+                                            onChanged: (_) =>
+                                                _previewSearch(_search),
                                             onSubmitted: (_) => _runSearch(),
                                             decoration: InputDecoration(
                                               isDense: true,
@@ -2855,6 +2934,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             ? TextField(
                 key: const ValueKey('mobile-search-field'),
                 controller: _search,
+                onChanged: (_) => _previewSearch(_search),
                 textInputAction: TextInputAction.search,
                 onSubmitted: (_) => unawaited(_submitDesktopSearch()),
                 decoration: InputDecoration(
@@ -3441,6 +3521,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           child: TextField(
             key: const ValueKey('tv-search-field'),
             controller: _tvQuery,
+            onChanged: (_) {
+              if (_tvSearchFilter != 'nas') _previewSearch(_tvQuery);
+            },
             focusNode: _tvSearchFocus,
             textInputAction: TextInputAction.search,
             onSubmitted: (_) => _tvRunSearch(fromInput: true),
@@ -3469,13 +3552,18 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 ('variety', '综艺'),
                 ('nas', 'NAS'),
               ])
-                _tvNav(option.$2, () {
-                  setState(() => _tvSearchFilter = option.$1);
-                  if (option.$1 != 'nas' && _tvSubmittedQuery.isNotEmpty) {
-                    unawaited(_tvRunSearch());
-                  }
-                }, selected: _tvSearchFilter == option.$1,
-                  focusNode: _tvSearchFilter == option.$1 ? _tvSearchResultsNav : null,
+                _tvNav(
+                  option.$2,
+                  () {
+                    setState(() => _tvSearchFilter = option.$1);
+                    if (option.$1 != 'nas' && _tvSubmittedQuery.isNotEmpty) {
+                      unawaited(_tvRunSearch());
+                    }
+                  },
+                  selected: _tvSearchFilter == option.$1,
+                  focusNode: _tvSearchFilter == option.$1
+                      ? _tvSearchResultsNav
+                      : null,
                 ),
             ],
           ),
@@ -3885,6 +3973,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                         child: TextField(
                           key: const ValueKey('cinema-unified-search'),
                           controller: _search,
+                          onChanged: (_) => _previewSearch(_search),
                           onSubmitted: (_) => _submitDesktopSearch(),
                           decoration: InputDecoration(
                             isDense: true,
@@ -4159,7 +4248,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
     if (!_isCatalog) {
       final target = _catalogs[_Section.movies]!;
-      final opening = _selectSection(_Section.movies);
+      final opening = _selectSection(_Section.movies, browse: false);
       final navigation = _sectionRevision;
       final generation = target.generation;
       // Show the submitted query on its destination immediately. A later
@@ -4627,7 +4716,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         final title = wallItems[index];
         return KeyedSubtree(
           key: ValueKey('poster-slot:${view.slotOf(title)}'),
-          child: _titleCard(title, variants: variantsByKey[title.key] ?? const []),
+          child: _titleCard(
+            title,
+            variants: variantsByKey[title.key] ?? const [],
+          ),
         );
       },
       childCount: wallItems.length,
@@ -5311,6 +5403,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     Widget? nasPoster,
   }) {
     final desktop = Platform.isMacOS && !NakuDevice.isTV;
+    final note = CinemaProgramme.instance.badge(title) ?? title.remarks;
     final sourceCount = variants
         .where(
           (v) =>
@@ -5383,7 +5476,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                 ),
                               ),
                             ),
-                          if (!NakuDevice.isTV && title.remarks.isNotEmpty)
+                          if (!NakuDevice.isTV && note.isNotEmpty)
                             Positioned(
                               bottom: 8,
                               left: 8,
@@ -5400,7 +5493,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                     borderRadius: BorderRadius.circular(4),
                                   ),
                                   child: Text(
-                                    title.remarks,
+                                    note,
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: const TextStyle(
@@ -6125,7 +6218,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
   late final _initialResume = widget.resume == null
       ? null
       : cinemaResumeSelection(
-          cinemaScopedPlaybackTitle(widget.title), widget.resume!,
+          cinemaScopedPlaybackTitle(widget.title),
+          widget.resume!,
         );
   late final _comparison = CinemaDetailComparison(
     title: widget.title,
@@ -6143,6 +6237,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
   );
+  CinemaShowEpisode? _officialMain;
   OriginalLookup? _originalLookup;
   CinemaTitle? _originalAnchor;
   CinemaTitle? _originalSubject;
@@ -6263,7 +6358,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
     if (!_variantChosen && !_routeChosen) {
       _recommended = best;
       final scoped = _comparison.catalogue.loaded(_selectedTitle);
-      if (_originalEngine.available && scoped != null && !identical(scoped, _originalScopeInput)) {
+      if (_originalEngine.available &&
+          scoped != null &&
+          !identical(scoped, _originalScopeInput)) {
         _matchOriginal();
       }
     }
@@ -6306,7 +6403,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
         : null;
     final matches = _originalLookup?.matches;
     final label = cinemaEpisodeLookupLabel(
-      title.routes[route].episodes[episode], title: title,
+      title.routes[route].episodes[episode],
+      title: title,
     );
     final coordinate = originalEpisode(label);
     final sameEpisode =
@@ -6387,6 +6485,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
   void initState() {
     super.initState();
     _comparison.addListener(_comparisonChanged);
+    if (CinemaProgramme.instance.accepts(widget.title)) {
+      CinemaProgramme.instance.read(widget.title).then((latest) {
+        if (mounted && latest != null) setState(() => _officialMain = latest);
+      });
+    }
     if (Platform.isMacOS) {
       MacOSSystemProxy.changes.addListener(_retryOriginalOnNetworkChange);
     }
@@ -7034,6 +7137,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             (s) => s.kind == CinemaSourceKind.maccms,
           ) =>
         '尚未启用常规片源',
+      _ when _originalLookup?.incomplete == true => '部分原画索引待重试',
       _ when failed => '部分线路读取失败',
       _ => '暂未找到可播放线路',
     };
@@ -7241,6 +7345,19 @@ class _TitleDetailsState extends State<_TitleDetails> {
     }
   }
 
+  List<CinemaShowChoice> _availableShowChoices() => _showGuide.build(
+    [
+      for (final v in _comparison.catalogue.variants)
+        if (v.sourceId != 'douban-discovery' &&
+            (!_variantChosen && !_routeChosen || v.key == _selectedTitle.key))
+          if (_comparison.catalogue.loaded(v) case final detail?
+              when cinemaVarietyCategory(detail.category))
+            detail,
+    ],
+    _comparison.catalogue.sourceFor,
+    road: _routeChosen ? _road : null,
+  );
+
   Widget _qualityControls(
     CinemaTitle title,
     AsyncSnapshot<CinemaTitle> snapshot,
@@ -7248,18 +7365,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final options = _qualityOptions(title, snapshot);
     final regular = options.regular, original = options.ultraHD;
     final sample = regular == null ? null : _comparison.results[regular.key];
-    final showChoices = _showGuide.build(
-      [
-        for (final v in _comparison.catalogue.variants)
-          if (v.sourceId != 'douban-discovery' &&
-              (!_variantChosen && !_routeChosen || v.key == _selectedTitle.key))
-            if (_comparison.catalogue.loaded(v) case final detail?
-                when cinemaVarietyCategory(detail.category))
-              detail,
-      ],
-      _comparison.catalogue.sourceFor,
-      road: _routeChosen ? _road : null,
-    );
+    final showChoices = _availableShowChoices();
+    final official = _officialMain;
+    final listed =
+        official == null ||
+        showChoices.any(
+          (r) =>
+              r.info.section == CinemaShowSection.main &&
+              (r.info.issue == official.issue ||
+                  r.info.day.isNotEmpty && r.info.day == official.day) &&
+              (official.part.isEmpty || r.info.part == official.part),
+        );
     final episodes = showChoices.isEmpty
         ? _comparison.episodeChoices(original: original?.route)
         : const <CinemaPlaybackCandidate>[];
@@ -7288,18 +7404,36 @@ class _TitleDetailsState extends State<_TitleDetails> {
           key: const ValueKey('source-original'),
           highlighted: regular == null && original != null,
           hint: original == null
-              ? (uhdReady ? '暂无匹配的 4K 资源' : '正在查找 4K 资源')
+              ? (_originalLookup?.incomplete == true
+                    ? '部分原画索引待重试'
+                    : uhdReady
+                    ? '暂无匹配的 4K 资源'
+                    : '正在查找 4K 资源')
               : original.selection?.edition.chineseSubtitles == true
               ? '播放 4K · 中文字幕'
               : '播放 4K',
           onPlay: original == null
-              ? null
+              ? (_originalLookup?.incomplete == true
+                    ? _retryQualityOptions
+                    : null)
               : () => _playQuality(
                   original.route,
                   original: original.selection,
                   qualityMode: CinemaPlaybackQuality.ultraHD,
                 ),
         ),
+        if (official != null &&
+            !listed &&
+            !_discovering &&
+            !_variantChosen &&
+            !_routeChosen)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              '第${official.issue}期${official.part}已播 · 片源待更新',
+              style: const TextStyle(color: CinemaTheme.muted, fontSize: 12),
+            ),
+          ),
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),
@@ -7452,6 +7586,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         _selectedSource;
     if (NakuDevice.isTV) {
       final road = _preferredRoad(title);
+      final showChoices = _availableShowChoices();
       final lookup = _originalLookup;
       final original = lookup == null
           ? null
@@ -7459,9 +7594,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (road >= 0 &&
-              road < title.routes.length &&
-              title.routes[road].episodes.length > 1)
+          if (showChoices.isNotEmpty ||
+              road >= 0 &&
+                  road < title.routes.length &&
+                  title.routes[road].episodes.length > 1)
             TextButton.icon(
               key: const ValueKey('tv-detail-episodes'),
               style: TextButton.styleFrom(
@@ -7470,10 +7606,18 @@ class _TitleDetailsState extends State<_TitleDetails> {
               onPressed: _toggleEpisodes,
               icon: const Icon(Icons.video_library_outlined),
               label: Text(
-                '${_episodesExpanded ? '收起选集' : '选集'} · ${title.routes[road].episodes.length} 集',
+                '${_episodesExpanded ? '收起选集' : '选集'} · ${(showChoices.isNotEmpty ? showChoices.length : title.routes[road].episodes.length)} 集',
               ),
             ),
-          if (_episodesExpanded && road >= 0 && road < title.routes.length)
+          if (_episodesExpanded && showChoices.isNotEmpty)
+            CinemaShowPicker(
+              choices: showChoices,
+              select: (playlist) {
+                setState(() => _episodesExpanded = false);
+                _playChosenEpisode(playlist.current, showPlaylist: playlist);
+              },
+            )
+          else if (_episodesExpanded && road >= 0 && road < title.routes.length)
             _episodeList(
               title.routes[road].episodes.length,
               (i) => title.routes[road].episodes[i].name,
@@ -8202,7 +8346,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
           final scoped = _comparison.catalogue.loaded(_selectedTitle);
           final latest = scoped == null || latestResult.data?.key != scoped.key
               ? latestResult
-              : AsyncSnapshot<CinemaTitle>.withData(latestResult.connectionState, scoped);
+              : AsyncSnapshot<CinemaTitle>.withData(
+                  latestResult.connectionState,
+                  scoped,
+                );
           // FutureBuilder keeps the prior result while the next source loads.
           // Preserve the page elements without presenting a prior route as new.
           final snapshot =

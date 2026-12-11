@@ -7,6 +7,7 @@ import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_rating_lookup.dart' show cinemaImdbSuggestionId;
 import 'cinema_douban_access.dart';
+import 'cinema_public_films.dart';
 import 'cinema_filters.dart' show cinemaSearchKey;
 import 'cinema_seasons.dart'
     show cinemaMatchesSeasonQuery, cinemaSeasonLookupKey, cinemaSourceQuery;
@@ -504,30 +505,130 @@ class CinemaSearchDiscoveryRepository {
     if (subjectId.isEmpty || cinemaSeasonName(keyword) != null) {
       return _searchOriginalNamesByName(keyword, subjectId, year);
     }
+    final film = cinemaPublicFilms[subjectId];
+    if (film != null &&
+        film.$3.any((name) => cinemaSameSearchTitle(name, keyword, film.$2))) {
+      return Future.value(
+        CinemaSearchDiscovery(
+          titles: [
+            CinemaDiscoveryTitle(
+              id: subjectId,
+              imdbId: film.$1,
+              title: keyword,
+              year: film.$2,
+              originalTitle: film.$3.firstWhere(
+                (n) => RegExp(r'[A-Za-z]').hasMatch(n),
+                orElse: () => film.$3.first,
+              ),
+              aliases: film.$3.join(' / '),
+              identityVerified: true,
+            ),
+          ],
+        ),
+      );
+    }
     final direct = _hydrate(
       [CinemaDiscoveryTitle(id: subjectId, title: keyword)],
       null,
       limit: 1,
     );
     final byName = _searchOriginalNamesByName(keyword, subjectId, year, direct);
+    // Race exact-ID providers. A fast title-only answer is still useful but
+    // must not suppress an outstanding independent IMDb crosswalk.
+    final crosswalk = _filmCrosswalk(subjectId, keyword);
     return Future.any([
-      byName,
-      direct.then((titles) {
+      crosswalk.then(
+        (candidate) => candidate == null
+            ? byName
+            : Future.value(CinemaSearchDiscovery(titles: [candidate])),
+      ),
+      byName.then((found) async {
+        if (found.titles.any((c) => c.identityVerified && c.imdbId.isNotEmpty))
+          return found;
+        final candidate = await crosswalk;
+        return candidate == null
+            ? found
+            : CinemaSearchDiscovery(titles: [candidate, ...found.titles]);
+      }),
+      direct.then((titles) async {
         final movie = titles.singleOrNull;
         if (movie != null &&
             movie.identityVerified &&
             movie.kind == 'movie' &&
+            movie.id == subjectId &&
             (year.isEmpty ||
-                ((int.tryParse(year) ?? 0) - (int.tryParse(movie.year) ?? -100))
-                        .abs() <=
-                    1) &&
-            (movie.imdbId.isNotEmpty ||
-                RegExp(r'[a-zA-Z]').hasMatch(movie.originalTitle))) {
+                year == movie.year ||
+                [
+                  movie.title,
+                  movie.originalTitle,
+                  ...cinemaTitleAliases(movie.aliases),
+                ].any((n) => cinemaSameSearchTitle(n, keyword, movie.year))) &&
+            movie.imdbId.isNotEmpty) {
           return CinemaSearchDiscovery(titles: titles);
         }
-        return byName;
+        final immediate = await crosswalk;
+        return immediate != null
+            ? CinemaSearchDiscovery(titles: [immediate])
+            : byName;
       }),
     ]);
+  }
+
+  Future<CinemaDiscoveryTitle?> _filmCrosswalk(
+    String subjectId,
+    String name,
+  ) async {
+    if (!RegExp(r'^[1-9][0-9]{3,11}$').hasMatch(subjectId)) return null;
+    try {
+      final data = await _get('https://query.wikidata.org/sparql', {
+        'query':
+            '''SELECT DISTINCT ?work ?imdb ?date ?en ?zh ?original WHERE {
+          ?work wdt:P4529 "$subjectId"; wdt:P345 ?imdb; wdt:P577 ?date; wdt:P31/wdt:P279* wd:Q11424 .
+          OPTIONAL { ?work rdfs:label ?en FILTER(LANG(?en)="en") }
+          OPTIONAL { ?work rdfs:label ?zh FILTER(LANG(?zh)="zh-hans" || LANG(?zh)="zh") }
+          OPTIONAL { ?work wdt:P1476 ?original }
+        } LIMIT 100''',
+        'format': 'json',
+      }, null).timeout(const Duration(seconds: 6));
+      if (data is! Map || data['results'] is! Map) return null;
+      final rows = jsonMaps(data['results']['bindings']);
+      String value(Map row, String key) =>
+          row[key] is Map ? textValue(row[key]['value']) : '';
+      final entities = rows.map((r) => value(r, 'work')).toSet();
+      final ids = rows.map((r) => parseCinemaImdbId(value(r, 'imdb'))).toSet();
+      if (entities.length != 1 || ids.length != 1 || ids.single.isEmpty)
+        return null;
+      final years =
+          rows
+              .map(
+                (r) =>
+                    RegExp(r'^(\d{4})-').firstMatch(value(r, 'date'))?.group(1),
+              )
+              .nonNulls
+              .toList()
+            ..sort();
+      if (years.isEmpty) return null;
+      final titles = {
+        for (final lang in ['en', 'original', 'zh'])
+          for (final r in rows)
+            if (value(r, lang).isNotEmpty) value(r, lang),
+      };
+      if (!titles.any(
+        (alias) => cinemaSameSearchTitle(alias, name, years.first),
+      ))
+        return null;
+      return CinemaDiscoveryTitle(
+        id: subjectId,
+        imdbId: ids.single,
+        title: name,
+        year: years.first,
+        originalTitle: titles.first,
+        aliases: titles.join(' / '),
+        identityVerified: true,
+      );
+    } on Exception {
+      return null;
+    }
   }
 
   Future<CinemaSearchDiscovery> _searchOriginalNamesByName(
@@ -559,6 +660,7 @@ class CinemaSearchDiscoveryRepository {
         null,
         originalNames: true,
         releaseYear: year,
+        exactSubject: subjectId,
       )).$1;
     } on Exception catch (error) {
       publicError = error;
@@ -759,15 +861,19 @@ class CinemaSearchDiscoveryRepository {
     bool originalNames = false,
     String releaseYear = '',
     bool searchByYear = false,
+    String exactSubject = '',
     CinemaSeasonName? requestedSeason,
   }) async {
+    final propertySearch = RegExp(r'^[1-9][0-9]{2,14}$').hasMatch(exactSubject);
     final result = await _get(
       _wikidataApi,
-      searchByYear
+      searchByYear || propertySearch
           ? {
               'action': 'query',
               'list': 'search',
-              'srsearch': '$keyword $releaseYear',
+              'srsearch': propertySearch
+                  ? 'haswbstatement:P4529=$exactSubject'
+                  : '$keyword $releaseYear',
               'srlimit': 5,
               'srprop': '',
               'format': 'json',
@@ -786,14 +892,16 @@ class CinemaSearchDiscoveryRepository {
     );
     final dataRows = result is! Map
         ? null
-        : searchByYear
+        : searchByYear || propertySearch
         ? (result['query'] is Map ? result['query']['search'] : null)
         : result['search'];
     if (dataRows is! List) {
       throw const FormatException('公开资料检索暂时不可用');
     }
     final ids = jsonMaps(dataRows)
-        .map((r) => textValue(r[searchByYear ? 'title' : 'id']))
+        .map(
+          (r) => textValue(r[searchByYear || propertySearch ? 'title' : 'id']),
+        )
         .where((id) => RegExp(r'^Q[1-9][0-9]*$').hasMatch(id))
         .take(5)
         .toList();
@@ -886,6 +994,7 @@ class CinemaSearchDiscoveryRepository {
       // Conflicting mappings must never assign the first subject's rating.
       if (name.isEmpty ||
           subjectIds.length > 1 ||
+          (propertySearch && !subjectIds.contains(exactSubject)) ||
           (subjectIds.isEmpty && !originalNames)) {
         continue;
       }

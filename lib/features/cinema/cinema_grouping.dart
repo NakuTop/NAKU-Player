@@ -1,4 +1,5 @@
 import 'cinema_movie_versions.dart';
+import 'cinema_variety_episode.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
@@ -42,6 +43,31 @@ class CinemaTitleGroup {
   CinemaTitle _catalogTitle({CinemaTitle? primary}) {
     var selected = primary ?? representative;
     if (cinemaVarietyCategory(selected.category)) {
+      final reports = <(int, String), Set<String>>{};
+      for (final variant in variants) {
+        final info = CinemaShowEpisode(
+          variant.remarks,
+          collectionEdition:
+              cinemaVarietyEdition.stringMatch(variant.title) ?? '',
+        );
+        final issue = int.tryParse(info.issue);
+        if (issue != null &&
+            info.section == CinemaShowSection.main &&
+            variant.sourceId != 'douban-discovery')
+          (reports[(issue, info.part)] ??= <String>{}).add(variant.sourceId);
+      }
+      final supported =
+          reports.keys.where((key) => reports[key]!.length >= 2).toList()
+            ..sort((a, b) {
+              final issue = b.$1.compareTo(a.$1);
+              return issue != 0
+                  ? issue
+                  : '上中下'.indexOf(b.$2).compareTo('上中下'.indexOf(a.$2));
+            });
+      if (supported.isNotEmpty) {
+        final latest = supported.first;
+        selected = selected.copyWith(remarks: '正片至第${latest.$1}期${latest.$2}');
+      }
       if (cinemaVarietyEdition.hasMatch(selected.title)) {
         final regular = variants
             .where((t) => !cinemaVarietyEdition.hasMatch(t.title))
@@ -227,6 +253,7 @@ List<CinemaTitleGroup> groupCinemaTitles(
       ...candidate.aliases,
       ...candidate.seasonKeys,
       if (candidate.doubanId.isNotEmpty) 'douban:${candidate.doubanId}',
+      if (candidate.imdbId.isNotEmpty) 'imdb:${candidate.imdbId}',
     };
     final possible = lookup
         .expand((key) => byName[key] ?? const <_Group>[])
@@ -574,6 +601,24 @@ class _Group {
         exactName ||
         aliases.contains(candidate.name) ||
         names.any(candidate.aliases.contains);
+    if (kind == _Kind.movie &&
+        candidate.kind == _Kind.movie &&
+        season == null &&
+        candidate.season == null &&
+        sharesExternalId(candidate) &&
+        (imdbId.isNotEmpty &&
+                imdbId == candidate.imdbId &&
+                year != null &&
+                year == candidate.year ||
+            sameSubject && imdbId.isNotEmpty && imdbId == candidate.imdbId ||
+            (matchingNames || sharedAlias.isNotEmpty) &&
+                variants.any(
+                  (v) => _credits(
+                    v.director,
+                  ).intersection(_credits(candidate.title.director)).isNotEmpty,
+                ))) {
+      return true;
+    }
     if (year != null && candidate.year != null && year != candidate.year) {
       if (kind == _Kind.variety &&
           candidate.kind == kind &&

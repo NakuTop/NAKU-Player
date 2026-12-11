@@ -10,6 +10,61 @@ import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 
 void main() {
   test(
+    'a saved rerelease year never becomes a candidate premiere or an index query',
+    () async {
+      const card = CinemaTitle(
+        id: 'saved',
+        sourceId: 'catalog',
+        title: '旧河',
+        category: '电影',
+        year: '2023',
+        doubanId: '1234567',
+        imdbId: 'tt7654321',
+      );
+      final queries = <String>[];
+      final lookup = CinemaOriginalSearch(
+        identity: (_) async => [
+          const CinemaDiscoveryTitle(
+            id: '1234567',
+            imdbId: 'tt7654321',
+            title: '旧河',
+            originalTitle: 'Old River',
+            year: '1979',
+            identityVerified: true,
+          ),
+        ],
+        get: (u) async {
+          queries.add(u.queryParameters['q'] ?? u.path);
+          if (u.host != 'api.knaben.org') return <String, dynamic>{};
+          return {
+            'hits': [
+              for (final (name, hash) in [
+                ('Old River 1979 2160p', 'a'),
+                ('Old River 2023 2160p', 'b'),
+                ('Old River 1979 trailer 2160p', 'c'),
+                ('Old River 1979 1080p', 'd'),
+              ])
+                {
+                  'title': name,
+                  'hash': hash * 40,
+                  'category': 'Movies',
+                  'bytes': 4000000000,
+                  'seeders': 5,
+                },
+            ],
+          };
+        },
+      ).find(card, '正片');
+      await lookup.finished;
+      expect(queries.any((q) => q.contains('2023')), isFalse);
+      expect(queries, contains('Old River 1979'));
+      expect(queries, contains('/stream/movie/tt7654321.json'));
+      expect(lookup.matches!.work.years, {'1979'});
+      expect(lookup.matches!.editions.map((r) => r.hash), ['a' * 40]);
+    },
+  );
+
+  test(
     'dated searches find archive releases while other indexes are parked',
     () async {
       final stalled = Completer<Object?>();

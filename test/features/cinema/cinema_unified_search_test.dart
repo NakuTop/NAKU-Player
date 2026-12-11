@@ -60,6 +60,7 @@ const _metadata = [
 class _Repository extends CinemaRepository {
   final details = <({String source, String id, String category})>[];
   final searches = <String>[];
+  Completer<CinemaPage>? pendingSearch;
 
   @override
   Future<List<CinemaCategory>> categories(CinemaSource source) async => const [
@@ -89,6 +90,7 @@ class _Repository extends CinemaRepository {
     int page = 1,
   }) async {
     searches.add(keyword);
+    if (pendingSearch case final pending?) return pending.future;
     return CinemaPage(
       items: switch (keyword) {
         '同名作品' => [_title(source, series: false), _title(source, series: true)],
@@ -302,27 +304,20 @@ void main() {
           section: CinemaStartupSection.settings,
         ),
       );
-      final pending = catalogue.moviePending = Completer<DoubanResultPage>();
+      final pending = repository.pendingSearch = Completer<CinemaPage>();
       final field = find.byKey(const ValueKey('cinema-unified-search'));
       await tester.enterText(field, '过期的电影搜索');
       await tester.testTextInput.receiveAction(TextInputAction.done);
       await tester.pump();
-      expect(catalogue.calls, [DoubanKind.movie]);
-      expect(repository.searches, isEmpty);
+      expect(catalogue.calls, isEmpty);
+      expect(repository.searches, contains('过期的电影搜索'));
 
       await tester.tap(find.byKey(const ValueKey('cinema-destination-series')));
       await tester.pumpAndSettle();
       await tester.enterText(field, '当前剧集查询');
-      pending.complete(
-        const DoubanResultPage(
-          items: [],
-          start: 0,
-          nextStart: 0,
-          hasMore: false,
-        ),
-      );
+      pending.complete(const CinemaPage(items: []));
       await tester.pumpAndSettle();
-      expect(repository.searches, isEmpty);
+      expect(repository.searches, isNot(contains('当前剧集查询')));
       expect(tester.widget<TextField>(field).controller!.text, '当前剧集查询');
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());

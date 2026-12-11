@@ -213,6 +213,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         var captionTextFraction = .048f
         var captionRightFraction = 0f
         var firstFrame = false
+        private var openedAtMs = 0L
+        private var rebufferAtMs = 0L
+        private var rebufferTotalMs = 0L
         var closed = false
         private var mediaEpoch = 0
         private var compatibilityError: String? = null
@@ -316,6 +319,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers))
             val factory = DefaultMediaSourceFactory(dataSource)
             firstFrame = false
+            openedAtMs = SystemClock.elapsedRealtime()
+            rebufferAtMs = 0L
+            rebufferTotalMs = 0L
             mediaEpoch++
             droppedFrames = 0
             resetDiagnostics()
@@ -420,7 +426,18 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             Log.i("NAKU-TV", "audio-encoding=${audioTrackConfig.encoding} sampleRate=${audioTrackConfig.sampleRate} channels=${audioTrackConfig.channelConfig} offload=${audioTrackConfig.offload} tunneling=${audioTrackConfig.tunneling}")
             emit(mapOf("audioEncoding" to audioTrackConfig.encoding))
         }
-        override fun onPlaybackStateChanged(playbackState: Int) { emit(); refreshTicker() }
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val now = SystemClock.elapsedRealtime()
+            if (playbackState == Player.STATE_BUFFERING && firstFrame && rebufferAtMs == 0L && player.playWhenReady) {
+                rebufferAtMs = now
+            } else if (playbackState != Player.STATE_BUFFERING && rebufferAtMs != 0L) {
+                rebufferTotalMs += now - rebufferAtMs
+                Log.i("NAKU-TV", "session=$mediaEpoch rebufferMs=${now - rebufferAtMs} totalMs=$rebufferTotalMs aheadMs=${player.totalBufferedDuration}")
+                rebufferAtMs = 0L
+            }
+            emit()
+            refreshTicker()
+        }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { emit(); refreshTicker() }
         override fun onIsPlayingChanged(isPlaying: Boolean) { emit(); refreshTicker() }
         override fun onIsLoadingChanged(isLoading: Boolean) { emit() }
@@ -433,7 +450,12 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             emit(); refreshTicker()
         }
         override fun onVideoSizeChanged(videoSize: VideoSize) { emit() }
-        override fun onRenderedFirstFrame() { firstFrame = true; emit() }
+        override fun onRenderedFirstFrame() {
+            if (!firstFrame && openedAtMs > 0L) Log.i("NAKU-TV",
+                "session=$mediaEpoch firstFrameMs=${SystemClock.elapsedRealtime() - openedAtMs} size=${player.videoSize.width}x${player.videoSize.height}")
+            firstFrame = true
+            emit()
+        }
         private fun playbackError(error: PlaybackException): String {
             val status = generateSequence(error.cause) { it.cause }.take(8)
                 .filterIsInstance<HttpDataSource.InvalidResponseCodeException>()

@@ -13,6 +13,41 @@ import 'cinema_media_routing.dart';
 import 'package:dio/dio.dart';
 import 'package:kazumi/request/core/network_config.dart';
 
+// Probe results live only long enough to hand a VOD to its foreground player.
+class _PreparedPlayback {
+  final documents = <String, ({DateTime expires, Uri base, String text})>{};
+  final segments =
+      <
+        String,
+        ({
+          DateTime expires,
+          Uint8List prefix,
+          int total,
+          String etag,
+          String type,
+        })
+      >{};
+  static final instances = Expando<_PreparedPlayback>();
+
+  static Duration? lifetime(Headers headers) {
+    final policy = (headers['cache-control'] ?? const <String>[])
+        .join(',')
+        .toLowerCase();
+    if (RegExp(r'no-store|no-cache|private').hasMatch(policy) ||
+        headers['set-cookie'] != null ||
+        (headers['vary'] ?? const <String>[])
+            .expand((v) => v.toLowerCase().split(','))
+            .any((v) => v.trim().isNotEmpty && v.trim() != 'accept-encoding'))
+      return null;
+    final maxAge = int.tryParse(
+      RegExp(r'max-age\s*=\s*(\d+)').firstMatch(policy)?[1] ?? '',
+    );
+    final age = int.tryParse(headers.value('age') ?? '') ?? 0;
+    final seconds = maxAge == null ? 12 : (maxAge - age).clamp(0, 12);
+    return seconds > 0 ? Duration(seconds: seconds) : null;
+  }
+}
+
 /// Bounded, proxy-aware requests shared by probes and the persistent HLS cache.
 class CinemaMediaTransport {
   static const _directConfig = NetworkConfig(
@@ -43,6 +78,122 @@ class CinemaMediaTransport {
   final Dio dio;
   final CinemaMediaNetwork? _network;
   int? _observedNetwork;
+  _PreparedPlayback get _prepared {
+    final scope = router ?? _network ?? dio;
+    return _PreparedPlayback.instances[scope] ??= _PreparedPlayback();
+  }
+
+  String _resourceKey(Uri uri, Map<String, String> headers) {
+    final keys = headers.keys.toList()..sort();
+    return jsonEncode([
+      '${router?.networkRevision ?? _network?.revision ?? 0}',
+      uri.toString(),
+      {for (final key in keys) key: headers[key]},
+    ]);
+  }
+
+  void keepSample(
+    Uri uri,
+    Map<String, String> headers,
+    Response<ResponseBody> response,
+    Uint8List bytes,
+  ) {
+    final ttl = _PreparedPlayback.lifetime(response.headers);
+    if (ttl == null || bytes.isEmpty || bytes.length > 262144) return;
+    final bounds = RegExp(
+      r'^bytes 0-(\d+)/(\d+)$',
+    ).firstMatch(response.headers.value('content-range') ?? '');
+    if (response.statusCode != 206 ||
+        bounds == null ||
+        int.parse(bounds[1]!) + 1 != bytes.length)
+      return;
+    final total = int.parse(bounds[2]!);
+    final etag = response.headers.value('etag') ?? '';
+    if (total < bytes.length ||
+        (total > bytes.length && !RegExp(r'^"[^"]*"$').hasMatch(etag)))
+      return;
+    final entries = _prepared.segments, key = _resourceKey(uri, headers);
+    entries.remove(key);
+    while (entries.length >= 12) {
+      entries.remove(entries.keys.first);
+    }
+    entries[key] = (
+      expires: DateTime.now().add(ttl),
+      prefix: bytes,
+      total: total,
+      etag: etag,
+      type:
+          response.headers.value('content-type') ?? 'application/octet-stream',
+    );
+  }
+
+  Future<Response<ResponseBody>> playbackStream(
+    Uri uri,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    String? range,
+    bool metadata = false,
+  }) async {
+    if (!metadata && (range == null || range == 'bytes=0-')) {
+      final sample = _prepared.segments.remove(_resourceKey(uri, headers));
+      if (sample != null && DateTime.now().isBefore(sample.expires)) {
+        final status = range == null ? 200 : 206;
+        final responseHeaders = Headers.fromMap({
+          'content-length': ['${sample.total}'],
+          'content-type': [sample.type],
+          'accept-ranges': ['bytes'],
+          if (range != null)
+            'content-range': ['bytes 0-${sample.total - 1}/${sample.total}'],
+        });
+        if (sample.prefix.length == sample.total) {
+          return Response(
+            requestOptions: RequestOptions(path: uri.toString()),
+            statusCode: status,
+            headers: responseHeaders,
+            data: ResponseBody(Stream.value(sample.prefix), status),
+          );
+        }
+        final offset = sample.prefix.length;
+        try {
+          final tail = await stream(
+            uri,
+            {...headers, 'If-Range': sample.etag},
+            cancel: cancel,
+            range: 'bytes=$offset-',
+          );
+          if (tail.statusCode == 206 &&
+              tail.headers.value('etag') == sample.etag &&
+              tail.headers.value('content-range') ==
+                  'bytes $offset-${sample.total - 1}/${sample.total}') {
+            Stream<Uint8List> joined() async* {
+              yield sample.prefix;
+              yield* tail.data!.stream;
+            }
+
+            return Response(
+              requestOptions: tail.requestOptions,
+              statusCode: status,
+              extra: tail.extra,
+              headers: responseHeaders,
+              data: ResponseBody(joined(), status),
+            );
+          }
+          if (tail.statusCode == 200) return tail;
+          await tail.data?.stream.listen((_) {}).cancel();
+        } on DioException {
+          if (cancel?.isCancelled == true) rethrow;
+        }
+      }
+    }
+    return stream(
+      uri,
+      headers,
+      cancel: cancel,
+      range: range,
+      metadata: metadata,
+    );
+  }
+
   static Dio _create() {
     final config = NetworkConfig.forMedia();
     return Dio(
@@ -119,6 +270,7 @@ class CinemaMediaTransport {
     bool partial = false,
     String? range,
     bool metadata = false,
+    bool prepareManifest = false,
     Duration timeout = const Duration(seconds: 20),
   }) async {
     final owned = CancelToken();
@@ -156,7 +308,31 @@ class CinemaMediaTransport {
       for (final redirect in response.redirects) {
         resolved = resolved.resolveUri(redirect.location);
       }
-      return (bytes: builder.takeBytes(), uri: resolved);
+      final body = builder.takeBytes();
+      if (prepareManifest &&
+          body.length < limit &&
+          response.statusCode == 200) {
+        final ttl = _PreparedPlayback.lifetime(response.headers);
+        final text = utf8
+            .decode(body, allowMalformed: true)
+            .replaceFirst('\uFEFF', '');
+        if (ttl != null &&
+            text.trimLeft().startsWith('#EXTM3U') &&
+            (text.contains('#EXT-X-STREAM-INF:') ||
+                text.contains('#EXT-X-ENDLIST'))) {
+          final docs = _prepared.documents, key = _resourceKey(uri, headers);
+          docs.remove(key);
+          while (docs.length >= 24) {
+            docs.remove(docs.keys.first);
+          }
+          docs[key] = (
+            expires: DateTime.now().add(ttl),
+            base: resolved,
+            text: text,
+          );
+        }
+      }
+      return (bytes: body, uri: resolved);
     } finally {
       deadline.cancel();
       owned.cancel();
@@ -176,6 +352,12 @@ class CinemaMediaTransport {
     Map<String, String> headers, {
     CancelToken? cancel,
   }) async {
+    final prepared = _prepared.documents.remove(_resourceKey(uri, headers));
+    if (prepared != null &&
+        DateTime.now().isBefore(prepared.expires) &&
+        cancel?.isCancelled != true) {
+      return (text: prepared.text, uri: prepared.base);
+    }
     final result = await read(uri, headers, cancel: cancel, metadata: true);
     return (
       text: utf8.decode(result.bytes).replaceFirst('\uFEFF', ''),
@@ -420,7 +602,7 @@ class CinemaMediaProbe {
     final selectedVariants = <Uri, Uri>{...?retry?.path};
     _HlsVariantRetry? alternate;
     var stage = CinemaMediaStage.file;
-    var playlistRead = false;
+    var playlistRead = false, reusableVod = false;
     try {
       final source = Uri.parse(url);
       var target = rendition?.uri ?? source;
@@ -437,6 +619,7 @@ class CinemaMediaProbe {
             limit: 65536,
             partial: true,
             metadata: true,
+            prepareManifest: true,
           );
           target = document.uri;
           final manifest = utf8
@@ -490,6 +673,7 @@ class CinemaMediaProbe {
               evidence = CinemaQualityEvidence.manifest;
             }
           } else {
+            reusableVod = manifest.contains('#EXT-X-ENDLIST');
             final sample = cinemaHlsProbeSample(manifest, target);
             sampleResource = sample.media;
             initialization = sample.initialization;
@@ -600,6 +784,11 @@ class CinemaMediaProbe {
           .toLowerCase();
       if (prefix.startsWith('<!doctype html') || prefix.startsWith('<html')) {
         throw const FormatException('视频地址返回了网页或接口数据');
+      }
+      if (reusableVod &&
+          sampleResource?.encryption == null &&
+          sampleResource?.start == 0) {
+        transport.keepSample(target, headers, response, bytes);
       }
       metadata ??= await inspect(bytes, sampleResource?.encryption);
       // A fast-start MP4 needs no extra request. A moov-at-end MP4 may use

@@ -74,6 +74,10 @@ def verify_app(app: Path, version: str) -> None:
     required = [app / "Contents/MacOS" / executable]
     for framework in ("App", "FlutterMacOS", "Sparkle"):
         required.append(framework_root / f"{framework}.framework" / framework)
+    if int(version.split('.')[0]) >= 4:
+        required += [app / "Contents/Helpers" / name for name in ("NakuOriginalHost", "TorrServer")]
+        if not (app / "Contents/Resources/OriginalMedia/LICENSE").is_file():
+            raise ValueError("Original media engine license missing")
     for binary in required:
         if not binary.is_file():
             raise ValueError(f"Required binary is missing: {binary.relative_to(app)}")

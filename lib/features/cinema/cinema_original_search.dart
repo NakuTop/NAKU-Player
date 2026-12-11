@@ -8,6 +8,10 @@ import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
 import 'cinema_original_match.dart';
+import 'cinema_public_films.dart';
+import 'cinema_variety_episode.dart';
+import 'cinema_catalog_categories.dart' show cinemaVarietyCategory;
+import 'cinema_media_routing.dart';
 import 'cinema_search_discovery.dart';
 
 // A catalogue-only identity can still be opened when the original is its only
@@ -188,6 +192,7 @@ originalCastTarget(
 class OriginalLookup extends ChangeNotifier {
   final _ready = Completer<void>();
   final _finished = Completer<void>();
+  final requestedIndexes = <String>{}, answeredIndexes = <String>{};
   Future<void> get finished => _finished.future;
   DateTime? completedAt;
   OriginalMatches? matches;
@@ -256,7 +261,7 @@ class CinemaOriginalSearch {
   CinemaOriginalSearch({
     Future<List<CinemaDiscoveryTitle>> Function(String)? identity,
     Future<Object?> Function(Uri)? get,
-    this.lookupBudget = const Duration(seconds: 23),
+    this.lookupBudget = const Duration(seconds: 48),
   }) : _lookupIdentity = identity == null
            ? CinemaSearchDiscoveryRepository().originalNames
            : ((name, {CinemaTitle? subject}) => identity(name)),
@@ -275,7 +280,8 @@ class CinemaOriginalSearch {
     final series = _seriesHint(title);
     final coordinate = originalEpisode(episode);
     return jsonEncode([
-      MacOSSystemProxy.revision,
+      CinemaMediaNetwork.instance.revision,
+      if (cinemaVarietyCategory(title.category)) episode,
       title.doubanId.isEmpty ? title.key : title.doubanId,
       cinemaWorkTitleKey(title.title, title.year),
       cinemaTitleAliases(title.aliases).toList()..sort(),
@@ -287,6 +293,73 @@ class CinemaOriginalSearch {
     ]);
   }
 
+  // Cache index responses rather than matched editions. A season pack can
+  // then be matched independently against every requested episode.
+  final _indexCache =
+      <(int, Uri), ({DateTime until, Object value, int bytes})>{};
+  final _pendingIndexes = <(int, Uri), Future<Object?>>{};
+  int _indexBytes = 0;
+  final _indexSlots = <String, List<Future<void>>>{};
+  Future<Object?> _indexRequest(Uri uri) async {
+    final slots = _indexSlots.putIfAbsent(uri.host, () => []);
+    // Immediate identity, local name and dated queries can proceed together.
+    // Aliases on a slow index leave capacity on independent hosts available.
+    while (slots.length >= 6) {
+      await Future.any(slots);
+    }
+    final released = Completer<void>();
+    slots.add(released.future);
+    try {
+      return await _readWithRetry(
+        () => _get(uri).timeout(const Duration(seconds: 8)),
+      );
+    } finally {
+      slots.remove(released.future);
+      released.complete();
+    }
+  }
+
+  Future<Object?> _readIndex(Uri uri, String field) async {
+    final key = (CinemaMediaNetwork.instance.revision, uri);
+    final now = DateTime.now();
+    final cached = _indexCache[key];
+    if (cached != null && now.isBefore(cached.until)) return cached.value;
+    return _pendingIndexes.putIfAbsent(key, () async {
+      try {
+        final value = await _indexRequest(uri);
+        final list = value is List && uri.host == 'apibay.org'
+            ? value
+            : value is Map
+            ? value[field]
+            : null;
+        if (list is List && value != null) {
+          final bytes = utf8.encode(jsonEncode(value)).length;
+          if (bytes <= 512 * 1024) {
+            _indexBytes -= _indexCache.remove(key)?.bytes ?? 0;
+            while (_indexCache.isNotEmpty &&
+                (_indexCache.length >= 128 ||
+                    _indexBytes + bytes > 4 * 1024 * 1024)) {
+              _indexBytes -= _indexCache.remove(_indexCache.keys.first)!.bytes;
+            }
+            _indexCache[key] = (
+              until: now.add(
+                list.isEmpty
+                    ? const Duration(seconds: 20)
+                    : const Duration(minutes: 4),
+              ),
+              value: value,
+              bytes: bytes,
+            );
+            _indexBytes += bytes;
+          }
+        }
+        return value;
+      } finally {
+        _pendingIndexes.remove(key);
+      }
+    });
+  }
+
   void invalidate(CinemaTitle title, String episode) =>
       _queries.remove(_key(title, episode));
 
@@ -296,7 +369,9 @@ class CinemaOriginalSearch {
     if (previous != null &&
         (!previous.done ||
             DateTime.now().difference(previous.completedAt!) <
-                (previous.matches?.editions.isNotEmpty == true
+                (previous.incomplete
+                    ? const Duration(seconds: 15)
+                    : previous.matches?.editions.isNotEmpty == true
                     ? const Duration(minutes: 12)
                     : const Duration(seconds: 30)))) {
       return previous;
@@ -335,9 +410,23 @@ class CinemaOriginalSearch {
     String label,
     List<CinemaDiscoveryTitle> found,
   ) async {
-    if (RegExp(
-      '解说|解說|影评|影評|预告|預告|花絮|综艺',
-    ).hasMatch('${t.category} ${t.title}')) {
+    if (cinemaVarietyCategory(t.category)) {
+      final show = CinemaShowEpisode(label);
+      if (show.day.isEmpty && show.issue.isEmpty ||
+          show.section == CinemaShowSection.pure ||
+          show.section == CinemaShowSection.special)
+        return null;
+      final season = cinemaSeasonName(t.title);
+      return OriginalWork(
+        names: [season?.work ?? cinemaCleanWorkTitle(t.title, t.year)],
+        years: {if (t.year.isNotEmpty) t.year},
+        season: season?.number ?? 1,
+        episode: int.tryParse(show.issue),
+        show: show,
+        doubanId: t.doubanId,
+      );
+    }
+    if (RegExp('解说|解說|影评|影評|预告|預告|花絮').hasMatch('${t.category} ${t.title}')) {
       return null;
     }
     final local = cinemaCleanWorkTitle(
@@ -361,6 +450,15 @@ class CinemaOriginalSearch {
               !c.id.startsWith('wikidata:')) {
         continue;
       }
+      final identifiedFilm =
+          c.kind == 'movie' &&
+          (sameSubject || sameImdb) &&
+          (sameSubject && sameImdb ||
+              [
+                c.title,
+                c.originalTitle,
+                ...cinemaTitleAliases(c.aliases),
+              ].any((name) => known.contains(key(name))));
       final nearPremiere =
           c.kind == 'movie' &&
           ((int.tryParse(t.year) ?? 0) - (int.tryParse(c.year) ?? -100))
@@ -369,6 +467,7 @@ class CinemaOriginalSearch {
       final sameYear =
           t.year.isEmpty ||
           t.year == c.year ||
+          identifiedFilm ||
           (sameSubject || sameImdb) && nearPremiere;
       if (!sameYear) continue;
       if (sameSubject ||
@@ -433,15 +532,52 @@ class CinemaOriginalSearch {
           .trim();
       if (clean.isNotEmpty && clean.length <= 150) names.add(clean);
     }
-    final years = {
-      for (final y in [
+    final stored = t.originalReference;
+    final film = series ? null : cinemaPublicFilms[t.doubanId];
+    final knownFilm =
+        film != null &&
+        (imdb.isEmpty || imdb == film.$1) &&
+        film.$3.any((name) => known.contains(key(name)));
+    if (knownFilm) names.addAll(film.$3);
+    final releaseId = entry?.imdbId.isNotEmpty == true
+        ? entry!.imdbId
+        : knownFilm
+        ? film.$1
+        : imdb;
+    final validYear = RegExp(r'^(?:18|19|20)\d{2}$');
+    final years = <String>{};
+    if (series) {
+      for (final year in [
         for (final c in peers) ...[c.year, c.seriesPremiere],
         t.year,
-        t.originalReference?.premiere,
-      ])
-        if (y != null && RegExp(r'^(?:18|19|20)\d{2}$').hasMatch(y)) y,
-    };
-    final releaseId = entry?.imdbId.isNotEmpty == true ? entry!.imdbId : imdb;
+        stored?.premiere,
+      ]) {
+        if (year != null && validYear.hasMatch(year)) years.add(year);
+      }
+    } else {
+      // Index copies often use the regional rerelease year. Use a single
+      // premiere for movie queries; a trusted ID can already search on its own.
+      final publicYears = [
+        if (knownFilm) film.$2,
+        for (final c in peers) c.year,
+      ].where(validYear.hasMatch).toList()..sort();
+      final storedYear = stored != null && stored.imdbId == releaseId
+          ? stored.premiere
+          : '';
+      final String? premiere =
+          publicYears.firstOrNull ??
+          (validYear.hasMatch(storedYear) ? storedYear : null) ??
+          (t.doubanId.isEmpty &&
+                  releaseId.isEmpty &&
+                  validYear.hasMatch(t.year) &&
+                  !RegExp(
+                    '重映|复映|復映|再上映|re-release',
+                    caseSensitive: false,
+                  ).hasMatch(t.releaseDateText)
+              ? t.year
+              : null);
+      if (premiere != null) years.add(premiere);
+    }
     if (names.isEmpty || !series && years.isEmpty && releaseId.isEmpty)
       return null;
     if (series &&
@@ -499,7 +635,7 @@ class CinemaOriginalSearch {
   ) async {
     final requests = <Uri, Future<Object?>>{};
     final rows = <String, OriginalEdition>{};
-    bool interrupted = false, answeredIndex = false, accepting = true;
+    bool interrupted = false, accepting = true;
     OriginalWork? resolvedWork;
     Future<void> searchWork(
       OriginalWork work, {
@@ -510,7 +646,26 @@ class CinemaOriginalSearch {
       if (verified ||
           resolvedWork == null ||
           work.names.length > resolvedWork!.names.length &&
+              work.years.containsAll(resolvedWork!.years) &&
               work.imdbId == resolvedWork!.imdbId) {
+        if (verified && rows.isNotEmpty && resolvedWork?.key != work.key) {
+          final sharedId =
+              work.imdbId.isNotEmpty && work.imdbId == resolvedWork?.imdbId;
+          rows.removeWhere(
+            (_, e) =>
+                work.matchRelease(
+                  e.name,
+                  tagged4K: true,
+                  verifiedIdentity: sharedId,
+                ) ==
+                null,
+          );
+          lookup._update(
+            rows.isEmpty
+                ? null
+                : OriginalMatches(work, List.unmodifiable(rows.values)),
+          );
+        }
         resolvedWork = work;
       }
       Future<void> collect(
@@ -520,9 +675,10 @@ class CinemaOriginalSearch {
       ) async {
         if (!accepting) return;
         try {
+          lookup.requestedIndexes.add(uri.host);
           final data = await requests.putIfAbsent(
             uri,
-            () => _readWithRetry(() => accepting ? _get(uri) : Future.value()),
+            () => _readIndex(uri, field),
           );
           if (!accepting) return;
           final list = data is List && uri.host == 'apibay.org'
@@ -534,11 +690,22 @@ class CinemaOriginalSearch {
             interrupted = true;
             return;
           }
-          answeredIndex = true;
+          lookup.answeredIndexes.add(uri.host);
           var changed = false;
           for (final v in list.whereType<Map>()) {
             final e = parse(v);
             if (e == null) continue;
+            final chosen = resolvedWork!;
+            if (chosen.key != work.key &&
+                chosen.matchRelease(
+                      e.name,
+                      tagged4K: true,
+                      verifiedIdentity:
+                          work.imdbId.isNotEmpty &&
+                          work.imdbId == chosen.imdbId,
+                    ) ==
+                    null)
+              continue;
             final prior = rows[e.hash];
             final merged = prior?.mergeIndexEvidence(e) ?? e;
             if (!identical(prior, merged)) {
@@ -584,6 +751,27 @@ class CinemaOriginalSearch {
         );
       }
 
+      if (work.show case final broadcast?) {
+        final terms = {
+          if (broadcast.day.isNotEmpty) broadcast.day,
+          if (broadcast.issue.isNotEmpty) '第${broadcast.issue}期',
+        };
+        await Future.wait([
+          for (final name in work.names.take(3))
+            for (final term in terms)
+              for (final knaben in [true, false])
+                byName(
+                  [
+                    name,
+                    if (work.season != 1) '第${work.season}季',
+                    term,
+                    '2160p',
+                  ].join(' '),
+                  knaben,
+                ),
+        ]);
+        return;
+      }
       final s = work.season.toString().padLeft(2, '0'),
           e = work.episode.toString().padLeft(2, '0');
       Future<void> batch(String n) => Future.wait([
@@ -615,6 +803,7 @@ class CinemaOriginalSearch {
           ? work.years.firstOrNull
           : null;
       await Future.wait([
+        for (final knaben in [true, false]) byName(broadQuery, knaben),
         for (final query in {
           if (work.imdbId.isNotEmpty) work.imdbId,
           '$internationalName ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
@@ -679,11 +868,17 @@ class CinemaOriginalSearch {
               (row) => parseOriginalIndexRow(work, row, knaben: false),
             ),
         batch(primary),
-        for (final alias in work.names.skip(1).take(2)) batch(alias),
+        for (final alias in {
+          ...work.names.where((n) => _latin(n) > 0).take(3),
+          ...work.names
+              .where((n) => RegExp(r'[\u3400-\u9fff]').hasMatch(n))
+              .take(4),
+          ...work.names.where((n) => RegExp(r'[ぁ-ヿ가-힣]').hasMatch(n)).take(2),
+        }.where((n) => n != primary))
+          batch(alias),
         // Dated restorations often say 4K, UHD, or a pixel size instead of
         // 2160p. These narrower title/year lookups run before the ID indexes
         // settle so a slow provider cannot swallow the fallback window.
-        for (final knaben in [true, false]) byName(broadQuery, knaben),
         if (!work.series && work.years.isNotEmpty)
           byName('$internationalName 4K', true),
         if (work.imdbId.isNotEmpty) ...[
@@ -759,6 +954,7 @@ class CinemaOriginalSearch {
       final knownKind =
           t.originalReference != null ||
           _seriesHint(t) ||
+          cinemaVarietyCategory(t.category) ||
           RegExp(r'电影|電影|片$').hasMatch(t.category);
       final local = knownKind ? await _work(t, label, const []) : null;
       // An index can already match a provider alias while the official title
@@ -788,7 +984,7 @@ class CinemaOriginalSearch {
       interrupted = true;
     } finally {
       accepting = false;
-      lookup.incomplete = interrupted && !answeredIndex && rows.isEmpty;
+      lookup.incomplete = interrupted;
       lookup._update(lookup.matches, finished: true);
     }
   }
@@ -950,6 +1146,30 @@ OriginalEdition? parseOriginalStream(
     size = (amount * (1 << (10 * unit))).round();
   }
   var release = filename;
+  if (!work.series &&
+      verifiedIdentity &&
+      !originalLowerResolution(path) &&
+      RegExp(
+        r'^(?:movie|main(?:[ ._-]*feature)?|feature|video)\.(?:mkv|mp4|m4v|ts|m2ts)$',
+        caseSensitive: false,
+      ).hasMatch(filename)) {
+    final parent = path
+        .replaceAll('\\', '/')
+        .split('/')
+        .reversed
+        .skip(1)
+        .where(
+          (part) =>
+              work.matchRelease(
+                part,
+                verifiedIdentity: true,
+                tagged4K: tagged4K,
+              ) !=
+              null,
+        )
+        .firstOrNull;
+    if (parent != null) release = parent;
+  }
   if (work.series && work.matchRelease(filename, tagged4K: tagged4K) == null) {
     if (originalLowerResolution(path)) return null;
     final stem = filename.substring(0, filename.lastIndexOf('.'));
