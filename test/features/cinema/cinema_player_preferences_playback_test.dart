@@ -2124,6 +2124,91 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     },
   );
+  for (final early in [true, false]) {
+    testWidgets(
+      'original EOF at ${early ? "a truncated position" : "the end"} preserves episode navigation',
+      (tester) async {
+        await enableMacSources(tester);
+        final edition = OriginalEdition(
+          hash: 'a' * 40,
+          name: 'Fixture.S01E01.2160p',
+          seeds: 8,
+          size: 1000,
+          pack: false,
+          magnet: '',
+        );
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: [juliangTitle.title],
+            years: {},
+            season: 1,
+            episode: 1,
+          ),
+          [edition],
+        );
+        final probe = fullHDProbe();
+        addTearDown(() => probe.transport.dio.close(force: true));
+        await mount(
+          tester,
+          {'autoPlayNext': true},
+          autoBest: true,
+          selectedTitle: juliangTitle,
+          selectedSource: juliangSource,
+          variants: [fallbackTitle()],
+          initialOriginal: (matches: matches, edition: edition),
+          originalSearch: _OriginalIndexFixture(matches),
+          originalEngine: _OriginalFixture(failHashes: {}),
+          originalFrameSignal: (_) async {},
+          qualityMode: CinemaPlaybackQuality.ultraHD,
+          probe: probe,
+          playerFactory: (config) {
+            final backend = _Backend(
+              config,
+              videoWidth: backends.isEmpty ? 3840 : 1920,
+              videoHeight: backends.isEmpty ? 2160 : 1080,
+            );
+            backends.add(backend);
+            return _Player(backend);
+          },
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(backends.single.opened?.uri, startsWith('http://127.0.0.1'));
+        final first = backends.single;
+        await first.seek(Duration(seconds: early ? 47 : 1199));
+        await tester.pump();
+        if (early) first.durationController.add(const Duration(seconds: 47));
+        first.positionController.add(Duration.zero);
+        await tester.pump();
+        first.complete();
+        for (
+          var i = 0;
+          i < 50 && (backends.length < 2 || backends.last.opened == null);
+          i++
+        ) {
+          await tester.pump(const Duration(milliseconds: 150));
+        }
+        if (early) {
+          expect(backends.last.opened?.start, const Duration(seconds: 47));
+          expect(
+            backends.last.opened?.uri,
+            anyOf(
+              'https://fixture.invalid/1.mp4',
+              'https://fixture.invalid/backup.mp4',
+              'https://fixture.invalid/juliang.mp4',
+              'https://fixture.invalid/juliang-backup.mp4',
+            ),
+          );
+        } else {
+          expect(backends.last.opened?.start, Duration.zero);
+          expect(backends.last.opened?.uri, contains('2.mp4'));
+        }
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+
   testWidgets('original recovery does not automatically start measured 720p', (
     tester,
   ) async {

@@ -52,6 +52,7 @@ class OriginalStream {
   OriginalStartupEvidence? get startup => _startup;
   ({int bytes, Duration elapsed})? _startupSample;
   Duration? _duration;
+  Duration? get containerDuration => _duration;
   bool _measurePayload = false;
   final Uri originalUrl;
   CinemaOriginalStreamView? _view;

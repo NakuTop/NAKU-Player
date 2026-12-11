@@ -4045,6 +4045,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
         }
         playback.position = position;
+        if (_original != null && position > Duration.zero) {
+          playback.lastOriginalPosition = position;
+        }
         if (playback.ready &&
             (playback._adFallbackActive ||
                 playback.player.state.playing &&
@@ -4137,7 +4140,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }),
       playback.player.stream.duration.listen((duration) {
         if (!current()) return;
-        playback.duration = duration;
+        // A truncated read can make the decoder report the available prefix
+        // as the duration immediately before it signals EOF.
+        if (_original == null || duration > playback.duration) {
+          playback.duration = duration;
+        }
         _updateReady(playback, generation);
       }),
       playback.player.stream.width.listen((width) {
@@ -4155,6 +4162,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.player.stream.completed.listen((completed) {
         if (!current()) return;
         if (playback.completed == completed) return;
+        if (completed && _original != null) {
+          final expected =
+              _originalLease?.containerDuration ?? playback.duration;
+          final position = playback.position > Duration.zero
+              ? playback.position
+              : playback.lastOriginalPosition;
+          if (expected >= const Duration(seconds: 30) &&
+              expected - position > const Duration(seconds: 8)) {
+            playback.position = position;
+            _logOriginal(
+              playback.originalAttempt ?? 0,
+              'video-read',
+              'status=early-eof positionMs=${position.inMilliseconds} durationMs=${expected.inMilliseconds}',
+            );
+            _fail(
+              generation,
+              '原画提前中断，正在恢复当前集。',
+              failure: CinemaPlaybackFailure.transientNetwork,
+              recoverCurrent: false,
+            );
+            return;
+          }
+        }
         final newlyCompleted = completed && !playback.completed;
         setState(() => playback.completed = completed);
         if (completed) unawaited(_persistProgress(playback));
@@ -8368,6 +8398,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.cacheSession?.backgroundPrefetchAllowed = false;
     playback.cancelNextWarmup('用户正在定位播放进度');
     playback.danmaku?.prepareForSeek();
+    if (_original != null && position <= Duration.zero) {
+      playback.lastOriginalPosition = Duration.zero;
+    }
     unawaited(
       playback.player.seek(
         Duration(
@@ -9272,6 +9305,7 @@ class _CinemaPlayback {
   final originalStall = CinemaOriginalStallMonitor();
   Timer? watchdogTimer;
   Duration position = Duration.zero;
+  Duration lastOriginalPosition = Duration.zero;
   Duration duration = Duration.zero;
   int width = 0;
   int height = 0;

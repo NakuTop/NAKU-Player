@@ -13,6 +13,7 @@ class _Origin {
   final Completer<void> resume;
   final firstPacket = Completer<void>();
   final ranges = <({int start, int end})>[];
+  int? disconnectAt;
 
   Uri get url => Uri.http('127.0.0.1:${server.port}', '/file');
 
@@ -34,6 +35,21 @@ class _Origin {
     final start = int.parse(range[1]!);
     final end = int.parse(range[2]!) + 1;
     ranges.add((start: start, end: end));
+    final cut = disconnectAt;
+    if (cut != null && start < cut && cut < end) {
+      disconnectAt = null;
+      final socket = await request.response.detachSocket(writeHeaders: false);
+      socket.write(
+        'HTTP/1.1 206 Partial Content\r\n'
+        'Content-Length: ${end - start}\r\n'
+        'Content-Range: bytes $start-${end - 1}/${data.length}\r\n'
+        'Connection: close\r\n\r\n',
+      );
+      socket.add(Uint8List.sublistView(data, start, cut));
+      await socket.flush();
+      await socket.close();
+      return;
+    }
     final res = request.response
       ..bufferOutput = false
       ..statusCode = 206
@@ -83,6 +99,36 @@ Future<Uint8List> _collect(HttpClientResponse response) async {
 }
 
 void main() {
+  for (final size in [384 << 10, 2 << 20]) {
+    test(
+      'an interrupted $size-byte decoder read resumes at its exact offset',
+      () async {
+        const cut = 96 << 10;
+        final origin = await _Origin.start(size);
+        origin.disconnectAt = cut;
+        final view = await CinemaOriginalStreamView.open(
+          origin.url,
+          size,
+          null,
+          {},
+        );
+        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        addTearDown(() async {
+          client.close(force: true);
+          await view.close();
+          await origin.close();
+        });
+        final bytes = await _range(
+          client,
+          view.url,
+          'bytes=0-',
+        ).then(_collect).timeout(const Duration(seconds: 4));
+        expect(bytes, origin.data);
+        expect(origin.ranges, [(start: 0, end: size), (start: cut, end: size)]);
+      },
+    );
+  }
+
   test(
     'measures fresh MP4 bytes and hands the same unfinished range to the decoder',
     () async {

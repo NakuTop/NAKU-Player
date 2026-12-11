@@ -241,6 +241,39 @@ class CinemaOriginalStreamView {
     _lastReadProgress = _playbackReads.elapsed;
   }
 
+  // The loopback URL identifies one immutable torrent file. A cut in the
+  // upstream body can resume without exposing a false EOF to the decoder.
+  Stream<List<int>> _readPlaybackRange(
+    HttpClient client,
+    int start,
+    int end,
+    bool Function() disconnected,
+  ) async* {
+    var offset = start;
+    var retries = 0;
+    while (offset < end && !_closed && !disconnected()) {
+      final before = offset;
+      final response = await _requestRange(client, offset, end);
+      try {
+        await for (final chunk in response) {
+          if (chunk.length > end - offset) {
+            throw const FormatException('原画分段响应长度无效');
+          }
+          offset += chunk.length;
+          yield chunk;
+        }
+      } on IOException {
+        if (offset == before || retries >= 2 || _closed || disconnected())
+          rethrow;
+      }
+      if (offset == end) return;
+      if (offset == before || retries >= 2) {
+        throw const HttpException('原画分段读取不完整');
+      }
+      retries++;
+    }
+  }
+
   Future<void> _loadMediaWindow(_OriginalMediaWindow window) async {
     final client = _directClient();
     _clients.add(client);
@@ -442,14 +475,16 @@ class CinemaOriginalStreamView {
         _clients.add(client);
         _countRead();
         try {
-          final rsp = await _requestRange(client, original, last);
+          final rsp = _readPlaybackRange(
+            client,
+            original,
+            last,
+            () => finished,
+          );
           var received = 0;
           _OriginalMediaWindow? recent;
           await response.addStream(
             rsp.map((chunk) {
-              if (received + chunk.length > last - original) {
-                throw const HttpException('原画分段响应长度无效');
-              }
               var copied = 0;
               while (copied < chunk.length) {
                 final offset = original + received + copied;
