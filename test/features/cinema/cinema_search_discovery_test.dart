@@ -82,6 +82,48 @@ CinemaSearchDiscoveryRepository _repository(
 
 void main() {
   test(
+    'crosswalk corrects an imprecise year only when supported by the catalogue',
+    () async {
+      for (final (cardYear, expected) in [('2004', '2004'), ('2020', '2003')]) {
+        Map<String, Object> row(String date, String precision) => {
+          'work': {'value': 'https://www.wikidata.org/entity/Q7654321'},
+          'imdb': {'value': 'tt7654321'},
+          'date': {'value': date},
+          'precision': {'value': precision},
+          'regional': {'value': '旧河'},
+          'articleTitle': {'value': 'River Chronicle (film)'},
+        };
+        final adapter = _Adapter((request) {
+          if (request.uri.host == 'query.wikidata.org')
+            return {
+              'results': {
+                'bindings': [
+                  row('2003-01-01T00:00:00Z', '9'),
+                  row('2004-02-12T00:00:00Z', '11'),
+                  row('2020-05-03T00:00:00Z', '11'),
+                ],
+              },
+            };
+          return {'search': [], 'subjects': []};
+        });
+        final result = await _repository(adapter).originalNames(
+          '旧河',
+          subject: CinemaTitle(
+            id: 'entry',
+            sourceId: 'archive',
+            title: '旧河',
+            category: '电影',
+            doubanId: '9876543',
+            year: cardYear,
+          ),
+        );
+        expect(result.single.year, expected);
+        expect(result.single.originalTitle, 'River Chronicle');
+      }
+    },
+  );
+
+  test(
     'a stable movie subject resolves while its name index is stalled',
     () async {
       final nameSearch = Completer<Object>();

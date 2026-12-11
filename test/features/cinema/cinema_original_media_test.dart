@@ -474,6 +474,38 @@ void main() {
       expect(lookup.matches!.editions.single.hash, 'a' * 40);
     },
   );
+  test(
+    'verified long movie title can omit articles without merging a sequel',
+    () {
+      final work = OriginalWork(
+        names: ['The Chronicle of the Silver Lake'],
+        years: {'2004'},
+      );
+      expect(
+        work.matchRelease(
+          'Chronicle.of.Silver.Lake.2004.2160p',
+          verifiedIdentity: true,
+        ),
+        false,
+      );
+      expect(work.matchRelease('Chronicle.of.Silver.Lake.2004.2160p'), isNull);
+      expect(
+        work.matchRelease(
+          'Chronicle.of.Silver.Lake.1984.2160p',
+          verifiedIdentity: true,
+        ),
+        isNull,
+      );
+      expect(
+        work.matchRelease(
+          'Chronicle.of.Silver.Lake.II.2004.2160p',
+          verifiedIdentity: true,
+        ),
+        isNull,
+      );
+    },
+  );
+
   test('release identity and exact season pack member', () {
     final movie = OriginalWork(names: ['Dune'], years: {'2021'});
     expect(movie.matchRelease('Dune.2021.2160p.BluRay'), false);

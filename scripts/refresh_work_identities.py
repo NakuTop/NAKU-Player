@@ -22,49 +22,98 @@ def read(url):
             time.sleep(1 + attempt)
 
 
+def premiere_year(dates, catalogue_year):
+    evidence = []
+    for date in dates:
+        if not isinstance(date, dict):
+            continue
+        match = re.match(r"^\+((?:18|19|20)\d{2})-", str(date.get("time", "")))
+        if match:
+            evidence.append((int(match[1]), int(date.get("precision", 9))))
+    if not evidence:
+        return None
+    earliest = min(year for year, _ in evidence)
+    dated = min((year for year, precision in evidence if precision >= 10), default=earliest)
+    # A standalone approximate year can precede the documented premiere.
+    # Only correct that ambiguity with an independent matching catalogue year.
+    if dated == earliest + 1 and str(dated) == str(catalogue_year):
+        return dated
+    return earliest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--dart", type=Path, help="Also write the native Flutter crosswalk.")
+    parser.add_argument("--previous", type=Path, help="Reuse known entity IDs, rechecking their public identifiers.")
     args = parser.parse_args()
-    ids = set()
+    last = args.previous or args.output
+    known = {row[0]: (row[3], row[1]) for row in json.loads(last.read_text())["works"]} if last.is_file() else {}
+    catalogue_year = {}
+    catalogue_title = {}
     for start in (0, 100, 200):
         page = read("https://m.douban.com/rexxar/api/v2/subject_collection/movie_top250/items?" + urlencode({"start": start, "count": 100}))
-        ids.update(row["id"] for row in page["subject_collection_items"] if re.fullmatch(r"\d+", str(row["id"])))
+        for film in page["subject_collection_items"]:
+            film_id = str(film["id"])
+            if re.fullmatch(r"\d+", film_id):
+                catalogue_title[film_id] = str(film.get("title") or "").strip()
+                shown = str(film.get("year") or film.get("card_subtitle") or "")
+                year = re.match(r"^((?:18|19|20)\d{2})(?:$|\s|/)", shown)
+                catalogue_year[film_id] = year[1] if year else ""
+    ids = sorted(catalogue_year)
     works = []
     for start in range(0, len(ids), 25):
-        values = " ".join(json.dumps(i) for i in sorted(ids)[start:start + 25])
-        query = """SELECT ?id ?q ?imdb ?date ?en ?zh ?han ?ori WHERE {
-  VALUES ?id { %s } ?q wdt:P4529 ?id; wdt:P345 ?imdb; wdt:P577 ?date .
-  OPTIONAL { ?q rdfs:label ?en . FILTER(LANG(?en)="en") }
-  OPTIONAL { ?q rdfs:label ?zh . FILTER(LANG(?zh)="zh") }
-  OPTIONAL { ?q rdfs:label ?han . FILTER(LANG(?han)="zh-hans") }
-  OPTIONAL { ?q wdt:P1476 ?ori }
-}""" % values
-        rows = read("https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"}))["results"]["bindings"]
-        by_id = defaultdict(list)
+        block = ids[start:start + 25]
+        values = " ".join(json.dumps(i) for i in block if i not in known)
+        query = """SELECT DISTINCT ?id ?q ?imdb WHERE {
+          VALUES ?id { %s } ?q wdt:P4529 ?id; wdt:P345 ?imdb .
+        }""" % values
+        rows = read("https://query.wikidata.org/sparql?" + urlencode({"query": query, "format": "json"}))["results"]["bindings"] if values else []
+        mapping = defaultdict(set)
         for row in rows:
-            fields = {key: obj["value"] for key, obj in row.items()}
-            by_id[fields["id"]].append(fields)
-        for film_id, matches in by_id.items():
-            identities = {(r["q"].rsplit("/", 1)[-1], r["imdb"]) for r in matches}
-            if len(identities) != 1:
-                continue
-            entity, imdb = identities.pop()
-            if not re.fullmatch(r"tt\d{6,10}", imdb):
-                continue
-            names = list(dict.fromkeys(r[key] for key in ("han", "zh", "en", "ori") for r in matches if r.get(key)))
-            year = min(r["date"][:4] for r in matches)
-            if names and year.isdigit():
-                works.append([film_id, imdb, int(year), entity, names])
-    if len(works) < 100:
+            mapping[row["id"]["value"]].add((row["q"]["value"].rsplit("/", 1)[-1], row["imdb"]["value"]))
+        unique = {film_id: next(iter(pairs)) for film_id, pairs in mapping.items() if len(pairs) == 1}
+        unique.update({i: known[i] for i in block if i in known})
+        requested = {q for q, imdb in unique.values() if re.fullmatch(r"Q\d+", q) and re.fullmatch(r"tt\d{6,10}", imdb)}
+        # A single entity response keeps its date precision, language variants,
+        # Wikipedia article title and identifiers together.
+        for offset in range(0, len(requested), 6):
+            batch = sorted(requested)[offset:offset + 6]
+            entities = read("https://www.wikidata.org/w/api.php?" + urlencode({
+                "action": "wbgetentities", "ids": "|".join(batch), "format": "json",
+                "props": "labels|aliases|claims|sitelinks", "sitefilter": "enwiki|zhwiki",
+                "languages": "zh-cn|zh-hans|zh|en|mul",
+            }))["entities"]
+            for film_id, (qid, imdb) in unique.items():
+                if qid not in entities:
+                    continue
+                entity = entities[qid]
+                def facts(prop):
+                    return [c["mainsnak"].get("datavalue", {}).get("value") for c in entity.get("claims", {}).get(prop, [])
+                            if c.get("rank") != "deprecated"]
+                if set(facts("P345")) != {imdb} or film_id not in facts("P4529"):
+                    continue
+                year = premiere_year(facts("P577"), catalogue_year[film_id])
+                labels = entity.get("labels", {})
+                sitelinks = entity.get("sitelinks", {})
+                article = sitelinks.get("enwiki", {}).get("title", "")
+                article = re.sub(r" \((?:\d{4} )?(?:American |British |animated )?film\)$", "", article, flags=re.I)
+                aliases = entity.get("aliases", {})
+                candidates = [catalogue_title[film_id]] + [labels.get(lang, {}).get("value") for lang in ("zh-cn", "zh-hans", "zh", "en", "mul")]
+                candidates += [article, sitelinks.get("zhwiki", {}).get("title")]
+                candidates += [v.get("text") for v in facts("P1476") if isinstance(v, dict)]
+                candidates += [v.get("value") for lang in ("zh-cn", "zh-hans", "zh", "en") for v in aliases.get(lang, [])]
+                names = list(dict.fromkeys(n for n in candidates if isinstance(n, str) and 1 < len(n.strip()) <= 150))
+                if names and year:
+                    works.append([film_id, imdb, int(year), qid, names[:32]])
+    if len(works) < 100 or (set(known) & set(ids)) - {w[0] for w in works}:
         raise RuntimeError("Incomplete catalogue; retained previous output")
-    data = {"schema": 1, "source": "Wikidata (CC0)", "works": sorted(works)}
+    data = {"schema": 1, "source": "Wikidata (CC0); Douban catalogue titles and release years", "works": sorted(works)}
     args.output.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
     if args.dart:
         def literal(value):
             return json.dumps(value, ensure_ascii=False).replace("$", "\\u0024")
-        lines = ["// Wikidata CC0. Source and update procedure: scripts/refresh_work_identities.py.",
+        lines = ["// Wikidata CC0 and Douban catalogue titles. Refresh with scripts/refresh_work_identities.py.",
                  "const cinemaPublicFilms = <String, (String, String, List<String>)>{"]
         for film_id, imdb, premiere, _, names in data["works"]:
             aliases = ", ".join(literal(name) for name in names)

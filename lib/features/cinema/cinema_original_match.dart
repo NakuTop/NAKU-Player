@@ -205,6 +205,25 @@ class OriginalWork {
     return false;
   }
 
+  // Some release names omit articles from long English titles. Only use this
+  // comparison when the index also identifies the same IMDb movie.
+  bool _matchesVerifiedFilmPrefix(String value) {
+    List<String> words(String text) => RegExp(r'[a-z0-9]+')
+        .allMatches(text.toLowerCase())
+        .map((m) => m[0]!)
+        .where((word) => !const {'a', 'an', 'the'}.contains(word))
+        .toList();
+    if (RegExp(r'[^\x00-\x7F]').hasMatch(value)) return false;
+    final tokens = words(value);
+    if (tokens.length < 3) return false;
+    final key = tokens.join(' ');
+    return names.any(
+      (name) =>
+          !RegExp(r'[^\x00-\x7F]').hasMatch(name) &&
+          words(name).join(' ') == key,
+    );
+  }
+
   bool _matchesDatedTitle(String prefix) {
     final year = _year.allMatches(prefix).lastOrNull;
     return year != null &&
@@ -262,8 +281,10 @@ class OriginalWork {
       String beforeQualifier(String prefix) =>
           prefix.replaceFirst(_filmQualifier, '');
       for (final y in _year.allMatches(name)) {
+        final prefix = beforeQualifier(name.substring(0, y.start));
         if ((years.contains(y[1]) || verifiedIdentity && years.isEmpty) &&
-            _matchesPrefix(beforeQualifier(name.substring(0, y.start)))) {
+            (_matchesPrefix(prefix) ||
+                verifiedIdentity && _matchesVerifiedFilmPrefix(prefix))) {
           return false;
         }
       }

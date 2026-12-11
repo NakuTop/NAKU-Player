@@ -12,6 +12,34 @@ import 'cinema_filters.dart' show cinemaSearchKey;
 import 'cinema_seasons.dart'
     show cinemaMatchesSeasonQuery, cinemaSeasonLookupKey, cinemaSourceQuery;
 
+String _documentedPremiere(
+  Iterable<(String, int)> dates,
+  String catalogueYear,
+) {
+  String? first, dated;
+  for (final (year, precision) in dates) {
+    if (!RegExp(r'^(?:18|19|20|21)\d{2}$').hasMatch(year)) continue;
+    if (first == null || year.compareTo(first) < 0) first = year;
+    if (precision >= 10 && (dated == null || year.compareTo(dated) < 0)) {
+      dated = year;
+    }
+  }
+  if (first != null &&
+      dated != null &&
+      dated == catalogueYear &&
+      int.parse(dated) == int.parse(first) + 1)
+    return dated;
+  return first ?? '';
+}
+
+String _wikiFilmTitle(String title) => title.replaceFirst(
+  RegExp(
+    r' \((?:\d{4} )?(?:American |British |animated )?film\)$',
+    caseSensitive: false,
+  ),
+  '',
+);
+
 class CinemaDiscoveryTitle {
   const CinemaDiscoveryTitle({
     required this.id,
@@ -535,7 +563,7 @@ class CinemaSearchDiscoveryRepository {
     final byName = _searchOriginalNamesByName(keyword, subjectId, year, direct);
     // Race exact-ID providers. A fast title-only answer is still useful but
     // must not suppress an outstanding independent IMDb crosswalk.
-    final crosswalk = _filmCrosswalk(subjectId, keyword);
+    final crosswalk = _filmCrosswalk(subjectId, keyword, year);
     return Future.any([
       crosswalk.then(
         (candidate) => candidate == null
@@ -577,13 +605,18 @@ class CinemaSearchDiscoveryRepository {
   Future<CinemaDiscoveryTitle?> _filmCrosswalk(
     String subjectId,
     String name,
+    String catalogueYear,
   ) async {
     if (!RegExp(r'^[1-9][0-9]{3,11}$').hasMatch(subjectId)) return null;
     try {
       final data = await _get('https://query.wikidata.org/sparql', {
         'query':
-            '''SELECT DISTINCT ?work ?imdb ?date ?en ?zh ?original WHERE {
-          ?work wdt:P4529 "$subjectId"; wdt:P345 ?imdb; wdt:P577 ?date; wdt:P31/wdt:P279* wd:Q11424 .
+            '''SELECT DISTINCT ?work ?imdb ?date ?precision ?en ?zh ?regional ?articleTitle ?original WHERE {
+          ?work wdt:P4529 "$subjectId"; wdt:P345 ?imdb; p:P577 ?publication; wdt:P31/wdt:P279* wd:Q11424 .
+          ?publication a wikibase:BestRank; psv:P577 ?value .
+          ?value wikibase:timeValue ?date; wikibase:timePrecision ?precision .
+          OPTIONAL { ?work rdfs:label ?regional FILTER(LANG(?regional)="zh-cn") }
+          OPTIONAL { ?article schema:about ?work; schema:isPartOf <https://en.wikipedia.org/>; schema:name ?articleTitle }
           OPTIONAL { ?work rdfs:label ?en FILTER(LANG(?en)="en") }
           OPTIONAL { ?work rdfs:label ?zh FILTER(LANG(?zh)="zh-hans" || LANG(?zh)="zh") }
           OPTIONAL { ?work wdt:P1476 ?original }
@@ -598,30 +631,32 @@ class CinemaSearchDiscoveryRepository {
       final ids = rows.map((r) => parseCinemaImdbId(value(r, 'imdb'))).toSet();
       if (entities.length != 1 || ids.length != 1 || ids.single.isEmpty)
         return null;
-      final years =
-          rows
-              .map(
-                (r) =>
-                    RegExp(r'^(\d{4})-').firstMatch(value(r, 'date'))?.group(1),
-              )
-              .nonNulls
-              .toList()
-            ..sort();
-      if (years.isEmpty) return null;
+      final year = _documentedPremiere(
+        rows.map((r) {
+          final date = value(r, 'date');
+          return (
+            RegExp(r'^\+?(\d{4})-').firstMatch(date)?.group(1) ?? '',
+            int.tryParse(value(r, 'precision')) ?? 9,
+          );
+        }),
+        catalogueYear,
+      );
+      if (year.isEmpty) return null;
       final titles = {
-        for (final lang in ['en', 'original', 'zh'])
+        for (final lang in ['articleTitle', 'en', 'original', 'regional', 'zh'])
           for (final r in rows)
-            if (value(r, lang).isNotEmpty) value(r, lang),
+            if (value(r, lang).isNotEmpty)
+              lang == 'articleTitle'
+                  ? _wikiFilmTitle(value(r, lang))
+                  : value(r, lang),
       };
-      if (!titles.any(
-        (alias) => cinemaSameSearchTitle(alias, name, years.first),
-      ))
+      if (!titles.any((alias) => cinemaSameSearchTitle(alias, name, year)))
         return null;
       return CinemaDiscoveryTitle(
         id: subjectId,
         imdbId: ids.single,
         title: name,
-        year: years.first,
+        year: year,
         originalTitle: titles.first,
         aliases: titles.join(' / '),
         identityVerified: true,
@@ -911,7 +946,10 @@ class CinemaSearchDiscoveryRepository {
     final data = await _get(_wikidataApi, {
       'action': 'wbgetentities',
       'ids': ids.join('|'),
-      'props': 'labels|aliases|claims',
+      'props': originalNames
+          ? 'labels|aliases|claims|sitelinks'
+          : 'labels|aliases|claims',
+      if (originalNames) 'sitefilter': 'enwiki|zhwiki',
       'languages': originalNames
           ? 'zh-hans|zh-cn|zh|en|mul|it|fr|de|es|ja|ko'
           : 'zh-hans|zh-cn|zh|en|mul',
@@ -950,6 +988,10 @@ class CinemaSearchDiscoveryRepository {
         for (final value in labels.values.whereType<Map>())
           textValue(value['value']),
         ...officialTitles,
+        if (entity['sitelinks'] is Map)
+          for (final site
+              in (entity['sitelinks'] as Map).values.whereType<Map>())
+            _wikiFilmTitle(textValue(site['title'])),
       };
       if (entity['aliases'] is Map) {
         for (final list in (entity['aliases'] as Map).values) {
@@ -1006,22 +1048,28 @@ class CinemaSearchDiscoveryRepository {
         entity,
         'P345',
       ).map(parseCinemaImdbId).where((id) => id.isNotEmpty).toSet();
-      final dates =
+      final observations =
           [
-                ..._claims(entity, 'P577'),
-                if (kind == 'tv') ..._claims(entity, 'P580'),
-              ]
-              .whereType<Map>()
-              .map(
-                (d) =>
-                    RegExp(
-                      r'^\+?(\d{4})-',
-                    ).firstMatch(textValue(d['time']))?.group(1) ??
-                    '',
-              )
-              .where((d) => RegExp(r'^(?:18|19|20|21)[0-9]{2}$').hasMatch(d))
-              .toList()
-            ..sort();
+            ..._claims(entity, 'P577'),
+            if (kind == 'tv') ..._claims(entity, 'P580'),
+          ].whereType<Map>().map(
+            (d) => (
+              RegExp(
+                    r'^\+?(\d{4})-',
+                  ).firstMatch(textValue(d['time']))?.group(1) ??
+                  '',
+              int.tryParse('${d['precision']}') ?? 9,
+            ),
+          );
+      final premiere = _documentedPremiere(
+        observations,
+        kind == 'movie' ? releaseYear : '',
+      );
+      final dates = [
+        if (premiere.isNotEmpty) premiere,
+        for (final (year, _) in observations)
+          if (year.isNotEmpty && year != premiere) year,
+      ];
       final workImdb = kind.isNotEmpty && !instances.contains('Q3464665')
           ? imdbIds.singleOrNull ?? ''
           : '';
