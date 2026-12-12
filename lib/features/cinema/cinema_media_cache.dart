@@ -333,6 +333,8 @@ class CinemaMediaCache extends ChangeNotifier {
     (_) => Random.secure().nextInt(256).toRadixString(16).padLeft(2, '0'),
   ).join();
   final Map<String, CinemaCacheSession> _sessions = {};
+  // Share prefetches and completed bodies being saved. A live foreground relay
+  // can stall on its reader's socket when the decoder reopens a segment.
   final Map<String, Future<File?>> _pending = {};
   final Map<String, int> _promoted = {};
   final Map<String, int> _pinned = {};
@@ -590,6 +592,21 @@ class CinemaMediaCache extends ChangeNotifier {
         if (identical(session._token, token)) session._token = null;
         if (session._fetchKey == pendingKey) session._fetchKey = null;
       }
+    });
+  }
+
+  Future<File?> _storeReceived(
+    String key,
+    Uint8List bytes,
+    CinemaCacheSession session,
+    int? revision,
+  ) {
+    final pendingKey = session._pendingKey(key, revision);
+    final write = _store(key, bytes, session);
+    if (_pending.containsKey(pendingKey)) return write;
+    _pending[pendingKey] = write;
+    return write.whenComplete(() {
+      if (identical(_pending[pendingKey], write)) _pending.remove(pendingKey);
     });
   }
 
@@ -928,46 +945,51 @@ class CinemaMediaCache extends ChangeNotifier {
       );
       if (length != null) response.contentLength = length;
       var builder = cache ? BytesBuilder(copy: false) : null;
-      final pendingKey = session._pendingKey(storeKey, revision);
-      final saved = cache && !_pending.containsKey(pendingKey)
-          ? Completer<File?>()
-          : null;
-      if (saved != null) _pending[pendingKey] = saved.future;
-      try {
-        await for (final chunk in upstream.data!.stream) {
-          if (session.closed) {
-            token.cancel();
-            break;
-          }
-          session.downloadedBytes += chunk.length;
-          if (builder != null) {
-            if (builder.length + chunk.length > 32 * 1024 * 1024) {
+      Future<File?>? writing;
+      await for (final chunk in upstream.data!.stream) {
+        if (session.closed) {
+          token.cancel();
+          break;
+        }
+        session.downloadedBytes += chunk.length;
+        if (builder != null) {
+          if (builder.length + chunk.length > 32 * 1024 * 1024) {
+            builder = null;
+          } else {
+            builder.add(chunk);
+            if (length != null &&
+                builder.length == length &&
+                request.method != 'HEAD') {
+              writing = _storeReceived(
+                storeKey,
+                builder.takeBytes(),
+                session,
+                revision,
+              );
               builder = null;
-            } else {
-              builder.add(chunk);
             }
           }
-          if (request.method != 'HEAD') {
-            response.add(chunk);
-            await response.flush();
-          } else {
-            token.cancel();
-            break;
-          }
         }
-        if (builder != null && builder.length > 0 && !token.isCancelled) {
-          final file = await _store(storeKey, builder.takeBytes(), session);
-          saved?.complete(file);
+        if (request.method != 'HEAD') {
+          response.add(chunk);
+          await response.flush();
+        } else {
+          token.cancel();
+          break;
         }
-      } finally {
-        if (saved != null) {
-          if (!saved.isCompleted) saved.complete(null);
-          if (identical(_pending[pendingKey], saved.future)) {
-            _pending.remove(pendingKey);
-          }
-        }
-        token.cancel();
       }
+      if (length == null &&
+          builder != null &&
+          builder.length > 0 &&
+          !token.isCancelled) {
+        writing = _storeReceived(
+          storeKey,
+          builder.takeBytes(),
+          session,
+          revision,
+        );
+      }
+      await writing;
     } finally {
       deadline.cancel();
       token.cancel();

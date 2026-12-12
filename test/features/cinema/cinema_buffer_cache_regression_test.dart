@@ -74,6 +74,45 @@ class _ObservedTransport extends CinemaMediaTransport {
   }
 }
 
+class _ReopenedSegmentTransport extends CinemaMediaTransport {
+  _ReopenedSegmentTransport(this.data) : super(dio: Dio());
+  final Uint8List data;
+  final readingFirst = Completer<void>();
+  final finishFirst = Completer<void>();
+  int requests = 0;
+
+  @override
+  Future<Response<ResponseBody>> playbackStream(
+    Uri uri,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    String? range,
+    bool metadata = false,
+  }) async {
+    final first = ++requests == 1;
+    Stream<Uint8List> body() async* {
+      if (first) {
+        readingFirst.complete();
+        yield Uint8List.sublistView(data, 0, 4096);
+        await finishFirst.future;
+        yield Uint8List.sublistView(data, 4096);
+      } else {
+        yield data;
+      }
+    }
+
+    return Response(
+      requestOptions: RequestOptions(path: uri.toString()),
+      statusCode: 206,
+      headers: Headers.fromMap({
+        'content-length': ['${data.length}'],
+        'content-range': ['bytes 0-${data.length - 1}/${data.length}'],
+      }),
+      data: ResponseBody(body(), 206),
+    );
+  }
+}
+
 void main() {
   late HttpServer origin;
   late Directory directory;
@@ -165,6 +204,43 @@ void main() {
       client.close(force: true);
     }
   }
+
+  test(
+    'a decoder reopening the same HLS segment can finish before the first reader',
+    () async {
+      await cache.shutdown();
+      cache.dispose();
+      cache.transport.dio.close(force: true);
+      final transport = _ReopenedSegmentTransport(data);
+      cache = CinemaMediaCache(directory: directory, transport: transport);
+      final opened = (await cache.open(
+        url('vod.m3u8'),
+        const {},
+        backgroundPrefetchAllowed: false,
+      ))!;
+      final segment = opened.session
+          .register(Uri.parse(url('reopened.ts')))
+          .toString();
+      final first = read(segment, range: 'bytes=0-');
+      try {
+        await transport.readingFirst.future.timeout(const Duration(seconds: 2));
+        expect(
+          await read(
+            segment,
+            range: 'bytes=0-',
+          ).timeout(const Duration(seconds: 2)),
+          data,
+        );
+        expect(transport.requests, 2);
+      } finally {
+        transport.finishFirst.complete();
+        expect(await first, data);
+      }
+      expect(await read(segment, range: 'bytes=16-31'), data.sublist(16, 32));
+      expect(transport.requests, 2);
+      await opened.session.close();
+    },
+  );
 
   test(
     'timeline preview shares cached segment bytes and respects buffering',
