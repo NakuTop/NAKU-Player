@@ -1,6 +1,7 @@
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
 import 'cinema_seasons.dart';
+import 'cinema_show_calendar.dart';
 
 /// A provider's edition label describes a collection. The individual item
 /// is more specific: a bonus collection can contain pure cuts and previews.
@@ -8,7 +9,8 @@ enum CinemaShowSection {
   main('正片'),
   pure('纯享'),
   extra('加更'),
-  special('特辑');
+  special('特辑'),
+  other('其他版本');
 
   const CinemaShowSection(this.label);
   final String label;
@@ -21,11 +23,21 @@ class CinemaShowEpisode {
     String broadcastDate = '',
     String routeName = '',
     String collectionEdition = '',
+    CinemaShowCalendar? calendar,
+    String address = '',
+    bool duplicate = false,
+    bool unclear = false,
+    bool corroborated = false,
   }) : text = cinemaIdentityTypography(raw).trim(),
        _broadcastDate = broadcastDate,
        _routeName = routeName,
        _collectionEdition = collectionEdition,
-       _bonus = bonusCollection;
+       _bonus = bonusCollection,
+       _calendar = calendar,
+       _address = address,
+       _duplicate = duplicate,
+       _unclear = unclear,
+       _corroborated = corroborated;
 
   factory CinemaShowEpisode.forRoute(
     CinemaTitle title,
@@ -33,6 +45,11 @@ class CinemaShowEpisode {
     CinemaEpisode episode,
   ) => CinemaShowEpisode(
     episode.name,
+    calendar: CinemaShowCalendar.of(title),
+    address: episode.url,
+    duplicate: _duplicateNames(route).contains(episode.name),
+    unclear: _unclearUploads[episode] ?? false,
+    corroborated: _corroboratedUploads[episode] ?? false,
     routeName: cinemaIdentityTypography(route.name),
     collectionEdition:
         cinemaVarietyEdition.stringMatch(
@@ -42,7 +59,147 @@ class CinemaShowEpisode {
   );
 
   final String text;
-  final bool _bonus;
+  final bool _bonus, _duplicate, _unclear, _corroborated;
+  final CinemaShowCalendar? _calendar;
+  final String _address;
+  static final _unclearUploads = Expando<bool>(),
+      _corroboratedUploads = Expando<bool>();
+  static void classifyUnclearUploads(Iterable<CinemaTitle> titles) {
+    final groups = <int, List<(String, CinemaEpisode, CinemaShowEpisode)>>{};
+    for (final title in titles) {
+      final group = groups.putIfAbsent(
+        cinemaTitleSeason(title)?.number ?? 0,
+        () => [],
+      );
+      for (final route in title.routes) {
+        for (final ep in route.episodes) {
+          group.add((
+            title.sourceId,
+            ep,
+            CinemaShowEpisode.forRoute(title, route, ep),
+          ));
+        }
+      }
+    }
+    for (final group in groups.values) {
+      final datedEdits = <String>{},
+          splitDays = <String>{},
+          splitIssues = <String>{},
+          wholeDays = <String>{};
+      var numbered = false;
+      final issueDays = <(String, String), Set<String>>{},
+          dateIssues = <String, Set<String>>{};
+      final sources = <(String, String), Set<String>>{},
+          media = <(String, String), Set<String>>{};
+      for (final (source, ep, x) in group) {
+        if (x._rawDay.isNotEmpty &&
+            x._rawIssue.isNotEmpty &&
+            x._rawPart.isNotEmpty &&
+            (x._rawSection == CinemaShowSection.main ||
+                x._rawSection == CinemaShowSection.pure && x.clip.isNotEmpty)) {
+          (issueDays[(x._rawIssue, x._rawPart)] ??= {}).add(x._rawDay);
+          (dateIssues[x._rawDay] ??= {}).add(x._rawIssue);
+        }
+        if (x._rawSection != CinemaShowSection.main) {
+          if (x._rawDay.isNotEmpty) datedEdits.add(x._rawDay);
+          continue;
+        }
+        if (x._rawIssue.isNotEmpty) {
+          numbered = true;
+          if (!x._duplicate && ep.url.isNotEmpty) {
+            final key = (x._rawIssue, x._rawPart);
+            (sources[key] ??= {}).add(source);
+            (media[key] ??= {}).add(ep.url.split('?').first);
+          }
+        }
+        if (x._rawPart.isNotEmpty) {
+          if (x._rawDay.isNotEmpty) splitDays.add(x._rawDay);
+          if (x._rawIssue.isNotEmpty) splitIssues.add(x._rawIssue);
+        } else if (x._rawIssue.isNotEmpty && x._rawDay.isNotEmpty) {
+          wholeDays.add(x._rawDay);
+        }
+      }
+      if (!numbered) continue;
+      for (final (_, ep, x) in group) {
+        final key = (x._rawIssue, x._rawPart);
+        if (x._rawSection == CinemaShowSection.main &&
+            !x._duplicate &&
+            (sources[key]?.length ?? 0) >= 2 &&
+            (media[key]?.length ?? 0) >= 2)
+          _corroboratedUploads[ep] = true;
+        if (x._rawSection != CinemaShowSection.main || x._ordinal != 0)
+          continue;
+        if (x._rawPart.isNotEmpty) {
+          final issue = dateIssues[x._rawDay]?.singleOrNull;
+          final known = issue != null && x._rawIssue.isEmpty
+              ? issueDays[(issue, x._rawPart)]
+              : null;
+          if (known?.length == 1)
+            _unclearUploads[ep] = !known!.contains(x._rawDay);
+          continue;
+        }
+        final uncertain = x._rawIssue.isNotEmpty
+            ? x._rawDay.isEmpty && splitIssues.contains(x._rawIssue)
+            : x._rawDay.isNotEmpty
+            ? !wholeDays.contains(x._rawDay) &&
+                  (splitDays.contains(x._rawDay) ||
+                      datedEdits.contains(x._rawDay))
+            : RegExp(r'^第?\d+集$').hasMatch(x._normalized);
+        if (uncertain || wholeDays.contains(x._rawDay))
+          _unclearUploads[ep] = uncertain;
+      }
+    }
+  }
+
+  static final _duplicates = Expando<Set<String>>();
+  static Set<String> _duplicateNames(CinemaRoute route) {
+    final cached = _duplicates[route];
+    if (cached != null) return cached;
+    final groups = <(String, String, String, int), List<CinemaEpisode>>{};
+    for (final e in route.episodes) {
+      final raw = CinemaShowEpisode(e.name);
+      if (raw._rawSection != CinemaShowSection.main ||
+          raw._rawDay.isEmpty && raw._rawIssue.isEmpty)
+        continue;
+      (groups[(raw._rawDay, raw._rawIssue, raw._rawPart, raw._ordinal)] ??= [])
+          .add(e);
+    }
+    return _duplicates[route] = {
+      for (final group in groups.values)
+        if (group.map((e) => e.url).toSet().length > 1)
+          for (final e in group) e.name,
+    };
+  }
+
+  late final _resolved = _rawSection == CinemaShowSection.main
+      ? _calendar?.resolve(
+          _rawDay,
+          _rawIssue,
+          _rawPart,
+          _ordinal,
+          _address,
+          _duplicate,
+          corroborated: _corroborated,
+        )
+      : null;
+  bool get needsDuration => _resolved?.needsDuration == true;
+  bool get official => _resolved?.slot != null;
+  String get day => _resolved?.slot?.day ?? _rawDay;
+  String get part => _resolved?.slot?.part ?? _rawPart;
+  String get issue => _resolved?.slot?.issue ?? _rawIssue;
+  CinemaShowSection get section {
+    final value = _resolved?.section;
+    if (value == null)
+      return (_duplicate || _unclear) && _rawSection == CinemaShowSection.main
+          ? CinemaShowSection.other
+          : _rawSection;
+    if (value == '其他版本') return CinemaShowSection.other;
+    if (value == '未标版本') return CinemaShowSection.extra;
+    return _markedSection(value) ??
+        (value == '正片' ? CinemaShowSection.main : CinemaShowSection.extra);
+  }
+
+  String get edition => _resolved?.section ?? _rawEdition;
   final String _broadcastDate;
   final String _routeName, _collectionEdition;
   static final _date = RegExp(
@@ -50,7 +207,7 @@ class CinemaShowEpisode {
   );
   static final _issue = RegExp(r'第\s*(\d{1,3})\s*期');
   static final _providerOrdinal = RegExp(
-    r'^第\s*\d+\s*集[\s:·._-]*(?=(?:第\s*)?(?:\d{1,3}\s*期|(?:19|20)\d{6}(?!\d)))',
+    r'^第\s*[零〇一二两兩三四五六七八九十百\d]+\s*集[\s:·._-]*(?=(?:第\s*)?(?:\d{1,3}\s*期|(?:19|20)\d{6}(?!\d)))',
   );
   static final _repeatedIssue = RegExp(r'(第(\d{1,3})期)(?:\s*第\2期)+');
   static final _pure = RegExp('纯享版?|純享版?');
@@ -59,7 +216,7 @@ class CinemaShowEpisode {
     caseSensitive: false,
   );
   static final _special = RegExp(
-    '先导|先導|花絮|特辑|特輯|幕后|幕後|回顾|回顧|预告|預告|彩蛋|番外|尝鲜|体验篇',
+    '先导|先導|花絮|特辑|特輯|幕后|幕後|回顾|回顧|预告|預告|彩蛋|番外|尝鲜|体验篇|直播[回重]放|[导導]片',
   );
   static String searchText(String raw) => cinemaIdentityTypography(raw)
       .replaceAllMapped(RegExp(r'第\s*([零〇一二两兩三四五六七八九十\d]+)\s*期'), (m) {
@@ -77,11 +234,20 @@ class CinemaShowEpisode {
       .toLowerCase()
       .replaceAll(RegExp(r'\s+'), '')
       .replaceFirstMapped(RegExp(r'^(第\d+期[上中下]?)[:：].+$'), (m) => m[1]!);
-  late final day =
+  late final _rawDay =
       _date.stringMatch(_normalized) ??
       _date.stringMatch(searchText(_broadcastDate)) ??
       '';
-  late final issue = _issue.firstMatch(_normalized)?[1] ?? '';
+  late final _rawIssue =
+      (int.tryParse(_issue.firstMatch(_normalized)?[1] ?? '') ?? '').toString();
+  late final _ordinal =
+      int.tryParse(
+        RegExp(
+              r'^(?:第)?(?:19|20)\d{6}(?:期)?[-_.](\d{1,2})$',
+            ).firstMatch(_normalized)?[1] ??
+            '',
+      ) ??
+      0;
   static CinemaShowSection? _markedSection(String text) {
     if (_pure.hasMatch(text)) return CinemaShowSection.pure;
     if (_special.hasMatch(text)) return CinemaShowSection.special;
@@ -89,7 +255,7 @@ class CinemaShowEpisode {
     return null;
   }
 
-  late final section =
+  late final _rawSection =
       _markedSection(text) ??
       _markedSection(_routeName) ??
       _markedSection(_collectionEdition) ??
@@ -98,7 +264,7 @@ class CinemaShowEpisode {
           : CinemaShowSection.main);
 
   // Different edits of one broadcast can be released on the same date.
-  late final edition = switch (section) {
+  late final _rawEdition = switch (_rawSection) {
     CinemaShowSection.extra =>
       RegExp(r'沉浸|[抢搶][鲜鮮]|下[饭飯]|精[编編]|加[长長]')
               .firstMatch('$_normalized $_routeName $_collectionEdition')?[0]
@@ -109,16 +275,16 @@ class CinemaShowEpisode {
               .replaceAll('長', '长') ??
           '加更',
     CinemaShowSection.special => _special.stringMatch(_normalized) ?? '特辑',
-    _ => section.label,
+    _ => _rawSection.label,
   };
   late final _rest = _normalized
       .replaceFirst(_date, '')
       .replaceFirst(_issue, '')
       .replaceAll(_pure, '')
       .trim();
-  late final part =
+  late final _rawPart =
       RegExp(
-        r'^[第期\s:：·（）()]*([上中下])(?:半[场場期]|篇|集|部)?(?=$|[\s:：·.（）()_-])',
+        r'^[第期\s:：·（）()_-]*([上中下])(?:半[场場期]|篇|集|部)?(?=$|[\s:：·.（）()_-])',
       ).firstMatch(_rest)?[1] ??
       RegExp(
         r'(?:沉浸|[抢搶][鲜鮮]|加更|纯享|純享)(?:版)?[（(\s]*([上中下])(?:[)）\s]|$)',
@@ -142,7 +308,10 @@ class CinemaShowEpisode {
       (day.isNotEmpty || issue.isNotEmpty);
   bool get plainBroadcast =>
       section == CinemaShowSection.main &&
-      clip.isEmpty &&
+      (official ||
+          clip.isEmpty ||
+          _issue.hasMatch(_normalized) &&
+              RegExp(r'[:：]').hasMatch(_normalized)) &&
       (day.isNotEmpty || issue.isNotEmpty);
   String get pureKey => '${day.isEmpty ? '期$issue' : day}/$clip';
   bool compatibleSlot(CinemaShowEpisode other) =>

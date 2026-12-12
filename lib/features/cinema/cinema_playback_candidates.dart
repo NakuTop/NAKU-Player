@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'cinema_catalog_categories.dart';
 import 'cinema_grouping.dart';
+import 'cinema_show_calendar.dart';
 import 'cinema_models.dart';
 import 'cinema_movie_versions.dart';
 import 'cinema_repository.dart';
@@ -184,6 +185,19 @@ int? cinemaMatchPlaybackEpisode({
     }
   }
   if (show != null) {
+    if (show.section == CinemaShowSection.other || show.edition == '未标版本')
+      return null;
+    if (show.official && show.section == CinemaShowSection.main) {
+      final explicit = unique((e) {
+        final other = CinemaShowEpisode.forRoute(target, route, e);
+        return other.official &&
+            other.section == show.section &&
+            other.issue == show.issue &&
+            other.part == show.part &&
+            other.day == show.day;
+      });
+      if (explicit != null) return explicit;
+    }
     if (show.section == CinemaShowSection.pure) {
       return _matchingCuts(current, target, route).firstOrNull;
     }
@@ -440,6 +454,8 @@ class CinemaPlaybackCatalogue {
 
   CinemaSource sourceFor(CinemaTitle title) => _sources[title.sourceId]!;
   void _updateEpisodeWindow() {
+    if (cinemaVarietyCategory(_anchor.category))
+      CinemaShowEpisode.classifyUnclearUploads(_loaded.values);
     final next = cinemaEpisodeWindow(_anchor, [
       for (final variant in variants)
         if (_loaded[variant.key] case final title?)
@@ -560,6 +576,7 @@ class CinemaPlaybackCatalogue {
   }
 
   CinemaPlaybackCandidate? _matchedAnchor;
+  int _matchedRevision = -1;
   List<CinemaPlaybackCandidate> _matchedRows = const [];
   List<CinemaPlaybackCandidate> matching(CinemaPlaybackCandidate current) {
     final mapped = rebased(current);
@@ -567,7 +584,9 @@ class CinemaPlaybackCatalogue {
       return const [];
     }
     current = mapped ?? current;
-    if (_matchedAnchor?.key == current.key &&
+    final revision = CinemaShowCalendar.of(current.title)?.revision ?? 0;
+    if (_matchedRevision == revision &&
+        _matchedAnchor?.key == current.key &&
         identical(_matchedAnchor?.title, current.title)) {
       return List.of(_matchedRows);
     }
@@ -637,6 +656,23 @@ class CinemaPlaybackCatalogue {
               )
             : [
                 ?matched,
+                if (clip?.official == true &&
+                    clip!.section == CinemaShowSection.main &&
+                    cinemaSamePlaybackWork(current.title, title))
+                  for (final (i, e) in title.routes[route].episodes.indexed)
+                    if (i != matched)
+                      if (CinemaShowEpisode.forRoute(
+                            title,
+                            title.routes[route],
+                            e,
+                          )
+                          case final other
+                          when other.official &&
+                              other.section == clip.section &&
+                              other.issue == clip.issue &&
+                              other.day == clip.day &&
+                              other.part == clip.part)
+                        i,
                 if (moreCuts)
                   ..._matchingCuts(
                     current,
@@ -657,6 +693,7 @@ class CinemaPlaybackCatalogue {
         }
       }
     }
+    _matchedRevision = revision;
     _matchedAnchor = current;
     _matchedRows = orderCinemaCandidates(result, sourceOrder);
     return List.of(_matchedRows);

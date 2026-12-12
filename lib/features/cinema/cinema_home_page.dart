@@ -42,6 +42,7 @@ import 'package:dio/dio.dart';
 import 'cinema_appearance_settings.dart';
 import 'cinema_pane_transition.dart';
 import 'cinema_programme.dart';
+import 'cinema_show_calendar.dart';
 import 'cinema_scroll_activity.dart';
 import 'cinema_catalog_view.dart';
 import 'cinema_settings_page.dart';
@@ -6248,9 +6249,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
   Timer? _programmeRetry;
   Future<void> _readProgramme(int retries) async {
     final title = widget.title;
-    final latest = await CinemaProgramme.instance.read(title);
+    final latest = await CinemaProgramme.instance.read(title, archive: true);
     if (!mounted || _disposing || widget.title.key != title.key) return;
-    if (_officialMain != latest) setState(() => _officialMain = latest);
+    setState(() {
+      _officialMain = latest;
+      _programmeRead = true;
+    });
+    if (CinemaShowCalendar.of(title) != null) unawaited(_comparison.start());
     if (retries > 0 && CinemaProgramme.instance.needsRetry(title)) {
       _programmeRetry?.cancel();
       _programmeRetry = Timer(
@@ -6261,6 +6266,92 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   CinemaShowEpisode? _officialMain;
+  bool _programmeRead = false;
+  final _cutReads = <String>{}, _cutTokens = <CancelToken>{};
+  void _scanCutDurations(List<CinemaTitle> titles) {
+    if (_disposing || _cutTokens.length >= 2) return;
+    for (final title in titles) {
+      final calendar = CinemaShowCalendar.of(title);
+      if (calendar == null) continue;
+      for (final route in title.routes) {
+        for (final episode in route.episodes.reversed) {
+          if (_cutTokens.length >= 2) return;
+          if (_cutReads.contains(episode.url) ||
+              !episode.url.toLowerCase().contains('.m3u8') ||
+              !CinemaShowEpisode.forRoute(title, route, episode).needsDuration)
+            continue;
+          _cutReads.add(episode.url);
+          final token = CancelToken();
+          _cutTokens.add(token);
+          unawaited(
+            CinemaProgramme.instance
+                .duration(episode.url, token)
+                .then((duration) {
+                  if (!_disposing && mounted && duration != null) {
+                    calendar.recordDuration(episode.url, duration);
+                    unawaited(_comparison.start());
+                  }
+                })
+                .whenComplete(() {
+                  _cutTokens.remove(token);
+                  if (mounted && !_disposing) setState(() {});
+                }),
+          );
+        }
+      }
+    }
+  }
+
+  Widget _programmeStatus() {
+    if (!CinemaProgramme.instance.accepts(widget.title))
+      return const SizedBox.shrink();
+    final rows = _availableShowChoices(allRoutes: true);
+    final main = rows
+        .where((r) => r.info.section == CinemaShowSection.main)
+        .toList();
+    final numbered = main
+        .where((r) => r.label.startsWith(RegExp(r'^第\d+期')))
+        .toList();
+    String? available;
+    if (numbered.isNotEmpty) {
+      available = numbered.last.label;
+    } else if (main.isNotEmpty) {
+      final dated = main.where((r) => r.info.day.isNotEmpty).toList()
+        ..sort((a, b) => a.info.day.compareTo(b.info.day));
+      if (dated.isNotEmpty)
+        available = dated.last.info.day + dated.last.info.part;
+    }
+    final official = _officialMain;
+    final air = official != null
+        ? '第${official.issue}期${official.part}'
+        : _programmeRead
+        ? '暂无记录'
+        : '查询中';
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Wrap(
+        spacing: 16,
+        runSpacing: 4,
+        children: [
+          Text(
+            '官方已播　$air',
+            style: TextStyle(
+              color: CinemaTheme.muted,
+              fontSize: NakuDevice.isTV ? 16 : 13,
+            ),
+          ),
+          Text(
+            '片源已更新　${available ?? (_discovering ? '查询中' : '暂无正片')}',
+            style: TextStyle(
+              color: CinemaTheme.muted,
+              fontSize: NakuDevice.isTV ? 16 : 13,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   OriginalLookup? _originalLookup;
   CinemaTitle? _originalAnchor;
   CinemaTitle? _originalSubject;
@@ -6755,6 +6846,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
   @override
   void dispose() {
     _disposing = true;
+    for (final token in _cutTokens) {
+      token.cancel();
+    }
     _programmeRetry?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
@@ -7369,18 +7463,25 @@ class _TitleDetailsState extends State<_TitleDetails> {
     }
   }
 
-  List<CinemaShowChoice> _availableShowChoices() => _showGuide.build(
-    [
+  final _allShows = CinemaShowGuide();
+  List<CinemaShowChoice> _availableShowChoices({bool allRoutes = false}) {
+    final titles = [
       for (final v in _comparison.catalogue.variants)
         if (v.sourceId != 'douban-discovery' &&
-            (!_variantChosen && !_routeChosen || v.key == _selectedTitle.key))
-          if (_comparison.catalogue.loaded(v) case final detail?
-              when cinemaVarietyCategory(detail.category))
-            detail,
-    ],
-    _comparison.catalogue.sourceFor,
-    road: _routeChosen ? _road : null,
-  );
+            (allRoutes ||
+                !_variantChosen && !_routeChosen ||
+                v.key == _selectedTitle.key))
+          if (_comparison.catalogue.loaded(v) case final t?
+              when cinemaVarietyCategory(t.category))
+            t,
+    ];
+    _scanCutDurations(titles);
+    return (allRoutes ? _allShows : _showGuide).build(
+      titles,
+      _comparison.catalogue.sourceFor,
+      road: !allRoutes && _routeChosen ? _road : null,
+    );
+  }
 
   Widget _qualityControls(
     CinemaTitle title,
@@ -7390,16 +7491,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final regular = options.regular, original = options.ultraHD;
     final sample = regular == null ? null : _comparison.results[regular.key];
     final showChoices = _availableShowChoices();
-    final official = _officialMain;
-    final listed =
-        official == null ||
-        showChoices.any(
-          (r) =>
-              r.info.section == CinemaShowSection.main &&
-              (r.info.issue == official.issue ||
-                  r.info.day.isNotEmpty && r.info.day == official.day) &&
-              (official.part.isEmpty || r.info.part == official.part),
-        );
     final episodes = showChoices.isEmpty
         ? _comparison.episodeChoices(original: original?.route)
         : const <CinemaPlaybackCandidate>[];
@@ -7446,18 +7537,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   qualityMode: CinemaPlaybackQuality.ultraHD,
                 ),
         ),
-        if (official != null &&
-            !listed &&
-            !_discovering &&
-            !_variantChosen &&
-            !_routeChosen)
-          Padding(
-            padding: const EdgeInsets.only(top: 8),
-            child: Text(
-              '第${official.issue}期${official.part}已播 · 片源待更新',
-              style: const TextStyle(color: CinemaTheme.muted, fontSize: 12),
-            ),
-          ),
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),
@@ -8139,13 +8218,15 @@ class _TitleDetailsState extends State<_TitleDetails> {
             [
               title.year,
               title.category,
-              if (_compactQuality)
+              if (!cinemaVarietyCategory(title.category))
+                if (_compactQuality)
                 ?_episodeStatus.firstMatch(title.remarks)?.group(0)
               else
                 title.remarks,
             ].where((value) => value.isNotEmpty).join(' · '),
             style: const TextStyle(color: CinemaTheme.muted, fontSize: 12),
           ),
+          _programmeStatus(),
           const SizedBox(height: 26),
           CinemaNeonRegion(
             key: const ValueKey('cinema-detail-actions-region'),
@@ -8312,6 +8393,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                         color: CinemaTheme.muted,
                       ),
                     ),
+                    _programmeStatus(),
                     const SizedBox(height: 20),
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,

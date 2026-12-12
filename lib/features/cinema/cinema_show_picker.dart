@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'cinema_models.dart';
+import 'cinema_show_calendar.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_seasons.dart';
 import 'cinema_variety_episode.dart';
@@ -81,6 +82,20 @@ class CinemaShowPlaylist {
   CinemaPlaybackCandidate get current => _rows[_index].candidate;
   CinemaShowSection get section => _rows[_index].info.section;
 
+  CinemaShowChoice? mainReplacement(List<CinemaShowChoice> guide) {
+    final wanted = _rows[_index].info;
+    if (wanted.section != CinemaShowSection.main ||
+        wanted.issue.isEmpty && wanted.day.isEmpty)
+      return null;
+    return guide.where((row) {
+      final cut = row.info;
+      return cut.section == CinemaShowSection.main &&
+          cut.part == wanted.part &&
+          (wanted.issue.isEmpty || cut.issue == wanted.issue) &&
+          (wanted.day.isEmpty || cut.day == wanted.day);
+    }).singleOrNull;
+  }
+
   CinemaShowPlaylist? step(int offset) {
     final index = _index + offset;
     return index < 0 || index >= _rows.length
@@ -92,44 +107,96 @@ class CinemaShowPlaylist {
 class CinemaShowGuide {
   List<CinemaTitle> _titles = [];
   int? _road;
+  List<int> _revisions = [];
   List<CinemaShowChoice> _rows = [];
-  List<CinemaShowChoice> _broadcasts(List<List<CinemaShowChoice>> lists) {
+  List<CinemaShowChoice> _broadcasts(
+    List<List<CinemaShowChoice>> lists,
+    List<List<CinemaShowChoice>> guides,
+  ) {
     final rows = lists.expand((list) => list).toList();
-    final days = <(String, String), Set<String>>{};
-    final issues = <(String, String), Set<String>>{};
+    final seasons = <CinemaTitle, int?>{};
+    int? season(CinemaTitle t) =>
+        seasons.putIfAbsent(t, () => cinemaTitleSeason(t)?.number);
+    final days = <(int?, String, String, String), Set<String>>{};
+    final issues = <(int?, String, String, String), Set<String>>{};
+    final clipDays = <(int?, String, String, String), Set<String>>{};
+    final clipIssues = <(int?, String, String, String), Set<String>>{};
+    (int?, String, String, String) coordinate(
+      CinemaShowChoice row,
+      String value,
+    ) => (season(row.candidate.title), row.info.edition, row.info.part, value);
     for (final row in rows) {
       final x = row.info;
-      if (x.day.isNotEmpty && x.issue.isNotEmpty) {
-        (days[(x.edition, x.issue)] ??= {}).add(x.day);
-        (issues[(x.edition, x.day)] ??= {}).add(x.issue);
+      if (x.day.isEmpty || x.issue.isEmpty) continue;
+      (days[coordinate(row, x.issue)] ??= {}).add(x.day);
+      (issues[coordinate(row, x.day)] ??= {}).add(x.issue);
+    }
+    if (rows.first.info.section == CinemaShowSection.main) {
+      for (final guide in guides) {
+        final broadcasts = {
+          for (final row in guide)
+            if (row.info.plainBroadcast &&
+                row.info.issue.isEmpty &&
+                row.info.day.isNotEmpty)
+              (row.info.day, row.info.part): row,
+        };
+        for (final cut in guide.where((r) => r.info.namedPure)) {
+          final x = cut.info, main = broadcasts[(x.day, x.part)];
+          if (main == null || x.issue.isEmpty || x.part.isEmpty) continue;
+          final a = coordinate(main, x.issue), b = coordinate(main, x.day);
+          if (days[a] != null || issues[b] != null) continue;
+          (clipDays[a] ??= {}).add(x.day);
+          (clipIssues[b] ??= {}).add(x.issue);
+        }
       }
     }
     final unique =
-        <(String, String, String, String, String), CinemaShowChoice>{};
+        <(String, String, String, String, String, int?), CinemaShowChoice>{};
     for (final row in rows) {
       final x = row.info;
       var day = x.day, issue = x.issue;
       if (day.isEmpty) {
-        final inferred = days[(x.edition, issue)]?.singleOrNull;
+        final inferred =
+            (days[coordinate(row, issue)] ?? clipDays[coordinate(row, issue)])
+                ?.singleOrNull;
         if (inferred != null &&
-            issues[(x.edition, inferred)]?.singleOrNull == issue)
+            (issues[coordinate(row, inferred)] ??
+                        clipIssues[coordinate(row, inferred)])
+                    ?.singleOrNull ==
+                issue)
           day = inferred;
       } else if (issue.isEmpty) {
-        final inferred = issues[(x.edition, day)]?.singleOrNull;
+        final inferred =
+            (issues[coordinate(row, day)] ?? clipIssues[coordinate(row, day)])
+                ?.singleOrNull;
         if (inferred != null &&
-            days[(x.edition, inferred)]?.singleOrNull == day)
+            (days[coordinate(row, inferred)] ??
+                        clipDays[coordinate(row, inferred)])
+                    ?.singleOrNull ==
+                day)
           issue = inferred;
       }
       final unnamed = day.isEmpty && issue.isEmpty;
-      final label = unnamed || x.section == CinemaShowSection.special
+      final label = x.section == CinemaShowSection.other || x.edition == '未标版本'
+          ? row.candidate.episode.url
+          : unnamed || x.section == CinemaShowSection.special
           ? x.matchingLabel
           : '';
-      final key = (x.edition, day, issue, x.part, label);
+      final key = (
+        x.edition,
+        day,
+        issue,
+        x.part,
+        label,
+        season(row.candidate.title),
+      );
       final old = unique[key];
       if (old == null ||
           (cinemaIsSeasonProjection(old.candidate.title) &&
               !cinemaIsSeasonProjection(row.candidate.title)) ||
           (old.info.day.isEmpty && x.day.isNotEmpty && x.issue.isNotEmpty)) {
+        if (x.section == CinemaShowSection.main && issue.isNotEmpty)
+          row.label = '第$issue期${x.part}';
         unique[key] = row;
       }
     }
@@ -164,7 +231,16 @@ class CinemaShowGuide {
     CinemaSource Function(CinemaTitle) source, {
     int? road,
   }) {
-    if (listEquals(_titles, titles) && _road == road) return _rows;
+    final revisions = [
+      for (final title in titles) CinemaShowCalendar.of(title)?.revision ?? 0,
+    ];
+    if (listEquals(_titles, titles) &&
+        listEquals(_revisions, revisions) &&
+        _road == road)
+      return _rows;
+    if (!listEquals(_titles, titles))
+      CinemaShowEpisode.classifyUnclearUploads(titles);
+    _revisions = revisions;
     _titles = List.of(titles);
     _road = road;
     final guides = <List<CinemaShowChoice>>[];
@@ -194,7 +270,7 @@ class CinemaShowGuide {
           .toList();
       if (lists.isEmpty) continue;
       if (type != CinemaShowSection.pure) {
-        result.addAll(_broadcasts(lists));
+        result.addAll(_broadcasts(lists, guides));
         continue;
       }
       final named = <String, CinemaShowChoice>{};

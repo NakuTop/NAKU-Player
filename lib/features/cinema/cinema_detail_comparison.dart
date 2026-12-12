@@ -139,6 +139,14 @@ class CinemaDetailComparison extends ChangeNotifier {
     final options = preferFullHD
         ? candidates.where((c) => !isUltraHD(c)).toList()
         : candidates;
+    if (cinemaVarietyCategory(_initialTitle.category)) {
+      final winner = cinemaFastestFullHD(
+        options,
+        results,
+        supported: _supported,
+      );
+      if (winner != null) return winner;
+    }
     final early = options.where((c) => c.key == _fastWinner?.key).firstOrNull;
     if (early != null) return early;
     if (preferFullHD || Platform.isWindows) {
@@ -406,7 +414,11 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           });
         }
-        final previous = _anchor;
+        final previous =
+            preferMainShow &&
+                _anchor?.showEpisode.section != CinemaShowSection.main
+            ? null
+            : _anchor;
         _anchor =
             (previous == null ? null : catalogue.rebased(previous)) ??
             (previous != null && cinemaVarietyCategory(previous.title.category)
@@ -483,6 +495,7 @@ class CinemaDetailComparison extends ChangeNotifier {
                     pending.remove(c.key);
                   }
                   if (race &&
+                      !cinemaVarietyCategory(_initialTitle.category) &&
                       _fastWinner == null &&
                       result.confirmedQualityTier == 1080 &&
                       _supported(result) &&

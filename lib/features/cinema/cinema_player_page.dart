@@ -78,6 +78,8 @@ import 'package:kazumi/services/video_source/video_source_service.dart';
 import 'package:kazumi/services/video_source/webview_video_source_service.dart';
 
 import 'cinema_models.dart';
+import 'cinema_programme.dart';
+import 'cinema_show_calendar.dart';
 import 'cinema_playback_preferences.dart';
 import 'cinema_ratings.dart';
 import 'cinema_ratings_panel.dart';
@@ -1690,8 +1692,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !_manualRouteSelection &&
         widget.offlinePaths == null &&
         !resumeSavedRoute;
+    final compareShow = cinemaVarietyCategory(anchor.title.category);
     final raceOrdinary =
-        _startupRaceFor(anchor) &&
+        (_startupRaceFor(anchor) || compareShow && _raceFullHD) &&
         anchor.source.kind == CinemaSourceKind.maccms;
     _preparePlayerEntrance(selectionChanged: !initial);
     _cancelRouteProbe();
@@ -1827,13 +1830,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (automaticSelection &&
         original == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD &&
-        measured == null) {
+        (measured == null || compareShow)) {
       selected = await _bestRegularRoute(anchor, generation) ?? anchor;
     }
     if (automaticSelection &&
         original == null &&
         _qualityMode == null &&
-        measured == null) {
+        (measured == null || compareShow)) {
       selected =
           (raceOrdinary ? await _fastestOrdinary(anchor, generation) : null) ??
           await _catalogue.firstMatching(
@@ -1845,6 +1848,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           anchor;
     }
     if (!_isCurrent(generation)) return;
+    // A calendar or a duration probe may identify a different edit during the race.
+    if (automaticSelection &&
+        original == null &&
+        _showPlaylist?.section == CinemaShowSection.main &&
+        selected.showEpisode.section != CinemaShowSection.main) {
+      final replacement = _showPlaylist!.mainReplacement(_showChoices(anchor));
+      if (replacement == null) {
+        _releasePlayback();
+        setState(() {
+          _loading = false;
+          _error = '本期正片暂无匹配线路';
+        });
+        return;
+      }
+      selected =
+          await _bestRegularRoute(replacement.candidate, generation) ??
+          replacement.candidate;
+      if (!_isCurrent(generation)) return;
+    }
     await _playEpisode(
       selected.routeIndex,
       selected.episodeIndex,
@@ -5151,6 +5173,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
 
     _wakeRegularRace = wake;
+    var readingCalendar =
+        CinemaProgramme.instance.accepts(anchor.title) &&
+        CinemaShowCalendar.of(anchor.title) == null;
+    if (readingCalendar) {
+      unawaited(
+        CinemaProgramme.instance
+            .read(anchor.title, archive: true)
+            .timeout(const Duration(milliseconds: 1200), onTimeout: () => null)
+            .whenComplete(() {
+              readingCalendar = false;
+              wake();
+            }),
+      );
+    }
     final discovery = _discovering;
     var discovering = discovery != null;
     if (discovery != null) {
@@ -5198,7 +5234,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (!_measurementOnCurrentNetwork(result)) return;
       _probeResults[candidate.key] = result;
       samples[candidate.key] = result;
-      if (winner == null &&
+      if (!cinemaVarietyCategory(anchor.title.category) &&
+          winner == null &&
           result.confirmedQualityTier == 1080 &&
           usable(result) &&
           sustained(result)) {
@@ -5296,7 +5333,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           );
         }
         if (winner != null ||
-            activeSources.isEmpty && reading.isEmpty && !discovering)
+            activeSources.isEmpty &&
+                reading.isEmpty &&
+                !discovering &&
+                !readingCalendar)
           break;
         await Future.any([changed.future, token.whenCancel]);
       }
@@ -5304,6 +5344,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         return null;
       }
       final candidates = options();
+      if (cinemaVarietyCategory(anchor.title.category)) {
+        final best = cinemaFastestFullHD(
+          candidates,
+          samples,
+          supported: usable,
+        );
+        if (best != null) return best;
+      }
       final selected = candidates
           .where((c) => c.key == winner?.key)
           .firstOrNull;

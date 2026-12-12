@@ -73,6 +73,29 @@ CinemaRouteMeasurement? cinemaBestSourcePriorityRoute(
   return usable.where((m) => m.candidate.key == best?.key).firstOrNull;
 }
 
+CinemaPlaybackCandidate? cinemaFastestFullHD(
+  Iterable<CinemaPlaybackCandidate> candidates,
+  Map<String, CinemaMediaProbeResult> results, {
+  required bool Function(CinemaMediaProbeResult) supported,
+}) {
+  CinemaPlaybackCandidate? best;
+  for (final c in candidates) {
+    final r = results[c.key];
+    if (r == null ||
+        !r.ok ||
+        r.confirmedQualityTier != 1080 ||
+        !supported(r) ||
+        cinemaCandidateQuality(c) < 0)
+      continue;
+    final prev = best == null ? null : results[best.key];
+    if (prev == null ||
+        r.elapsedMs < prev.elapsedMs ||
+        r.elapsedMs == prev.elapsedMs && (r.mbps ?? 0) > (prev.mbps ?? 0))
+      best = c;
+  }
+  return best;
+}
+
 /// Select a regular stream by the measured video first. A master-playlist label
 /// or a fast first byte cannot promote a lower resolution to full HD.
 CinemaPlaybackCandidate? cinemaBestRegularCandidate(

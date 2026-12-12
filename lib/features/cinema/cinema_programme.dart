@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'cinema_show_calendar.dart';
 import 'package:flutter/widgets.dart';
 import 'package:dio/dio.dart';
 import 'cinema_catalog_categories.dart';
@@ -19,7 +22,8 @@ class CinemaProgramme {
         (String, String),
         ({DateTime fetched, CinemaShowEpisode? latest, bool partial})
       >{};
-  final _pending = <(String, String), Future<CinemaShowEpisode?>>{};
+  final _pending = <(String, String, bool), Future<CinemaShowEpisode?>>{};
+  final _archiveTimes = <(String, String), DateTime>{};
 
   bool accepts(CinemaTitle title) =>
       cinemaVarietyCategory(title.category) &&
@@ -41,27 +45,65 @@ class CinemaProgramme {
   bool needsRetry(CinemaTitle title) =>
       _cache[(title.title, title.year)]?.partial ?? true;
 
-  Future<CinemaShowEpisode?> read(CinemaTitle title) async {
+  Future<CinemaShowEpisode?> read(
+    CinemaTitle title, {
+    bool archive = false,
+  }) async {
     if (!accepts(title)) return null;
     final key = (title.title, title.year);
     final recent = _cache[key];
     if (recent != null &&
+        (!archive || _archiveTimes[key]?.isAfter(DateTime.now()) == true) &&
         DateTime.now().difference(recent.fetched) <
             (recent.partial
                 ? const Duration(seconds: 15)
                 : const Duration(minutes: 5))) {
       return recent.latest;
     }
-    return _pending.putIfAbsent(key, () async {
+    final request = (title.title, title.year, archive);
+    return _pending.putIfAbsent(request, () async {
       try {
         final response = await _client.getUri<Object?>(
           Uri.https('naku-mobile.pages.dev', '/api/programme', {
             'q': title.title,
             'year': title.year,
+            if (archive) 'history': '1',
           }),
         );
         final result = response.data;
         if (result is! Map || result['rows'] is! List) return null;
+        if (archive) {
+          final rows = List.of(result['rows'] as List);
+          var page = result['nextPage'];
+          while (page is int && page > 1 && page <= 99) {
+            try {
+              final extra = (await _client.getUri<Object?>(
+                Uri.https('naku-mobile.pages.dev', '/api/programme', {
+                  'q': title.title,
+                  'year': title.year,
+                  'history': '$page',
+                }),
+              )).data;
+              if (extra is! Map || extra['rows'] is! List) {
+                result['partial'] = true;
+                break;
+              }
+              rows.addAll(extra['rows'] as List);
+              if (extra['partial'] == true) result['partial'] = true;
+              final next = extra['nextPage'];
+              page = next is int && next > page ? next : null;
+            } on DioException {
+              result['partial'] = true;
+              break;
+            }
+          }
+          CinemaShowCalendar.register(title, {...result, 'rows': rows});
+          if (_archiveTimes.length >= 128 && !_archiveTimes.containsKey(key))
+            _archiveTimes.remove(_archiveTimes.keys.first);
+          _archiveTimes[key] = DateTime.now().add(
+            Duration(seconds: result['partial'] == true ? 15 : 300),
+          );
+        }
         final raw = result['latest'];
         CinemaShowEpisode? latest;
         if (raw is Map &&
@@ -88,9 +130,63 @@ class CinemaProgramme {
       } on DioException {
         return cached(title);
       } finally {
-        _pending.remove(key);
+        _pending.remove(request);
       }
     });
+  }
+
+  Future<double?> duration(String address, CancelToken cancel) async {
+    final deadline = Timer(const Duration(seconds: 5), () => cancel.cancel());
+    try {
+      var url = Uri.tryParse(address);
+      for (
+        var hop = 0;
+        hop < 3 && url != null && {'https', 'http'}.contains(url.scheme);
+        hop++
+      ) {
+        final response = await _client.getUri<ResponseBody>(
+          url,
+          cancelToken: cancel,
+          options: Options(responseType: ResponseType.stream),
+        );
+        final body = response.data;
+        if (body == null) return null;
+        final bytes = BytesBuilder(copy: false);
+        await for (final chunk in body.stream) {
+          bytes.add(chunk);
+          if (bytes.length > 2 * 1024 * 1024) return null;
+        }
+        final manifest = utf8
+            .decode(bytes.takeBytes(), allowMalformed: true)
+            .trimLeft();
+        if (!manifest.startsWith('#EXTM3U')) return null;
+        if (RegExp(
+          r'^#EXT-X-ENDLIST\s*$',
+          multiLine: true,
+        ).hasMatch(manifest)) {
+          final durations = RegExp(
+            r'^#EXTINF:([\d.]+),',
+            multiLine: true,
+          ).allMatches(manifest);
+          return durations.fold<double>(
+            0,
+            (sum, m) => sum + (double.tryParse(m[1]!) ?? 0),
+          );
+        }
+        final variant = RegExp(
+          r'^#EXT-X-STREAM-INF:[^\r\n]+\r?\n([^#\r\n]+)',
+          multiLine: true,
+        ).firstMatch(manifest);
+        if (variant == null) return null;
+        url = response.realUri.resolve(variant[1]!.trim());
+      }
+    } on Exception {
+      return null;
+    } finally {
+      deadline.cancel();
+      if (!cancel.isCancelled) cancel.cancel();
+    }
+    return null;
   }
 }
 

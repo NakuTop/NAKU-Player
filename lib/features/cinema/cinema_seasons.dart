@@ -230,7 +230,7 @@ Set<String> cinemaTitleSeasonKeys(
 }
 
 final cinemaVarietyEdition = RegExp(
-  r'\s*[（(【\[]?\s*(?:加更版?|(?:会员|會員|VIP)\s*(?:Plus|加长|加長)?\s*版|番外篇|下饭版|下飯版|独享版|獨享版|舞台纯享版|舞台純享版|纯享版?|純享版?|精编版|精編版|完整版)\s*[）)】\]]?\s*$',
+  r'\s*[（(【\[]?\s*(?:加更版?|沉浸版|[抢搶][鲜鮮]版|(?:会员|會員|VIP)\s*(?:Plus|加长|加長)?\s*版|番外篇|下饭版|下飯版|独享版|獨享版|舞台纯享版|舞台純享版|纯享版?|純享版?|精编版|精編版|完整版)\s*[）)】\]]?\s*$',
   caseSensitive: false,
 );
 final _showCoordinate = RegExp(

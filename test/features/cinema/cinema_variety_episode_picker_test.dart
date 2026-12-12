@@ -14,23 +14,27 @@ CinemaSource source(CinemaTitle t) => CinemaSource(
   kind: CinemaSourceKind.maccms,
   url: 'https://${t.sourceId}.example',
 );
-CinemaTitle guide(String id, List<String> labels, {bool extra = false}) =>
-    CinemaTitle(
-      id: 'one',
-      sourceId: id,
-      title: extra ? '旅行节目第四季（加更版）' : '旅行节目第四季',
-      category: '大陆综艺',
-      year: '2026',
-      routes: [
-        CinemaRoute(
-          name: 'HLS',
-          episodes: [
-            for (final (i, e) in labels.indexed)
-              CinemaEpisode(name: e, url: 'https://$id.example/$i'),
-          ],
-        ),
+CinemaTitle guide(
+  String id,
+  List<String> labels, {
+  bool extra = false,
+  String? title,
+}) => CinemaTitle(
+  id: 'one',
+  sourceId: id,
+  title: title ?? (extra ? '旅行节目第四季（加更版）' : '旅行节目第四季'),
+  category: '大陆综艺',
+  year: '2026',
+  routes: [
+    CinemaRoute(
+      name: 'HLS',
+      episodes: [
+        for (final (i, e) in labels.indexed)
+          CinemaEpisode(name: e, url: 'https://$id.example/$i'),
       ],
-    );
+    ),
+  ],
+);
 final terse = guide('terse', ['第7期上', '第7期上纯享', '第7期上纯享', '第8期上纯享', '第8期上纯享']);
 final dated = guide('dated', [
   '20261121上',
@@ -182,25 +186,28 @@ void main() {
       );
     },
   );
-  test('only an evidenced broadcast date maps a numbered half to a date-only source', () {
-    final ep = CinemaPlaybackCandidate(
-      title: terse,
-      source: source(terse),
-      routeIndex: 0,
-      episodeIndex: 0,
-    );
-    final matches = catalogue.matching(ep);
-    expect(
-      matches.where((c) => c.title.key == dated.key).single.episodeIndex,
-      0,
-    );
-    expect(
-      matches.any(
-        (c) => c.episode.name.contains('下') || c.episode.name.contains('纯享'),
-      ),
-      false,
-    );
-  });
+  test(
+    'only an evidenced broadcast date maps a numbered half to a date-only source',
+    () {
+      final ep = CinemaPlaybackCandidate(
+        title: terse,
+        source: source(terse),
+        routeIndex: 0,
+        episodeIndex: 0,
+      );
+      final matches = catalogue.matching(ep);
+      expect(
+        matches.where((c) => c.title.key == dated.key).single.episodeIndex,
+        0,
+      );
+      expect(
+        matches.any(
+          (c) => c.episode.name.contains('下') || c.episode.name.contains('纯享'),
+        ),
+        false,
+      );
+    },
+  );
   test(
     'provider numbering preserves both broadcast halves and excludes edits',
     () {
