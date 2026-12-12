@@ -668,6 +668,8 @@ audio.m4s
         reason: episode.errorMessage,
       );
       expect(episode.localM3u8Path, endsWith('master.m3u8'));
+      expect(episode.totalSegments, 3);
+      expect(episode.storedSeconds, 8);
       expect(
         await File('${media.path}/init_0.mp4').readAsBytes(),
         blob.sublist(0, 16),

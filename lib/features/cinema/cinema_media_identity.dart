@@ -306,6 +306,13 @@ final _edgerunnersKeys = _edgerunnersTitles
 
 final _edgerunnersShortKeys = {'赛博朋克', 'cyberpunk'};
 
+Iterable<String> cinemaKnownTitleKeys(String title, String year) {
+  final key = cinemaWorkTitleKey(title, year);
+  return _edgerunnersKeys.contains(key)
+      ? [..._edgerunnersKeys, ..._edgerunnersShortKeys]
+      : [key];
+}
+
 bool cinemaIsEdgerunnersTitle(String title, String year) =>
     _edgerunnersKeys.contains(cinemaWorkTitleKey(title, year));
 

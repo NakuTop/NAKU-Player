@@ -7,6 +7,7 @@ import 'package:xml/xml.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
+import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
 import 'cinema_public_films.dart';
 import 'cinema_variety_episode.dart';
@@ -193,6 +194,8 @@ class OriginalLookup extends ChangeNotifier {
   final _ready = Completer<void>();
   final _finished = Completer<void>();
   final requestedIndexes = <String>{}, answeredIndexes = <String>{};
+  final _pendingFiles = <String>{};
+  int get awaitingFileMetadata => _pendingFiles.length;
   Future<void> get finished => _finished.future;
   DateTime? completedAt;
   OriginalMatches? matches;
@@ -372,12 +375,17 @@ class CinemaOriginalSearch {
     final previous = _queries[key];
     if (previous != null &&
         (!previous.done ||
-            DateTime.now().difference(previous.completedAt!) <
-                (previous.incomplete
-                    ? const Duration(seconds: 15)
-                    : previous.matches?.editions.isNotEmpty == true
-                    ? const Duration(minutes: 12)
-                    : const Duration(seconds: 30)))) {
+            !previous._pendingFiles.any(
+                  (hash) =>
+                      CinemaOriginalEngine.instance.cachedManifest(hash) !=
+                      null,
+                ) &&
+                DateTime.now().difference(previous.completedAt!) <
+                    (previous.incomplete
+                        ? const Duration(seconds: 15)
+                        : previous.matches?.editions.isNotEmpty == true
+                        ? const Duration(minutes: 12)
+                        : const Duration(seconds: 30)))) {
       return previous;
     }
     if (_queries.length >= 48) {
@@ -713,6 +721,7 @@ class CinemaOriginalSearch {
                     null)
               continue;
             final prior = rows[e.hash];
+            lookup._pendingFiles.remove(e.hash);
             final merged = prior?.mergeIndexEvidence(e) ?? e;
             if (!identical(prior, merged)) {
               rows[e.hash] = merged;
@@ -953,7 +962,15 @@ class CinemaOriginalSearch {
                   : '/stream/movie/${work.imdbId}.json',
             ),
             'streams',
-            (row) => parseOriginalStream(work, row, verifiedIdentity: true),
+            (row) => parseOriginalStream(
+              work,
+              row,
+              verifiedIdentity: true,
+              manifestFor: CinemaOriginalEngine.instance.cachedManifest,
+              onMissingFile: (hash) {
+                if (!rows.containsKey(hash)) lookup._pendingFiles.add(hash);
+              },
+            ),
           ),
       ]);
     }
@@ -1087,7 +1104,9 @@ class CinemaOriginalSearch {
       interrupted = true;
     } finally {
       accepting = false;
-      lookup.incomplete = interrupted;
+      lookup.incomplete =
+          interrupted ||
+          lookup.matches == null && lookup.awaitingFileMetadata > 0;
       lookup._update(lookup.matches, finished: true);
     }
   }
@@ -1224,13 +1243,149 @@ OriginalEdition? parseOriginalStream(
   OriginalWork work,
   Map row, {
   bool verifiedIdentity = false,
+  List<OriginalFile>? Function(String hash)? manifestFor,
+  void Function(String hash)? onMissingFile,
 }) {
   if (['url', 'externalUrl', 'ytId'].any(row.containsKey)) return null;
-  final hints = row['behaviorHints'];
-  if (hints is! Map || hints['filename'] is! String) return null;
-  final path = hints['filename'] as String;
+  final rawHints = row['behaviorHints'];
+  if (rawHints != null && rawHints is! Map) return null;
+  final hints = rawHints is Map ? rawHints : const {};
   final description = row['description'] ?? row['title'];
   final details = description is String ? description : '';
+  if (details.length > 4096) return null;
+  final header = details.split('\n').first.trim();
+  final reported = hints['filename'];
+  if (reported != null && reported is! String) return null;
+  var path = reported is String ? reported.trim() : '';
+  int? size = _originalBytes(hints['videoSize']);
+  if (verifiedIdentity) {
+    final info = row['infoHash'];
+    if (info is! String || !RegExp(r'^[a-fA-F0-9]{40}$').hasMatch(info)) {
+      return null;
+    }
+    final hash = info.toLowerCase();
+    if (originalExcludedRelease(header) || originalLowerResolution(header)) {
+      return null;
+    }
+    if (path.isEmpty) {
+      path =
+          [
+                hints['fileName'],
+                row['filename'],
+                row['fileName'],
+                if (originalVideoFilename(header)) header,
+              ]
+              .whereType<String>()
+              .map((s) => s.trim())
+              .where((s) => s.isNotEmpty)
+              .firstOrNull ??
+          '';
+    }
+    if (path.length > 1400 ||
+        originalExcludedRelease(path) ||
+        originalLowerResolution(path)) {
+      return null;
+    }
+    // Never substitute the total size of a multi-episode torrent for a file.
+    size ??=
+        _originalBytes(hints['fileSize']) ??
+        _originalBytes(row['videoSize']) ??
+        _originalBytes(row['fileSize']);
+    if (path.isEmpty || (size == null && !_streamSize.hasMatch(details))) {
+      final index = row['fileIdx'];
+      if (index != null && (index is! int || index < 0)) return null;
+      final manifest =
+          manifestFor?.call(hash) ??
+          _inlineFiles(row['files'] ?? hints['files']);
+      if (manifest == null || manifest.isEmpty) {
+        if (path.isEmpty ||
+            (originalVideoFilename(path) &&
+                work.matchRelease(
+                      path.split('/').last,
+                      verifiedIdentity: true,
+                      tagged4K:
+                          row['name'] is String &&
+                          originalQualityLabel(row['name']),
+                    ) !=
+                    null)) {
+          onMissingFile?.call(hash);
+        }
+        return null;
+      }
+      if (manifest.length > 400) return null;
+      // A sparse record can only inherit file metadata within its own hash.
+      // Apply the same work / episode / 4K checks as a complete record, then
+      // confirm the *player* would select this exact file from the manifest.
+      OriginalEdition? recovered;
+      OriginalFile? matchedFile;
+      final requested = path.replaceAll('\\', '/');
+      for (final file in manifest) {
+        if (file.id < 0 ||
+            file.path.isEmpty ||
+            file.path.length > 1400 ||
+            (index != null && index != file.id) ||
+            _originalBytes(file.length) == null ||
+            (size != null && size != file.length)) {
+          continue;
+        }
+        final candidate = file.path.replaceAll('\\', '/');
+        if (requested.isNotEmpty &&
+            requested != candidate &&
+            !candidate.endsWith('/$requested')) {
+          continue;
+        }
+        final edition = _parseOriginalFile(
+          work,
+          row,
+          candidate,
+          file.length,
+          details,
+          true,
+        );
+        if (edition == null) continue;
+        if (recovered != null) return null;
+        recovered = edition;
+        matchedFile = file;
+      }
+      if (recovered == null) return null;
+      final selected = originalMainFile(work, recovered, manifest);
+      if (selected == null || !identical(selected, matchedFile)) return null;
+      return recovered;
+    }
+  }
+  return _parseOriginalFile(work, row, path, size, details, verifiedIdentity);
+}
+
+List<OriginalFile>? _inlineFiles(Object? raw) {
+  if (raw is! List || raw.length > 400) return null;
+  final result = <OriginalFile>[];
+  final seen = <int>{};
+  for (final item in raw) {
+    if (item is! Map) return null;
+    final path = item['path'] ?? item['name'];
+    final length = _originalBytes(item['length'] ?? item['size']);
+    final id = item['id'] ?? item['index'] ?? result.length;
+    if (id is! int ||
+        id < 0 ||
+        !seen.add(id) ||
+        length == null ||
+        path is! String ||
+        path.length > 1400) {
+      return null;
+    }
+    result.add(OriginalFile(id, path, length));
+  }
+  return result;
+}
+
+OriginalEdition? _parseOriginalFile(
+  OriginalWork work,
+  Map row,
+  String path,
+  int? size,
+  String details,
+  bool verifiedIdentity,
+) {
   if (path.length > 1400 ||
       details.length > 4096 ||
       originalExcludedRelease(path) ||
@@ -1246,7 +1401,6 @@ OriginalEdition? parseOriginalStream(
       row['name'] is String &&
       originalQualityLabel(row['name'] as String) &&
       !originalLowerResolution(details.split('\n').first);
-  int? size = _originalBytes(hints['videoSize']);
   if (size == null || size <= 0) {
     final match = _streamSize.firstMatch(details);
     if (match == null) return null;

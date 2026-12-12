@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show listEquals, setEquals;
+
 import 'cinema_media_identity.dart';
 import 'cinema_models.dart';
 import 'cinema_seasons.dart';
@@ -18,11 +20,38 @@ typedef CinemaBroadcastMatch = ({
 /// A programme calendar is shared by the picker, playback and failover. Only
 /// evidence for the same work, season and year is eligible.
 class CinemaShowCalendar {
-  CinemaShowCalendar._(this.slots, this.latest, this.partial);
+  CinemaShowCalendar._(
+    this.slots,
+    this.latest,
+    this.partial,
+    this.completeDays,
+  );
   final List<CinemaBroadcastSlot> slots;
   final int latest;
   final bool partial;
+  final Set<String> completeDays;
+  CinemaBroadcastSlot? get latestMain =>
+      slots.where((s) => s.edition == '正片').firstOrNull;
+
+  // Keep the public programme, never signed playback URLs or account state.
+  Map<String, dynamic> toJson() => {
+    'version': 1,
+    'partial': partial,
+    'completeDays': completeDays.toList(),
+    'rows': [
+      for (final slot in slots)
+        {
+          'issue': int.parse(slot.issue),
+          'date': slot.day,
+          'half': slot.part,
+          'edition': slot.edition,
+          'seconds': slot.seconds,
+        },
+    ],
+  };
+
   int revision = 0;
+  static int _generation = 0;
   static final _calendars = <(String, String), CinemaShowCalendar>{};
   static final _durations = <String, double>{};
   static (String, String) key(CinemaTitle title) => (
@@ -35,41 +64,81 @@ class CinemaShowCalendar {
   static CinemaShowCalendar? of(CinemaTitle title) => _calendars[key(title)];
   static void register(CinemaTitle title, Map data) {
     final raw = data['rows'];
-    if (raw is! List) return;
-    final slots = <CinemaBroadcastSlot>{};
+    if (raw is! List || raw.isEmpty) return;
+    final k = key(title), old = _calendars[k];
+    final partial = data['partial'] == true;
+    final slots = <(String, String, String, String), CinemaBroadcastSlot>{
+      if (partial && old != null)
+        for (final s in old.slots) (s.issue, s.day, s.part, s.edition): s,
+    };
+    final completeDays = <String>{
+      if (partial && old != null) ...old.completeDays,
+    };
+    final archived = data['completeDays'];
+    final savedDays =
+        partial && old == null && data['version'] == 1 && archived is List
+        ? archived.whereType<String>().toSet()
+        : const <String>{};
     for (final row in raw.whereType<Map>()) {
       final issue = row['issue'],
           day = textValue(row['date']).replaceAll('-', ''),
-          part = textValue(row['half']);
+          part = textValue(row['half']),
+          edition = textValue(row['edition']);
       if (issue is! int ||
           issue <= 0 ||
-          !RegExp(r'^20\d{6}$').hasMatch(day) ||
+          edition.isEmpty ||
+          edition.length > 32 ||
+          row['half'] is! String ||
+          !RegExp(
+            r'^20\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$',
+          ).hasMatch(day) ||
           !const {'', '上', '中', '下'}.contains(part))
         continue;
-      slots.add((
+      final id = ('$issue', day, part, edition);
+      if (!partial || savedDays.contains(day)) completeDays.add(day);
+      final seconds = double.tryParse(row['seconds'].toString()) ?? 0;
+      slots[id] = (
         day: day,
         issue: '$issue',
         part: part,
-        edition: textValue(row['edition']),
-        seconds: double.tryParse('${row['seconds']}') ?? 0,
-      ));
+        edition: edition,
+        seconds: seconds.isFinite && seconds > 0
+            ? seconds
+            : slots[id]?.seconds ?? 0,
+      );
     }
     if (slots.isEmpty) return;
-    final k = key(title), old = _calendars[k], last = data['latest'];
+    int part(String value) => const ['', '上', '中', '下'].indexOf(value);
+    final ordered = slots.values.toList()
+      ..sort((a, b) {
+        final day = b.day.compareTo(a.day);
+        if (day != 0) return day;
+        final issue = int.parse(b.issue).compareTo(int.parse(a.issue));
+        if (issue != 0) return issue;
+        final half = part(b.part).compareTo(part(a.part));
+        return half != 0 ? half : a.edition.compareTo(b.edition);
+      });
+    if (old != null &&
+        partial == old.partial &&
+        setEquals(old.completeDays, completeDays) &&
+        listEquals(old.slots, ordered))
+      return;
+    final latest = ordered.where((s) => s.edition == '正片').firstOrNull;
     if (_calendars.length >= 96 && old == null)
       _calendars.remove(_calendars.keys.first);
     _calendars[k] = CinemaShowCalendar._(
-      slots.toList(),
-      last is Map ? int.tryParse('${last['issue']}') ?? 0 : 0,
-      data['partial'] == true,
-    )..revision = (old?.revision ?? 0) + 1;
+      ordered,
+      latest == null ? 0 : int.parse(latest.issue),
+      partial,
+      completeDays,
+    )..revision = ++_generation;
   }
 
   void recordDuration(String url, double seconds) {
     if (seconds <= 0 || !seconds.isFinite || _durations[url] == seconds) return;
     if (_durations.length >= 2048) _durations.remove(_durations.keys.first);
     _durations[url] = seconds;
-    revision++;
+    revision = ++_generation;
   }
 
   CinemaBroadcastMatch? resolve(
@@ -137,18 +206,15 @@ class CinemaShowCalendar {
     }
     final exact = main.where((s) => s.part == part).singleOrNull;
     if (exact != null) return verified(exact);
-    if (!partial &&
-        day.isNotEmpty &&
-        main.isEmpty &&
-        slots.any((s) => s.day == day) &&
-        !slots.any((s) => s.day == day && s.edition == '正片')) {
+    if (day.isNotEmpty && main.isEmpty && slots.any((s) => s.day == day)) {
+      if (slots.any((s) => s.day == day && s.edition == '正片'))
+        return unresolved('其他版本');
       final hit = timed();
+      if (hit == null && partial && !completeDays.contains(day))
+        return unresolved('其他版本');
       return hit == null ? unresolved('未标版本') : verified(hit);
     }
-    if (!corroborated &&
-        !partial &&
-        latest > 0 &&
-        (int.tryParse(issue) ?? 0) > latest)
+    if (!corroborated && latest > 0 && (int.tryParse(issue) ?? 0) > latest)
       return (slot: null, section: '其他版本', needsDuration: false);
     return null;
   }

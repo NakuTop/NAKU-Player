@@ -68,8 +68,9 @@ class CinemaCastFrameReceipt {
 /// authenticated exchange. Losing the second message never resends the movie.
 Future<bool> cinemaReadCastReceipt(
   Stream<List<int>> bytes,
-  void Function()? onAccepted,
-) async {
+  void Function()? onAccepted, {
+  void Function()? onPlaying,
+}) async {
   var accepted = false, size = 0;
   final lines = bytes
       .timeout(const Duration(seconds: 40))
@@ -85,6 +86,9 @@ Future<bool> cinemaReadCastReceipt(
       if (line == 'accepted' && !accepted) {
         accepted = true;
         onAccepted?.call();
+      } else if (line == 'playing' && accepted) {
+        onPlaying?.call();
+        return true;
       } else if (line == 'first-frame' && accepted) {
         return true;
       }
@@ -94,6 +98,33 @@ Future<bool> cinemaReadCastReceipt(
   }
   if (!accepted) throw const FormatException('未收到电视回执');
   return false;
+}
+
+/// For a receiver with a frame counter, audio time alone must never cause
+/// handoff. Require two fresh advances separated in wall time. A decoder
+/// replacement or a long gap starts a new observation interval.
+class CinemaCastRenderedProgress {
+  int? _last;
+  Duration? _firstAdvance, _lastAdvance;
+
+  bool observe(int? count, Duration at, {required bool moving}) {
+    final prior = _last;
+    if (!moving ||
+        count == null ||
+        prior == null ||
+        count < prior ||
+        (_lastAdvance != null &&
+            at - _lastAdvance! > const Duration(seconds: 4))) {
+      _firstAdvance = _lastAdvance = null;
+      _last = count;
+      return false;
+    }
+    if (count == prior) return false;
+    _last = count;
+    _firstAdvance ??= at;
+    _lastAdvance = at;
+    return at - _firstAdvance! >= const Duration(milliseconds: 500);
+  }
 }
 
 /// The LAN advert contains only a random ID. Its encryption key can be obtained
@@ -107,6 +138,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
   final _random = Random.secure();
   final _replay = CinemaCastReplayGuard();
   final frames = CinemaCastFrameReceipt();
+  bool Function()? canReceive;
   HttpServer? _server;
   Timer? _timer;
   String _namespace = '', _secret = '', _id = '', status = '登录 NAS 后可接收手机发送的影片';
@@ -310,6 +342,13 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
           parseNASMediaReference(ref)['nas'] != _namespace) {
         throw const FormatException();
       }
+      // No await between this check and entering the receiver's prompt lock.
+      // A busy TV must not replace the active receipt or acknowledge the loser.
+      if (canReceive?.call() == false) {
+        request.response.statusCode = HttpStatus.conflict;
+        await request.response.close();
+        return;
+      }
       final frame = data['frameReceipt'] == true && NakuDevice.isTV
           ? frames.start(title)
           : null;
@@ -329,7 +368,14 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
       );
       if (frame != null) {
         await response.flush();
-        response.write(await frame ? 'first-frame\n' : 'unconfirmed\n');
+        final success = await frame;
+        response.write(
+          !success
+              ? 'unconfirmed\n'
+              : data['stableReceipt'] == true
+              ? 'playing\n'
+              : 'first-frame\n',
+        );
       }
       await response.close();
     } catch (_) {
@@ -380,6 +426,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     int position, {
     CinemaPlaybackPreferences? preferences,
     void Function()? onAccepted,
+    void Function()? onPlaying,
   }) async {
     final current = await _nas.call('currentSession'),
         ns = current['namespace'];
@@ -402,6 +449,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
         'position': position,
         if (preferences != null) 'playbackPreferences': preferences.toJson(),
         'frameReceipt': true,
+        'stableReceipt': true,
       }),
     });
     if (!CinemaAndroidNAS.privateIPv4('${target['host']}')) {
@@ -421,11 +469,18 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode({'payload': payload}));
       final response = await req.close().timeout(const Duration(seconds: 15));
+      if (response.statusCode == HttpStatus.conflict) {
+        throw const FormatException('电视正在处理另一次投屏，请稍后重试。');
+      }
       if (response.statusCode != 200) {
         _tickets.remove('${target['id']}');
         throw const FormatException('电视未接受播放请求，请检查两端的 NAS 账号。');
       }
-      return await cinemaReadCastReceipt(response, onAccepted);
+      return await cinemaReadCastReceipt(
+        response,
+        onAccepted,
+        onPlaying: onPlaying,
+      );
     } finally {
       client.close(force: true);
     }
@@ -441,6 +496,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     televisions.clear();
     _timer?.cancel();
     _timer = null;
+    canReceive = null;
     onPlay = null;
     await _server?.close(force: true);
     _server = null;
@@ -456,6 +512,8 @@ Future<void> showCinemaCast(
   int episode = 0,
   int position = 0,
   CinemaPlaybackPreferences? preferences,
+  void Function()? onPlaying,
+  int Function()? currentPosition,
 }) async {
   final cast = CinemaLanCast.instance;
   try {
@@ -507,8 +565,9 @@ Future<void> showCinemaCast(
                                 source,
                                 road,
                                 episode,
-                                position,
+                                currentPosition?.call() ?? position,
                                 preferences: preferences,
+                                onPlaying: onPlaying,
                                 onAccepted: () {
                                   if (!context.mounted ||
                                       ModalRoute.of(context)?.isCurrent !=

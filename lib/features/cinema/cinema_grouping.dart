@@ -219,7 +219,8 @@ List<CinemaTitleGroup> groupCinemaTitles(
   final byName = <String, List<_Group>>{};
   final unique = <String, CinemaTitle>{};
   for (final title in items) {
-    unique.putIfAbsent(title.key, () => title);
+    final prior = unique[title.key];
+    unique[title.key] = prior?.withKnownIdentity(title) ?? title;
   }
   final order = {
     for (final (index, title) in unique.values.indexed) title.key: index,
@@ -246,7 +247,10 @@ List<CinemaTitleGroup> groupCinemaTitles(
     });
   final varietyNames = _varietySeasonNames(prioritized);
   for (final title in prioritized) {
-    final candidate = _Candidate(title, varietyNames[title.key]);
+    final customName = varietyNames[title.key];
+    final candidate = customName == null && title.routes.isEmpty
+        ? (_catalogueCandidates[title] ??= _Candidate(title))
+        : _Candidate(title, customName);
     final lookup = {
       candidate.name,
       candidate.regionalName,
@@ -462,6 +466,10 @@ int _identityStrength(CinemaTitle title) =>
     (title.imdbId.trim().isNotEmpty ? 2 : 0) +
     (title.rottenTomatoesId.trim().isNotEmpty ? 1 : 0);
 
+// Reuse computed keys between progressive pages. A route-bearing detail or
+// contextual season projection must be classified with its current evidence.
+final _catalogueCandidates = Expando<_Candidate>();
+
 class _Candidate {
   _Candidate(this.title, [String? identityName])
     : workTitle =
@@ -522,6 +530,24 @@ class _Candidate {
           title.year,
         )
       : name;
+}
+
+final _broadcastDay = RegExp(
+  r'(?<!\d)(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?!\d)',
+);
+
+Set<String> _broadcastDays(CinemaTitle title, int year) {
+  final days = <String>{};
+  for (final route in title.routes) {
+    for (final episode in route.episodes) {
+      final day = _broadcastDay.stringMatch(
+        CinemaShowEpisode.searchText(episode.name),
+      );
+      if (day != null && day.startsWith('$year')) days.add(day);
+      if (days.length >= 90) return days;
+    }
+  }
+  return days;
 }
 
 class _Group {
@@ -782,6 +808,30 @@ class _Group {
               matchingNames);
     }
     if (sharesExternalId(candidate)) return true;
+    // For an undated programme compare broadcast evidence across providers.
+    // Date deduplication keeps two halves or two routes from voting twice.
+    final broadcastYear = year ?? candidate.year;
+    if (kind == _Kind.variety &&
+        candidate.kind == kind &&
+        sameSeason &&
+        broadcastYear != null &&
+        !sameYear &&
+        !exactSeason) {
+      final days = _broadcastDays(candidate.title, broadcastYear);
+      return variants.any(
+        (prior) =>
+            _credits(
+                  prior.actors,
+                ).intersection(_credits(candidate.title.actors)).length >=
+                3 ||
+            days.length >= 2 &&
+                _broadcastDays(
+                      prior,
+                      broadcastYear,
+                    ).intersection(days).length >=
+                    2,
+      );
+    }
     if (exactSeason &&
         (kind == _Kind.series ||
             kind == _Kind.anime ||

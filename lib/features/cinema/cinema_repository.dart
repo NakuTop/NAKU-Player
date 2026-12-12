@@ -783,7 +783,7 @@ class CinemaRepository {
               : seasons.first;
         }
       }
-      return match;
+      return match.withKnownIdentity(title);
     }
     final plugin = Plugin.fromJson(source.rule!);
     requireHttpUrl(title.id);

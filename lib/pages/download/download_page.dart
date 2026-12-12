@@ -401,7 +401,9 @@ class _DownloadPageState extends State<DownloadPage> {
         );
         final progress =
             '${(episode.progressPercent * 100).toStringAsFixed(0)}%';
-        final detail = episode.totalSegments > 1
+        final detail = episode.storedSeconds > 0
+            ? '连续已存 ${episode.storedSeconds ~/ 60}:${(episode.storedSeconds % 60).toString().padLeft(2, '0')}'
+            : episode.totalSegments > 1
             ? '${episode.downloadedSegments}/${episode.totalSegments} 分片'
             : formatBytes(episode.totalBytes);
         return '$progress · $detail${speed > 0 ? ' · ${formatSpeed(speed)}' : ''}';

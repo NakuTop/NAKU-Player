@@ -553,6 +553,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       stage = '读取 NAS 同步文件';
       final remote = await client.call('syncPull', {
         'namespace': state.account,
+        if (manual) 'forceScan': true,
         if (!_recoveryPull && _pullRevision != null) 'revision': _pullRevision,
         'snapshots': _recoveryPull ? const <String>[] : _pullSnapshots,
       });

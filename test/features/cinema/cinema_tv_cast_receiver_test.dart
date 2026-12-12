@@ -330,13 +330,17 @@ void main() {
         },
         play: (_, _, _, _, _, _) {},
       );
+      expect(receiver.canReceive, isTrue);
       final first = receiver.receive(_title(), _source, 0, 0, 42);
+      expect(receiver.canReceive, isFalse);
       await Future<void>.delayed(Duration.zero);
+      expect(receiver.canReceive, isFalse);
       await receiver.receive(_title(), _source, 0, 0, 43);
       expect(prompts, 1);
       expect(client.reads, 1);
       decision.complete(false);
       await first;
+      expect(receiver.canReceive, isTrue);
     },
   );
 

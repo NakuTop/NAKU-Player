@@ -81,6 +81,8 @@ class CinemaDetailComparison extends ChangeNotifier {
   final _checked = <String>{};
   CinemaPlaybackCandidate? _anchor;
   CinemaPlaybackCandidate? _fastWinner;
+  final _activeReads = <CinemaRouteProbeTarget, CancelToken>{};
+  CinemaProbeHandoff? _transfer;
   CancelToken? _token;
   Completer<void>? _wake;
   bool _disposed = false, running = false, _again = false, _paused = false;
@@ -139,11 +141,11 @@ class CinemaDetailComparison extends ChangeNotifier {
     final options = preferFullHD
         ? candidates.where((c) => !isUltraHD(c)).toList()
         : candidates;
-    if (cinemaVarietyCategory(_initialTitle.category)) {
+    if (fastStart || cinemaVarietyCategory(_initialTitle.category)) {
       final winner = cinemaFastestFullHD(
         options,
         results,
-        supported: _supported,
+        supported: (r) => _supported(r) && cinemaSustainableStartup(r),
       );
       if (winner != null) return winner;
     }
@@ -159,7 +161,12 @@ class CinemaDetailComparison extends ChangeNotifier {
                       _supported(result) && cinemaSustainableStartup(result),
                 )
               : null) ??
-          cinemaBestRegularCandidate(options, results: results);
+          cinemaFastestFullHD(options, results, supported: _supported) ??
+          cinemaBestRegularCandidate(
+            options,
+            results: results,
+            supported: _supported,
+          );
       if (regular != null || preferFullHD) return regular;
     }
     return cinemaBestConfirmedCandidate(
@@ -425,6 +432,10 @@ class CinemaDetailComparison extends ChangeNotifier {
                 ? previous
                 : null) ??
             _initialCandidate();
+        if (_fastWinner != null &&
+            !candidates.any((c) => c.key == _fastWinner?.key)) {
+          _fastWinner = null;
+        }
         final additions = race && _fastWinner != null
             ? const <CinemaRouteProbeTarget>[]
             : CinemaRouteProbeBatch.plan(
@@ -466,7 +477,12 @@ class CinemaDetailComparison extends ChangeNotifier {
           final target = queued.removeAt(0);
           final sourceIds = target.candidates.map((c) => c.source.id).toSet();
           final attempt = CancelToken();
-          unawaited(media.whenCancel.then((_) => attempt.cancel()));
+          _activeReads[target] = attempt;
+          unawaited(
+            media.whenCancel.then((_) {
+              if (_transfer?.owns(target) != true) attempt.cancel();
+            }),
+          );
           inFlight[target] = attempt;
           measuring++;
           launch(() async {
@@ -481,8 +497,10 @@ class CinemaDetailComparison extends ChangeNotifier {
                     ? _quickTimeout
                     : const Duration(seconds: 9),
                 onResult: (_, result) {
-                  if (!current() || attempt.isCancelled || media.isCancelled)
+                  _transfer?.complete(target, result);
+                  if (!current() || attempt.isCancelled || media.isCancelled) {
                     return;
+                  }
                   completed[target.identity] = result;
                   final sources = {
                     for (final c in target.candidates) c.source.id: c.source,
@@ -495,9 +513,11 @@ class CinemaDetailComparison extends ChangeNotifier {
                     pending.remove(c.key);
                   }
                   if (race &&
-                      !cinemaVarietyCategory(_initialTitle.category) &&
                       _fastWinner == null &&
                       result.confirmedQualityTier == 1080 &&
+                      candidates.any(
+                        (c) => target.candidates.any((t) => t.key == c.key),
+                      ) &&
                       _supported(result) &&
                       cinemaSustainableStartup(result)) {
                     _fastWinner = target.candidates.first;
@@ -516,15 +536,17 @@ class CinemaDetailComparison extends ChangeNotifier {
                             .firstOrNull ??
                         others.firstOrNull;
                     for (final entry in others) {
-                      if (!identical(entry.value, reserve?.value))
+                      if (!identical(entry.value, reserve?.value)) {
                         entry.value.cancel();
+                      }
                     }
                     queued.clear();
-                    if (reserve != null)
+                    if (reserve != null) {
                       reserveExpiry = Timer(
                         const Duration(milliseconds: 700),
                         () => reserve.value.cancel(),
                       );
+                    }
                   }
                   notifyListeners();
                 },
@@ -547,6 +569,8 @@ class CinemaDetailComparison extends ChangeNotifier {
                 }
               }
             } finally {
+              _transfer?.complete(target, null);
+              _activeReads.remove(target);
               inFlight.remove(target);
               measuring--;
               measuringSources.removeAll(sourceIds);
@@ -640,11 +664,29 @@ class CinemaDetailComparison extends ChangeNotifier {
     _token?.cancel('离开详情对比');
   }
 
+  CinemaProbeHandoff? handoff() {
+    if (_disposed || _paused || _activeReads.isEmpty) {
+      pause();
+      return null;
+    }
+    final transfer = _transfer = CinemaProbeHandoff(_activeReads);
+    pause();
+    return transfer;
+  }
+
   @override
   void dispose() {
     _disposed = true;
     pause();
-    if (_ownsProbe) _probe.transport.dio.close(force: true);
+    if (_ownsProbe) {
+      final transfer = _transfer;
+      void close() => _probe.transport.dio.close(force: true);
+      if (transfer == null) {
+        close();
+      } else {
+        unawaited(transfer.drained.whenComplete(close));
+      }
+    }
     super.dispose();
   }
 }

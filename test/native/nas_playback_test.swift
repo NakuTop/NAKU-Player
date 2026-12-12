@@ -42,6 +42,7 @@ final class PlaybackFixtureProtocol: URLProtocol {
 final class SyncFixtureProtocol: URLProtocol {
     static let revision = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-000000000001.json"
     static let document = "{\"version\":1,\"entries\":{}}"
+    static var bulk = 0, pages = 0
     static var headerAuth = true, uploaded = false, uploads = 0, identities = 0
     static var errorOnRead: Int?, truncated = false
     override class func canInit(with request: URLRequest) -> Bool {true}
@@ -66,7 +67,29 @@ final class SyncFixtureProtocol: URLProtocol {
             case "getHomeShare": data=["path":"/home/fixture"]
             case "getDirFileList":
                 var files = ["NakuPlayer","sync-v1",NASMovieSession.namespace(serial:"playback-fixture-serial",username:"fixture-user")]
-                if Self.uploaded {files.append(Self.revision)}
+                if Self.bulk > 0 {
+                    Self.pages += 1
+                    var payload = request.httpBody ?? Data()
+                    if payload.isEmpty, let stream=request.httpBodyStream {
+                        stream.open()
+                        defer { stream.close() }
+                        var bytes=[UInt8](repeating:0,count:4096)
+                        while payload.count<65536 {
+                            let count=stream.read(&bytes,maxLength:bytes.count)
+                            if count<=0 { break }
+                            payload.append(contentsOf:bytes.prefix(count))
+                        }
+                    }
+                    guard let json=try? JSONSerialization.jsonObject(with:payload) as? [String:Any],
+                          let page=json["page"] as? Int else {
+                        client?.urlProtocol(self,didFailWithError:URLError(.badServerResponse))
+                        return
+                    }
+                    let start = (page - 1)*200
+                    files = (start..<max(start,min(start+200,Self.bulk))).map {
+                        String(Self.revision.prefix(37))+String(format:"%012d.json",$0+1)
+                    }
+                } else if Self.uploaded {files.append(Self.revision)}
                 data=["files":files.map{["name":$0]}]
             case "fileUpload":
                 Self.uploads += 1
@@ -205,6 +228,16 @@ final class AutoRouteProtocol: URLProtocol {
         expect(SyncFixtureProtocol.uploads == 2,"recover an expired readback without uploading an existing immutable revision again")
         let pull=try await syncClient.syncPull(expected:ns)
         expect(pull["documents"] as? [String] == [SyncFixtureProtocol.document],"header authorization must be used for file reads")
+        SyncFixtureProtocol.bulk=1000
+        let full=try await syncClient.syncPull(expected:ns)
+        let cursor=full["revision"] as! String
+        SyncFixtureProtocol.pages=0
+        let fast=try await syncClient.syncPull(expected:ns,knownRevision:cursor)
+        expect(fast["notModified"] as? Bool == true && SyncFixtureProtocol.pages == 3,"compact sync checks both edges and the empty tail")
+        SyncFixtureProtocol.bulk=1001
+        let added=try await syncClient.syncPull(expected:ns,knownRevision:cursor)
+        expect(added["revision"] as? String != cursor,"new revision after a full final page")
+        SyncFixtureProtocol.bulk=0
         SyncFixtureProtocol.truncated=true
         do {_ = try await syncClient.syncPull(expected:ns);fatalError("truncated snapshot accepted")}catch NASMovieError.response {}
         SyncFixtureProtocol.truncated=false

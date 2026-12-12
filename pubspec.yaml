@@ -1,7 +1,7 @@
 name: kazumi
 description: "NAKU播放器：电影、剧集与动漫客户端。"
 publish_to: "none"
-version: 4.1.2+197
+version: 4.2.0+198
 
 environment:
   sdk: ">=3.10.0 <4.0.0"
@@ -85,6 +85,7 @@ dependencies:
   open_filex: ^4.7.0
   xml: ^6.6.1
   html: any
+  clock: ^1.1.2
   material_color_utilities: any
   material_new_shapes: ^1.0.0
   path: any

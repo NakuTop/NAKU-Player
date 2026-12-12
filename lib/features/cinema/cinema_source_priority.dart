@@ -77,21 +77,30 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
   Iterable<CinemaPlaybackCandidate> candidates,
   Map<String, CinemaMediaProbeResult> results, {
   required bool Function(CinemaMediaProbeResult) supported,
+  double playbackRate = 1,
 }) {
   CinemaPlaybackCandidate? best;
+  var stable = false;
   for (final c in candidates) {
     final r = results[c.key];
     if (r == null ||
         !r.ok ||
         r.confirmedQualityTier != 1080 ||
         !supported(r) ||
-        cinemaCandidateQuality(c) < 0)
+        cinemaCandidateQuality(c) < 0) {
       continue;
+    }
     final prev = best == null ? null : results[best.key];
+    final sustainable = cinemaSustainableStartup(r, playbackRate: playbackRate);
     if (prev == null ||
-        r.elapsedMs < prev.elapsedMs ||
-        r.elapsedMs == prev.elapsedMs && (r.mbps ?? 0) > (prev.mbps ?? 0))
+        sustainable && !stable ||
+        sustainable == stable &&
+            (r.routeMs < prev.routeMs ||
+                r.routeMs == prev.routeMs &&
+                    (r.mbps ?? 0) > (prev.mbps ?? 0))) {
       best = c;
+      stable = sustainable;
+    }
   }
   return best;
 }

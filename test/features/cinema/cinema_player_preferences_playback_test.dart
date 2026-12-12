@@ -2339,6 +2339,76 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final decoder in [true, false]) {
+    testWidgets(
+      decoder
+          ? 'original decoder restart retains current bytes and same episode backup'
+          : 'post-frame network failure takes warm original without a second engine open',
+      (tester) async {
+        await enableMacSources(tester);
+        const channel = MethodChannel('test/original-post-frame-recovery');
+        final events = StreamController<dynamic>.broadcast();
+        final opens = <MethodCall>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'open') {
+            opens.add(call);
+            events.add({
+              'id': call.arguments['id'], 'width': 3840, 'height': 2160,
+              'durationMs': 1200000, 'positionMs': call.arguments['positionMs'],
+              'playing': true, 'buffering': false, 'firstFrame': true,
+            });
+          }
+          return null;
+        });
+        addTearDown(() async {
+          await events.close();
+          messenger.setMockMethodCallHandler(channel, null);
+          debugDefaultTargetPlatformOverride = null;
+        });
+        OriginalEdition edition(String hash, int seeds) => OriginalEdition(
+          hash: hash, name: 'Fixture.S01E01.2160p', seeds: seeds,
+          size: 1000, pack: false, magnet: '',
+        );
+        final main = edition('a' * 40, 20), spare = edition('b' * 40, 10);
+        final matches = OriginalMatches(
+          OriginalWork(names: [_title.title], years: {}, season: 1, episode: 1),
+          [main, spare],
+        );
+        final engine = _OriginalFixture(failHashes: {});
+        await mount(tester, {'autoPlay': true, 'playerDisableAnimations': true},
+          stallFirst: true, initialPosition: 47,
+          initialOriginal: (matches: matches, edition: main),
+          originalEngine: engine,
+          originalSearch: _OriginalIndexFixture(matches),
+          originalFrameSignal: (_) async {},
+          playerFactory: (config) => CinemaTVNativePlayer(
+            configuration: config, channel: channel, events: events.stream,
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(opens, hasLength(1));
+        expect(engine.attempts, [main.hash, spare.hash]);
+        final first = opens.single.arguments['id'];
+        events.add({'id': first, 'positionMs': 51000, 'playing': true});
+        await tester.pump();
+        events.add({'id': first, 'error': 'Android TV 播放错误（${decoder ? 4003 : 2001}）'});
+        await tester.pump();
+        for (var i = 0; i < 40 && opens.length < 2; i++) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
+          await tester.pump(const Duration(milliseconds: 125));
+        }
+        expect(opens, hasLength(2));
+        expect(opens.last.arguments['positionMs'], 51000);
+        expect(engine.attempts, [main.hash, spare.hash]);
+        expect(engine.released, decoder ? isEmpty : [main.hash]);
+        await unmount(tester);
+        expect(engine.released, unorderedEquals([main.hash, spare.hash]));
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+
   for (final firstStalls in [false, true]) {
     testWidgets(
       firstStalls
@@ -2404,7 +2474,16 @@ void main() {
         }
         frames.values.last.complete();
         await tester.pump();
-        expect(engine.released, [firstStalls ? main.hash : backup.hash]);
+        expect(engine.released, firstStalls ? [main.hash] : isEmpty);
+        if (!firstStalls) {
+          // A single frame cannot prove that the next segments will arrive.
+          for (var i = 1; i <= 5; i++) {
+            await backends.single.seek(Duration(seconds: 47 + i * 2));
+            backends.single.reportBuffer(Duration(seconds: 57 + i * 2));
+            await tester.pump(const Duration(seconds: 2));
+          }
+          expect(engine.released, [backup.hash]);
+        }
         await unmount(tester);
         expect(engine.released, unorderedEquals([main.hash, backup.hash]));
         debugDefaultTargetPlatformOverride = null;
@@ -2467,6 +2546,8 @@ void main() {
     backends.single.emitVideoDimensions();
     frame.complete();
     await tester.pump();
+    expect(engine.released, isEmpty);
+    await tester.pump(const Duration(seconds: 25));
     expect(engine.released, [backup.hash]);
     expect(backends, hasLength(1));
     await unmount(tester);
@@ -3072,7 +3153,7 @@ void main() {
     await unmount(tester);
   });
 
-  testWidgets('TV reports only the refreshed cast candidate’s real native first frame', (tester) async {
+  testWidgets('TV confirms only the refreshed cast when decoded frames and media time advance', (tester) async {
     final wasTV = NakuDevice.isTV;
     NakuDevice.isTV = true;
     addTearDown(() => NakuDevice.isTV = wasTV);
@@ -3118,6 +3199,21 @@ void main() {
     expect(rendered, isNull);
     events.add({'id': opens.last.arguments['id'], 'firstFrame':true});
     await tester.pump();
+    expect(rendered, isNull);
+    // Audio and position continue while the video freezes on frame two.
+    for (var step=1;step<=15;step++) {
+      await tester.pump(const Duration(milliseconds:200));
+      events.add({
+        'id':opens.last.arguments['id'],
+        'positionMs':91000+200*step,
+        'playing':true,
+        if(step==1 || step%5==0)
+          'tvDiagnostics':{'segment':1,'phase':'playing','time':200*step,
+            'rendered':step<=5?2:step==10?15:39},
+      });
+      await tester.pump();
+      if(step<15)expect(rendered,isNull);
+    }
     expect(rendered, isTrue);
     await unmount(tester);
   });

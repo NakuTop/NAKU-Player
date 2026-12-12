@@ -72,6 +72,7 @@ class _Repository extends CinemaRepository {
       '旧查询' => '旧结果$index',
       '新查询' => '当前结果$index',
       '评分查询' => '评分作品$index',
+      '远方的海' => '远方的海',
       _ => '异步作品$index',
     };
     return CinemaPage(
@@ -82,7 +83,9 @@ class _Repository extends CinemaRepository {
           id: '${request.keyword}-${request.page}',
           sourceId: request.source,
           title: request.page == 1 ? name : '$name第二页',
-          aliases: request.keyword,
+          aliases: request.keyword == '远方的海'
+              ? 'Sea Abroad / Sea-Abroad'
+              : request.keyword,
           year: request.keyword == 'Interstellar' ? '2014' : '2019',
           category: '剧情片',
           categoryId: '11',
@@ -337,6 +340,82 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets(
+    'history clues are local even on a miss, then normal queries resume',
+    (tester) async {
+      await tester.runAsync(
+        () => store.recordProgress(
+          title: const CinemaTitle(
+            sourceId: 'pipeline-0',
+            id: 'piano',
+            title: '海上钢琴师',
+            category: '剧情片',
+            description: '一名在船上演奏的钢琴家',
+            routes: [
+              CinemaRoute(
+                name: 'road',
+                episodes: [
+                  CinemaEpisode(
+                    name: '正片',
+                    url: 'https://example.invalid/video',
+                  ),
+                ],
+              ),
+            ],
+          ),
+          routeIndex: 0,
+          episodeIndex: 0,
+          positionSeconds: 91,
+          durationSeconds: 7200,
+        ),
+      );
+      await mount(tester);
+      await search(tester, '上次那部讲钢琴的船上的电影');
+      expect(
+        find.byKey(const ValueKey('title-card:pipeline-0::piano')),
+        findsOneWidget,
+      );
+      await search(tester, '没看完的恐龙电影');
+      expect(find.text('观看记录里没有找到'), findsOneWidget);
+      expect(repository.searches, isEmpty);
+      await search(tester, '新查询');
+      expect(
+        repository.searches,
+        everyElement(predicate<_Request>((r) => r.keyword == '新查询')),
+      );
+      expect(find.text('当前结果0'), findsWidgets);
+    },
+  );
+
+  testWidgets('alias discovery does not wait for unrelated slow providers', (
+    tester,
+  ) async {
+    repository.delayedKeywords.addAll(['远方的海', 'Sea Abroad']);
+    await mount(tester);
+    await search(tester, '远方的海', settle: false);
+    repository.complete(0, '远方的海');
+    await tester.pump();
+    expect(
+      repository.searches.where((r) => r.keyword == 'Sea Abroad'),
+      hasLength(_sources.length),
+    );
+    expect(
+      repository.searches.where((r) => r.keyword == 'Sea-Abroad'),
+      isEmpty,
+    );
+    // Supersede both the main and supplemental lanes while they are live.
+    await search(tester, '新查询');
+    for (final entry in repository.pending.entries) {
+      if (!entry.value.isCompleted) {
+        entry.value.complete(repository.result(entry.key));
+      }
+    }
+    await tester.pumpAndSettle();
+    expect(find.text('远方的海'), findsNothing);
+    expect(find.text('当前结果0'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'all providers start in parallel and the first results appear independently',

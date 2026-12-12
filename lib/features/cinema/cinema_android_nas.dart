@@ -314,6 +314,7 @@ class CinemaAndroidNAS {
     _base = '';
     _token = '';
     _key = '';
+    _pollHint = null;
     _namespace = '';
     _username = '';
     _name = '';
@@ -955,29 +956,93 @@ class CinemaAndroidNAS {
     };
   }
 
+  Future<List<Map<String, dynamic>>> _syncPage(String path, int page) async {
+    final r = await _file(
+      'v1/filemgr/getDirFileList',
+      method: 'POST',
+      body: {
+        'path': '$path/',
+        'isOnlyFolder': false,
+        'as_dir': false,
+        'limit': 200,
+        'page': page,
+        'reverse': false,
+        'sort_type': 1,
+      },
+    );
+    final value = _map(r['data'])['files'];
+    if (value is! List) _fail();
+    final files = _rows(value);
+    if (files.length > 200 || files.length != value.length) _fail();
+    return files;
+  }
+
   Future<List<Map<String, dynamic>>> _list(String path) async {
     final rows = <Map<String, dynamic>>[];
-    for (var page = 1; page <= 100; page++) {
-      final r = await _file(
-        'v1/filemgr/getDirFileList',
-        method: 'POST',
-        body: {
-          'path': '$path/',
-          'isOnlyFolder': false,
-          'as_dir': false,
-          'limit': 200,
-          'page': page,
-          'reverse': false,
-          'sort_type': 1,
-        },
-      );
-      final value = _map(r['data'])['files'];
-      if (value is! List) _fail();
-      final files = _rows(value);
+    for (var page = 1; page <= 1000; page++) {
+      final files = await _syncPage(path, page);
+      if (rows.isNotEmpty &&
+          files.length == 200 &&
+          rows[rows.length - 200]['name'] == files.first['name'] &&
+          rows.last['name'] == files.last['name']) {
+        _fail('NAS 同步目录分页重复。');
+      }
       rows.addAll(files);
       if (files.length < 200) return rows;
     }
     _fail('NAS 同步目录过大。');
+  }
+
+  ({
+    String account,
+    String dir,
+    String revision,
+    String proof,
+    int page,
+    int count,
+    Stopwatch age,
+  })?
+  _pollHint;
+
+  String _boundary(
+    Iterable<Map<String, dynamic>> first,
+    Iterable<Map<String, dynamic>> last,
+  ) => _digest(
+    jsonEncode([
+      for (final row in [...first, ...last])
+        [
+          for (final key in [
+            'name',
+            'size',
+            'file_size',
+            'modify_time',
+            'mtime',
+          ])
+            row[key],
+        ],
+    ]),
+  );
+
+  Future<bool> _unchanged(String dir, String expected, Object? revision) async {
+    final h = _pollHint;
+    if (h == null ||
+        h.account != expected ||
+        h.dir != dir ||
+        h.revision != revision ||
+        h.age.elapsed >= const Duration(seconds: 45)) {
+      return false;
+    }
+    final first = await _syncPage(dir, 1);
+    final last = await _syncPage(dir, h.page);
+    if (first.length != 200 ||
+        last.length != h.count ||
+        _boundary(first, last) != h.proof) {
+      return false;
+    }
+    if (last.length == 200 && (await _syncPage(dir, h.page + 1)).isNotEmpty) {
+      return false;
+    }
+    return expected == _namespace;
   }
 
   Future<String> _directory() async {
@@ -1102,7 +1167,29 @@ class CinemaAndroidNAS {
   Future<Map<String, dynamic>> _pull(Map<String, dynamic> args) async {
     final expected = '${args['namespace']}';
     await _ensure(expected);
+    final hint = _pollHint;
+    final mayReuse =
+        args['forceScan'] != true &&
+        hint != null &&
+        hint.account == expected &&
+        hint.revision == args['revision'] &&
+        hint.age.elapsed < const Duration(seconds: 45);
+    if (mayReuse) {
+      try {
+        if (await _unchanged(hint.dir, expected, args['revision'])) {
+          return {
+            'notModified': true,
+            'revision': args['revision'],
+            'path': hint.dir,
+          };
+        }
+      } catch (_) {
+        _pollHint = null;
+        rethrow;
+      }
+    }
     final dir = await _directory();
+    if (expected != _namespace) _fail();
     final files = await _list(dir);
     final latest = <String, Map<String, dynamic>>{};
     for (final row in files) {
@@ -1131,6 +1218,21 @@ class CinemaAndroidNAS {
             .toList()
           ..sort((a, b) => a.first.compareTo(b.first));
     final revision = _digest(jsonEncode([expected, dir, metadata]));
+    _pollHint = null;
+    if (files.length > 600 &&
+        files.map((f) => f['name']).toSet().length == files.length) {
+      final page = (files.length + 199) ~/ 200;
+      final last = files.skip((page - 1) * 200);
+      _pollHint = (
+        account: expected,
+        dir: dir,
+        revision: revision,
+        page: page,
+        count: last.length,
+        proof: _boundary(files.take(200), last),
+        age: Stopwatch()..start(),
+      );
+    }
     if (args['revision'] == revision) {
       return {'notModified': true, 'revision': revision, 'path': dir};
     }

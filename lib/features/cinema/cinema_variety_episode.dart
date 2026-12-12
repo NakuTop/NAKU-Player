@@ -86,12 +86,15 @@ class CinemaShowEpisode {
           splitDays = <String>{},
           splitIssues = <String>{},
           wholeDays = <String>{};
-      var numbered = false;
+      var lastNumber = 0, lastDatedNumber = 0, lastKnownDay = '';
       final issueDays = <(String, String), Set<String>>{},
           dateIssues = <String, Set<String>>{};
       final sources = <(String, String), Set<String>>{},
           media = <(String, String), Set<String>>{};
+      final perSource = <(String, String), Map<String, Set<String>>>{};
       for (final (source, ep, x) in group) {
+        _unclearUploads[ep] = null;
+        _corroboratedUploads[ep] = null;
         if (x._rawDay.isNotEmpty &&
             x._rawIssue.isNotEmpty &&
             x._rawPart.isNotEmpty &&
@@ -105,7 +108,19 @@ class CinemaShowEpisode {
           continue;
         }
         if (x._rawIssue.isNotEmpty) {
-          numbered = true;
+          final n = int.parse(x._rawIssue);
+          if (x._rawPart.isNotEmpty && ep.url.isNotEmpty) {
+            ((perSource[(x._rawIssue, x._rawPart)] ??= {})[source] ??= {}).add(
+              ep.url.split('?').first,
+            );
+          }
+          if (n > lastNumber) lastNumber = n;
+          if (x._rawDay.isNotEmpty && n >= lastDatedNumber) {
+            if (n > lastDatedNumber || x._rawDay.compareTo(lastKnownDay) > 0) {
+              lastKnownDay = x._rawDay;
+            }
+            lastDatedNumber = n;
+          }
           if (!x._duplicate && ep.url.isNotEmpty) {
             final key = (x._rawIssue, x._rawPart);
             (sources[key] ??= {}).add(source);
@@ -119,16 +134,47 @@ class CinemaShowEpisode {
           wholeDays.add(x._rawDay);
         }
       }
-      if (!numbered) continue;
-      for (final (_, ep, x) in group) {
+      if (lastNumber == 0) continue;
+      for (final (source, ep, x) in group) {
         final key = (x._rawIssue, x._rawPart);
         if (x._rawSection == CinemaShowSection.main &&
             !x._duplicate &&
             (sources[key]?.length ?? 0) >= 2 &&
             (media[key]?.length ?? 0) >= 2)
           _corroboratedUploads[ep] = true;
-        if (x._rawSection != CinemaShowSection.main || x._ordinal != 0)
+        if (x._rawSection != CinemaShowSection.main) continue;
+        // Keep unknown dates available without duplicating a whole run of
+        // numbered halves. An official slot always supersedes this heuristic.
+        final newer =
+            lastDatedNumber == lastNumber &&
+            x._rawDay.compareTo(lastKnownDay) > 0;
+        if (x._rawIssue.isEmpty &&
+            x._rawDay.isNotEmpty &&
+            splitIssues.length >= 2 &&
+            !newer &&
+            !dateIssues.containsKey(x._rawDay) &&
+            (!wholeDays.contains(x._rawDay) ||
+                x._ordinal != 0 ||
+                x._rawPart.isNotEmpty)) {
+          _unclearUploads[ep] = true;
           continue;
+        }
+        // A sibling with duplicate cuts on the previous issue can indicate an
+        // isolated feed numbering editions as episodes. Keep it selectable.
+        if (x._rawPart.isNotEmpty &&
+            x._rawDay.isEmpty &&
+            RegExp(r'^第\d+期[上中下]$').hasMatch(x._normalized) &&
+            perSource[key]?.length == 1) {
+          final prior =
+              perSource[((int.parse(x._rawIssue) - 1).toString(), x._rawPart)];
+          if (prior != null &&
+              prior.containsKey(source) &&
+              prior.entries.any((e) => e.key != source && e.value.length > 1)) {
+            _unclearUploads[ep] = true;
+            continue;
+          }
+        }
+        if (x._ordinal != 0) continue;
         if (x._rawPart.isNotEmpty) {
           final issue = dateIssues[x._rawDay]?.singleOrNull;
           final known = issue != null && x._rawIssue.isEmpty
@@ -184,6 +230,7 @@ class CinemaShowEpisode {
       : null;
   bool get needsDuration => _resolved?.needsDuration == true;
   bool get official => _resolved?.slot != null;
+  double get broadcastSeconds => _resolved?.slot?.seconds ?? 0;
   String get day => _resolved?.slot?.day ?? _rawDay;
   String get part => _resolved?.slot?.part ?? _rawPart;
   String get issue => _resolved?.slot?.issue ?? _rawIssue;

@@ -167,6 +167,7 @@ class CinemaSourceHealth extends ChangeNotifier {
     if (_disposed) return;
     final key = _key(source, media), old = _records[_key(source, media)];
     if (media) _sampleNotes.remove(key);
+    if (media && (!ok || firstFrameMs != null)) _sustainedAt.remove(key);
     final failures = ok ? 0 : (old?.failures ?? 0) + 1;
     final delay = failures < 2
         ? 0
@@ -245,6 +246,17 @@ class CinemaSourceHealth extends ChangeNotifier {
     return '连接失败';
   }
 
+  // Only the current run's local evidence. Never infer continuity from a probe.
+  final _sustainedAt = <String, DateTime>{};
+  void sustainedPlayback(CinemaSource source) {
+    if (_disposed) return;
+    if (_sustainedAt.length >= 100) {
+      _sustainedAt.remove(_sustainedAt.keys.first);
+    }
+    _sustainedAt[_key(source, true)] = _now();
+    _notify();
+  }
+
   String connectionLabel(CinemaSource source, {bool media = false}) {
     final item = record(source, media: media);
     final note = media ? _sampleNotes[_key(source, true)] : null;
@@ -276,7 +288,12 @@ class CinemaSourceHealth extends ChangeNotifier {
         : item.latencyMs != null
         ? ' · ${item.latencyMs} ms'
         : '';
+    final sustained = media ? _sustainedAt[_key(source, true)] : null;
     final evidence = [
+      if (sustained != null &&
+          item.ok &&
+          _now().difference(sustained).inMinutes < 15)
+        '曾连续播放 2 分钟',
       if (media && item.playlistRead) '清单可读',
       if (media &&
           item.stage != null &&

@@ -100,6 +100,24 @@ func runHomePodAudioClockTests() throws {
 
     // A 144 ms producer burst can arrive while 100 ms of normal headroom
     // remains. Queue capacity/ceiling must not mistake it for stale audio.
+    for (settings, ceiling) in [(configuration, 0.0), (NakuAirPlaySender.systemCaptureBuffer, 24.0)] {
+        let recovery = NakuAirPlayDriftBuffer(configuration: settings)
+        for outage in 1...5 {
+            recovery.append(pcm(frames * (ceiling == 0 ? 3 : 24)))
+            for _ in 0..<30 { _ = recovery.read() }
+            try require(recovery.underruns == UInt64(outage), "starvation counted once per gap")
+            try require(recovery.headroomMs == min(ceiling, 8*Double(outage-1)), "bounded adaptive priming")
+        }
+        if ceiling > 0 {
+            recovery.append(pcm(frames*23))
+            for _ in 0..<5000 { recovery.append(pcm(frames)); _ = recovery.read() }
+            try require(recovery.headroomMs < ceiling && recovery.headroomMs > 0 && recovery.droppedFrames == 0,
+                        "stable input decays the target without trimming samples")
+        }
+        recovery.reset()
+        try require(recovery.headroomMs == 0, "headroom does not follow the next route")
+    }
+
     let wideBurst = NakuAirPlayDriftBuffer(configuration: NakuAirPlaySender.systemCaptureBuffer)
     wideBurst.append(pcm(4410))
     for tick in 0..<1800 {

@@ -474,7 +474,7 @@ public final class NakuAirPlaySender {
     private let pcmSource: NakuAirPlayDriftBuffer
     // Allow a short capture scheduling pause, plus room for the incoming burst.
     static let systemCaptureBuffer = NakuAirPlayDriftBuffer.Configuration(
-        targetMs: 152, maximumMs: 330, maxCorrectionPPM: 1000)
+        targetMs: 152, maximumMs: 330, maxCorrectionPPM: 1000, starvationHeadroomMs: 24)
     private var connection: RTSPConnection?, events: RTSPConnection?
     private var audioFD: Int32 = -1, controlFD: Int32 = -1, timingFD: Int32 = -1
     private var audioDest = sockaddr_in(), controlDest = sockaddr_in()

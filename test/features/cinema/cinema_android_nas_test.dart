@@ -145,12 +145,19 @@ class _Request implements HttpClientRequest {
     } else if (url.path.endsWith('/getHomeShare')) {
       result['data'] = {'path': '/home/alice'};
     } else if (url.path.endsWith('/getDirFileList')) {
-      final path = (jsonDecode(utf8.decode(bytes)) as Map)['path'] as String;
+      final params = jsonDecode(utf8.decode(bytes)) as Map;
+      final path = params['path'] as String;
+      final isSync = path.endsWith('/${transport.account}/');
+      final page = params['page'] as int;
       result['data'] = {
         'files': [
-          for (final name in ['NakuPlayer', 'sync-v1']) {'name': name},
+          if (!isSync)
+            for (final name in ['NakuPlayer', 'sync-v1']) {'name': name},
           if (path.endsWith('/sync-v1/')) {'name': transport.account},
-          for (final name in transport.files.keys) {'name': name},
+          if (isSync)
+            for (final name
+                in transport.files.keys.skip((page - 1) * 200).take(200))
+              {'name': name},
         ],
       };
     } else if (url.path.endsWith('/fileUpload')) {
@@ -680,6 +687,38 @@ void main() {
   );
 
   const revision = '11111111-1111-1111-1111-111111111111-000000000001.json';
+
+  test(
+    'checking immutable snapshot boundaries is cheap and sees a new page',
+    () async {
+      http.account = (await login())['namespace'] as String;
+      void fill(int first, int end) {
+        for (var i = first; i <= end; i++) {
+          http.files[revision.replaceFirst(
+                '000000000001.json',
+                '${i.toString().padLeft(12, '0')}.json',
+              )] =
+              '{"version":1}';
+        }
+      }
+
+      fill(1, 1000);
+      final first =
+          await nas.invoke('syncPull', {'namespace': http.account}) as Map;
+      final args = {'namespace': http.account, 'revision': first['revision']};
+      http.requests.clear();
+      expect((await nas.invoke('syncPull', args))['notModified'], true);
+      expect(
+        http.requests.where((r) => r.url.path.endsWith('/getDirFileList')),
+        hasLength(3),
+      );
+      fill(1001, 1001);
+      expect(
+        (await nas.invoke('syncPull', args))['revision'],
+        isNot(first['revision']),
+      );
+    },
+  );
 
   test(
     'QR header session reads back and pulls without exposing its token in the URL',

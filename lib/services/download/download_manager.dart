@@ -22,6 +22,7 @@ import 'package:kazumi/services/platform/secure_bookmark_service.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:path/path.dart' as path;
 import 'package:kazumi/services/download/download_integrity.dart';
+import 'package:kazumi/services/download/hls_storage_timeline.dart';
 import 'package:kazumi/services/download/download_catalog.dart';
 
 class _NotM3u8Exception implements Exception {
@@ -651,19 +652,45 @@ class DownloadManager implements IDownloadManager {
         task.cancelToken,
       );
 
-      episode.totalSegments = segments.length;
+      final audioDir = path.join(episodeDir, 'audio');
+      final audio = audioUrl == null
+          ? null
+          : await _prepareAudio(
+              audioUrl,
+              audioDir,
+              httpHeaders,
+              task.cancelToken,
+            );
+      final timeline = HlsStorageTimeline(
+        [for (final segment in segments) segment.duration],
+        [
+          if (audio != null)
+            for (final segment in audio.segments) segment.duration,
+        ],
+      );
+      String filePath(int id) {
+        final isAudio = id >= segments.length;
+        final index = isAudio ? id - segments.length : id;
+        return path.join(
+          isAudio ? audioDir : episodeDir,
+          'seg_${index.toString().padLeft(5, '0')}.ts',
+        );
+      }
+
+      episode.totalSegments = timeline.order.length;
       episode.downloadedSegments = 0;
+      episode.storedSeconds = 0;
       _notifyProgress(task.recordKey, task.episodeNumber, episode);
       final existingSegments = <int>{};
       var existingBytes = 0;
-      for (int i = 0; i < segments.length; i++) {
-        final segFile = File(
-          path.join(episodeDir, 'seg_${i.toString().padLeft(5, '0')}.ts'),
-        );
+      for (final i in timeline.order) {
+        if (task.isPaused || task.cancelToken.isCancelled) return;
+        final segFile = File(filePath(i));
         if (await segFile.exists()) {
           final segmentBytes = await segFile.length();
           if (segmentBytes <= 0) continue;
           existingSegments.add(i);
+          episode.storedSeconds = timeline.markStored(i);
           episode.downloadedSegments++;
           existingBytes += segmentBytes;
         }
@@ -675,7 +702,7 @@ class DownloadManager implements IDownloadManager {
       _notifyProgress(task.recordKey, task.episodeNumber, episode);
 
       final pendingIndices = <int>[];
-      for (int i = 0; i < segments.length; i++) {
+      for (final i in timeline.order) {
         if (!existingSegments.contains(i)) {
           pendingIndices.add(i);
         }
@@ -691,14 +718,18 @@ class DownloadManager implements IDownloadManager {
             !task.cancelToken.isCancelled) {
           final idx = pendingIndices[nextIndex++];
           try {
+            final segment = idx < segments.length
+                ? segments[idx]
+                : audio!.segments[idx - segments.length];
             final bytes = await _downloadSegmentWithRetry(
-              segments[idx].uri,
-              path.join(episodeDir, 'seg_${idx.toString().padLeft(5, '0')}.ts'),
+              segment.uri,
+              filePath(idx),
               httpHeaders,
               task.cancelToken,
-              byteRange: segments[idx].byteRange,
+              byteRange: segment.byteRange,
             );
             if (task.isPaused || task.cancelToken.isCancelled) return;
+            episode.storedSeconds = timeline.markStored(idx);
             sessionBytes += bytes;
             episode.downloadedSegments++;
             episode.totalBytes = existingBytes + sessionBytes;
@@ -747,20 +778,11 @@ class DownloadManager implements IDownloadManager {
       final finalVideoBytes = await calculateM3u8VideoBytes(episodeDir);
       var localPath = m3u8Path;
       var extraBytes = 0;
-      if (audioUrl != null) {
-        extraBytes = await _cacheAudio(
-          audioUrl,
-          path.join(episodeDir, 'audio'),
-          httpHeaders,
-          task.cancelToken,
-          onProgress: (done, total) {
-            episode.totalSegments = segments.length + total;
-            episode.downloadedSegments = segments.length + done;
-            episode.progressPercent =
-                episode.downloadedSegments / episode.totalSegments;
-            _notifyProgress(task.recordKey, task.episodeNumber, episode);
-          },
-        );
+      if (audio != null) {
+        await File(
+          path.join(audioDir, 'playlist.m3u8'),
+        ).writeAsString(audio.playlist);
+        extraBytes = await calculateM3u8VideoBytes(audioDir);
         localPath = path.join(episodeDir, 'master.m3u8');
         await File(localPath).writeAsString(
           '#EXTM3U\n#EXT-X-VERSION:7\n'
@@ -777,10 +799,9 @@ class DownloadManager implements IDownloadManager {
       episode.progressPercent = 1.0;
       episode.completedAt = DateTime.now();
       episode.totalBytes =
-          (finalVideoBytes > 0
-              ? finalVideoBytes
-              : existingBytes + sessionBytes) +
-          extraBytes;
+          finalVideoBytes > 0 && (audio == null || extraBytes > 0)
+          ? finalVideoBytes + extraBytes
+          : existingBytes + sessionBytes;
       _notifyProgress(task.recordKey, task.episodeNumber, episode);
 
       KazumiLogger().i(
@@ -1307,13 +1328,12 @@ class DownloadManager implements IDownloadManager {
     return files;
   }
 
-  Future<int> _cacheAudio(
+  Future<({List<M3u8Segment> segments, String playlist})> _prepareAudio(
     String url,
     String directory,
     Map<String, String> headers,
-    CancelToken token, {
-    required void Function(int, int) onProgress,
-  }) async {
+    CancelToken token,
+  ) async {
     var content = await _fetchM3u8(url, headers, token);
     for (
       var depth = 0;
@@ -1347,34 +1367,15 @@ class DownloadManager implements IDownloadManager {
       headers,
       token,
     );
-    var bytes = 0;
-    onProgress(0, segments.length);
-    for (var i = 0; i < segments.length; i++) {
-      if (token.isCancelled) throw const FormatException('下载已暂停');
-      final file = File(
-        path.join(directory, 'seg_${i.toString().padLeft(5, '0')}.ts'),
-      );
-      if (!await file.exists() || await file.length() == 0) {
-        await _downloadSegmentWithRetry(
-          segments[i].uri,
-          file.path,
-          headers,
-          token,
-          byteRange: segments[i].byteRange,
-        );
-      }
-      bytes += await file.length();
-      onProgress(i + 1, segments.length);
-    }
-    await File(path.join(directory, 'playlist.m3u8')).writeAsString(
-      M3u8Parser.buildLocalM3u8(
+    return (
+      segments: segments,
+      playlist: M3u8Parser.buildLocalM3u8(
         segments,
         targetDuration: playlist.targetDuration,
         keyUriToLocal: keys,
         initializationToLocal: init,
       ),
     );
-    return bytes;
   }
 
   Future<void> _downloadFile(

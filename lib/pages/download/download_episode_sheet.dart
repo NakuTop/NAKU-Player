@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:kazumi/features/cinema/cinema_theme.dart';
+import 'package:kazumi/features/cinema/cinema_offline_window.dart';
 import 'package:scrollview_observer/scrollview_observer.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
@@ -20,11 +21,13 @@ class DownloadEpisodeGroup {
     required this.labels,
     required this.urls,
     this.queuedUrls = const {},
+    this.offlineWindow,
   });
   final String name;
   final List<String> labels;
   final List<String> urls;
   final Set<String> queuedUrls;
+  final CinemaOfflineWindow? offlineWindow;
 }
 
 Set<String> queuedDownloadUrls(DownloadRecord? record) => {
@@ -129,6 +132,7 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
   final Set<int> _selected = {};
   bool _submitting = false;
   bool _didJump = false;
+  bool _prepared = false;
   final _observer = GridObserverController();
   String? _error;
   DownloadEpisodeGroup get group => widget.groups[_group];
@@ -164,12 +168,15 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
         if (!group.queuedUrls.contains(group.urls[i])) i,
     ];
     final queuedCount = group.urls.length - selectable.length;
+    final window = group.offlineWindow;
+    final section = window?.section?.label;
     final allSelected =
         selectable.isNotEmpty && _selected.length == selectable.length;
     return LayoutBuilder(
       builder: (context, constraints) {
         final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
-        final minHeight = widget.groups.length > 1 ? 344 : 280;
+        final minHeight =
+            (widget.groups.length > 1 ? 344 : 280) + (window == null ? 0 : 48);
         final minSize = (minHeight * math.max(1, scale) / constraints.maxHeight)
             .clamp(0.3, 1.0);
         return DraggableScrollableSheet(
@@ -198,9 +205,11 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
               children: [
                 MaterialBottomSheetHeader(
                   title: '下载选集',
-                  description:
-                      '${widget.title} · 共 ${group.urls.length} 集'
-                      '${queuedCount > 0 ? ' · 已添加 $queuedCount 集' : ''}',
+                  description: _prepared && window != null
+                      ? '已选 ${_selected.length} 集 · 约 ${window.minutes} 分钟'
+                            '${window.already > 0 ? '（含已添加 ${window.already} 集）' : ''}'
+                      : '${widget.title} · 共 ${group.urls.length} 集'
+                            '${queuedCount > 0 ? ' · 已添加 $queuedCount 集' : ''}',
                   onClose: _submitting
                       ? null
                       : () => Navigator.of(context).pop(),
@@ -233,6 +242,7 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
                               if (value == null) return;
                               setState(() {
                                 _group = value;
+                                _prepared = false;
                                 _selected.clear();
                                 _error = null;
                               });
@@ -240,6 +250,37 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
                                 scrollController.jumpTo(0);
                               }
                             },
+                    ),
+                  ),
+                if (window != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton.icon(
+                        onPressed: _submitting
+                            ? null
+                            : () {
+                                setState(() {
+                                  _selected
+                                    ..clear()
+                                    ..addAll(window.indexes);
+                                  _prepared = true;
+                                  _error = null;
+                                });
+                                if (window.indexes.isNotEmpty &&
+                                    scrollController.hasClients) {
+                                  _observer.jumpTo(
+                                    index: window.indexes.first,
+                                    isFixedHeight: true,
+                                  );
+                                }
+                              },
+                        icon: const Icon(Icons.schedule_rounded, size: 18),
+                        label: Text(
+                          section == null ? '准备约 2 小时' : '$section · 准备约 2 小时',
+                        ),
+                      ),
                     ),
                   ),
                 Expanded(
@@ -267,6 +308,7 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
                           onTap: queued || _submitting
                               ? null
                               : () => setState(() {
+                                  _prepared = false;
                                   if (!_selected.remove(index)) {
                                     _selected.add(index);
                                   }
@@ -299,6 +341,7 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
                           onPressed: selectable.isEmpty || _submitting
                               ? null
                               : () => setState(() {
+                                  _prepared = false;
                                   _selected.clear();
                                   if (!allSelected) {
                                     _selected.addAll(selectable);
@@ -349,7 +392,8 @@ class _EpisodeDownloadPickerState extends State<EpisodeDownloadPicker> {
       _error = null;
     });
     try {
-      final indexes = _selected.toList()..sort();
+      final indexes = _selected.toList();
+      if (!_prepared) indexes.sort();
       final count = await widget.onDownload(_group, indexes);
       if (!mounted) return;
       final messenger = ScaffoldMessenger.maybeOf(context);

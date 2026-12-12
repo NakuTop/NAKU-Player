@@ -68,7 +68,56 @@ class _Timeline implements CinemaDanmakuTimeline {
   void close() {}
 }
 
+class _SlowTimeline extends _Timeline {
+  final response = Completer<CinemaDanmakuWindow>();
+  @override
+  Future<CinemaDanmakuWindow> window(double at, {CancelToken? cancelToken}) =>
+      response.future;
+}
+
 void main() {
+  test(
+    'a ready window is paintable before a delayed platform and final merge deduplicates',
+    () async {
+      final delayed = _SlowTimeline();
+      final combined = CinemaCombinedDanmakuTimeline()
+        ..add('qq', selection('qq', [], timeline: delayed))
+        ..add('renren', selection('renren', [comment(505, '先发')]))
+        ..select({'qq', 'renren'});
+      addTearDown(combined.close);
+      final preview = Completer<CinemaDanmakuWindow>();
+      final all = combined.window(500, onPartial: preview.complete);
+      expect(
+        (await preview.future.timeout(
+          const Duration(seconds: 2),
+        )).entries.single.message,
+        '先发',
+      );
+      delayed.response.complete(
+        CinemaDanmakuWindow([comment(505, '先发'), comment(507, '后到')], 470, 650),
+      );
+      final merged = await all;
+      expect(merged.entries.map((e) => e.message), ['先发', '后到']);
+      expect(merged.partial, isFalse);
+    },
+  );
+  test('cancelled window cannot paint after seeking', () async {
+    final delayed = _SlowTimeline(), cancel = CancelToken();
+    final combined = CinemaCombinedDanmakuTimeline()
+      ..add('qq', selection('qq', [], timeline: delayed))
+      ..add('renren', selection('renren', [comment(505, '旧窗口')]))
+      ..select({'qq', 'renren'});
+    addTearDown(combined.close);
+    final all = combined.window(
+      500,
+      cancelToken: cancel,
+      onPartial: (_) => fail('old window'),
+    );
+    cancel.cancel();
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    delayed.response.complete(CinemaDanmakuWindow([], 470, 650));
+    await expectLater(all, throwsA(isA<DioException>()));
+  });
   test(
     'regional rejection remains distinct and does not cancel another selected source',
     () async {

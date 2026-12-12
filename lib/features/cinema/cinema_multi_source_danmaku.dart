@@ -400,6 +400,7 @@ class CinemaCombinedDanmakuTimeline implements CinemaDanmakuTimeline {
   Future<CinemaDanmakuWindow> window(
     double position, {
     CancelToken? cancelToken,
+    void Function(CinemaDanmakuWindow)? onPartial,
   }) async {
     void check() {
       if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
@@ -410,8 +411,73 @@ class CinemaCombinedDanmakuTimeline implements CinemaDanmakuTimeline {
     final start = math.max(0.0, position - 30),
         end = math.max(0.0, position) + 150;
     final ids = _sources.keys.where(_selected.contains).toList();
+    bool needsRead(String id) {
+      final cached = _windows[id], timeline = _sources[id]?.timeline;
+      return timeline != null &&
+          (cached == null ||
+              cached.partial ||
+              position < cached.start ||
+              position >= cached.end - 30 && cached.end < timeline.endSeconds);
+    }
+
+    // Cached windows should never wait in line behind two slow network reads.
+    ids.sort((a, b) => (needsRead(a) ? 1 : 0).compareTo(needsRead(b) ? 1 : 0));
     final rows = <_Comment>[];
     var cursor = 0, failed = 0;
+    Future<CinemaDanmakuWindow> materialize(
+      List<_Comment> input,
+      bool partial,
+    ) async {
+      final merged = input.length >= 512
+          ? await compute(_merge, input)
+          : _merge(input);
+      return CinemaDanmakuWindow(
+        [
+          for (final row in merged)
+            DanmakuEntry(
+              time: row.time,
+              message: row.message,
+              color: Color(row.color),
+              type: row.type,
+              source: row.source,
+            ),
+        ],
+        start,
+        end,
+        partial: partial,
+      );
+    }
+
+    // Coalesce bursts and allow at most one speculative merge at a time.
+    Timer? debounce;
+    var done = false, merging = false;
+    void publishSoon() {
+      if (onPartial == null ||
+          done ||
+          merging ||
+          rows.isEmpty ||
+          debounce != null) {
+        return;
+      }
+      debounce = Timer(const Duration(milliseconds: 80), () async {
+        debounce = null;
+        if (done || _closed || cancelToken?.isCancelled == true) return;
+        final length = rows.length;
+        merging = true;
+        try {
+          final preview = await materialize(List.of(rows), true);
+          if (!done && !_closed && cancelToken?.isCancelled != true) {
+            onPartial(preview);
+          }
+        } on Exception {
+          // A speculative refresh must never abort the final window.
+        } finally {
+          merging = false;
+          if (length != rows.length) publishSoon();
+        }
+      });
+    }
+
     Future<void> worker() async {
       while (cursor < ids.length) {
         check();
@@ -419,10 +485,7 @@ class CinemaCombinedDanmakuTimeline implements CinemaDanmakuTimeline {
         List<DanmakuEntry> entries;
         if (selection.timeline case final timeline?) {
           var cached = _windows[id];
-          if (cached == null ||
-              position < cached.start ||
-              (position >= cached.end - 30 &&
-                  cached.end < timeline.endSeconds)) {
+          if (needsRead(id)) {
             try {
               cached = await timeline
                   .window(position, cancelToken: cancelToken)
@@ -453,30 +516,22 @@ class CinemaCombinedDanmakuTimeline implements CinemaDanmakuTimeline {
           ));
         }
         counts[id] = count;
+        if (count > 0) publishSoon();
       }
     }
 
-    await Future.wait(List.generate(math.min(2, ids.length), (_) => worker()));
+    try {
+      await Future.wait(
+        List.generate(math.min(3, ids.length), (_) => worker()),
+      );
+      check();
+    } finally {
+      done = true;
+      debounce?.cancel();
+    }
+    final window = await materialize(rows, failed > 0);
     check();
-    final merged = rows.length >= 512
-        ? await compute(_merge, rows)
-        : _merge(rows);
-    check();
-    return CinemaDanmakuWindow(
-      [
-        for (final row in merged)
-          DanmakuEntry(
-            time: row.time,
-            message: row.message,
-            color: Color(row.color),
-            type: row.type,
-            source: row.source,
-          ),
-      ],
-      start,
-      end,
-      partial: failed > 0,
-    );
+    return window;
   }
 
   @override

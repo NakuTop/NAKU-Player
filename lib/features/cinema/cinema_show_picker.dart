@@ -12,6 +12,39 @@ class CinemaShowChoice {
   final CinemaPlaybackCandidate candidate;
   final CinemaShowEpisode info;
   String label = '';
+  String broadcastDay = '';
+  String broadcastIssue = '';
+}
+
+String? cinemaLatestSourceMain(List<CinemaShowChoice> rows) {
+  CinemaShowChoice? numbered, dated;
+  int half(CinemaShowChoice item) =>
+      const ['', '上', '中', '下'].indexOf(item.info.part);
+  for (final row in rows) {
+    if (row.info.section != CinemaShowSection.main) continue;
+    final day = row.broadcastDay, issue = int.tryParse(row.broadcastIssue);
+    if (day.isNotEmpty &&
+        (dated == null ||
+            day.compareTo(dated.broadcastDay) > 0 ||
+            day == dated.broadcastDay && half(row) > half(dated))) {
+      dated = row;
+    }
+    if (issue != null &&
+        (numbered == null ||
+            issue > int.parse(numbered.broadcastIssue) ||
+            issue == int.parse(numbered.broadcastIssue) &&
+                half(row) > half(numbered))) {
+      numbered = row;
+    }
+  }
+  if (numbered != null &&
+      (numbered.broadcastDay.isEmpty ||
+          dated == null ||
+          dated.broadcastIssue.isNotEmpty ||
+          dated.broadcastDay.compareTo(numbered.broadcastDay) <= 0)) {
+    return numbered.label;
+  }
+  return dated == null ? null : dated.broadcastDay + dated.info.part;
 }
 
 /// The selected section in guide order, independent of the active media route.
@@ -160,10 +193,12 @@ class CinemaShowGuide {
             (days[coordinate(row, issue)] ?? clipDays[coordinate(row, issue)])
                 ?.singleOrNull;
         if (inferred != null &&
-            (issues[coordinate(row, inferred)] ??
-                        clipIssues[coordinate(row, inferred)])
-                    ?.singleOrNull ==
-                issue)
+            (x.section == CinemaShowSection.main &&
+                    days[coordinate(row, issue)]?.length == 1 ||
+                (issues[coordinate(row, inferred)] ??
+                            clipIssues[coordinate(row, inferred)])
+                        ?.singleOrNull ==
+                    issue))
           day = inferred;
       } else if (issue.isEmpty) {
         final inferred =
@@ -176,6 +211,8 @@ class CinemaShowGuide {
                 day)
           issue = inferred;
       }
+      row.broadcastIssue = issue;
+      row.broadcastDay = day;
       final unnamed = day.isEmpty && issue.isEmpty;
       final label = x.section == CinemaShowSection.other || x.edition == '未标版本'
           ? row.candidate.episode.url
@@ -230,6 +267,7 @@ class CinemaShowGuide {
     List<CinemaTitle> titles,
     CinemaSource Function(CinemaTitle) source, {
     int? road,
+    bool classify = true,
   }) {
     final revisions = [
       for (final title in titles) CinemaShowCalendar.of(title)?.revision ?? 0,
@@ -238,7 +276,7 @@ class CinemaShowGuide {
         listEquals(_revisions, revisions) &&
         _road == road)
       return _rows;
-    if (!listEquals(_titles, titles))
+    if (classify && !listEquals(_titles, titles))
       CinemaShowEpisode.classifyUnclearUploads(titles);
     _revisions = revisions;
     _titles = List.of(titles);
@@ -368,12 +406,14 @@ class CinemaShowPicker extends StatefulWidget {
     this.reverse = false,
     this.current,
     this.initialSection = CinemaShowSection.main,
+    this.onSectionChanged,
   });
   final List<CinemaShowChoice> choices;
   final ValueChanged<CinemaShowPlaylist> select;
   final bool reverse;
   final CinemaPlaybackCandidate? current;
   final CinemaShowSection initialSection;
+  final ValueChanged<CinemaShowSection?>? onSectionChanged;
   @override
   State<CinemaShowPicker> createState() => _CinemaShowPickerState();
 }
@@ -383,6 +423,38 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
   String _query = '';
   final _input = TextEditingController();
   final _scroll = ScrollController();
+  List<Key> _visibleKeys = const [];
+  (CinemaShowSection?, String, bool, double)? _visibleFilter;
+  double _rowHeight = 48;
+
+  // Sources arrive independently. Anchor to a broadcast, not a route URL or
+  // a list index, so an earlier issue appearing does not move the TV cursor.
+  void _preserveViewport(List<Key> keys, Map<Key, int> positions, String q) {
+    final filter = (_section, q, widget.reverse, _rowHeight);
+    final previous = _visibleKeys;
+    final unchanged = filter == _visibleFilter;
+    _visibleFilter = filter;
+    if (unchanged && listEquals(previous, keys)) return;
+    _visibleKeys = keys;
+    if (!unchanged || previous.isEmpty || !_scroll.hasClients) return;
+    final offset = _scroll.offset;
+    if (offset <= 0 || _scroll.position.isScrollingNotifier.value) return;
+    final index = (offset / _rowHeight).floor();
+    if (index >= previous.length) return;
+    final next = positions[previous[index]];
+    if (next == null || next == index) return;
+    final wanted = offset + (next - index) * _rowHeight;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          !_scroll.hasClients ||
+          !identical(keys, _visibleKeys) ||
+          _scroll.offset != offset ||
+          _scroll.position.isScrollingNotifier.value)
+        return;
+      _scroll.jumpTo(wanted.clamp(0.0, _scroll.position.maxScrollExtent));
+    });
+  }
+
   @override
   void dispose() {
     _input.dispose();
@@ -400,11 +472,16 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
             row.info.sameClip(selected));
   }
 
+  void _setSection(CinemaShowSection? section) {
+    _section = section;
+    widget.onSectionChanged?.call(section);
+  }
+
   void _locate(CinemaShowChoice row) {
     _input.clear();
     setState(() {
       _query = '';
-      _section = row.info.section;
+      _setSection(row.info.section);
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
@@ -414,7 +491,7 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
       final i = group.indexOf(row);
       if (i < 0) return;
       _scroll.jumpTo(
-        ((widget.reverse ? group.length - 1 - i : i) * 48.0).clamp(
+        ((widget.reverse ? group.length - 1 - i : i) * _rowHeight).clamp(
           0.0,
           _scroll.position.maxScrollExtent,
         ),
@@ -444,6 +521,21 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
     });
     final rows = (widget.reverse ? matches.toList().reversed : matches)
         .toList();
+    _rowHeight = (MediaQuery.textScalerOf(context).scale(16) * 2 + 16).clamp(
+      48.0,
+      124.0,
+    );
+    final keys = <Key>[
+      for (final row in rows)
+        ValueKey((
+          row.info.section,
+          row.info.edition,
+          row.info.part,
+          row.label,
+        )),
+    ];
+    final positions = {for (final (i, key) in keys.indexed) key: i};
+    _preserveViewport(keys, positions, q);
     final current = widget.current == null
         ? null
         : widget.choices.where(_isCurrent).firstOrNull;
@@ -466,7 +558,7 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
                     ),
             ),
             onChanged: (v) => setState(() {
-              if (_query.isEmpty && v.isNotEmpty) _section = null;
+              if (_query.isEmpty && v.isNotEmpty) _setSection(null);
               _query = v;
             }),
           ),
@@ -476,14 +568,14 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
               ChoiceChip(
                 label: const Text('全部'),
                 selected: type == null,
-                onSelected: (_) => setState(() => _section = null),
+                onSelected: (_) => setState(() => _setSection(null)),
               ),
               for (final s in CinemaShowSection.values)
                 if (available.contains(s))
                   ChoiceChip(
                     label: Text(s.label),
                     selected: type == s,
-                    onSelected: (_) => setState(() => _section = s),
+                    onSelected: (_) => setState(() => _setSection(s)),
                   ),
             ],
           ),
@@ -496,16 +588,18 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
             )
           else
             SizedBox(
-              height: (rows.length * 48.0).clamp(48.0, 288.0),
+              height: (rows.length * _rowHeight).clamp(_rowHeight, 288.0),
               child: Material(
                 type: MaterialType.transparency,
                 child: ListView.builder(
                   key: ValueKey((type, q)),
                   controller: _scroll,
                   primary: false,
-                  itemExtent: 48,
+                  itemExtent: _rowHeight,
+                  findChildIndexCallback: (key) => positions[key],
                   itemCount: rows.length,
                   itemBuilder: (_, i) => ListTile(
+                    key: keys[i],
                     selected: identical(rows[i], current),
                     title: Text(
                       rows[i].label,

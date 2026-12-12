@@ -15,18 +15,22 @@ class CinemaHlsProbeResource {
     this.encryption, {
     this.start = 0,
     this.length,
+    this.startSeconds = 0,
+    this.durationSeconds,
   });
   final Uri uri;
   final CinemaHlsProbeEncryption? encryption;
   final int start;
   final int? length;
+  final double startSeconds;
+  final double? durationSeconds;
   int sampleLength(int limit) =>
       length == null || length! > limit ? limit : length!;
   String range(int limit) => 'bytes=$start-${start + sampleLength(limit) - 1}';
 }
 
 ({CinemaHlsProbeResource media, CinemaHlsProbeResource? initialization})
-cinemaHlsProbeSample(String manifest, Uri base) {
+cinemaHlsProbeSample(String manifest, Uri base, {int atSeconds = 0}) {
   var sequence =
       BigInt.tryParse(
         RegExp(r'#EXT-X-MEDIA-SEQUENCE:(\d+)').firstMatch(manifest)?[1] ?? '0',
@@ -100,6 +104,8 @@ cinemaHlsProbeSample(String manifest, Uri base) {
       encryption(map: map),
       start: start,
       length: length,
+      startSeconds: map ? 0 : time,
+      durationSeconds: map ? null : segmentDuration,
     );
   }
 
@@ -137,7 +143,10 @@ cinemaHlsProbeSample(String manifest, Uri base) {
                     end * 1e6 <= ad.end.inMicroseconds + .5,
               ) ??
               false);
-      if (!gap && !isConfirmedAd) {
+      if (atSeconds > 0 && end <= time) {
+        throw const FormatException('无法确认续播片段时间');
+      }
+      if (!gap && !isConfirmedAd && (atSeconds <= 0 || end > atSeconds)) {
         return (media: resource(line, range), initialization: initialization);
       }
       // A missing segment may have a placeholder URI. Only retain a valid

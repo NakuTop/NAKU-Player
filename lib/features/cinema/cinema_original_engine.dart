@@ -95,6 +95,11 @@ class CinemaOriginalEngine {
   // File membership belongs to the infohash. Consecutive episodes can use
   // it after re-registering the torrent; peer health is checked per playback.
   final _manifests = <String, List<OriginalFile>>{};
+
+  /// Read-only metadata already obtained during a user-initiated playback.
+  /// Detail searches must never start the engine or add a torrent.
+  List<OriginalFile>? cachedManifest(String hash) =>
+      _manifests[hash.toLowerCase()];
   final _healthy = <(int, String), ({DateTime at, Duration ready})>{};
 
   final _changes = <String, Future<void>>{};
@@ -439,7 +444,7 @@ class CinemaOriginalEngine {
             if (files.isNotEmpty && files.length <= 400) {
               if (_manifests.length >= 32)
                 _manifests.remove(_manifests.keys.first);
-              _manifests[hash] = files;
+              _manifests[hash] = List.unmodifiable(files);
             }
             final file = originalMainFile(matches.work, edition, files);
             if (file == null) throw const FormatException('此版本没有能确认的正片或集数');

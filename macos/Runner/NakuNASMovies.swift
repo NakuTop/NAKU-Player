@@ -1039,18 +1039,44 @@ actor NASMovieSession {
         }
         return path
     }
-    func syncList(path: String) async throws -> [[String:Any]] {
-        let attempt=generation
-        var rows=[[String:Any]](),page=1
-        while page <= 100 {
+    private func syncPage(_ path: String, _ page: Int, _ attempt: Int) async throws -> [[String:Any]] {
             let r=try await fileJSON("v1/filemgr/getDirFileList",method:"POST",body:["path":path+"/","isOnlyFolder":false,"as_dir":false,"limit":200,"page":page,"reverse":false,"sort_type":1])
             guard attempt == generation else { throw NASMovieError.expired }
             guard let d=r["data"] as? [String:Any],let files=d["files"] as? [[String:Any]] else { throw NASMovieError.response }
+            guard files.count <= 200 else { throw NASMovieError.response }
+            return files
+    }
+    func syncList(path: String) async throws -> [[String:Any]] {
+        let attempt=generation
+        var rows=[[String:Any]]()
+        for page in 1...1000 {
+            let files=try await syncPage(path,page,attempt)
+            if rows.count >= 200 && files.count == 200,
+               rows[rows.count-200]["name"] as? String == files[0]["name"] as? String,
+               rows.last?["name"] as? String == files.last?["name"] as? String { throw NASMovieError.response }
             rows += files
             if files.count < 200 { return rows }
-            page += 1
         }
         throw NASMovieError.response
+    }
+
+    private var pollHint: (generation:Int, account:String, dir:String, revision:String, page:Int, count:Int, proof:Data, until:TimeInterval)?
+    private func boundary(_ rows:[[String:Any]]) throws -> Data {
+        let fields=["name","size","file_size","modify_time","mtime"]
+        let data=try JSONSerialization.data(withJSONObject:rows.map { row in fields.map { String(describing:row[$0] ?? "") } })
+        return Data(SHA256.hash(data:data))
+    }
+    private func unchangedSyncDirectory(_ expected:String, _ revision:String?) async throws -> String? {
+        guard let h=pollHint,h.generation == generation,h.account == expected,h.revision == revision,
+              h.until > ProcessInfo.processInfo.systemUptime else { return nil }
+        let first=try await syncPage(h.dir,1,h.generation)
+        let last=try await syncPage(h.dir,h.page,h.generation)
+        guard first.count == 200,last.count == h.count,try boundary(first+last) == h.proof else { return nil }
+        if last.count == 200 {
+            let tail=try await syncPage(h.dir,h.page+1,h.generation)
+            if !tail.isEmpty { return nil }
+        }
+        return h.dir
     }
     func syncRead(path: String, expectedGeneration: Int? = nil) async throws -> Data {
         let attempt=generation
@@ -1142,9 +1168,13 @@ actor NASMovieSession {
             return try await operation()
         }
     }
-    func syncPull(expected: String, knownRevision: String? = nil, knownSnapshots: [String]? = nil) async throws -> [String:Any] {
+    func syncPull(expected: String, knownRevision: String? = nil, knownSnapshots: [String]? = nil, forceScan: Bool = false) async throws -> [String:Any] {
         try await withSyncSession(expected:expected) {
-            try await pullSyncFiles(expected:expected,knownRevision:knownRevision,knownSnapshots:knownSnapshots)
+            if !forceScan,let revision=knownRevision,
+               let dir=try await unchangedSyncDirectory(expected,revision) {
+                return ["notModified":true,"revision":revision,"path":dir]
+            }
+            return try await pullSyncFiles(expected:expected,knownRevision:knownRevision,knownSnapshots:knownSnapshots)
         }
     }
     private func pullSyncFiles(expected: String, knownRevision: String?, knownSnapshots: [String]?) async throws -> [String:Any] {
@@ -1167,6 +1197,13 @@ actor NASMovieSession {
         }
         let fingerprint=try JSONSerialization.data(withJSONObject:[expected,dir,metadata])
         let revision=SHA256.hash(data:fingerprint).map{String(format:"%02x",$0)}.joined()
+        pollHint=nil
+        if files.count > 600 && Set(files.compactMap{$0["name"] as? String}).count == files.count {
+            let page=(files.count+199)/200
+            let last=files.dropFirst((page-1)*200)
+            let proof=try boundary(Array(files.prefix(200))+Array(last))
+            pollHint=(attempt,expected,dir,revision,page,last.count,proof,ProcessInfo.processInfo.systemUptime+45)
+        }
         if knownRevision == revision { return ["notModified":true,"revision":revision,"path":dir] }
         var wanted=metadata.map{$0[0]},snapshots: [String]?
         if let knownSnapshots,knownSnapshots.count <= 100,
@@ -1594,7 +1631,7 @@ final class NakuNASMovies {
                 case "autoConnect": value=try await session.autoConnect(expected:args["namespace"] as? String ?? "",force:args["force"] as? Bool ?? false)
                 case "pairingIdentity": value=try await session.pairingIdentity(code:args["code"] as? String ?? "")
                 case "homeDisplayAuthorize": value=await session.homeDisplayAuthorize(force:args["force"] as? Bool == true)
-                case "syncPull": value=try await session.syncPull(expected:args["namespace"] as? String ?? "",knownRevision:args["revision"] as? String,knownSnapshots:args["snapshots"] as? [String])
+                case "syncPull": value=try await session.syncPull(expected:args["namespace"] as? String ?? "",knownRevision:args["revision"] as? String,knownSnapshots:args["snapshots"] as? [String],forceScan:args["forceScan"] as? Bool ?? false)
                 case "syncPush": value=try await session.syncPush(expected:args["namespace"] as? String ?? "",device:args["device"] as? String ?? "",sequence:args["sequence"] as? Int ?? 0,document:args["document"] as? String ?? "")
                 case "restoreAt": value=try await session.restoreAt(address:args["address"] as? String ?? "",expected:args["namespace"] as? String ?? "",remember:args["remember"] as? Bool ?? true)
                 case "connectionInfo": value=try await session.connectionInfo(expected:args["namespace"] as? String,refresh:args["refresh"] as? Bool ?? false)

@@ -45,6 +45,26 @@ bool cinemaSustainableStartup(
       speed >= minimumMbps * rate;
 }
 
+/// In a full-HD race the overall deadline only applies to unresolved starts.
+/// A healthy substantial sample wins immediately. A smaller or borderline
+/// read leaves a short opportunity for an already-running peer.
+Duration? cinemaFullHDComparisonWindow(
+  CinemaMediaProbeResult result, {
+  double playbackRate = 1,
+}) {
+  if (result.confirmedQualityTier != 1080 ||
+      !cinemaSustainableStartup(result, playbackRate: playbackRate)) {
+    return null;
+  }
+  final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
+  final bitrate = result.bitrate ?? 0;
+  final strongMbps = bitrate > 0 ? bitrate * 2 / 1000000 : 12.0;
+  if (result.sampleBytes >= 192 * 1024 && result.mbps! >= strongMbps * rate) {
+    return Duration.zero;
+  }
+  return Duration(milliseconds: (result.routeMs * .3).round().clamp(45, 180));
+}
+
 /// Rank successful video reads by sustainable bandwidth, then actual speed and
 /// response time. Exact ties retain catalogue/user order. Source labels never
 /// supply a synthetic speed or quality score.
@@ -82,9 +102,104 @@ class CinemaRouteProbeTarget {
   }
 }
 
+/// One navigation only. The player must match both concrete episode and
+/// request (URL, headers, HLS) before it can adopt a running detail read.
+class CinemaProbeHandoff {
+  CinemaProbeHandoff(Map<CinemaRouteProbeTarget, CancelToken> active)
+    : _jobs = {
+        for (final entry in active.entries)
+          if (!entry.value.isCancelled)
+            entry.key: (
+              token: entry.value,
+              result: Completer<CinemaMediaProbeResult?>(),
+            ),
+      };
+
+  final Map<
+    CinemaRouteProbeTarget,
+    ({CancelToken token, Completer<CinemaMediaProbeResult?> result})
+  >
+  _jobs;
+  final _claimed = <CinemaRouteProbeTarget>{};
+  bool owns(CinemaRouteProbeTarget target) => _jobs.containsKey(target);
+
+  void complete(CinemaRouteProbeTarget target, CinemaMediaProbeResult? result) {
+    final job = _jobs[target];
+    if (job != null && !job.result.isCompleted) job.result.complete(result);
+  }
+
+  Future<CinemaMediaProbeResult?>? take(CinemaRouteProbeTarget target) {
+    for (final entry in _jobs.entries) {
+      final key = entry.key;
+      if (key.identity == target.identity &&
+          key.candidates.any(
+            (a) => target.candidates.any((b) => a.key == b.key),
+          ) &&
+          _claimed.add(key)) {
+        return entry.value.result.future;
+      }
+    }
+    return null;
+  }
+
+  Future<void> get drained =>
+      Future.wait(_jobs.values.map((e) => e.result.future));
+
+  void cancel() {
+    for (final entry in _jobs.entries) {
+      if (!entry.value.result.isCompleted) {
+        entry.value.token.cancel();
+        entry.value.result.complete(null);
+      }
+    }
+    _jobs.clear();
+    _claimed.clear();
+  }
+}
+
 class CinemaRouteProbeBatch {
   CinemaRouteProbeBatch(this.probe);
   final CinemaMediaProbe probe;
+
+  static bool isHls(CinemaPlaybackCandidate candidate) {
+    final path = Uri.tryParse(candidate.episode.url)?.path.toLowerCase() ?? '';
+    return path.endsWith('.m3u8') ||
+        !path.endsWith('.mp4') &&
+            RegExp(
+              r'm3u8|\bhls\b',
+              caseSensitive: false,
+            ).hasMatch(candidate.route.name);
+  }
+
+  // Distinct catalogue providers often redirect to one CDN. Give a separate
+  // delivery path the first read slot without discarding any mirror.
+  static List<CinemaPlaybackCandidate> independentFirst(
+    Iterable<CinemaPlaybackCandidate> candidates,
+    Map<String, CinemaMediaProbeResult> results, {
+    CinemaPlaybackCandidate? avoid,
+  }) {
+    String? host(CinemaPlaybackCandidate candidate) =>
+        results[candidate.key]?.segmentHost ??
+        Uri.tryParse(candidate.episode.url)?.host;
+    final avoidHost = avoid == null ? null : host(avoid);
+    final seen = <String>{};
+    final primary = <CinemaPlaybackCandidate>[];
+    final mirrors = <CinemaPlaybackCandidate>[];
+    final sameHost = <CinemaPlaybackCandidate>[];
+    for (final candidate in candidates) {
+      final domain = host(candidate);
+      if (domain == null || domain.isEmpty) {
+        mirrors.add(candidate);
+      } else if (domain == avoidHost) {
+        sameHost.add(candidate);
+      } else if (seen.add(domain)) {
+        primary.add(candidate);
+      } else {
+        mirrors.add(candidate);
+      }
+    }
+    return [...primary, ...mirrors, ...sameHost];
+  }
 
   static List<CinemaRouteProbeTarget> plan(
     Iterable<CinemaPlaybackCandidate> candidates, {
@@ -108,16 +223,8 @@ class CinemaRouteProbeBatch {
       }
       final url = known?.url ?? candidate.episode.url;
       final headers = known?.headers ?? candidate.source.headers;
-      final path = Uri.tryParse(url)?.path.toLowerCase() ?? '';
       if (!{'http', 'https'}.contains(Uri.tryParse(url)?.scheme)) continue;
-      final hls =
-          known?.hls ??
-          (path.endsWith('.m3u8') ||
-              !path.endsWith('.mp4') &&
-                  RegExp(
-                    r'm3u8|\bhls\b',
-                    caseSensitive: false,
-                  ).hasMatch(candidate.route.name));
+      final hls = known?.hls ?? isHls(candidate);
       final keys = headers.keys.toList()..sort();
       final identity = jsonEncode([
         url,

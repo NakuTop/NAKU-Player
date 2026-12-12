@@ -57,6 +57,71 @@ CinemaMediaProbeResult result(double speed, {bool ok = true}) =>
     CinemaMediaProbeResult(ok: ok, elapsedMs: 20, firstByteMs: 10, mbps: speed);
 
 void main() {
+  test('standby diversity uses measured media hosts and preserves mirrors', () {
+    final active = candidate(0),
+        alias = candidate(2),
+        independent = candidate(2, juliang: false);
+    CinemaMediaProbeResult measured(String domain) =>
+        CinemaMediaProbeResult(ok: true, elapsedMs: 200, segmentHost: domain);
+    final samples = {
+      active.key: measured('shared.example'),
+      alias.key: measured('shared.example'),
+      independent.key: measured('other.example'),
+    };
+    expect(
+      CinemaRouteProbeBatch.independentFirst(
+        [alias, independent],
+        samples,
+        avoid: active,
+      ),
+      [independent, alias],
+    );
+  });
+  test('race excludes scheduling delay and accounts for playback rate', () {
+    final late = candidate(0), fast = candidate(2);
+    CinemaMediaProbeResult hd(int ms, int queue, double mbps, int bytes) =>
+        CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: ms,
+          mediaQueueMs: queue,
+          mbps: mbps,
+          bitrate: 5000000,
+          sampleBytes: bytes,
+          width: 1920,
+          height: 1080,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+    final thin = hd(200, 0, 7, 65536), solid = hd(570, 420, 16, 262144);
+    final samples = {late.key: thin, fast.key: solid};
+    expect(
+      cinemaFastestFullHD([late, fast], samples, supported: (_) => true),
+      fast,
+    );
+    expect(cinemaFullHDComparisonWindow(solid), Duration.zero);
+    expect(
+      cinemaFullHDComparisonWindow(thin),
+      const Duration(milliseconds: 60),
+    );
+    expect(cinemaFullHDComparisonWindow(thin, playbackRate: 2), isNull);
+  });
+  test('sustained speed outranks a fast but starving 1080p sample', () {
+    final starved = candidate(0), stable = candidate(2);
+    CinemaMediaProbeResult hd(int elapsed, double mbps) =>
+        CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: elapsed,
+          mbps: mbps,
+          bitrate: 5000000,
+          width: 1920,
+          height: 1080,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+    final samples = {starved.key: hd(120, 2), stable.key: hd(280, 16)};
+    expect(
+      cinemaFastestFullHD([starved, stable], samples, supported: (_) => true),
+      stable,
+    );
+  });
   test(
     'regular direct video wins over proxy video and prefers full HD within direct',
     () {

@@ -99,7 +99,8 @@ class CinemaMediaTransport {
     Uint8List bytes,
   ) {
     final ttl = _PreparedPlayback.lifetime(response.headers);
-    if (ttl == null || bytes.isEmpty || bytes.length > 262144) return;
+    const maxBytes = 3 * 1024 * 1024;
+    if (ttl == null || bytes.isEmpty || bytes.length > maxBytes) return;
     final bounds = RegExp(
       r'^bytes 0-(\d+)/(\d+)$',
     ).firstMatch(response.headers.value('content-range') ?? '');
@@ -114,8 +115,13 @@ class CinemaMediaTransport {
       return;
     final entries = _prepared.segments, key = _resourceKey(uri, headers);
     entries.remove(key);
-    while (entries.length >= 12) {
-      entries.remove(entries.keys.first);
+    entries.removeWhere((_, e) => !DateTime.now().isBefore(e.expires));
+    var size = entries.values.fold<int>(
+      bytes.length,
+      (total, e) => total + e.prefix.length,
+    );
+    while (entries.length >= 12 || size > maxBytes) {
+      size -= entries.remove(entries.keys.first)!.prefix.length;
     }
     entries[key] = (
       expires: DateTime.now().add(ttl),
@@ -384,6 +390,10 @@ class CinemaMediaProbeResult {
   const CinemaMediaProbeResult({
     required this.ok,
     required this.elapsedMs,
+    this.mediaQueueMs = 0,
+    this.sampleBytes = 0,
+    this.segmentHost,
+    this.sampledRange,
     this.firstByteMs,
     this.stage,
     this.playlistRead = false,
@@ -411,6 +421,20 @@ class CinemaMediaProbeResult {
   final CinemaQualityEvidence qualityEvidence;
   final bool ok;
   final int elapsedMs;
+  final int mediaQueueMs, sampleBytes;
+  final String? segmentHost;
+  final ({double start, double end})? sampledRange;
+  bool covers(int position) {
+    final range = sampledRange;
+    return ok &&
+        range != null &&
+        range.start <= position &&
+        position < range.end;
+  }
+
+  // The caller still observes total elapsed time. Do not penalise a CDN
+  // for time it spent waiting for a read permit on this device.
+  int get routeMs => (elapsedMs - mediaQueueMs).clamp(0, elapsedMs);
   final int? firstByteMs, width, height, bitrate;
   final double? mbps;
 
@@ -540,6 +564,7 @@ class CinemaMediaProbe {
   }) => CinemaMediaProbe(
     transport: transport,
     quick: true,
+    mediaReadBudget: CinemaMediaReadBudget(),
     preferFullHD: preferFullHD,
     allowHlsVariantFallback: allowHlsVariantFallback,
     routingPolicy: routingPolicy,
@@ -590,11 +615,26 @@ class CinemaMediaProbe {
     CancelToken? cancel,
     Duration timeout = const Duration(seconds: 8),
     bool hls = false,
+  }) => measureAt(url, headers, cancel: cancel, timeout: timeout, hls: hls);
+
+  Future<CinemaMediaProbeResult> measureAt(
+    String url,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    Duration timeout = const Duration(seconds: 8),
+    bool hls = false,
+    int positionSeconds = 0,
   }) async {
     final tracksNetwork = _isDirectOnly || _network.tracksAndroid;
     if (tracksNetwork) await _network.refresh();
     final networkRevision = tracksNetwork ? _network.revision : null;
-    final key = _key(url, headers, hls, networkRevision);
+    final at =
+        positionSeconds > 0 &&
+            (hls ||
+                Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') == true)
+        ? positionSeconds
+        : 0;
+    final key = '${_key(url, headers, hls, networkRevision)}:$at';
     final cached = _cache.remove(key);
     if (cached != null &&
         cancel?.isCancelled != true &&
@@ -608,6 +648,7 @@ class CinemaMediaProbe {
     final result = await _measure(
       url,
       headers,
+      atSeconds: at,
       cancel: cancel,
       timeout: timeout,
       hls: hls,
@@ -631,6 +672,7 @@ class CinemaMediaProbe {
     required Duration timeout,
     required bool hls,
     required int? networkRevision,
+    required int atSeconds,
     _HlsVariantRetry? retry,
   }) async {
     final token = CancelToken(), timer = Stopwatch()..start();
@@ -654,6 +696,7 @@ class CinemaMediaProbe {
     var stage = CinemaMediaStage.file;
     var playlistRead = false, reusableVod = false;
     bool hasMediaSlot = false;
+    int mediaQueueMs = 0;
     try {
       final source = Uri.parse(url);
       var target = rendition?.uri ?? source;
@@ -667,7 +710,7 @@ class CinemaMediaProbe {
             target,
             headers,
             cancel: token,
-            limit: 65536,
+            limit: atSeconds > 0 ? 1048576 : 65536,
             partial: true,
             metadata: true,
             prepareManifest: true,
@@ -725,7 +768,11 @@ class CinemaMediaProbe {
             }
           } else {
             reusableVod = manifest.contains('#EXT-X-ENDLIST');
-            final sample = cinemaHlsProbeSample(manifest, target);
+            final sample = cinemaHlsProbeSample(
+              manifest,
+              target,
+              atSeconds: atSeconds,
+            );
             sampleResource = sample.media;
             initialization = sample.initialization;
             target = sample.media.uri;
@@ -738,8 +785,11 @@ class CinemaMediaProbe {
       }
       final budget = mediaReadBudget;
       if (budget != null) {
+        final queuedAt = timer.elapsedMilliseconds;
         hasMediaSlot = await budget.acquire(token);
-        if (!hasMediaSlot || token.isCancelled) throw const FormatException('测速已取消');
+        mediaQueueMs = timer.elapsedMilliseconds - queuedAt;
+        if (!hasMediaSlot || token.isCancelled)
+          throw const FormatException('测速已取消');
       }
       CinemaVideoMetadata? metadata;
       final keys = <Uri, Uint8List?>{};
@@ -851,6 +901,22 @@ class CinemaMediaProbe {
       // one bounded suffix range; never download the full film to inspect it.
       final contentRange = response.headers.value('content-range') ?? '';
       final total = int.tryParse(contentRange.split('/').last) ?? 0;
+      final duration = sampleResource?.durationSeconds;
+      final segmentBytes =
+          sampleResource?.length ??
+          (response.statusCode == 206 && contentRange.startsWith('bytes 0-')
+              ? total
+              : 0);
+      if (bitrate == null &&
+          duration != null &&
+          duration.isFinite &&
+          duration >= 1 &&
+          segmentBytes >= count) {
+        final estimate = segmentBytes * 8 / duration;
+        if (estimate >= 100000 && estimate <= 500000000) {
+          bitrate = estimate.ceil();
+        }
+      }
       if (sampleResource == null &&
           metadata == null &&
           total > sampleLimit &&
@@ -897,6 +963,20 @@ class CinemaMediaProbe {
         playlistRead: playlistRead,
         ok: true,
         elapsedMs: timer.elapsedMilliseconds,
+        mediaQueueMs: mediaQueueMs,
+        sampleBytes: count,
+        segmentHost: response.realUri.host,
+        sampledRange:
+            reusableVod &&
+                sampleResource != null &&
+                duration != null &&
+                duration.isFinite &&
+                duration > 0
+            ? (
+                start: sampleResource.startSeconds,
+                end: sampleResource.startSeconds + duration,
+              )
+            : null,
         firstByteMs: firstByte,
         hasUhdVariant: hasUhdVariant,
         mbps: count * 8 / sampleWatch.elapsedMicroseconds.clamp(1, 100000000),
@@ -939,6 +1019,7 @@ class CinemaMediaProbe {
         final result = await _measure(
           url,
           headers,
+          atSeconds: atSeconds,
           cancel: token,
           timeout: remaining,
           hls: true,
@@ -956,6 +1037,7 @@ class CinemaMediaProbe {
         playlistRead: playlistRead,
         ok: false,
         elapsedMs: timer.elapsedMilliseconds,
+        mediaQueueMs: mediaQueueMs,
         networkRevision: networkRevision,
         hasUhdVariant: hasUhdVariant,
         reason: token.isCancelled

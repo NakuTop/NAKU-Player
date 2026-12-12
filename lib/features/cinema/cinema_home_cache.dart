@@ -5,7 +5,7 @@ import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 import 'dart:isolate';
 import 'cinema_models.dart';
 import 'cinema_film_aliases.dart';
-import 'cinema_filters.dart' show cinemaMatchesKeyword;
+import 'cinema_filters.dart' show CinemaLocalQuery;
 
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
@@ -111,13 +111,10 @@ class CinemaHomeCache {
     String query,
   ) sync* {
     final film = cinemaFilmForAlias(query);
+    final matches = CinemaLocalQuery(query);
     for (final source in sources) {
       yield* _works(source).values
-          .where(
-            (t) =>
-                cinemaMatchesKeyword(t, query) ||
-                cinemaMatchesIndexedFilm(t, film),
-          )
+          .where((t) => matches.accepts(t) || cinemaMatchesIndexedFilm(t, film))
           .take(100);
     }
   }
@@ -131,7 +128,7 @@ class CinemaHomeCache {
     var changed = false;
     for (final t in titles.take(100)) {
       if (t.sourceId != source.id || t.id.isEmpty) continue;
-      final info = t.copyWith(routes: const []);
+      final info = t.withKnownIdentity(index[t.id]).copyWith(routes: const []);
       index.remove(t.id);
       index[t.id] = info;
       changed = true;

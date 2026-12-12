@@ -61,6 +61,12 @@ void main() {
           request.response.statusCode = 403;
           return;
         }
+        if (path == '/resume.m3u8') {
+          request.response.write(
+            '#EXTM3U\n#EXTINF:10,\nsegment.ts\n#EXTINF:10,\nbulk.ts\n#EXT-X-ENDLIST\n',
+          );
+          return;
+        }
         if (path == '/mixed.m3u8' || path == '/only-uhd.m3u8') {
           request.response.write(
             '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160\nuhd.m3u8\n',
@@ -178,6 +184,39 @@ void main() {
     await server.close(force: true);
   });
   const headers = {'X-Session': 'local-fixture'};
+  test(
+    'resume rechecks the actual segment despite a warm opening probe',
+    () async {
+      final probe = CinemaMediaProbe(transport: CinemaMediaTransport(dio: dio));
+      final source = url('/resume.m3u8');
+      final first = await probe.measure(source, headers, hls: true);
+      expect(first.ok, isTrue);
+      final next = await probe.measureAt(
+        source,
+        headers,
+        hls: true,
+        positionSeconds: 11,
+      );
+      expect(next.ok, isTrue);
+      expect(next.segmentHost, Uri.parse(source).host);
+      expect(next.covers(9), isFalse);
+      expect(next.covers(10), isTrue);
+      expect(next.covers(19), isTrue);
+      expect(next.covers(20), isFalse);
+      expect(next.sampleBytes, greaterThan(first.sampleBytes));
+      expect(next.bitrate, greaterThan(800000));
+      expect(hits['/segment.ts'], 1);
+      expect(hits['/bulk.ts'], 1);
+      final tooShort = await probe.measureAt(
+        source,
+        headers,
+        hls: true,
+        positionSeconds: 31,
+      );
+      expect(tooShort.ok, isFalse);
+      expect(hits['/segment.ts'], 1);
+    },
+  );
   test(
     'ordinary probe can measure the alternate after a rendition is denied',
     () async {

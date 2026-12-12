@@ -6,17 +6,39 @@ import 'cinema_theme.dart';
 
 String cinemaSearchKey(String value) => cinemaPunctuationKey(value);
 
-bool cinemaMatchesKeyword(CinemaTitle title, String keyword) {
-  final season = cinemaSeasonName(keyword);
-  if (season != null) return cinemaMatchesSeasonQuery(title, season);
-  final key = cinemaSearchKey(keyword);
-  return key.isEmpty ||
-      cinemaSameSearchTitle(title.title, keyword, title.year) ||
-      [
-        title.title,
-        title.aliases,
-        title.actors,
-      ].any((v) => cinemaSearchKey(v).contains(key));
+bool cinemaMatchesKeyword(CinemaTitle title, String keyword) =>
+    CinemaLocalQuery(keyword).accepts(title);
+
+/// Cache only normalized, immutable display fields. The weak key follows
+/// the lifetime of a catalogue/library object, including cache eviction.
+final _localTerms = Expando<List<String>>();
+
+class CinemaLocalQuery {
+  CinemaLocalQuery(this.keyword) : season = cinemaSeasonName(keyword);
+  final String keyword;
+  final CinemaSeasonName? season;
+  late final key = cinemaSearchKey(keyword);
+  final _yearKeys = <String, String>{};
+  bool accepts(CinemaTitle title) {
+    final requested = season;
+    if (requested != null) return cinemaMatchesSeasonQuery(title, requested);
+    if (key.isEmpty) return true;
+    final terms = _localTerms[title] ??= [
+      cinemaSearchKey(title.title),
+      cinemaSearchKey(title.aliases),
+      cinemaSearchKey(title.actors),
+      cinemaSearchKey(title.director),
+      ...cinemaKnownTitleKeys(title.title, title.year),
+    ];
+    for (var i = 0; i < 4; i++) {
+      if (terms[i].contains(key)) return true;
+    }
+    final alias = _yearKeys.putIfAbsent(
+      title.year,
+      () => cinemaWorkTitleKey(keyword, title.year),
+    );
+    return alias.isNotEmpty && terms.indexOf(alias, 4) >= 4;
+  }
 }
 
 class CinemaFilters {

@@ -40,6 +40,7 @@ struct NakuAirPlayAudioClock {
 final class NakuAirPlayDriftBuffer {
     struct Configuration {
         let targetMs: Double, maximumMs: Double, maxCorrectionPPM: Double
+        var starvationHeadroomMs: Double = 0
     }
     static let capacity = 16384, taps = 48, phases = 512
     private static let transitionFrames = 176
@@ -52,6 +53,9 @@ final class NakuAirPlayDriftBuffer {
     private var transitionPending = false
     private var lastLeft: Int16 = 0, lastRight: Int16 = 0
     private var filteredDepth: Double, integral = 0.0
+    private var stableSeconds: Double = 0
+    private var recentStarvation = false
+    private(set) var headroomMs: Double = 0
     private(set) var ratio = 1.0
     private(set) var underruns: UInt64 = 0, droppedFrames: UInt64 = 0
 
@@ -68,6 +72,7 @@ final class NakuAirPlayDriftBuffer {
         writeFrame = 0; position = 0; priming = true; ratio = 1; integral = 0
         transitionPending = false; lastLeft = 0; lastRight = 0
         filteredDepth = configuration.targetMs*Self.rate/1000
+        headroomMs = 0; stableSeconds = 0; recentStarvation = false
         if clearCounters { underruns = 0; droppedFrames = 0 }
     }
 
@@ -99,7 +104,9 @@ final class NakuAirPlayDriftBuffer {
     func read(lateness: Double = 0) -> Data {
         let count = NakuAirPlayAudioClock.frames
         let period = Double(count)/Self.rate
-        let target = configuration.targetMs*Self.rate/1000
+        // Extra priming is reserved for repeated system capture starvation.
+        // Normal app playback and isolated glitches retain the original delay.
+        let target = (configuration.targetMs+headroomMs)*Self.rate/1000
         var depth = Double(writeFrame)-position
         // The reference allows the measured sender lateness before classifying
         // an overrun, then trims stale input back toward its configured target.
@@ -126,9 +133,20 @@ final class NakuAirPlayDriftBuffer {
 
         let end = Int(position+ratio*Double(count-1))+24
         guard end < writeFrame else {
+            if recentStarvation && stableSeconds < 30 {
+                headroomMs = min(configuration.starvationHeadroomMs, headroomMs+8)
+            }
+            recentStarvation = true
+            stableSeconds = 0
             priming = true; underruns &+= 1
             transitionPending = true
             return silence(count: count)
+        }
+        stableSeconds += period
+        if headroomMs > 0 && stableSeconds >= 30 {
+            // Slew back through the existing bounded PI controller, never trim
+            // PCM to reduce delay. 0.25 ms/s consumes at most 250 ppm.
+            headroomMs = max(0, headroomMs-period*0.25)
         }
         var output = Data(count: count*4)
         let coefficients = Self.kernel

@@ -7,12 +7,14 @@ import 'cinema_original_match.dart';
 import 'cinema_original_search.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
+import 'cinema_route_probe.dart' show CinemaProbeHandoff;
 import 'cinema_source_connections.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_series_episodes.dart';
 import 'cinema_mobile_scaffold.dart';
 import 'cinema_movie_versions.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'cinema_tv_nas_card.dart';
 import 'cinema_moyu_host.dart';
 import 'cinema_swipe_navigation.dart';
@@ -58,6 +60,7 @@ import 'package:kazumi/services/player/history_playback_service.dart';
 import 'package:kazumi/services/plugin/rule_engine_models.dart'
     show RuleCancelToken;
 import 'cinema_filters.dart';
+import 'cinema_history_search.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_aggregate_catalog.dart';
 import 'cinema_home_cache.dart';
@@ -156,6 +159,8 @@ class _CatalogState {
   final searchPages = <String, int>{};
   final searchMore = <String>{};
   String activeKeyword = '';
+  CinemaHistoryQuery? historyQuery;
+  bool get recalling => searching && historyQuery != null;
   CinemaFilters filters = const CinemaFilters();
   bool yearWasChosen = false;
   CinemaSearchDiscovery discovery = const CinemaSearchDiscovery();
@@ -450,6 +455,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             );
           },
         );
+        cast.canReceive = () => _tvCastReceiver?.canReceive == true;
         cast.onPlay = _tvCastReceiver!.receive;
       } else {
         cast.onPlay = (title, source, road, episode, position, [preferences]) async {
@@ -734,6 +740,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   Future<void> _preloadRatings(_Section section) async {
     final state = _catalogs[section]!;
+    if (state.recalling) return;
     if (!mounted ||
         state.loading ||
         _catalogSort[section] != CinemaCatalogSort.rating ||
@@ -940,6 +947,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     int? initialPositionSeconds,
     CinemaHistory? resumeHistory,
     CinemaMediaProbeResult? measuredQuality,
+    CinemaProbeHandoff? probeHandoff,
     OriginalSelection? initialOriginal,
     OriginalLookup? initialOriginalLookup,
     CinemaShowPlaylist? showPlaylist,
@@ -968,6 +976,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                             ? CinemaPlaybackQuality.fullHD
                             : null),
                     measuredQuality: measuredQuality,
+                    probeHandoff: probeHandoff,
                     initialOriginal: initialOriginal,
                     initialOriginalLookup: initialOriginalLookup,
                     showPlaylist: showPlaylist,
@@ -1089,8 +1098,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         state.categoryId = null;
       }
     }
+    var refreshedRecall = false;
+    for (final state in _catalogs.values) {
+      if (!state.recalling) continue;
+      final refreshed = _recalledTitles(state.historyQuery!);
+      if (!listEquals(refreshed, state.items)) {
+        state.items = refreshed;
+        refreshedRecall = true;
+      }
+    }
     // Progress saves every few seconds should not rebuild an offscreen poster grid.
-    if (sourcesChanged || !_isCatalog) setState(() {});
+    if (sourcesChanged || !_isCatalog || refreshedRecall) setState(() {});
     if (sourcesChanged && _isCatalog && !_searching) unawaited(_browse());
   }
 
@@ -1508,6 +1526,38 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  List<CinemaTitle> _recalledTitles(CinemaHistoryQuery recall) => recall
+      .matches(_store.history)
+      .map((record) => record.title)
+      .where((title) => _ordinaryCategory(title.category))
+      .toList();
+
+  bool _showHistorySearch(_CatalogState state, String keyword) {
+    final recall = CinemaHistoryQuery.parse(keyword);
+    if (recall == null) return false;
+    if (!state.searching) state.browseSnapshot = _BrowseSnapshot(state);
+    state.discoveryCancel?.cancel();
+    final titles = _recalledTitles(recall);
+    _changed(state, () {
+      state.generation++;
+      state.searching = true;
+      state.historyQuery = recall;
+      state.activeKeyword = keyword;
+      state.filters = const CinemaFilters();
+      state.items = titles;
+      state.itemsContext = null;
+      state.loading = false;
+      state.error = null;
+      state.discovery = const CinemaSearchDiscovery();
+      state.discoveryLoading = false;
+      state.discoveryMessage = '';
+      state.sourceStatus.clear();
+      state.searchPages.clear();
+      state.searchMore.clear();
+    });
+    return true;
+  }
+
   Timer? _previewTimer;
   void _previewSearch(TextEditingController field) {
     _previewTimer?.cancel();
@@ -1522,6 +1572,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           field.text.trim() != query ||
           query == state.activeKeyword)
         return;
+      if (_showHistorySearch(state, query)) return;
+      final localQuery = CinemaLocalQuery(query);
       final pool = <CinemaTitle>[
         ...?_homeCache?.searchWorks(_activeSources, query),
         ..._store.favorites,
@@ -1532,7 +1584,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         [],
         pool.where(
           (t) =>
-              cinemaMatchesKeyword(t, query) &&
+              localQuery.accepts(t) &&
               (t.category.isEmpty ||
                   _searchCategoryMatches(t.category, section)),
         ),
@@ -1543,6 +1595,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       _changed(state, () {
         state.generation++;
         state.searching = true;
+        state.historyQuery = null;
         state.activeKeyword = query;
         state.items = results;
         state.loading = false;
@@ -1566,7 +1619,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       await _exitSearch();
       return;
     }
+    if (_showHistorySearch(state, keyword)) return;
     if (!state.searching) state.browseSnapshot = _BrowseSnapshot(state);
+    final localQuery = CinemaLocalQuery(keyword);
     final resetFilters =
         !loadMore && (!state.searching || state.activeKeyword != keyword);
     final generation = loadMore ? state.generation : ++state.generation;
@@ -1582,6 +1637,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       state.loading = true;
       state.error = null;
       state.searching = true;
+      state.historyQuery = null;
       if (resetFilters) state.filters = const CinemaFilters();
       state.itemsContext = null;
       state.initialized = true;
@@ -1595,7 +1651,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 ]
                 .where(
                   (t) =>
-                      cinemaMatchesKeyword(t, keyword) &&
+                      localQuery.accepts(t) &&
                       (t.category.isEmpty ||
                           _searchCategoryMatches(t.category, section)),
                 )
@@ -1622,6 +1678,75 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     final discoveryFuture = !loadMore && widget.enableSearchDiscovery
         ? _discoverSearch(state, section, keyword, generation, sources)
         : Future<void>.value();
+    // Start verified alternate titles with the first useful provider batch.
+    // Keep one supplemental request per destination in flight. A slow provider
+    // holds neither the primary query nor the aliases on other destinations.
+    bool current() => mounted && generation == state.generation;
+    final aliasLanes = <String, Future<void>>{};
+    final scheduled = <String>{cinemaSearchKey(keyword)};
+    final anchors = <String, CinemaTitle>{};
+    Future<void> runAlias(CinemaSource source, String query) async {
+      if (!current()) return;
+      try {
+        final result = await _repository.search(source, query);
+        if (!current() || result.items.isEmpty) return;
+        final incoming = result.items.map((item) => item.key).toSet();
+        final groups = groupCinemaTitles(
+          mergeCinemaSearchPage(anchors.values, result.items),
+        );
+        final matches = groups
+            .where(
+              (group) =>
+                  group.variants.any((item) => anchors.containsKey(item.key)),
+            )
+            .expand((group) => group.variants)
+            .where(
+              (item) =>
+                  incoming.contains(item.key) &&
+                  _ordinaryCategory(item.category) &&
+                  (item.category.isEmpty ||
+                      _searchCategoryMatches(item.category, section)),
+            )
+            .map((item) => _withDiscoveryIdentity(item, state.discovery))
+            .toList();
+        if (matches.isEmpty) return;
+        if (_homeCache != null) {
+          unawaited(_homeCache.indexWorks(source, matches));
+        }
+        _changed(state, () {
+          state.items = mergeCinemaSearchPage(state.items, matches);
+          final count = state.items
+              .where((item) => item.sourceId == source.id)
+              .length;
+          state.sourceStatus[source.name] = '$count 个结果';
+        });
+      } catch (_) {
+        // An unavailable alias must not change primary query health.
+      }
+    }
+
+    void offerAliases(List<CinemaTitle> rows) {
+      if (loadMore || !current() || scheduled.length >= 4) return;
+      final eligible = rows
+          .where((row) => row.aliases.isNotEmpty && localQuery.accepts(row))
+          .toList();
+      if (eligible.isEmpty) return;
+      for (final title in rankCinemaSearch(eligible, keyword).take(3)) {
+        anchors[title.key] = title;
+        for (final alias in cinemaTitleAliases(title.aliases)) {
+          final normalized = cinemaSearchKey(alias);
+          if (normalized.length < 2 || !scheduled.add(normalized)) continue;
+          for (final source in sources) {
+            final previous = aliasLanes[source.id] ?? Future<void>.value();
+            aliasLanes[source.id] = previous.then(
+              (_) => runAlias(source, alias),
+            );
+          }
+          if (scheduled.length >= 4) return;
+        }
+      }
+    }
+
     // Each destination owns its generation; slower sources don't hold up the
     // next available worker or overwrite a newer search.
     await _searchInPool(
@@ -1643,7 +1768,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                         (t.category.isEmpty ||
                             _searchCategoryMatches(t.category, section)),
                   )
-                  .map((t) => _withDiscoveryIdentity(t, state.discovery));
+                  .map((t) => _withDiscoveryIdentity(t, state.discovery))
+                  .toList();
+              offerAliases(items);
               _changed(
                 state,
                 () => state.items = mergeCinemaSearchPage(state.items, items),
@@ -1663,6 +1790,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                           _searchCategoryMatches(t.category, section)),
                 )
                 .toList();
+            offerAliases(items);
             state.items = mergeCinemaSearchPage(state.items, items);
             state.searchPages[source.id] = result.page;
             if (result.hasMore) {
@@ -1679,58 +1807,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         }
       },
     );
-    if (!loadMore && mounted && generation == state.generation) {
-      final anchors = rankCinemaSearch(
-        state.items
-            .where(
-              (title) =>
-                  cinemaMatchesKeyword(title, keyword) &&
-                  title.aliases.isNotEmpty,
-            )
-            .toList(),
-        keyword,
-      ).take(3).toList();
-      final queries = anchors
-          .expand((title) => cinemaTitleAliases(title.aliases))
-          .where((alias) => cinemaSearchKey(alias) != cinemaSearchKey(keyword))
-          .toSet()
-          .take(3);
-      await _searchInPool(
-        sources,
-        () => mounted && generation == state.generation,
-        (source) async {
-          for (final query in queries) {
-            try {
-              final result = await _repository.search(source, query);
-              if (!mounted || generation != state.generation) return;
-              final incoming = result.items.map((item) => item.key).toSet();
-              final anchorKeys = anchors.map((item) => item.key).toSet();
-              final matches =
-                  groupCinemaTitles(
-                        mergeCinemaSearchPage(anchors, result.items),
-                      )
-                      .where(
-                        (group) => group.variants.any(
-                          (item) => anchorKeys.contains(item.key),
-                        ),
-                      )
-                      .expand((group) => group.variants)
-                      .where(
-                        (item) =>
-                            _ordinaryCategory(item.category) &&
-                            incoming.contains(item.key),
-                      );
-              _changed(
-                state,
-                () => state.items = mergeCinemaSearchPage(state.items, matches),
-              );
-            } catch (_) {
-              // Alias lookup is supplemental to the original source search.
-            }
-          }
-        },
-      );
-    }
+    if (current()) await Future.wait(aliasLanes.values);
     await discoveryFuture;
     if (mounted && generation == state.generation) {
       _changed(state, () => state.loading = false);
@@ -1753,6 +1830,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       }
       state.search.clear();
       state.searching = false;
+      state.historyQuery = null;
       state.loading = false;
       state.activeKeyword = '';
       state.sourceStatus.clear();
@@ -2484,6 +2562,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             allVariants,
             manual,
             quality,
+            probeHandoff,
             original,
             originalLookup,
             qualityMode,
@@ -2503,6 +2582,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               qualityMode: qualityMode,
               keepBrowseRoute: keepBrowseRoute,
               measuredQuality: quality,
+              probeHandoff: probeHandoff,
               initialOriginal: original,
               initialOriginalLookup: originalLookup,
               showPlaylist: showPlaylist,
@@ -3073,7 +3153,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   Future<void> _tvRunSearch({bool fromInput = false}) async {
     final query = _tvQuery.text.trim();
-    setState(() => _tvSubmittedQuery = query);
+    setState(() {
+      _tvSubmittedQuery = query;
+      if (_tvSearchFilter == 'nas' && CinemaHistoryQuery.parse(query) != null) {
+        _tvSearchFilter = 'all';
+      }
+    });
     if (query.isEmpty) return;
     if (fromInput) {
       // Leaving the IME at an editable field traps vertical arrows in its
@@ -3548,12 +3633,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           padding: const EdgeInsets.fromLTRB(26, 0, 26, 12),
           child: Row(
             children: [
-              for (final option in const [
+              for (final option in [
                 ('all', '全部'),
                 ('movie', '电影'),
                 ('series', '剧集'),
                 ('variety', '综艺'),
-                ('nas', 'NAS'),
+                if (CinemaHistoryQuery.parse(_tvSubmittedQuery) == null)
+                  ('nas', 'NAS'),
               ])
                 _tvNav(
                   option.$2,
@@ -3589,8 +3675,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     if (_loading) const LinearProgressIndicator(minHeight: 2),
                     Expanded(
                       child: visible.isEmpty && !_loading
-                          ? _empty('没有找到在线结果', '可换个片名，或切换 NAS 搜索自己的片库。')
-                          : _tvGrid(visible),
+                          ? _catalog.recalling
+                              ? _empty('观看记录里没有找到', '试试片名、演员或剧情关键词。')
+                              : _empty('没有找到在线结果', '可换个片名，或切换 NAS 搜索自己的片库。')
+                          : _tvGrid(visible, history: _catalog.recalling),
                     ),
                     if (_searchMore.isNotEmpty)
                       TextButton(
@@ -3838,6 +3926,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     episode,
                     variants,
                     manual,
+                    _,
                     _,
                     _,
                     _,
@@ -4241,7 +4330,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   Future<void> _submitDesktopSearch() async {
     final submission = ++_desktopSearchRevision;
     final query = _search.text;
-    if (_section == _Section.anime) {
+    final recall = CinemaHistoryQuery.parse(query) != null;
+    if (_section == _Section.anime && !recall) {
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() {
         _animeSearchQuery = query.trim();
@@ -4249,7 +4339,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       });
       return;
     }
-    if (!_isCatalog) {
+    if (!_isCatalog || (_section == _Section.anime && recall)) {
       final target = _catalogs[_Section.movies]!;
       final opening = _selectSection(_Section.movies, browse: false);
       final navigation = _sectionRevision;
@@ -4625,14 +4715,14 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       discovery: searching && NakuDevice.unifiedCinema
           ? state.metadata
           : const [],
-      search: searching ? state.activeKeyword : '',
+      search: searching && !state.recalling ? state.activeKeyword : '',
       preferredKind: searching && NakuDevice.unifiedCinema
           ? section.kind
           : null,
       filters: state.filters,
-      grouped: searching || _aggregates(section),
+      grouped: !state.recalling && (searching || _aggregates(section)),
       sourcePriority: _store.enabledSources.map((s) => s.id).toList(),
-      sort: section.kind != null && !keepFeedOrder ? sort : null,
+      sort: section.kind != null && !keepFeedOrder && !state.recalling ? sort : null,
       provider: provider,
       ratingRevision: _ratingRevision,
       scoreOf: (title) => _ratings.scoreFor(title, provider),
@@ -4722,6 +4812,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           child: _titleCard(
             title,
             variants: variantsByKey[title.key] ?? const [],
+            onOpen: _catalog.recalling
+                ? () => _openTitle(title, resume: _store.historyFor(title))
+                : null,
           ),
         );
       },
@@ -5028,15 +5121,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   value: _catalog.filters,
                   items: aggregated ? representatives : _items,
                   onChanged: _changeCatalogueFilters,
-                  scope: _searching
+                  scope: _catalog.recalling
+                      ? '观看记录'
+                      : _searching
                       ? '当前搜索结果'
                       : aggregated
                       ? '聚合目录'
                       : '已加载片源目录',
                 ),
-                if (_showsCatalogSort)
+                if (_showsCatalogSort && !_catalog.recalling)
                   _catalogSortControls(compact: compactCatalog),
-                if (_searching) _discoveryResults(unified: unified),
+                if (_searching && !_catalog.recalling) _discoveryResults(unified: unified),
                 if (_section == _Section.anime &&
                     !_searching &&
                     !Platform.isMacOS)
@@ -5104,8 +5199,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           SliverFillRemaining(
             hasScrollBody: false,
             child: _empty(
-              '暂时没有结果',
-              aggregated
+              _catalog.recalling ? '观看记录里没有找到' : '暂时没有结果',
+              _catalog.recalling
+                  ? '试试片名、演员或剧情关键词。'
+                  : aggregated
                   ? '当前条件暂未返回作品，可调整筛选、继续加载或刷新重试。'
                   : !_catalog.filters.isEmpty
                   ? '已加载内容没有符合筛选的作品，可重置筛选或继续加载后续页。'
@@ -5233,6 +5330,20 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         if (item.landscapePoster.isNotEmpty) item.landscapePoster,
     }.toList();
     Widget load(int index) {
+      if (_catalog.recalling) {
+        if (index == urls.length) return placeholder;
+        return FutureBuilder(
+          future: ProxyAwareImageCacheManager.cinemaInstance.getFileFromCache(urls[index]),
+          builder: (context, snapshot) {
+            if (snapshot.connectionState != ConnectionState.done) return placeholder;
+            final file = snapshot.data?.file;
+            if (file == null) return load(index + 1);
+            return Image.file(file,fit: BoxFit.cover,
+                cacheWidth: NakuDevice.isTV ? 640 : 480,
+                errorBuilder: (_, _, _) => load(index + 1));
+          },
+        );
+      }
       if (index == urls.length) {
         final grant = _repository.fallbackPoster(title);
         if (grant == null) return placeholder;
@@ -5381,7 +5492,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     List<CinemaTitle> variants = const [],
     VoidCallback? onOpen,
   }) {
-    if (NakuDevice.isTV && title.sourceId == cinemaNASSource.id) {
+    if (NakuDevice.isTV && !_catalog.recalling && title.sourceId == cinemaNASSource.id) {
       return CinemaTVNASCard(
         key: ValueKey('tv-nas-card:${title.key}'),
         title: title,
@@ -5406,7 +5517,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     Widget? nasPoster,
   }) {
     final desktop = Platform.isMacOS && !NakuDevice.isTV;
-    final watchProgramme = CinemaProgramme.instance.accepts(title);
+    final watchProgramme = !_catalog.recalling && CinemaProgramme.instance.accepts(title);
     Widget badge(String text) => text.isEmpty
         ? const SizedBox.shrink()
         : Container(
@@ -5479,7 +5590,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                               borderRadius: BorderRadius.circular(9),
                               child: nasPoster,
                             ),
-                          if (!NakuDevice.isTV &&
+                          if (!_catalog.recalling && !NakuDevice.isTV &&
                               (title.sourceId == 'douban-discovery' ||
                                   (_isCatalog && !_searching)))
                             Positioned(
@@ -5547,7 +5658,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       ),
                   ],
                   const SizedBox(height: 5),
-                  if (!title.isDirectMedia)
+                  if (!title.isDirectMedia && !_catalog.recalling)
                     CinemaCardRatings(
                       title: title,
                       onlyAvailable: desktop,
@@ -6213,6 +6324,7 @@ class _TitleDetails extends StatefulWidget {
     List<CinemaTitle>,
     bool,
     CinemaMediaProbeResult?,
+    CinemaProbeHandoff?,
     OriginalSelection?,
     OriginalLookup?,
     CinemaPlaybackQuality?,
@@ -6306,21 +6418,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     if (!CinemaProgramme.instance.accepts(widget.title))
       return const SizedBox.shrink();
     final rows = _availableShowChoices(allRoutes: true);
-    final main = rows
-        .where((r) => r.info.section == CinemaShowSection.main)
-        .toList();
-    final numbered = main
-        .where((r) => r.label.startsWith(RegExp(r'^第\d+期')))
-        .toList();
-    String? available;
-    if (numbered.isNotEmpty) {
-      available = numbered.last.label;
-    } else if (main.isNotEmpty) {
-      final dated = main.where((r) => r.info.day.isNotEmpty).toList()
-        ..sort((a, b) => a.info.day.compareTo(b.info.day));
-      if (dated.isNotEmpty)
-        available = dated.last.info.day + dated.last.info.part;
-    }
+    final available = cinemaLatestSourceMain(rows);
     final official = _officialMain;
     final air = official != null
         ? '第${official.issue}期${official.part}'
@@ -6498,7 +6596,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaPlaybackQuality? qualityMode,
     CinemaShowPlaylist? showPlaylist,
   }) {
-    _comparison.pause();
     source = title.sourceId == originalCatalogSource.id
         ? originalCatalogSource
         : widget.store.sources
@@ -6533,6 +6630,16 @@ class _TitleDetailsState extends State<_TitleDetails> {
         sameEpisode) {
       original = _originalEngine.preferred(matches);
     }
+    CinemaProbeHandoff? handoff;
+    if (!manual &&
+        original == null &&
+        source.kind == CinemaSourceKind.maccms &&
+        qualityMode != CinemaPlaybackQuality.ultraHD &&
+        _comparison.fastStart) {
+      handoff = _comparison.handoff();
+    } else {
+      _comparison.pause();
+    }
     widget.onPlay(
       originalLibraryTitle(
         title,
@@ -6553,6 +6660,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
               !NakuDevice.unifiedCinema &&
               _recommended != null),
       quality,
+      handoff,
       original,
       sameEpisode ? _originalLookup : null,
       qualityMode ??
@@ -6600,6 +6708,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     super.initState();
     _comparison.addListener(_comparisonChanged);
     if (CinemaProgramme.instance.accepts(widget.title)) {
+      _officialMain = CinemaProgramme.instance.restore(widget.title);
       _readProgramme(2);
     }
     if (Platform.isMacOS) {
@@ -7134,20 +7243,43 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (NakuDevice.canDownload && playable)
           IconButton(
             tooltip: '下载',
-            onPressed: () => showCinemaDownloadSheet(
-              context,
-              title: originalLibraryTitle(
-                title,
-                _originalLookup?.matches,
-                identity: _originalSubject,
-              ),
-              source: title.sourceId == originalCatalogSource.id
-                  ? originalCatalogSource
-                  : source,
-              routeIndex: route,
-              preferOriginal: original?.selection != null,
-              originalEngine: _originalEngine,
-            ),
+            onPressed: () async {
+              final section = _episodesExpanded ? _downloadSection : null;
+              CinemaPlaybackCandidate? alternate;
+              if (section != null &&
+                  !_routeChosen &&
+                  !_variantChosen &&
+                  original == null &&
+                  !title.routes[route].episodes.any(
+                    (episode) => CinemaShowEpisode.forRoute(
+                      title,
+                      title.routes[route],
+                      episode,
+                    ).section == section,
+                  )) {
+                alternate = _availableShowChoices()
+                    .where((row) => row.info.section == section)
+                    .firstOrNull
+                    ?.candidate;
+              }
+              await showCinemaDownloadSheet(
+                context,
+                title: originalLibraryTitle(
+                  alternate?.title ?? title,
+                  _originalLookup?.matches,
+                  identity: _originalSubject,
+                ),
+                source: alternate?.source ??
+                    (title.sourceId == originalCatalogSource.id
+                        ? originalCatalogSource
+                        : source),
+                routeIndex: alternate?.routeIndex ?? route,
+                history: saved,
+                section: section,
+                preferOriginal: original?.selection != null,
+                originalEngine: _originalEngine,
+              );
+            },
             icon: const Icon(Icons.download_rounded, size: 21),
           ),
         if (NakuDevice.isTV)
@@ -7407,9 +7539,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   bool _episodesExpanded = false;
+  CinemaShowSection? _downloadSection;
   final _showGuide = CinemaShowGuide();
-  void _toggleEpisodes() =>
-      setState(() => _episodesExpanded = !_episodesExpanded);
+  void _toggleEpisodes() => setState(() {
+    _episodesExpanded = !_episodesExpanded;
+    _downloadSection = null;
+  });
   Widget _episodeList(
     int length,
     String Function(int) label,
@@ -7547,6 +7682,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (_episodesExpanded && showChoices.isNotEmpty)
           CinemaShowPicker(
             choices: showChoices,
+            onSectionChanged: (section) => _downloadSection = section,
             initialSection: _preferMainShow
                 ? CinemaShowSection.main
                 : showChoices.first.info.section,
@@ -7715,6 +7851,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           if (_episodesExpanded && showChoices.isNotEmpty)
             CinemaShowPicker(
               choices: showChoices,
+              onSectionChanged: (section) => _downloadSection = section,
               select: (playlist) {
                 setState(() => _episodesExpanded = false);
                 _playChosenEpisode(playlist.current, showPlaylist: playlist);

@@ -40,6 +40,27 @@ second.ts
   );
 
   final base = Uri.parse('https://video.example/folder/list.m3u8');
+  test('resume selects the current byte range with its own sequence IV', () {
+    const playlist = '''#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:41
+#EXT-X-KEY:METHOD=AES-128,URI="media.key"
+#EXTINF:10,
+#EXT-X-BYTERANGE:4096@0
+segment.mp4
+#EXTINF:8.5,
+#EXT-X-BYTERANGE:8192
+segment.mp4
+#EXT-X-ENDLIST
+''';
+    final media = cinemaHlsProbeSample(playlist, base, atSeconds: 10).media;
+    expect(media.range(512), 'bytes=4096-4607');
+    expect(media.durationSeconds, 8.5);
+    expect(media.encryption!.iv!.last, 42);
+    expect(
+      () => cinemaHlsProbeSample(playlist, base, atSeconds: 19),
+      throwsFormatException,
+    );
+  });
   test(
     'init and first segment retain their own range, key and explicit IV',
     () {

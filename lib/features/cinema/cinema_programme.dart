@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'cinema_home_cache.dart';
 import 'cinema_show_calendar.dart';
 import 'package:flutter/widgets.dart';
 import 'package:dio/dio.dart';
@@ -25,16 +26,42 @@ class CinemaProgramme {
   final _pending = <(String, String, bool), Future<CinemaShowEpisode?>>{};
   final _archiveTimes = <(String, String), DateTime>{};
 
+  String _storageKey(CinemaTitle title) {
+    final key = CinemaShowCalendar.key(title);
+    return 'programme-v1/${jsonEncode([key.$1, key.$2])}';
+  }
+
+  CinemaShowEpisode? _knownMain(CinemaTitle title) {
+    final slot = CinemaShowCalendar.of(title)?.latestMain;
+    if (slot == null) return null;
+    return CinemaShowEpisode(
+      '第${slot.issue}期${slot.part}',
+      broadcastDate: slot.day,
+    );
+  }
+
+  CinemaShowEpisode? restore(CinemaTitle title) {
+    if (!accepts(title)) return null;
+    if (CinemaShowCalendar.of(title) == null) {
+      final saved = CinemaHomeCache.instance.get(
+        'resource',
+        _storageKey(title),
+      );
+      if (saved?['version'] == 1) CinemaShowCalendar.register(title, saved!);
+    }
+    return cached(title);
+  }
+
   bool accepts(CinemaTitle title) =>
       cinemaVarietyCategory(title.category) &&
       (title.sourceId.startsWith('maccms-') ||
           title.sourceId == 'douban-discovery');
   CinemaShowEpisode? cached(CinemaTitle title) {
-    final row = _cache[(title.title, title.year)];
+    final row = _cache[CinemaShowCalendar.key(title)];
     return row != null &&
             DateTime.now().difference(row.fetched) < const Duration(minutes: 10)
-        ? row.latest
-        : null;
+        ? row.latest ?? _knownMain(title)
+        : _knownMain(title);
   }
 
   String? badge(CinemaTitle title) {
@@ -43,24 +70,27 @@ class CinemaProgramme {
   }
 
   bool needsRetry(CinemaTitle title) =>
-      _cache[(title.title, title.year)]?.partial ?? true;
+      _cache[CinemaShowCalendar.key(title)]?.partial ?? true;
 
   Future<CinemaShowEpisode?> read(
     CinemaTitle title, {
     bool archive = false,
   }) async {
     if (!accepts(title)) return null;
-    final key = (title.title, title.year);
+    if (archive) restore(title);
+    final key = CinemaShowCalendar.key(title);
     final recent = _cache[key];
     if (recent != null &&
-        (!archive || _archiveTimes[key]?.isAfter(DateTime.now()) == true) &&
+        (!archive ||
+            CinemaShowCalendar.of(title) != null &&
+                _archiveTimes[key]?.isAfter(DateTime.now()) == true) &&
         DateTime.now().difference(recent.fetched) <
             (recent.partial
                 ? const Duration(seconds: 15)
                 : const Duration(minutes: 5))) {
-      return recent.latest;
+      return recent.latest ?? _knownMain(title);
     }
-    final request = (title.title, title.year, archive);
+    final request = (key.$1, key.$2, archive);
     return _pending.putIfAbsent(request, () async {
       try {
         final response = await _client.getUri<Object?>(
@@ -71,11 +101,16 @@ class CinemaProgramme {
           }),
         );
         final result = response.data;
-        if (result is! Map || result['rows'] is! List) return null;
+        if (result is! Map || result['rows'] is! List) return cached(title);
         if (archive) {
           final rows = List.of(result['rows'] as List);
           var page = result['nextPage'];
-          while (page is int && page > 1 && page <= 99) {
+          var lastPage = 1;
+          while (page != null) {
+            if (page is! int || page <= lastPage || page > 99) {
+              result['partial'] = true;
+              break;
+            }
             try {
               final extra = (await _client.getUri<Object?>(
                 Uri.https('naku-mobile.pages.dev', '/api/programme', {
@@ -90,19 +125,33 @@ class CinemaProgramme {
               }
               rows.addAll(extra['rows'] as List);
               if (extra['partial'] == true) result['partial'] = true;
-              final next = extra['nextPage'];
-              page = next is int && next > page ? next : null;
+              lastPage = page;
+              page = extra['nextPage'];
             } on DioException {
               result['partial'] = true;
               break;
             }
           }
+          final prior = CinemaShowCalendar.of(title);
           CinemaShowCalendar.register(title, {...result, 'rows': rows});
+          final current = CinemaShowCalendar.of(title);
+          if (current != null && !identical(prior, current)) {
+            unawaited(
+              CinemaHomeCache.instance.put(
+                'resource',
+                _storageKey(title),
+                current.toJson(),
+              ),
+            );
+          }
           if (_archiveTimes.length >= 128 && !_archiveTimes.containsKey(key))
             _archiveTimes.remove(_archiveTimes.keys.first);
           _archiveTimes[key] = DateTime.now().add(
             Duration(seconds: result['partial'] == true ? 15 : 300),
           );
+        }
+        if (!archive && _archiveTimes[key]?.isAfter(DateTime.now()) == true) {
+          return cached(title);
         }
         final raw = result['latest'];
         CinemaShowEpisode? latest;
@@ -117,6 +166,7 @@ class CinemaProgramme {
           );
         }
         final partial = result['partial'] == true;
+        if (archive) latest = _knownMain(title) ?? latest;
         if (partial) latest ??= cached(title);
         if (_cache.length >= 128 && !_cache.containsKey(key)) {
           _cache.remove(_cache.keys.first);

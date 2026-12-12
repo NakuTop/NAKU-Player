@@ -40,6 +40,8 @@ class CinemaTVCastReceiver {
   final bool Function() isActive;
   bool _promptPending = false;
 
+  bool get canReceive => !_promptPending && _active();
+
   bool _active() {
     try {
       return isActive();
@@ -103,7 +105,7 @@ class CinemaTVCastReceiver {
     int positionSeconds, [
     CinemaPlaybackPreferences? preferences,
   ]) async {
-    if (_promptPending || !_active()) return;
+    if (!canReceive) return;
     _promptPending = true;
     var accepted = false;
     try {

@@ -7,6 +7,7 @@ import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
+import 'package:kazumi/features/cinema/cinema_route_probe.dart';
 
 const first = CinemaSource(
   id: 'maccms-zuid',
@@ -96,50 +97,106 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
-  test('detail probes each provider and stops as soon as a sustained full HD arrives', () async {
-    final sources = List.generate(6, (i) => first.copyWith(id: 'race-$i'));
-    final probe = Probe();
-    for (final source in sources) {
-      probe.byUrl['https://${source.id}.example/HD.m3u8'] = Completer();
-    }
-    final comparison = CinemaDetailComparison(
-      title: movie(sources.first),
-      source: sources.first,
-      variants: sources.map(movie),
-      sources: sources,
-      repository: Repository(),
-      probe: probe,
-      preferFullHD: true,
-      fastStart: true,
-    );
-    addTearDown(comparison.dispose);
-    addTearDown(() => probe.transport.dio.close(force: true));
-    final result = comparison.start();
-    await Future<void>.delayed(Duration.zero);
-    expect(probe.calls.length, sources.length);
-    final slowTokens = probe.tokens.toList();
-    const low = CinemaMediaProbeResult(
-      ok: true, elapsedMs: 5, mbps: 30, width: 1280, height: 720,
-      qualityEvidence: CinemaQualityEvidence.videoHeader,
-    );
-    const notSustainable = CinemaMediaProbeResult(
-      ok: true, elapsedMs: 8, mbps: 5, bitrate: 6000000,
-      width: 1920, height: 1080,
-      qualityEvidence: CinemaQualityEvidence.videoHeader,
-    );
-    probe.byUrl.values.first.complete(low);
-    probe.byUrl.values.elementAt(1).complete(notSustainable);
-    await Future<void>.delayed(Duration.zero);
-    expect(slowTokens.last.isCancelled, isFalse);
-    probe.byUrl.values.last.complete(const CinemaMediaProbeResult(
-      ok: true, elapsedMs: 15, mbps: 25, bitrate: 8000000,
-      width: 1920, height: 1080,
-      qualityEvidence: CinemaQualityEvidence.videoHeader,
-    ));
-    await result;
-    expect(comparison.measuredRecommendation?.source.id, sources.last.id);
-    expect(probe.tokens.every((token) => token.isCancelled), isTrue);
-  });
+  test(
+    'opening playback adopts only identical outstanding reads and cancels the rest',
+    () async {
+      final probe = Probe()..blocker = Completer<CinemaMediaProbeResult>();
+      addTearDown(() => probe.transport.dio.close(force: true));
+      final comparison = CinemaDetailComparison(
+        title: movie(first),
+        source: first,
+        variants: [movie(second)],
+        sources: [first, second],
+        repository: Repository(),
+        probe: probe,
+        preferFullHD: true,
+        fastStart: true,
+      );
+      final session = comparison.start();
+      await Future<void>.delayed(Duration.zero);
+      final target = CinemaRouteProbeBatch.plan(
+        comparison.candidates,
+      ).firstWhere((c) => c.url == probe.calls.first);
+      final transfer = comparison.handoff()!;
+      comparison.dispose();
+      await session;
+      expect(probe.tokens.first.isCancelled, isFalse);
+      final otherHeaders = CinemaRouteProbeTarget(target.url, {
+        'x-version': 'other',
+      }, target.hls)..candidates.addAll(target.candidates);
+      expect(transfer.take(otherHeaders), isNull);
+      final inherited = transfer.take(target)!;
+      expect(transfer.take(target), isNull);
+      const result = CinemaMediaProbeResult(ok: true, elapsedMs: 128);
+      probe.blocker!.complete(result);
+      expect(await inherited, same(result));
+      await transfer.drained;
+      expect(comparison.results, isEmpty);
+      expect(probe.calls.where((url) => url == target.url), hasLength(1));
+      transfer.cancel();
+    },
+  );
+  test(
+    'detail probes each provider and stops as soon as a sustained full HD arrives',
+    () async {
+      final sources = List.generate(6, (i) => first.copyWith(id: 'race-$i'));
+      final probe = Probe();
+      for (final source in sources) {
+        probe.byUrl['https://${source.id}.example/HD.m3u8'] = Completer();
+      }
+      final comparison = CinemaDetailComparison(
+        title: movie(sources.first),
+        source: sources.first,
+        variants: sources.map(movie),
+        sources: sources,
+        repository: Repository(),
+        probe: probe,
+        preferFullHD: true,
+        fastStart: true,
+      );
+      addTearDown(comparison.dispose);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      final result = comparison.start();
+      await Future<void>.delayed(Duration.zero);
+      expect(probe.calls.length, sources.length);
+      final slowTokens = probe.tokens.toList();
+      const low = CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 5,
+        mbps: 30,
+        width: 1280,
+        height: 720,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+      const notSustainable = CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 8,
+        mbps: 5,
+        bitrate: 6000000,
+        width: 1920,
+        height: 1080,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+      probe.byUrl.values.first.complete(low);
+      probe.byUrl.values.elementAt(1).complete(notSustainable);
+      await Future<void>.delayed(Duration.zero);
+      expect(slowTokens.last.isCancelled, isFalse);
+      probe.byUrl.values.last.complete(
+        const CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: 15,
+          mbps: 25,
+          bitrate: 8000000,
+          width: 1920,
+          height: 1080,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        ),
+      );
+      await result;
+      expect(comparison.measuredRecommendation?.source.id, sources.last.id);
+      expect(probe.tokens.every((token) => token.isCancelled), isTrue);
+    },
+  );
 
   test(
     'a main show waits for a broadcast instead of choosing a bonus',

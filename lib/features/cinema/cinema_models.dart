@@ -292,6 +292,51 @@ class CinemaTitle {
   final List<CinemaRoute> routes;
   String get key => '$sourceId::$id';
   bool get isDirectMedia => sourceId == cinemaDirectSource.id;
+
+  /// A provider often returns fewer credits and IDs for the same item in a
+  /// detail response than it did in search. Never inherit URLs, episode order
+  /// or playback state, even when the provider ID matches.
+  CinemaTitle withKnownIdentity(CinemaTitle? prior) {
+    if (prior == null ||
+        identical(this, prior) ||
+        id.isEmpty ||
+        prior.key != key ||
+        sourceId.isEmpty ||
+        title.isEmpty) {
+      return this;
+    }
+    bool missing(String now, String old) => now.isEmpty && old.isNotEmpty;
+    if (!missing(actors, prior.actors) &&
+        !missing(director, prior.director) &&
+        !missing(aliases, prior.aliases) &&
+        !missing(imdbId, prior.imdbId) &&
+        !missing(doubanId, prior.doubanId)) {
+      return this;
+    }
+    bool conflict(String a, String b) => a.isNotEmpty && b.isNotEmpty && a != b;
+    if (conflict(year, prior.year) ||
+        conflict(imdbId, prior.imdbId) ||
+        conflict(doubanId, prior.doubanId) ||
+        conflict(rottenTomatoesId, prior.rottenTomatoesId) ||
+        conflict(category, prior.category) ||
+        cinemaWorkTitleKey(title, year) !=
+            cinemaWorkTitleKey(prior.title, prior.year)) {
+      return this;
+    }
+    final confirmed =
+        (imdbId.isNotEmpty && imdbId == prior.imdbId) ||
+        (doubanId.isNotEmpty && doubanId == prior.doubanId) ||
+        (cinemaCatalogYear(year).isNotEmpty && year == prior.year);
+    if (!confirmed) return this;
+    return copyWith(
+      actors: actors.isEmpty ? prior.actors : actors,
+      director: director.isEmpty ? prior.director : director,
+      aliases: aliases.isEmpty ? prior.aliases : aliases,
+      imdbId: imdbId.isEmpty ? prior.imdbId : imdbId,
+      doubanId: doubanId.isEmpty ? prior.doubanId : doubanId,
+    );
+  }
+
   CinemaTitle copyWith({
     String? id,
     String? sourceId,
@@ -301,6 +346,8 @@ class CinemaTitle {
     String? remarks,
     String? category,
     String? aliases,
+    String? actors,
+    String? director,
     List<CinemaRoute>? routes,
     String? doubanId,
     String? imdbId,
@@ -318,8 +365,8 @@ class CinemaTitle {
     categoryId: categoryId,
     year: year ?? this.year,
     remarks: remarks ?? this.remarks,
-    actors: actors,
-    director: director,
+    actors: actors ?? this.actors,
+    director: director ?? this.director,
     area: area,
     language: language,
     genres: genres,

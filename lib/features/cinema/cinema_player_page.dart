@@ -1,4 +1,6 @@
 import 'cinema_player_inspector.dart';
+import 'cinema_presentation_progress.dart';
+import 'package:clock/clock.dart' as monotonic;
 import 'cinema_timeline_preview.dart';
 import 'cinema_movie_versions.dart';
 import 'cinema_original_match.dart';
@@ -54,6 +56,9 @@ import 'dart:math' as math;
 import 'cinema_download_sheet.dart';
 import 'cinema_media_source.dart';
 import 'cinema_nas_media.dart';
+import 'cinema_scene_marks.dart';
+import 'cinema_scene_panel.dart';
+import 'cinema_settings_host_binding.dart';
 import 'cinema_nas_playback.dart';
 import 'cinema_rating_identity_search.dart';
 import 'cinema_search_discovery.dart';
@@ -344,6 +349,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.originalSearch,
     this.originalFrameSignal,
     this.measuredQuality,
+    this.probeHandoff,
     this.posterImage,
     this.backgroundPlaybackClock,
   });
@@ -385,6 +391,7 @@ class CinemaPlayerPage extends StatefulWidget {
   @visibleForTesting
   final Future<void> Function(Player)? originalFrameSignal;
   final CinemaMediaProbeResult? measuredQuality;
+  final CinemaProbeHandoff? probeHandoff;
   @visibleForTesting
   final ImageProvider? posterImage;
   @visibleForTesting
@@ -548,7 +555,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   OriginalSelection? _nextOriginal() =>
       _chooseOriginal(_originalLookup?.matches ?? _selectionOriginals);
 
+  int _castRequest = 0;
   Future<void> _castCurrent() {
+    final current = _playback;
+    final revision = current?.manualPlaybackRevision;
+    final request = ++_castRequest;
+    final generation = _generation;
     final selection = originalCastTarget(
       _title,
       _source,
@@ -564,6 +576,26 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       episode: selection.episode,
       position: _playback?.position.inSeconds ?? 0,
       preferences: _playback?.playbackPreferences,
+      currentPosition: () {
+        if (!_isCurrent(generation) || !identical(current, _playback)) {
+          throw const FormatException('播放内容已变更，请重新选择电视');
+        }
+        return current?.position.inSeconds ?? 0;
+      },
+      onPlaying: () {
+        if (!_isCurrent(generation) || current == null ||
+            request != _castRequest || !identical(current, _playback) ||
+            current.manualPlaybackRevision != revision ||
+            !current.player.state.playing) {
+          return;
+        }
+        current.transferred = true;
+        _pendingPlayIntent = false;
+        unawaited(current.player.pause().catchError((Object _) {
+          current.transferred = false;
+          if (identical(current, _playback)) _pendingPlayIntent = true;
+        }));
+      },
     );
   }
 
@@ -814,6 +846,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       unawaited(_considerTVNASUpgrade(playback, generation));
     } else {
       unawaited(_considerTVHlsUpgrade(playback, generation));
+      if (_tvBackgroundTokens.isEmpty) unawaited(_warmStandby(playback));
     }
     if (_tvBackgroundTokens.isEmpty &&
         !playback.warmedNext &&
@@ -844,10 +877,103 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     session?.backgroundPrefetchAllowed = permitted;
     if (!permitted) {
       playback.cancelNextWarmup('当前播放优先，暂停下一集预热');
-    } else if (playback.position.inSeconds > 15 && !playback.warmedNext) {
-      unawaited(_warmNext(playback, playback.generation));
+      playback.standbyProbe?.cancel('当前播放优先');
+    } else {
+      unawaited(_warmStandby(playback));
+      if (playback.standbyProbe == null &&
+          playback.position.inSeconds > 15 &&
+          !playback.warmedNext) {
+        unawaited(_warmNext(playback, playback.generation));
+      }
     }
   }
+
+  // Only after the existing TV/mobile reserve policy grants spare bandwidth.
+  // Keep one small segment near the buffer edge. Never start a second decoder.
+  Future<void> _warmStandby(_CinemaPlayback playback) async {
+    if (!_ordinaryNetworkScoped ||
+        _manualRouteSelection ||
+        _original != null ||
+        _qualityMode == CinemaPlaybackQuality.ultraHD ||
+        widget.mediaProbe != null ||
+        playback.nextWarmup != null ||
+        playback.standbyProbe != null ||
+        _probingRoutes ||
+        _closing ||
+        _tvBackgroundNow < playback.nextStandbyCheck) {
+      return;
+    }
+    playback.nextStandbyCheck = _tvBackgroundNow + const Duration(seconds: 24);
+    final current = _selection;
+    if (current == null || !CinemaRouteProbeBatch.isHls(current)) return;
+    final at = playback.player.state.buffer.inSeconds - 1;
+    if (at <= playback.position.inSeconds ||
+        playback.duration > Duration.zero &&
+            at >= playback.duration.inSeconds - 2) {
+      return;
+    }
+    final options = _catalogue
+        .matching(current)
+        .where(
+          (c) =>
+              c.episode.url != current.episode.url &&
+              cinemaCandidateQuality(c) >= 0 &&
+              cinemaCandidateQuality(c) < 4 &&
+              _allowsOrdinaryFallback(c) &&
+              !_attempts.contains(c) &&
+              !_refusedRoutes.contains(_mediaRouteKey(c)) &&
+              CinemaRouteProbeBatch.isHls(c),
+        );
+    final ranked = CinemaRouteProbeBatch.independentFirst(
+      options,
+      _probeResults,
+      avoid: current,
+    );
+    final targets = CinemaRouteProbeBatch.plan(ranked);
+    if (targets.isEmpty) return;
+    final target = targets[playback.standbyIndex % targets.length];
+    final token = playback.standbyProbe = CancelToken();
+    _ownOptionalProbe(token);
+    try {
+      final media = _mediaProbe;
+      final result =
+          await CinemaMediaProbe(
+            transport: media.transport,
+            routingPolicy: media.routingPolicy,
+            quick: true,
+            preferFullHD: true,
+            mediaReadBudget: _startupMediaBudget,
+          ).measureAt(
+            target.url,
+            target.headers,
+            hls: true,
+            positionSeconds: at,
+            cancel: token,
+            timeout: const Duration(seconds: 4),
+          );
+      if (token.isCancelled || !identical(playback, _playback)) return;
+      if (!result.covers(at) ||
+          !_canReuseMeasurement(result) ||
+          cinemaFullHDComparisonWindow(result, playbackRate: _rate) == null ||
+          NakuDevice.isTV &&
+              !CinemaTVMediaEnvironment.instance.supports(result)) {
+        playback.standbyIndex++;
+        return;
+      }
+      _standby = (
+        at: _tvBackgroundNow,
+        keys: target.candidates.map((c) => c.key).toSet(),
+        result: result,
+      );
+    } catch (_) {
+      if (!token.isCancelled) playback.standbyIndex++;
+    } finally {
+      playback.standbyProbe = null;
+      _releaseOptionalProbe(token);
+    }
+  }
+
+  ({Duration at, Set<String> keys, CinemaMediaProbeResult result})? _standby;
 
   void _ownOptionalProbe(CancelToken token) {
     _probeTokens.add(token);
@@ -1057,6 +1183,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (previous == null || previous == _ordinaryNetworkRevision) return false;
     _routeProbeToken?.cancel('网络已切换');
     _recoveryProbe?.cancel('网络已切换');
+    _playback?.standbyProbe?.cancel('网络已切换');
+    _standby = null;
     _probeResults.clear();
     _refusedRoutes.clear();
     _cacheBypass.clear();
@@ -1105,6 +1233,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   final _tvSubtitleFocus = FocusNode(debugLabel: 'TV subtitles');
   final _tvInfoFocus = FocusNode(debugLabel: 'TV playback info');
   final _tvDanmakuFocus = FocusNode(debugLabel: 'TV danmaku');
+  final _tvScenesFocus = FocusNode(debugLabel: 'TV scenes');
   Duration? _tvHeldSeek;
   LogicalKeyboardKey? _tvHeldDirection;
   bool _androidPip = false;
@@ -1208,6 +1337,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvAudioFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
+      _tvScenesFocus,
       _tvInfoFocus,
     ];
     if (_tvControlsVisible &&
@@ -1694,6 +1824,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         widget.offlinePaths == null &&
         !resumeSavedRoute;
     final compareShow = cinemaVarietyCategory(anchor.title.category);
+    if (!initial || offset > 0 || !automaticSelection) {
+      widget.probeHandoff?.cancel();
+    }
     final raceOrdinary =
         (_startupRaceFor(anchor) || compareShow && _raceFullHD) &&
         anchor.source.kind == CinemaSourceKind.maccms;
@@ -1705,6 +1838,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final offered = widget.measuredQuality;
     final measured =
         initial &&
+            (offset <= 0 ||
+                !raceOrdinary ||
+                !CinemaRouteProbeBatch.isHls(anchor)) &&
             _canReuseMeasurement(offered) &&
             (!_raceFullHD ||
                 offered!.confirmedQualityTier == 1080 &&
@@ -1746,7 +1882,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !stayOriginal &&
         automaticSelection) {
       _discovering ??= _discoverRoutes();
-      final ordinary = await _fastestOrdinary(anchor, generation);
+      final ordinary = await _fastestOrdinary(anchor, generation, offset);
       if (!_isCurrent(generation)) return;
       if (ordinary != null) {
         await _playEpisode(
@@ -1798,7 +1934,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         isCurrent: () => _isCurrent(generation),
       );
       var next =
-          await _bestRegularRoute(anchor, generation) ?? await ordinary();
+          await _bestRegularRoute(anchor, generation, offset) ??
+          await ordinary();
       if (next == null && _isCurrent(generation)) {
         await _discovering;
         if (_isCurrent(generation)) next = await ordinary();
@@ -1832,14 +1969,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         original == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD &&
         (measured == null || compareShow)) {
-      selected = await _bestRegularRoute(anchor, generation) ?? anchor;
+      selected = await _bestRegularRoute(anchor, generation, offset) ?? anchor;
     }
     if (automaticSelection &&
         original == null &&
         _qualityMode == null &&
         (measured == null || compareShow)) {
       selected =
-          (raceOrdinary ? await _fastestOrdinary(anchor, generation) : null) ??
+          (raceOrdinary
+              ? await _fastestOrdinary(anchor, generation, offset)
+              : null) ??
           await _catalogue.firstMatching(
             anchor,
             accept: (candidate) =>
@@ -1864,7 +2003,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         return;
       }
       selected =
-          await _bestRegularRoute(replacement.candidate, generation) ??
+          await _bestRegularRoute(replacement.candidate, generation, offset) ??
           replacement.candidate;
       if (!_isCurrent(generation)) return;
     }
@@ -1884,13 +2023,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   Future<CinemaPlaybackCandidate?> _fastestOrdinary(
     CinemaPlaybackCandidate anchor,
     int generation,
+    int position,
   ) async {
     if ((anchor.source.kind != CinemaSourceKind.maccms &&
             anchor.source.id != originalCatalogSource.id) ||
         !_isCurrent(generation)) {
       return null;
     }
-    if (_raceFullHD) return _bestRegularRoute(anchor, generation);
+    if (_raceFullHD) return _bestRegularRoute(anchor, generation, position);
     List<CinemaPlaybackCandidate> regular() => _catalogue
         .matching(anchor)
         .where((c) => c.source.id != originalCatalogSource.id)
@@ -2232,7 +2372,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   Future<void> _persistProgress([_CinemaPlayback? playback]) async {
     final current = playback ?? _playback;
-    if (current == null || !current.ready || !current.firstFrameRendered) return;
+    if (current == null || current.transferred || !current.ready || !current.firstFrameRendered) return;
     _lastPlaybackProgress = (
       titleKey: current.title.key,
       routeIndex: current.routeIndex,
@@ -2319,6 +2459,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     _recoveryProbe?.cancel('播放选择已变化');
+    widget.probeHandoff?.cancel();
+    _standby = null;
     _closeOriginal(keepRace: preparedOriginal != null);
     _originalLease = preparedOriginal?.stream;
     _original = original;
@@ -2655,6 +2797,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         onSeek: () {
           candidate.watchdog.reset();
           candidate.originalStall.reset();
+          candidate.originalProgress.reset();
           candidate.danmaku?.prepareForSeek();
         },
         canResume: () =>
@@ -3760,8 +3903,72 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
   }
 
+  Future<void> _showScenes() async {
+    final current = _playback;
+    final episode = _episode;
+    if (current == null || !current.ready || episode == null ||
+        current.duration <= Duration.zero) {
+      KazumiDialog.showToast(context: context, message: '画面就绪后可用');
+      return;
+    }
+    final host = CinemaSettingsHostBinding.instance;
+    final sync = host.accountSync;
+    await sync?.start();
+    // A restored sync checkpoint may outlive a login. Verify against the
+    // in-process session without contacting the NAS or requesting credentials.
+    String? owner;
+    try {
+      final session = await (sync?.client ?? CinemaNASClient()).call('currentSession');
+      final namespace = session['namespace'];
+      owner = namespace is String && namespace.isNotEmpty ? namespace : 'guest';
+    } catch (_) {
+      // Never guess which user owns a persisted set of marks.
+    }
+    if (!mounted || current != _playback) return;
+    String? profile() {
+      if (sync != host.accountSync ||
+          sync != null && sync.store != widget.store) {
+        return null;
+      }
+      if (sync == null || !sync.accountConnected) return owner == 'guest' ? owner : null;
+      return !sync.paused && sync.account == owner ? owner : null;
+    }
+    final account = profile();
+    if (account == null) {
+      KazumiDialog.showToast(context: context, message: '账号切换中，请稍后再试');
+      return;
+    }
+    bool active() => mounted && !_closing && current == _playback &&
+        episode == _episode && account == profile();
+    final work = current.title.key;
+    final media = _original?.edition.hash ?? current.mediaUrl ?? episode.url;
+    final repeated = _route!.episodes.where((e) => e.name == episode.name).length > 1;
+    final name = '${episode.seasonEpisode}/${episode.name}/${repeated ? episode.url : ''}';
+    CinemaSceneScope session() => CinemaSceneScope(
+      account: account,
+      work: work,
+      name: name,
+      media: media,
+      duration: current.duration,
+      cut: current.cacheSession?.playbackCut,
+    );
+    final at = await showCinemaPlayerPanel<Duration>(
+      context: context,
+      title: '场景书签',
+      builder: (_) => CinemaScenePanel(
+        active: active,
+        changes: sync,
+        session: session,
+        position: () => current.position,
+        label: _time,
+      ),
+    );
+    if (at != null && active()) _seekTo(at);
+  }
+
   Future<void> _showMobilePlaybackTools() async {
     final actions = <String, VoidCallback>{
+      if (_playback != null) '场景书签': _showScenes,
       '清晰度与播放设置': () => unawaited(_showQuality()),
       '字幕与音轨': () => unawaited(_showTracks()),
       if (_playback != null) '在线搜索字幕': () => unawaited(_showOnlineSubtitles()),
@@ -4038,6 +4245,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   leading: const Icon(Icons.more_horiz),
                   children: [
                     entry(
+                      '场景书签',
+                      Icons.bookmarks_outlined,
+                      playback == null ? null : _showScenes,
+                    ),
+                    entry(
                       '在线搜索字幕',
                       Icons.search,
                       playback == null ? null : _showOnlineSubtitles,
@@ -4303,6 +4515,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
         }
         playback.position = position;
+        if (playback.awaitingTransfer && playback.firstFrameRendered && playback.ready) {
+          final player = playback.player;
+          playback.transferProgress.sample(
+            playback.presentationClock.elapsed, position,
+            playing: player.state.playing && !player.state.buffering && _originalStartupVisible,
+            rate: player.state.rate,
+          );
+          final visibleFrames = player is! CinemaTVNativePlayer ||
+              playback.handoffFrames.observe(
+                player.diagnostics.totalRendered, playback.presentationClock.elapsed,
+                moving: playback.transferProgress.moving > Duration.zero,
+              );
+          if (playback.transferProgress.handoffReady && visibleFrames) {
+            playback.awaitingTransfer = false;
+            CinemaLanCast.instance.frames.presented(widget.title);
+          }
+        }
         if (_original != null && position > Duration.zero) {
           playback.lastOriginalPosition = position;
         }
@@ -4340,6 +4569,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.player.stream.buffering.listen((value) {
         if (!current()) return;
         _syncPauseCache(playback);
+        if (value) playback.continuity.reset();
         if (value) playback.cancelNextWarmup('当前视频正在缓冲，暂停下一集预热');
         playback.cacheSession?.update(
           playback.position,
@@ -4355,6 +4585,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!playing) unawaited(playback.mobileHold?.release());
         if (!current()) return;
         playback.watchdog.reset();
+        if (!playing) playback.continuity.reset();
+        if (playing) playback.transferred = false;
         _syncPauseCache(playback);
         _syncDesktopAndMobilePrefetch(playback);
         _syncTVActivity();
@@ -4551,9 +4783,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         episodeIndex: widget.episodeIndex,
       );
       final target = cinemaRefreshedRoute(sent, playback.title);
-      if (target?.routeIndex == playback.routeIndex &&
-          target?.episodeIndex == playback.episodeIndex) {
-        CinemaLanCast.instance.frames.presented(widget.title);
+      final anchor = _failoverAnchor;
+      final direct = target?.routeIndex == playback.routeIndex &&
+          target?.episodeIndex == playback.episodeIndex;
+      // A catalog original may have no provider ID in common with its HD
+      // fallback. Require the very same request, a measured automatic
+      // fallback and a unique match for the requested episode and part.
+      final fallback = !direct && !_manualRouteSelection &&
+          _requireMeasuredFullHD && anchor?.key == sent.key &&
+          cinemaMatchPlaybackEpisode(current: sent, target: playback.title,
+              routeIndex: playback.routeIndex) == playback.episodeIndex;
+      if (direct || fallback) {
+        playback.awaitingTransfer = true;
+        playback.presentationClock.start();
       }
     }
     playback.logStage('first-frame-rendered');
@@ -4671,6 +4913,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.firstFrameWatch = null;
+    playback.presentationClock.start();
     // Android's mpv surface can report a resize before it presents a frame.
     // Its dimensions confirm video, while Media3 and the Mac texture also
     // provide a rendered-frame signal.
@@ -4716,7 +4959,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (_original == null) return;
     _logOriginalDecode(playback, 'first-frame');
     playback.originalStartupTimer?.cancel();
-    _closeOriginalRace();
+    final race = _originalRace;
+    if (race == null || playback.reserveLimit != null) return;
+    playback.presentationClock.start();
+    // The player owns the selected stream. Keep only the existing warm
+    // alternate (never a second decoder) until movement and buffer agree.
+    playback.reserveLimit = Timer(const Duration(seconds: 24), () {
+      if (_isCurrent(playback.generation) && identical(playback, _playback) &&
+          identical(race, _originalRace)) {
+        _closeOriginalRace();
+      }
+    });
   }
 
   void _syncFirstFrameTimeout(_CinemaPlayback playback) {
@@ -4832,6 +5085,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       (_) {
         if (!_isCurrent(generation) || _error != null) return;
         final state = playback.player.state;
+        if (!playback.continuityReported && playback.firstFrameRendered &&
+            original == null &&
+            widget.offlinePaths == null &&
+            _source.id != cinemaNASSource.id &&
+            !_title.isDirectMedia) {
+          playback.continuity.sample(
+            playback.presentationClock.elapsed, playback.position,
+            playing: state.playing && !state.buffering && !playback.completed && _originalStartupVisible,
+            rate: state.rate,
+          );
+          if (playback.continuity.sustained) {
+            playback.continuityReported = true;
+            playback.logStage('continuous-position-120s');
+            _health.sustainedPlayback(_source);
+          }
+        }
         if (original != null) {
           if (!playback.firstFrameRendered ||
               playback.completed ||
@@ -4839,6 +5108,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               _windowControls.blocksPlayback ||
               _tvSheetOpen) {
             playback.originalStall.reset();
+            playback.originalProgress.reset();
             return;
           }
           final diagnostics = switch (playback.player) {
@@ -4849,6 +5119,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final ahead = buffered == null
               ? state.buffer - playback.position
               : Duration(milliseconds: buffered);
+          if (_originalRace != null && playback.reserveLimit != null) {
+            playback.originalProgress.sampleOriginal(
+              playback.presentationClock.elapsed,
+              playback.position,
+              playing: state.playing && !state.buffering,
+              rate: state.rate,
+              needsFrameCounter: diagnostics != null,
+              rendered: diagnostics?.totalRendered,
+            );
+            if (playback.originalProgress.releaseReserve(ahead, state.rate)) {
+              playback.reserveLimit?.cancel();
+              _closeOriginalRace();
+            }
+          }
           final reason = playback.originalStall.sample(
             now: DateTime.now(),
             position: playback.position,
@@ -5020,7 +5304,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (playback != null && !playback.firstFrameRendered) {
         _logOriginalDecode(playback, 'failed', failure: failure);
       }
+      // A failure of the byte path can use the already prepared copy of
+      // this episode. A decoder failure gets a restart on the same bytes.
+      final readyAlternative =
+          failure == CinemaPlaybackFailure.transientNetwork &&
+          !_pinnedOriginalVersion &&
+          _originalRace?.hasPreparedBackup == true;
       if (recoverCurrent &&
+          !readyAlternative &&
           playback?.firstFrameRendered == true &&
           selection != null &&
           _scheduleCurrentRecovery(selection, generation, failure)) {
@@ -5136,13 +5427,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _recoveryTimer = Timer(delay, () {
       _recoveryTimer = null;
       if (!_isCurrent(generation)) return;
+      // The current lease belongs to the player, not the race. Move that
+      // lease atomically to the replacement decoder. Starting a fresh race
+      // would skip the selected hash and discard the warm backup.
+      final stream = _originalLease;
+      PreparedOriginal? reuse;
+      if (original != null && stream != null) {
+        reuse = (selection: original, stream: stream);
+        _originalLease = null;
+      }
       unawaited(
         _playEpisode(
-          _routeIndex,
-          _episodeIndex,
+          selection.routeIndex,
+          selection.episodeIndex,
+          title: selection.title,
+          source: selection.source,
           resumeAt: at,
           automatic: true,
           original: original,
+          preparedOriginal: reuse,
           playWhenReady: _pendingPlayIntent && !_windowControls.blocksPlayback,
         ),
       );
@@ -5196,10 +5499,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   Future<CinemaPlaybackCandidate?> _bestRegularRoute(
     CinemaPlaybackCandidate anchor,
     int generation,
+    int position,
   ) async {
     if (!_raceFullHD) return _legacyRegularRoute(anchor, generation);
-    final measured = await _measureRegularRoutes(anchor, generation);
-    if (!Platform.isAndroid || !_isCurrent(generation) || !_ordinaryNetworkScoped) {
+    final measured = await _measureRegularRoutes(anchor, generation, position);
+    if (!Platform.isAndroid ||
+        !_isCurrent(generation) ||
+        !_ordinaryNetworkScoped) {
       return measured;
     }
     // Check again at handoff: Android can move to another Wi-Fi or VPN
@@ -5207,7 +5513,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final changed = await _refreshOrdinaryNetwork(generation);
     if (!changed) return _isCurrent(generation) ? measured : null;
     if (!_isCurrent(generation)) return null;
-    final retried = await _measureRegularRoutes(anchor, generation);
+    final retried = await _measureRegularRoutes(anchor, generation, position);
     if (!_isCurrent(generation)) return null;
     final changedAgain = await _refreshOrdinaryNetwork(generation);
     return _isCurrent(generation) && !changedAgain ? retried : null;
@@ -5216,6 +5522,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   Future<CinemaPlaybackCandidate?> _measureRegularRoutes(
     CinemaPlaybackCandidate anchor,
     int generation,
+    int position,
   ) async {
     _recoveryProbe?.cancel('重新选择');
     final token = _recoveryProbe = CancelToken();
@@ -5266,7 +5573,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final measuring = <String>{};
     final activeSources = <String, int>{};
     final samples = <String, CinemaMediaProbeResult>{};
-    CinemaPlaybackCandidate? winner;
+    Timer? settlement;
+    var settled = false;
     List<CinemaPlaybackCandidate> options() => _catalogue
         .matching(anchor)
         .where(
@@ -5292,19 +5600,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (!_measurementOnCurrentNetwork(result)) return;
       _probeResults[candidate.key] = result;
       samples[candidate.key] = result;
-      if (!cinemaVarietyCategory(anchor.title.category) &&
-          winner == null &&
-          result.confirmedQualityTier == 1080 &&
-          usable(result) &&
-          sustained(result)) {
-        winner = candidate;
-      }
     }
 
     try {
       if (!current()) return null;
       setState(() => _phase = '正在检测同集可用线路');
-      while (current() && winner == null) {
+      while (current()) {
         changed = Completer<void>();
         for (final variant in _catalogue.unread.toList()) {
           if (reading.contains(variant.sourceId) || !loading.add(variant.key)) {
@@ -5321,12 +5622,49 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 }),
           );
         }
-        final candidates = options();
+        final candidates = CinemaRouteProbeBatch.independentFirst(
+          options(),
+          _probeResults,
+          avoid: _attempts.contains(anchor) ? _selection : null,
+        );
+        // A successful read of the opening segment proves nothing about
+        // the segment at a later seek or handoff position.
         for (final candidate in candidates) {
+          if (position > 0 && CinemaRouteProbeBatch.isHls(candidate)) {
+            final spare = _standby;
+            if (spare != null &&
+                _tvBackgroundNow - spare.at < const Duration(seconds: 28) &&
+                spare.keys.contains(candidate.key) &&
+                spare.result.covers(position) &&
+                sustained(spare.result)) {
+              observe(candidate, spare.result);
+            }
+            continue;
+          }
           final saved = _probeResults[candidate.key];
           if (saved != null) observe(candidate, saved);
         }
-        if (winner != null) break;
+        final best = cinemaFastestFullHD(
+          candidates,
+          samples,
+          supported: (r) => usable(r) && sustained(r),
+          playbackRate: _rate,
+        );
+        if (best != null && !readingCalendar) {
+          final window = cinemaFullHDComparisonWindow(
+            samples[best.key]!,
+            playbackRate: _rate,
+          )!;
+          if (window == Duration.zero || settled) break;
+          settlement ??= Timer(window, () {
+            settled = true;
+            wake();
+          });
+        } else {
+          settlement?.cancel();
+          settlement = null;
+          settled = false;
+        }
         for (final target in CinemaRouteProbeBatch.plan(
           candidates,
           limit: candidates.length,
@@ -5351,15 +5689,37 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ifAbsent: () => 1,
             );
           }
+          Future<CinemaMediaProbeResult> read() async {
+            final inherited = widget.probeHandoff?.take(target);
+            if (inherited != null) {
+              final result = await inherited;
+              if (!current()) throw const FormatException('播放选择已变化');
+              if (result != null &&
+                  result.confirmedQualityTier > 0 &&
+                  _canReuseMeasurement(result)) {
+                return result;
+              }
+            }
+            return position > 0 && target.hls && widget.mediaProbe == null
+                ? _mediaProbe.measureAt(
+                    target.url,
+                    target.headers,
+                    hls: true,
+                    positionSeconds: position,
+                    cancel: token,
+                    timeout: const Duration(seconds: 5),
+                  )
+                : _mediaProbe.measure(
+                    target.url,
+                    target.headers,
+                    hls: target.hls,
+                    cancel: token,
+                    timeout: const Duration(seconds: 5),
+                  );
+          }
+
           unawaited(
-            _mediaProbe
-                .measure(
-                  target.url,
-                  target.headers,
-                  hls: target.hls,
-                  cancel: token,
-                  timeout: const Duration(seconds: 5),
-                )
+            read()
                 .then<void>(
                   (result) {
                     if (!current()) return;
@@ -5390,30 +5750,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 }),
           );
         }
-        if (winner != null ||
-            activeSources.isEmpty &&
-                reading.isEmpty &&
-                !discovering &&
-                !readingCalendar)
+        if (activeSources.isEmpty &&
+            reading.isEmpty &&
+            !discovering &&
+            !readingCalendar) {
           break;
+        }
         await Future.any([changed.future, token.whenCancel]);
       }
       if (!_isCurrent(generation) || token.isCancelled && !timedOut) {
         return null;
       }
       final candidates = options();
-      if (cinemaVarietyCategory(anchor.title.category)) {
-        final best = cinemaFastestFullHD(
-          candidates,
-          samples,
-          supported: usable,
-        );
-        if (best != null) return best;
-      }
-      final selected = candidates
-          .where((c) => c.key == winner?.key)
-          .firstOrNull;
-      if (selected != null) return selected;
+      final best = cinemaFastestFullHD(
+        candidates,
+        samples,
+        supported: (r) => usable(r) && sustained(r),
+        playbackRate: _rate,
+      );
+      if (best != null) return best;
       bool eligible(CinemaMediaProbeResult result) =>
           usable(result) &&
           (!_requireMeasuredFullHD || result.confirmedQualityTier == 1080);
@@ -5422,6 +5777,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             results: samples,
             supported: (r) => eligible(r) && sustained(r),
           ) ??
+          cinemaFastestFullHD(
+            candidates,
+            samples,
+            supported: eligible,
+            playbackRate: _rate,
+          ) ??
           cinemaBestRegularCandidate(
             candidates,
             results: samples,
@@ -5429,6 +5790,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           );
     } finally {
       if (identical(_wakeRegularRace, wake)) _wakeRegularRace = null;
+      widget.probeHandoff?.cancel();
+      settlement?.cancel();
       deadline.cancel();
       token.cancel('线路比较结束');
     }
@@ -5601,7 +5964,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 !_manualRouteSelection) &&
         !explicit) {
       if (!recovering4K) {
-        final reachable = await _bestRegularRoute(anchor, generation);
+        final reachable = await _bestRegularRoute(anchor, generation, position);
         if (!_isCurrent(generation)) return;
         if (reachable != null) {
           await _playEpisode(
@@ -5657,7 +6020,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _qualityMode = CinemaPlaybackQuality.fullHD;
         _discovering ??= _discoverRoutes();
         _manualRouteSelection = false;
-        final next = await _bestRegularRoute(anchor, generation);
+        final next = await _bestRegularRoute(anchor, generation, position);
         if (!_isCurrent(generation)) return;
         if (next != null) {
           await _playEpisode(
@@ -6337,6 +6700,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         source: _source,
         routeIndex: _routeIndex,
         episodeIndex: _episodeIndex,
+        section: _showPlaylist?.section,
+        positionSeconds: _playback?.position.inSeconds,
+        durationSeconds: _playback?.duration.inSeconds,
         preferOriginal: _original != null,
         originalEngine: _originalEngine,
       );
@@ -6726,6 +7092,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   @override
   void dispose() {
     _recoveryProbe?.cancel('退出播放');
+    widget.probeHandoff?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
     _closeOriginal();
@@ -6766,6 +7133,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _tvAudioFocus,
       _tvSubtitleFocus,
       _tvDanmakuFocus,
+      _tvScenesFocus,
       _tvInfoFocus,
     ]) {
       node.dispose();
@@ -7262,6 +7630,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _tvAudioFocus,
         _tvSubtitleFocus,
         _tvDanmakuFocus,
+        _tvScenesFocus,
         if (playback.player is CinemaTVNativePlayer) _tvInfoFocus,
       ],
       onActivity: _scheduleTVControlsHide,
@@ -7390,6 +7759,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 onPressed: () => _showTVAction(_showDanmaku, _tvDanmakuFocus),
                 icon: const Icon(Icons.comment_outlined, size: 22),
                 label: const Text('弹幕', style: TextStyle(fontSize: 17)),
+              ),
+              OutlinedButton.icon(
+                key: const ValueKey('tv-scene-marks'),
+                focusNode: _tvScenesFocus,
+                style: _tvButtonStyle(),
+                onPressed: () => _showTVAction(_showScenes, _tvScenesFocus),
+                icon: const Icon(Icons.bookmarks_outlined, size: 22),
+                label: const Text('书签', style: TextStyle(fontSize: 17)),
               ),
               if (playback.player is CinemaTVNativePlayer)
                 OutlinedButton.icon(
@@ -8732,6 +9109,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   void _seekTo(Duration position) {
     final playback = _playback;
+    playback?.continuity.reset();
     if (playback == null ||
         !playback.ready ||
         playback.duration <= Duration.zero) {
@@ -8739,6 +9117,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     playback.watchdog.reset();
     playback.originalStall.reset();
+    playback.originalProgress.reset();
+    _castRequest++;
     _cancelTVBackground('用户正在定位播放进度', reset: true);
     playback.warmupPolicy.reset();
     playback.cacheSession?.backgroundPrefetchAllowed = false;
@@ -9701,12 +10081,22 @@ class _CinemaPlayback {
   Stopwatch? originalDecodeClock;
   bool keepOriginalForRetry = false;
   final originalStartupGuard = CinemaOriginalStartupGuard();
-  Timer? originalStartupTimer;
+  Timer? originalStartupTimer, reserveLimit;
+  final continuity = CinemaPresentationProgress();
+  bool continuityReported = false;
+  final presentationClock = monotonic.clock.stopwatch();
+  final originalProgress = CinemaPresentationProgress();
+  final transferProgress = CinemaPresentationProgress();
+  bool awaitingTransfer = false, transferred = false;
+  final handoffFrames = CinemaCastRenderedProgress();
   final warmupPolicy = CinemaTVBackgroundPolicy(
     minimumReserve: const Duration(seconds: 20),
   );
   bool warmedNext = false;
   CancelToken? nextWarmup;
+  CancelToken? standbyProbe;
+  Duration nextStandbyCheck = Duration.zero;
+  int standbyIndex = 0;
 
   void cancelNextWarmup(String reason) {
     final token = nextWarmup;
@@ -9723,10 +10113,12 @@ class _CinemaPlayback {
 
   Future<void> dispose() => _disposal ??= _dispose();
   Future<void> _dispose() async {
+    standbyProbe?.cancel('播放已结束');
     timelineFrames.close();
     pauseCache?.close();
     firstFrameTimer?.cancel();
     originalStartupTimer?.cancel();
+    reserveLimit?.cancel();
     // Reading player also initializes its route binding if creation was lazy.
     final disposingPlayer = player;
     await homepodAudioRoute.dispose();

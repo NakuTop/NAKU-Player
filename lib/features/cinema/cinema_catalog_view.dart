@@ -276,10 +276,25 @@ class CinemaCatalogViewCache {
 List<CinemaTitle> mergeCinemaSearchPage(
   Iterable<CinemaTitle> known,
   Iterable<CinemaTitle> updates,
-) => {
-  for (final item in known) item.key: item,
-  for (final item in updates) item.key: item,
-}.values.toList();
+) {
+  final latest = <String, CinemaTitle>{};
+  var changed = false;
+  for (final item in known) {
+    final prior = latest[item.key];
+    if (prior != null) changed = true;
+    latest[item.key] = item.withKnownIdentity(prior);
+  }
+  for (final item in updates) {
+    final prior = latest[item.key];
+    if (identical(prior, item)) continue;
+    latest[item.key] = item.withKnownIdentity(prior);
+    changed = true;
+  }
+  // Keep the projection (and its focus slots) when a progressive final page
+  // simply replays the same row references.
+  if (!changed && known is List<CinemaTitle>) return known;
+  return latest.values.toList();
+}
 
 final _supplementalTitle = RegExp('解说|解說|影评|影評|预告|預告|花絮');
 

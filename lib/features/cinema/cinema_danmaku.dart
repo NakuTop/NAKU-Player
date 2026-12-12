@@ -1047,11 +1047,11 @@ class CinemaDanmakuController extends ChangeNotifier {
         !enabled ||
         timeline == null ||
         (!force &&
-            ((_windowRetryAfter != null &&
-                    DateTime.now().isBefore(_windowRetryAfter!)) ||
-                (position >= _windowStart && position < _windowEnd - 45) ||
-                (position >= _windowStart &&
-                    _windowEnd >= timeline.endSeconds)))) {
+            (_windowRetryAfter != null
+                ? DateTime.now().isBefore(_windowRetryAfter!)
+                : (position >= _windowStart && position < _windowEnd - 45) ||
+                      (position >= _windowStart &&
+                          _windowEnd >= timeline.endSeconds)))) {
       return;
     }
     if (!force && _loadingAt != null && (position - _loadingAt!).abs() < 30) {
@@ -1068,14 +1068,28 @@ class CinemaDanmakuController extends ChangeNotifier {
         revision == _windowRevision &&
         !cancel.isCancelled;
     try {
-      final next = await timeline
-          .window(position, cancelToken: cancel)
-          .timeout(const Duration(seconds: 25));
+      void preview(CinemaDanmakuWindow window) {
+        if (!current() || window.entries.isEmpty) return;
+        entries = window.entries;
+        clock.replaceWindow(
+          entries,
+          player.state.position.inMilliseconds / 1000 - offset,
+        );
+        matchMessage = '已加载 ${entries.length} 条弹幕，其他来源载入中';
+        notifyListeners();
+      }
+
+      final pending = timeline is CinemaCombinedDanmakuTimeline
+          ? timeline.window(position, cancelToken: cancel, onPartial: preview)
+          : timeline.window(position, cancelToken: cancel);
+      final next = await pending.timeout(const Duration(seconds: 25));
       if (!current()) return;
       entries = next.entries;
       _windowStart = next.start;
       _windowEnd = next.end;
-      _windowRetryAfter = null;
+      _windowRetryAfter = next.partial
+          ? DateTime.now().add(const Duration(seconds: 20))
+          : null;
       clock.replaceWindow(
         entries,
         player.state.position.inMilliseconds / 1000 - offset,

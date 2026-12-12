@@ -70,6 +70,10 @@ class DownloadEpisode {
   @HiveField(6)
   int downloadedSegments;
 
+  // Derived from the files on disk when resuming. Never persist optimistic
+  // playback coverage in Hive or change the schema for older clients.
+  int storedSeconds = 0;
+
   @HiveField(7)
   String localM3u8Path;
 
