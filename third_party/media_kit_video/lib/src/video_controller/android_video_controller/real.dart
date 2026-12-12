@@ -32,11 +32,16 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// [Lock] used to synchronize [onLoadHooks], [onUnloadHooks] & [subscription].
   final lock = Lock();
+  bool _disposing = false;
 
   NativePlayer get platform => player.platform as NativePlayer;
 
   Future<void> setProperty(String key, String value) async {
-    await platform.setProperty(key, value, waitForInitialization: false);
+    if (_disposing) return;
+    // A surface change can make mpv wait for a keyframe from the loopback
+    // server on this isolate. Enqueue the write and await its native reply
+    // while Dart continues serving video segments.
+    await platform.command(['set', key, value], waitForInitialization: false);
   }
 
   Future<void> setProperties(Map<String, String> properties) async {
@@ -47,7 +52,9 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// Listener for updating the --wid property.
   Future<void> widListener() {
+    final surface = wid.value;
     return lock.synchronized(() async {
+      if (_disposing || wid.value != surface) return;
       final width = rect.value?.width.toInt() ?? 1;
       final height = rect.value?.height.toInt() ?? 1;
       final androidSurfaceSizeValue = [width, height].join('x');
@@ -68,10 +75,15 @@ class AndroidVideoController extends PlatformVideoController {
           if (configuration.vo == 'mediacodec_embed') 'vid': vidValue,
         },
       );
-      // Instead of seeking to the start (Duration.zero), seek to the current playback position
-      // without jumping the user to the start of the media.
-      final currentPosition = player.state.position;
-      await player.seek(currentPosition);
+      if (_disposing || wid.value != surface || widValue == '0') return;
+      // A freshly opened stream will present its first frame naturally.
+      // Redraw an established position (including a paused first frame)
+      // when Android reattaches a surface.
+      final state = player.state;
+      if (state.position > Duration.zero ||
+          (!state.playing && state.duration > Duration.zero)) {
+        await player.seek(state.position);
+      }
     });
   }
 
@@ -86,6 +98,7 @@ class AndroidVideoController extends PlatformVideoController {
     wid.addListener(widListener);
     videoParamsSubscription = player.stream.videoParams.listen(
       (event) => lock.synchronized(() async {
+        if (_disposing) return;
         final int width;
         final int height;
         if (event.rotate == 0 || event.rotate == 180) {
@@ -115,6 +128,7 @@ class AndroidVideoController extends PlatformVideoController {
           },
         );
 
+        if (_disposing) return;
         rect.value = Rect.fromLTWH(
           0.0,
           0.0,
@@ -223,9 +237,10 @@ class AndroidVideoController extends PlatformVideoController {
 
   /// Disposes the instance. Releases allocated resources back to the system.
   Future<void> _dispose() async {
+    _disposing = true;
+    wid.removeListener(widListener);
     super.dispose();
     wid.dispose();
-    wid.removeListener(widListener);
     await videoParamsSubscription?.cancel();
     final handle = await player.handle;
     _controllers.remove(handle);
