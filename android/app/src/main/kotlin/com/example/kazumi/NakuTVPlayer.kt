@@ -3,14 +3,17 @@ package com.example.kazumi
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.SystemClock
 import android.os.Looper
 import android.os.Bundle
 import android.util.Log
+import android.view.PixelCopy
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -130,6 +133,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 return
             }
             when (call.method) {
+                "screenshot" -> {
+                    screenshot(id, call.argument<String>("format"), result)
+                    return
+                }
                 "open" -> session.open(call)
                 "play" -> session.player.play()
                 "pause" -> session.player.pause()
@@ -164,6 +171,41 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         } catch (_: Exception) {
             // Never forward exception text, media URL, headers or NAS paths.
             result.error("TV_PLAYER_COMMAND", "电视播放器操作失败，请重试", null)
+        }
+    }
+
+    private fun screenshot(id: Int, format: String?, result: MethodChannel.Result) {
+        val surface = surfaces[id]?.firstOrNull { it.visible() }?.view?.videoSurfaceView as? SurfaceView
+        if (Build.VERSION.SDK_INT < 24 || surface == null || !surface.holder.surface.isValid ||
+            surface.width <= 0 || surface.height <= 0) {
+            result.success(null)
+            return
+        }
+        val bitmap = Bitmap.createBitmap(surface.width, surface.height, Bitmap.Config.ARGB_8888)
+        val output = if (format == "image/png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        try {
+            PixelCopy.request(surface, bitmap, { status ->
+                if (status != PixelCopy.SUCCESS) {
+                    bitmap.recycle()
+                    result.success(null)
+                } else {
+                    Thread({
+                        val bytes = try {
+                            java.io.ByteArrayOutputStream().use { stream ->
+                                if (bitmap.compress(output, 92, stream)) stream.toByteArray() else null
+                            }
+                        } catch (_: RuntimeException) {
+                            null
+                        } finally {
+                            bitmap.recycle()
+                        }
+                        handler.post { result.success(bytes) }
+                    }, "NAKU-frame-export").start()
+                }
+            }, handler)
+        } catch (_: IllegalArgumentException) {
+            bitmap.recycle()
+            result.success(null)
         }
     }
 

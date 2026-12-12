@@ -17,6 +17,7 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
           calls.add(call);
+          if (call.method == 'screenshot') return Uint8List.fromList([1, 2, 3]);
           return null;
         });
     player = CinemaTVNativePlayer(channel: channel, events: events.stream);
@@ -34,6 +35,12 @@ void main() {
     expect(api.platform, isNot(isA<NativePlayer>()));
     expect(await api.handle, player.id);
   });
+  test('exports a frame from the active native surface', () async {
+    expect(await player.screenshot(format: 'image/png'), [1, 2, 3]);
+    final capture = calls.lastWhere((c) => c.method == 'screenshot');
+    expect(capture.arguments, {'id': player.id, 'format': 'image/png'});
+  });
+
   test(
     'open preserves signed request headers, seek position and paused intent',
     () async {

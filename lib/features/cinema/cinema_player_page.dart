@@ -917,6 +917,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   ({String titleKey, int routeIndex, int episodeIndex, int positionSeconds})?
   _lastPlaybackProgress;
   bool _loading = true;
+  String? _mobileMpvSelection;
   bool _pendingPlayIntent = true;
   bool _queueingDownload = false;
   bool _closing = false;
@@ -2013,6 +2014,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }) async {
     final playback = _playback;
     if (playback == null || !playback.ready) return;
+    final active = _selection;
+    if (playback.androidNativeHls && mode == SuperResolutionMode.off) return;
+    if (playback.androidNativeHls && active != null) {
+      _mobileMpvSelection = active.key;
+      setState(() => _superResolution = mode);
+      await _playEpisode(
+        active.routeIndex,
+        active.episodeIndex,
+        title: active.title,
+        source: active.source,
+        resumeAt: playback.position.inSeconds,
+        automatic: true,
+        playWhenReady: playback.player.state.playing,
+      );
+      return;
+    }
     try {
       final native = playback.player.platform;
       if (native is! NativePlayer) throw StateError('Native player required');
@@ -2591,6 +2608,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final originalPlayback =
           Platform.isMacOS &&
           (original != null || localFile != null && route.name == '原画');
+      // Media3 reports a frame actually presented to the phone's surface.
+      // Keep mpv for explicit decoder options, shaders and local originals.
+      final nativeHls = Platform.isAndroid &&
+          widget.createPlayer == null &&
+          !NakuDevice.isTV &&
+          original == null &&
+          localFile == null &&
+          !nas &&
+          (mediaFormat == VideoSourceFormat.hls ||
+              Uri.tryParse(mediaUrl)?.path.toLowerCase().endsWith('.m3u8') == true) &&
+          _preferences.hardwareAcceleration &&
+          const {'auto', 'auto-safe', 'mediacodec'}.contains(_preferences.hardwareDecoder) &&
+          _preferences.aspectRatio.fit == BoxFit.contain &&
+          _superResolution == SuperResolutionMode.off &&
+          _mobileMpvSelection != selection.key;
       final candidate = _CinemaPlayback(
         selectedTitle,
         routeIndex,
@@ -2599,9 +2631,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _preferences,
         widget.createPlayer,
         originalPlayback: originalPlayback,
+        androidNativeHls: nativeHls,
         useMpvOriginalFrameSignal:
             Platform.isAndroid &&
             !NakuDevice.isTV &&
+            !nativeHls &&
             widget.createPlayer == null,
       );
       final savedPreferences =
@@ -4429,7 +4463,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           );
           _fail(
             generation,
-            '当前视频无法在电视上正常解码或连接，正在检查可用播放方式。',
+            '当前视频无法解码或连接，正在检查同集线路。',
             failure: cinemaMedia3Failure(code, httpStatus: status),
           );
           return;
@@ -4480,8 +4514,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   identical(_playback, playback) &&
                   (Platform.isMacOS ||
                       NakuDevice.isTV ||
-                      (Platform.isAndroid && _original != null))) {
-                _fail(playback.generation, '视频画面未能初始化，请重试或更换线路。');
+                      (Platform.isAndroid && _original != null) || playback.androidNativeHls)) {
+                _fail(
+                  playback.generation,
+                  '视频画面未能初始化，请重试或更换线路。',
+                  failure: playback.androidNativeHls
+                      ? CinemaPlaybackFailure.decoder
+                      : CinemaPlaybackFailure.unknown,
+                );
               }
             },
           ),
@@ -4694,7 +4734,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (_isCurrent(playback.generation) &&
           identical(_playback, playback) &&
           !playback.firstFrameRendered) {
-        _fail(playback.generation, '视频已有媒体信息，但未能显示首帧，请重试或更换线路。');
+        _fail(
+          playback.generation,
+          '视频已有媒体信息，但未能显示首帧，请重试或更换线路。',
+          failure: playback.androidNativeHls
+              ? CinemaPlaybackFailure.decoder : CinemaPlaybackFailure.unknown,
+        );
       }
     });
   }
@@ -4738,7 +4783,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (playback.firstFrameRendered) _finishOriginalStartup(playback);
     _syncPauseCache(playback);
     if (original == null &&
-        (_usesMacCinemaLayout || NakuDevice.isTV) &&
+        (_usesMacCinemaLayout || NakuDevice.isTV || playback.androidNativeHls) &&
         widget.videoSurfaceBuilder == null &&
         !playback.firstFrameRendered) {
       playback.firstFrameTimeout = Duration(
@@ -4933,6 +4978,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     final selection = _selection;
+    final currentPlayer = _playback;
+    if (selection != null && currentPlayer?.androidNativeHls == true &&
+        _mobileMpvSelection != selection.key &&
+        (failure == CinemaPlaybackFailure.decoder || failure == CinemaPlaybackFailure.format)) {
+      _mobileMpvSelection = selection.key;
+      unawaited(_playEpisode(
+        selection.routeIndex, selection.episodeIndex,
+        title: selection.title, source: selection.source,
+        resumeAt: _positionForEpisode(selection.routeIndex, selection.episodeIndex),
+        automatic: true, playWhenReady: _pendingPlayIntent,
+      ));
+      return;
+    }
     if (widget.offlinePaths == null && _original == null) {
       final started = _playback?.firstFrameRendered == true;
       _health.observe(
@@ -8130,6 +8188,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
               ],
       );
+      Widget mobileControls(_CinemaPlayback session) => SafeArea(
+        child: CinemaMobileVideoControls(
+          key: _mobileControlsKey,
+          player: session.player,
+          toggle: _mobileControlsToggle,
+          topBar: controlsTheme.topButtonBar,
+          bottomBar: controlsTheme.bottomButtonBar,
+          onSeek: _seekTo,
+          hideAfter: _preferences.controlsHoverDuration,
+        ),
+      );
       return ColoredBox(
         color: Colors.black,
         child: Stack(
@@ -8187,20 +8256,22 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                 playback.player,
                               ) ??
                               (playback.player is CinemaTVNativePlayer
-                                  ? ListenableBuilder(
-                                      listenable: widget.store,
-                                      builder: (context, _) =>
-                                          CinemaTVNativeVideo(
+                                  ? Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        ListenableBuilder(
+                                          listenable: widget.store,
+                                          builder: (context, _) => CinemaTVNativeVideo(
                                             key: ValueKey(playback),
-                                            player:
-                                                playback.player
-                                                    as CinemaTVNativePlayer,
-                                            subtitleAppearance:
-                                                _subtitleAppearance,
+                                            player: playback.player as CinemaTVNativePlayer,
+                                            subtitleAppearance: _subtitleAppearance,
                                             subtitleBottomInset: tvHUDClearance,
-                                            subtitleRightInset:
-                                                tvPanelClearance,
+                                            subtitleRightInset: tvPanelClearance,
                                           ),
+                                        ),
+                                        if (mobile && !_androidPip)
+                                          mobileControls(playback),
+                                      ],
                                     )
                                   : ListenableBuilder(
                                       listenable: Listenable.merge([
@@ -8219,20 +8290,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                         controls: NakuDevice.isTV || _androidPip
                                             ? NoVideoControls
                                             : mobile
-                                            ? (_) => SafeArea(
-                                                child: CinemaMobileVideoControls(
-                                                  key: _mobileControlsKey,
-                                                  player: playback.player,
-                                                  toggle: _mobileControlsToggle,
-                                                  topBar: controlsTheme
-                                                      .topButtonBar,
-                                                  bottomBar: controlsTheme
-                                                      .bottomButtonBar,
-                                                  onSeek: _seekTo,
-                                                  hideAfter: _preferences
-                                                      .controlsHoverDuration,
-                                                ),
-                                              )
+                                            ? (_) => mobileControls(playback)
                                             : MaterialDesktopVideoControls,
                                         subtitleViewConfiguration:
                                             _subtitleAppearance.configurationFor(
@@ -9438,9 +9496,11 @@ class _CinemaPlayback {
     this.preferences,
     this.createPlayer, {
     required this.originalPlayback,
+    required this.androidNativeHls,
     required this.useMpvOriginalFrameSignal,
   });
   final bool originalPlayback;
+  final bool androidNativeHls;
   final bool useMpvOriginalFrameSignal;
   final CinemaTitle title;
   final int routeIndex;
@@ -9463,7 +9523,7 @@ class _CinemaPlayback {
     );
     final created =
         createPlayer?.call(config) ??
-        (Platform.isAndroid && NakuDevice.isTV
+        (Platform.isAndroid && (NakuDevice.isTV || androidNativeHls)
             ? CinemaTVNativePlayer(configuration: config)
             : Player(configuration: config));
     homepodAudioRoute = CinemaHomePodPlayerRoute(created);

@@ -424,12 +424,27 @@ class CinemaTVNativePlayer extends PlatformPlayer
   Future<Uint8List?> screenshot({
     String? format = 'image/jpeg',
     bool includeLibassSubtitles = false,
-  }) async => null;
+  }) async {
+    await _creation;
+    if (_disposed) return null;
+    return _channel.invokeMethod<Uint8List>('screenshot', {
+      'id': id,
+      'format': format ?? 'image/jpeg',
+    });
+  }
+
   @override
   Future<Uint8List?> safeScreenshot({
     String? format = 'image/jpeg',
     bool includeLibassSubtitles = false,
-  }) async => null;
+  }) async {
+    try {
+      return await screenshot(format: format);
+    } on PlatformException {
+      return null;
+    }
+  }
+
   @override
   Future<void> dispose() async {
     if (_disposed) return;
