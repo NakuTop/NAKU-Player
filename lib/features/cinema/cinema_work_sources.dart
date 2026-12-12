@@ -105,14 +105,49 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
           if (!active() || page > (pages[query] ?? 1)) continue;
           final remaining = deadline.difference(DateTime.now());
           if (remaining <= Duration.zero) break;
+          var listening = true;
+          final partialResults = <String, CinemaTitle>{};
           try {
-            final found = await repository
-                .search(source, query, page: page)
-                .timeout(
-                  remaining < const Duration(seconds: 6)
-                      ? remaining
-                      : const Duration(seconds: 6),
-                );
+            // An exact match can arrive while another alias is still waiting
+            // on its server. Do not drop it when the total query budget ends.
+            final request = parallelSources
+                ? repository.searchProgressive(
+                    source,
+                    query,
+                    page: page,
+                    onBatch: (items) {
+                      if (!listening || !active()) return;
+                      for (final item in items.where(
+                        (t) => t.sourceId == source.id,
+                      )) {
+                        partialResults[item.key] = classify(item);
+                      }
+                      final partial =
+                          groupCinemaTitles([
+                                anchor,
+                                ...result,
+                                ...partialResults.values,
+                              ])
+                              .firstWhere(
+                                (g) =>
+                                    g.variants.any((v) => v.key == anchor.key),
+                              )
+                              .variants
+                              .where(
+                                (t) =>
+                                    t.sourceId == source.id &&
+                                    t.key != anchor.key,
+                              )
+                              .toList();
+                      if (partial.isNotEmpty) publish(partial);
+                    },
+                  )
+                : repository.search(source, query, page: page);
+            final found = await request.timeout(
+              remaining < const Duration(seconds: 6)
+                  ? remaining
+                  : const Duration(seconds: 6),
+            );
             pages[query] = found.pageCount;
             result.addAll(
               found.items.where((t) => t.sourceId == source.id).map(classify),
@@ -122,8 +157,11 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
               if (partial.isNotEmpty) publish(partial);
             }
           } catch (error) {
+            result.addAll(partialResults.values);
             pages[query] = 0;
             failure ??= error;
+          } finally {
+            listening = false;
           }
         }
         final matched = matches();
@@ -153,13 +191,16 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   void wake() {
     if (!updated.isCompleted) updated.complete();
   }
+
   var next = 0;
   final parallelism = parallelSources ? choices.length : 3;
   try {
     while (active()) {
       updated = Completer<void>();
       final startMore = fillAvailableSlots || pending.isEmpty;
-      while (startMore && next < choices.length && pending.length < parallelism) {
+      while (startMore &&
+          next < choices.length &&
+          pending.length < parallelism) {
         if (end != null && !DateTime.now().isBefore(end)) {
           onSourceError?.call(choices[next], TimeoutException('本轮片源检查已到时限'));
           next = choices.length;
@@ -167,16 +208,18 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
         }
         final index = next++;
         pending.add(index);
-        unawaited(fetch(choices[index], (items) {
-          results[index] = items;
-          changed = true;
-          wake();
-        }).then<void>((items) {
-          results[index] = items;
-          pending.remove(index);
-          changed = true;
-          wake();
-        }));
+        unawaited(
+          fetch(choices[index], (items) {
+            results[index] = items;
+            changed = true;
+            wake();
+          }).then<void>((items) {
+            results[index] = items;
+            pending.remove(index);
+            changed = true;
+            wake();
+          }),
+        );
       }
       if (!changed) {
         if (pending.isEmpty) return;

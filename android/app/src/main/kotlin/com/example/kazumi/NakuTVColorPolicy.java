@@ -15,6 +15,35 @@ public final class NakuTVColorPolicy {
         return model != null && model.toUpperCase(Locale.ROOT).replaceAll("[^A-Z0-9]", "").equals("HEGE570");
     }
 
+    public static boolean legacyHuaweiAudio(String... identities) {
+        for (String identity : identities) {
+            if (legacyHuawei(identity)) return true;
+            if (identity != null && identity.toUpperCase(Locale.ROOT)
+                    .replaceAll("[^A-Z0-9]", "").equals("HONGHU818")) return true;
+        }
+        return false;
+    }
+
+    /** The HEGE-570 firmware can terminate mediaserver in the HiSi ADEC
+     * command thread. Never retry that decoder, even as a fallback. */
+    public static boolean needsSoftwareAudio(boolean affected, String mime) {
+        return affected && ("audio/ac3".equals(mime) || "audio/eac3".equals(mime)
+                || "audio/eac3-joc".equals(mime));
+    }
+
+    public static boolean preferFfmpegAudio(boolean affected, int sdk) {
+        return affected && sdk >= 26;
+    }
+
+    public static boolean safeAudioDecoder(boolean affected, String mime, String name,
+            boolean softwareOnly) {
+        if (!needsSoftwareAudio(affected, mime)) return true;
+        if (name == null) return false;
+        String codec = name.toLowerCase(Locale.ROOT);
+        if (codec.contains("hisi") || codec.contains("huawei")) return false;
+        return softwareOnly || codec.startsWith("omx.google.") || codec.startsWith("c2.android.");
+    }
+
     public static int dolbyProfile(String codecs) {
         Matcher match = DV.matcher(codecs == null ? "" : codecs);
         return match.find() ? Integer.parseInt(match.group(1)) : -1;
@@ -25,6 +54,15 @@ public final class NakuTVColorPolicy {
         if (mime == null || !mime.startsWith("video/")) return true;
         return hardware && !softwareOnly &&
                 (!"video/dolby-vision".equals(mime) || displayDolbyVision);
+    }
+
+    /** Last resort for ordinary SDR streams. Never advertise software UHD,
+     * high frame rate, or unknown-size decoding to the adaptive selector. */
+    public static boolean allowAvcFallback(String mime, int width, int height,
+            float frameRate, int transfer) {
+        return "video/avc".equals(mime) && width > 0 && width <= 1920 &&
+                height > 0 && height <= 1088 && frameRate <= 30.01f &&
+                transfer != 6 && transfer != 7;
     }
 
     /** transfer is Android/Media3 COLOR_TRANSFER: PQ=6, HLG=7; full range=1. */

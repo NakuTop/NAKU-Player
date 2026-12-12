@@ -1,4 +1,5 @@
 import 'cinema_playback_cut.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_playback_preferences.dart';
 import 'dart:async';
 import 'package:kazumi/services/storage/personal_defaults.dart';
@@ -94,9 +95,27 @@ class CinemaStore extends ChangeNotifier {
   String? lastError;
 
   bool get loaded => _loaded;
-  List<CinemaSource> get sources => List.unmodifiable(_sources);
+  // A TV must be able to play even if an earlier library cannot be
+  // decoded. Use a read-only catalogue in that case. Never write fallback
+  // rows over a damaged library or re-enable a disabled provider.
+  List<CinemaSource> get _playbackSources {
+    if (!NakuDevice.isTV ||
+        _sources.any((s) => s.kind == CinemaSourceKind.maccms)) {
+      return _sources;
+    }
+    return [
+      ..._sources,
+      for (final s in _defaults)
+        if (s.kind == CinemaSourceKind.maccms &&
+            s.enabled &&
+            !_sources.any((item) => item.id == s.id))
+          s,
+    ];
+  }
+
+  List<CinemaSource> get sources => List.unmodifiable(_playbackSources);
   List<CinemaSource> get enabledSources =>
-      _sources.where((source) => source.enabled).toList();
+      _playbackSources.where((source) => source.enabled).toList();
   List<CinemaTitle> get favorites => List.unmodifiable(_favorites);
   // Keep the browsing window separate from the account snapshot. Falling off
   // this list is not a deletion, including on the next cold start.
@@ -120,7 +139,30 @@ class CinemaStore extends ChangeNotifier {
       );
       if (await _file!.exists()) {
         final original = await _file!.readAsBytes();
-        final raw = _validatedLibrary(jsonDecode(utf8.decode(original)));
+        final decoded = jsonDecode(utf8.decode(original));
+        var recovered = false;
+        if (NakuDevice.isTV &&
+            decoded is Map<String, dynamic> &&
+            decoded['version'] == 1) {
+          // Older overlapping reloads could append identical source records.
+          // Do not resolve conflicting settings (or invalid records) by guessing.
+          final seen = <String, Map<String, dynamic>>{};
+          for (final row in _strictMaps(decoded['sources'])) {
+            final id = row['id'];
+            if (id is! String ||
+                seen.containsKey(id) && !_syncJSONEqual(seen[id], row)) {
+              seen.clear();
+              break;
+            }
+            seen[id] = row;
+          }
+          if (seen.isNotEmpty &&
+              seen.length < (decoded['sources'] as List).length) {
+            decoded['sources'] = seen.values.toList();
+            recovered = true;
+          }
+        }
+        final raw = _validatedLibrary(decoded);
         final sourceMaps = _strictMaps(raw['sources']);
         final sources = sourceMaps.map(CinemaSource.fromJson).toList();
         final favoriteMaps = _strictMaps(raw['favorites']);
@@ -194,7 +236,11 @@ class CinemaStore extends ChangeNotifier {
             applied.add(pack.id);
           }
         }
-        if (pending.isNotEmpty || needsConsolidation) {
+        if (pending.isNotEmpty || needsConsolidation || recovered) {
+          if (recovered) {
+            await _backupBeforeWorkConsolidation(original);
+            debugPrint('NAKU-TV catalogue recovered duplicate providers');
+          }
           final upgraded = {
             ...raw,
             if (pending.isNotEmpty) 'sources': sourceMaps,
@@ -214,6 +260,20 @@ class CinemaStore extends ChangeNotifier {
             const JsonEncoder.withIndent('  ').convert(upgraded),
           );
         }
+        // Publish a complete in-memory snapshot in one synchronous turn.
+        // Readers keep using the previous routes throughout async disk I/O.
+        final parsedFavorites = compactFavorites
+            .map(CinemaTitle.fromJson)
+            .toList();
+        final parsedHistory = [
+          for (final map in compactHistory)
+            CinemaHistory.fromJson(
+              map,
+              recoveredVariants: _mergedEntries(
+                map,
+              ).map((entry) => _recordTitle(entry, history: true)),
+            ),
+        ];
         _libraryExtras = Map.of(raw)
           ..removeWhere(
             (key, _) => const {
@@ -224,27 +284,29 @@ class CinemaStore extends ChangeNotifier {
               'appliedSourcePacks',
             }.contains(key),
           );
-        _appliedSourcePacks.addAll(applied);
-        _sources.addAll(sources);
+        _appliedSourcePacks
+          ..clear()
+          ..addAll(applied);
+        _sources
+          ..clear()
+          ..addAll(sources);
+        _favorites
+          ..clear()
+          ..addAll(parsedFavorites);
+        _history
+          ..clear()
+          ..addAll(parsedHistory);
+        _sourceDocuments.clear();
+        _favoriteDocuments.clear();
+        _historyDocuments.clear();
         for (final map in sourceMaps) {
           _sourceDocuments[map['id'] as String] = map;
         }
-        for (final map in compactFavorites) {
-          final title = CinemaTitle.fromJson(map);
-          _favorites.add(title);
-          _favoriteDocuments[title.key] = map;
+        for (final (index, title) in parsedFavorites.indexed) {
+          _favoriteDocuments[title.key] = compactFavorites[index];
         }
-        for (final map in compactHistory) {
-          final item = CinemaHistory.fromJson(
-            map,
-            // Historical variants retain the IDs needed to refresh a detail.
-            // Old URLs and progress coordinates still belong to their source.
-            recoveredVariants: _mergedEntries(
-              map,
-            ).map((entry) => _recordTitle(entry, history: true)),
-          );
-          _history.add(item);
-          _historyDocuments[item.title.key] = map;
+        for (final (index, item) in parsedHistory.indexed) {
+          _historyDocuments[item.title.key] = compactHistory[index];
         }
       } else {
         _libraryExtras.addAll(PersonalDefaults.current.cinema);
@@ -260,6 +322,13 @@ class CinemaStore extends ChangeNotifier {
       lastError = null;
       _notify();
     } catch (error) {
+      if (NakuDevice.isTV) {
+        final reason =
+            error is FormatException && error.message.endsWith('原文件已保留')
+            ? error.message.replaceAll(RegExp(r'[a-zA-Z0-9_]+'), 'field')
+            : error.runtimeType;
+        debugPrint('NAKU-TV catalogue load failed=$reason');
+      }
       lastError = '本地影院资料读取失败：$error';
       _notify();
       rethrow;
@@ -267,7 +336,7 @@ class CinemaStore extends ChangeNotifier {
   }
 
   CinemaSource? sourceById(String id) =>
-      _sources.where((source) => source.id == id).firstOrNull;
+      _playbackSources.where((source) => source.id == id).firstOrNull;
   bool isFavorite(CinemaTitle title) => _favoriteMatches(title).isNotEmpty;
 
   /// Route and episode indexes belong to a source. A different source's latest
@@ -389,6 +458,9 @@ class CinemaStore extends ChangeNotifier {
   }) async {
     final imported = _validatedLibrary(jsonDecode(jsonEncode(backup)));
     await _ready();
+    while (_restoring != null) {
+      await _restoring!.future;
+    }
     final barrier = _restoring = Completer<void>();
     try {
       await flush();
@@ -480,14 +552,6 @@ class CinemaStore extends ChangeNotifier {
         ).writeAsBytes(original, flush: true);
       }
       await _writeEncoded(const JsonEncoder.withIndent('  ').convert(next));
-      _sources.clear();
-      _favorites.clear();
-      _history.clear();
-      _sourceDocuments.clear();
-      _favoriteDocuments.clear();
-      _historyDocuments.clear();
-      _appliedSourcePacks.clear();
-      _loaded = false;
       await _read();
     } finally {
       _restoring = null;
@@ -502,6 +566,9 @@ class CinemaStore extends ChangeNotifier {
     Map<String, dynamic> desired,
   ) async {
     await _ready();
+    while (_restoring != null) {
+      await _restoring!.future;
+    }
     final barrier = _restoring = Completer<void>();
     final skipped = <String>{};
     try {
@@ -546,14 +613,6 @@ class CinemaStore extends ChangeNotifier {
       _validatedLibrary(next);
       if (!_syncJSONEqual(next, current)) {
         await _writeEncoded(jsonEncode(next));
-        _sources.clear();
-        _favorites.clear();
-        _history.clear();
-        _sourceDocuments.clear();
-        _favoriteDocuments.clear();
-        _historyDocuments.clear();
-        _appliedSourcePacks.clear();
-        _loaded = false;
         await _read();
       }
       return skipped;
@@ -1290,7 +1349,8 @@ List<CinemaSource> _initialCinemaSources() {
     if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
       cinemaFilmLibrarySource,
     cinemaLiangziSource,
-    if (Platform.isMacOS) cinemaIKunSource,
+    if (Platform.isMacOS || Platform.isAndroid && NakuDevice.isTV)
+      cinemaIKunSource,
   ]) {
     if (sources.any(
       (s) =>
@@ -1447,7 +1507,8 @@ final bundledCinemaSourcePacks = List<CinemaSourcePack>.unmodifiable([
     cinemaFilmLibraryPack,
   cinemaLiangziSourcePack,
   cinemaFeifanHttpsPack,
-  if (Platform.isMacOS) cinemaIKunSourcePack,
+  if (Platform.isMacOS || Platform.isAndroid && NakuDevice.isTV)
+    cinemaIKunSourcePack,
 ]);
 
 /// Public third-party catalogues verified on 2026-10-08. Availability and quality
@@ -1480,7 +1541,8 @@ final List<CinemaSource> bundledCinemaSources = [
   if (Platform.isAndroid || Platform.isMacOS || Platform.isWindows)
     cinemaFilmLibrarySource,
   cinemaLiangziSource,
-  if (Platform.isMacOS) cinemaIKunSource,
+  if (Platform.isMacOS || Platform.isAndroid && NakuDevice.isTV)
+    cinemaIKunSource,
   CinemaSource(
     id: 'kazumi-dm84',
     name: 'DM84',

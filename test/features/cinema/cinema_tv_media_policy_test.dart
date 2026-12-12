@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
@@ -133,6 +135,25 @@ void main() {
     ]);
   });
 
+  test('incomplete TV hardware reports do not eliminate ordinary AVC', () async {
+    for (final rows in [
+      [],
+      [{'codec': 'HEVC', 'maxWidth': 3840, 'maxHeight': 2160}],
+    ]) {
+      final environment = CinemaTVMediaEnvironment(
+        supported: () => true,
+        reader: () async => {'key': 'decoder', 'decoderCapabilities': rows},
+      );
+      await environment.refresh();
+      expect(environment.supports(const CinemaMediaProbeResult(
+        ok: true, elapsedMs: 1, width: 1920, height: 800, codec: 'AVC',
+      )), true);
+      expect(environment.supports(const CinemaMediaProbeResult(
+        ok: true, elapsedMs: 1, width: 3840, height: 2160, codec: 'AVC',
+      )), rows.isEmpty);
+    }
+  });
+
   test('one codec maximum does not claim support for another codec', () async {
     final environment = CinemaTVMediaEnvironment(
       supported: () => true,
@@ -262,6 +283,92 @@ void main() {
       expect(cinemaHlsVariants(selected, base).single.codec, 'AVC');
     },
   );
+
+  group('TV original fallback', () {
+    test('handoff accepts only the same request and episode on another provider', () {
+      const source = CinemaSource(id: 'a', name: 'original',
+          kind: CinemaSourceKind.maccms, url: 'https://a.invalid/');
+      CinemaTitle show(String id) => CinemaTitle(
+        id: id, sourceId: id, title: '测试剧 第一季', year: '2024', category: '电视剧',
+        routes: [CinemaRoute(name: id, episodes: [
+          for (final n in [1, 2])
+            CinemaEpisode(name: '第$n集', url: 'https://$id.invalid/$n.mp4'),
+        ])],
+      );
+      final sent = CinemaPlaybackCandidate(
+        title: show('a'), source: source, routeIndex: 0, episodeIndex: 1,
+      );
+      bool accepts(String? key, int episode) => cinemaTVOriginalCastFallback(
+        requestKey: key, sent: sent, title: show('b'),
+        routeIndex: 0, episodeIndex: episode,
+      );
+      expect(accepts(sent.key, 1), true);
+      expect(accepts(sent.key, 0), false);
+      expect(accepts('retired', 1), false);
+      expect(accepts(null, 1), false);
+    });
+
+    final uhd = CinemaHlsVariant(Uri.parse('https://test.invalid/4k'), 20000000, 3840, 2160);
+    final hd = CinemaHlsVariant(Uri.parse('https://test.invalid/hd'), 5000000, 1920, 800);
+    final low = CinemaHlsVariant(Uri.parse('https://test.invalid/low'), 2000000, 1280, 720);
+    final unknown = CinemaHlsVariant(Uri.parse('https://test.invalid/unknown'), 0, null, null);
+    test('ordinary HLS cannot drift back to UHD after a master URL changes', () {
+      final variants = [low, uhd, unknown, hd];
+      expect(cinemaTVHlsCandidates(variants, regularOnly: true), [hd, low, unknown]);
+      expect(cinemaTVHlsCandidates(variants, regularOnly: false).first, uhd);
+      expect(cinemaTVHlsCandidates([uhd], regularOnly: true), isEmpty);
+    });
+    test('verified and single TV renditions do not repeat measurements', () async {
+      for (final variants in [[hd], [hd, low]]) {
+        var attempts = 0;
+        final result = await cinemaTVResolveHlsVariant(
+          variants, playbackRate: 1, supported: (_) => true,
+          verified: variants.length == 1 ? [] : [hd.uri],
+          measure: (_) async {
+            attempts++;
+            return const CinemaMediaProbeResult(ok: false, elapsedMs: 0);
+          },
+        );
+        expect(attempts, 0);
+        expect(result, hd);
+      }
+    });
+    testWidgets('a sustainable TV Full HD rendition does not wait for the spare', (tester) async {
+      final pending = Completer<CinemaMediaProbeResult>();
+      CinemaHlsVariant? result;
+      final picked = cinemaTVResolveHlsVariant(
+        [hd, low], playbackRate: 1, supported: (_) => true,
+        measure: (v) async {
+          if (v == low) return pending.future;
+          return const CinemaMediaProbeResult(ok: true, elapsedMs: 20, mbps: 12);
+        },
+      );
+      unawaited(picked.then((v) => result = v));
+      await tester.pump();
+      expect(result, hd);
+      pending.complete(const CinemaMediaProbeResult(ok: false, elapsedMs: 0));
+      await tester.pump();
+      expect(result, hd);
+    });
+    testWidgets('TV probes two variants together and closes one two-second window', (tester) async {
+      final attempts = <CinemaHlsVariant>[];
+      final pending = Completer<CinemaMediaProbeResult>();
+      final picked = cinemaTVResolveHlsVariant(
+        [hd, low, unknown], playbackRate: 1, supported: (_) => true,
+        measure: (v) async {
+          attempts.add(v);
+          if (v == hd) return pending.future;
+          return const CinemaMediaProbeResult(ok: true, elapsedMs: 20, mbps: 12);
+        },
+      );
+      expect(attempts, [hd, low]);
+      await tester.pump(const Duration(seconds: 2));
+      expect(await picked, low);
+      pending.complete(const CinemaMediaProbeResult(ok: true, elapsedMs: 2200, mbps: 50));
+      await tester.pump();
+      expect(await picked, low);
+    });
+  });
 
   group('measured Full HD HLS pin', () {
     final base = Uri.parse('https://example.invalid/title/master.m3u8');

@@ -5,7 +5,9 @@ import 'package:kazumi/request/core/network_config.dart';
 import 'package:kazumi/services/platform/logvar_credential_store.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_transport.dart';
+import 'cinema_models.dart';
 import 'cinema_original_match.dart';
+import 'cinema_playback_candidates.dart';
 import 'cinema_route_probe.dart';
 import 'cinema_video_metadata.dart';
 
@@ -117,8 +119,15 @@ class CinemaTVMediaEnvironment {
       return true;
     }
     final size = sizeFor(result.codec);
-    // An old bridge has no capability snapshot; do not invent codec support.
-    if (_snapshot['decoderCapabilities'] is! List) return true;
+    // Older ROMs may fail to enumerate every codec. No snapshot is not a
+    // blacklist: let the Media3 renderer validate the actual stream.
+    final decoders = _snapshot['decoderCapabilities'];
+    if (decoders is! List || decoders.isEmpty) return true;
+    // The hardware enumeration omits Media3's bounded SDR AVC fallback.
+    if (const {'AVC', 'H.264'}.contains(result.codec.toUpperCase()) &&
+        result.width! <= 1920 && result.height! <= 1088) {
+      return true;
+    }
     return size != null &&
         result.width! <= size.width &&
         result.height! <= size.height;
@@ -259,6 +268,82 @@ CinemaRouteMeasurement? cinemaBestMeasuredTVRoute(
     return b.result.mbps!.compareTo(a.result.mbps!);
   });
   return sufficient.first;
+}
+
+/// A cast receipt after original fallback belongs to the original request.
+/// Changing the selected episode, part or route manually ends that handoff.
+bool cinemaTVOriginalCastFallback({
+  required String? requestKey,
+  required CinemaPlaybackCandidate sent,
+  required CinemaTitle title,
+  required int routeIndex,
+  required int episodeIndex,
+}) =>
+    requestKey == sent.key &&
+    cinemaMatchPlaybackEpisode(
+      current: sent,
+      target: title,
+      routeIndex: routeIndex,
+    ) == episodeIndex;
+
+/// Keep ordinary TV playback on the regular ladder even when a new signed
+/// master no longer matches a probed URL. Explicit UHD remains available.
+List<CinemaHlsVariant> cinemaTVHlsCandidates(
+  Iterable<CinemaHlsVariant> variants, {
+  required bool regularOnly,
+  List<Uri> measuredHD = const [],
+}) {
+  final candidates = variants.where((v) =>
+      !regularOnly || measuredHD.contains(v.uri) ||
+      cinemaPreferredHlsVariant([v], fullHD: true) != null).toList();
+  candidates.sort((a, b) {
+    final pa = (a.width ?? 0) * (a.height ?? 0);
+    final pb = (b.width ?? 0) * (b.height ?? 0);
+    return pa == pb ? b.bitrate.compareTo(a.bitrate) : pb.compareTo(pa);
+  });
+  return candidates;
+}
+
+/// Try at most two renditions under one deadline. A verified or single
+/// candidate goes straight to Media3, without downloading a second sample.
+Future<CinemaHlsVariant> cinemaTVResolveHlsVariant(
+  List<CinemaHlsVariant> candidates, {
+  required Future<CinemaMediaProbeResult> Function(CinemaHlsVariant) measure,
+  required bool Function(CinemaMediaProbeResult) supported,
+  required double playbackRate,
+  String? preferred,
+  List<Uri> verified = const [],
+}) async {
+  if (candidates.isEmpty) throw const FormatException('没有这台电视可解码的 HLS 画质');
+  if (candidates.length == 1) return candidates.first;
+  final pinned = candidates.where((v) => v.uri.toString() == preferred).firstOrNull ??
+      candidates.where((v) => verified.contains(v.uri)).firstOrNull;
+  if (pinned != null) return pinned;
+  final tested = candidates.take(2).toList();
+  // Launch together, read in priority order. A usable top rendition should
+  // not have to wait for a stalled lower one to time out.
+  final samples = tested.map((v) async {
+    try {
+      return await measure(v).timeout(const Duration(seconds: 2));
+    } catch (_) {
+      return null;
+    }
+  }).toList();
+  CinemaHlsVariant? reachable;
+  for (var i = 0; i < tested.length; ++i) {
+    final sample = await samples[i];
+    if (sample == null || !sample.ok || !supported(sample)) continue;
+    final v = tested[i];
+    reachable ??= v;
+    if (v.bitrate <= 0 ||
+        (sample.mbps ?? 0) * 1000000 >= v.bitrate * 1.3 * playbackRate) {
+      return v;
+    }
+    if (sample.mbps != null && v.bitrate < reachable.bitrate) reachable = v;
+  }
+  // Try the first untested rendition if neither sample succeeded. A short
+  // timeout alone must not disqualify the whole master from actual playback.
+  return reachable ?? candidates.elementAtOrNull(2) ?? candidates.first;
 }
 
 /// Keep HLS rendition groups and headers while choosing only a video variant.

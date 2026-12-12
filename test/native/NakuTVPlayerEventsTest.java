@@ -31,6 +31,41 @@ public final class NakuTVPlayerEventsTest {
         return expected;
     }
     public static void main(String[] args) {
+        NullPointerException missing = new NullPointerException();
+        StackTraceElement queue = new StackTraceElement("H0.g0","a","SourceFile",278);
+        StackTraceElement controlled = new StackTraceElement("H0.U","a","SourceFile",10);
+        StackTraceElement matroska = new StackTraceElement("i1.g","h","SourceFile",266);
+        missing.setStackTrace(new StackTraceElement[]{queue,controlled,matroska});
+        check(NakuTVPlayerEvents.missingMkvFormat(missing,"H0.g0","i1.g"),"actual R8 MKV format failure");
+        check(!NakuTVPlayerEvents.missingMkvFormat(missing,"H0.g0","mp4"),"no other extractor retry");
+        check(!NakuTVPlayerEvents.missingMkvFormat(missing,"network","i1.g"),"no unrelated null retry");
+        check(!NakuTVPlayerEvents.missingMkvFormat(new java.io.IOException(),"H0.g0","i1.g"),"no network retry");
+        check(!NakuTVPlayerEvents.missingMkvFormat(null,"H0.g0","i1.g"),"no missing cause retry");
+        missing.setStackTrace(new StackTraceElement[]{matroska,queue});
+        check(!NakuTVPlayerEvents.missingMkvFormat(missing,"H0.g0","i1.g"),"wrong stack order");
+        NakuTVPlayerEvents.OutputGate gate = new NakuTVPlayerEvents.OutputGate();
+        gate.arm(1);
+        check(!gate.prepare(1, true, false), "wait for SurfaceView before starting MediaCodec");
+        check(!gate.prepare(1, false, true), "no prepare while suspended");
+        check(!gate.acceptsFrame(1, true), "frame cannot precede prepare");
+        check(gate.prepare(1, true, true), "first attached output starts decoder");
+        check(!gate.prepare(1, true, true), "layout changes cannot reopen playback");
+        check(!gate.acceptsFrame(1, false), "retired output cannot release loading screen");
+        check(gate.acceptsFrame(1, true), "real frame accepted");
+        check(!gate.shouldFail(1, true, false, true), "playing video beats transient capability report");
+        check(!gate.shouldFail(1, false, false, false), "late supported tracks cancel fallback");
+        check(gate.shouldFail(1, true, false, false), "unsupported video cannot play audio only");
+        check(gate.shouldFail(1, false, true, true), "permanently unsupported audio must be handled");
+        gate.arm(2);
+        check(!gate.acceptsFrame(1, true), "prior epoch cannot signal frame on reuse");
+        check(!gate.prepare(1, true, true), "old attachment cannot start a different request");
+        check(gate.prepare(2, true, true), "new epoch starts once");
+        check(!gate.shouldFail(1, true, true, false), "old error cannot fail next request");
+        gate.cancel();
+        check(!gate.acceptsFrame(2, true), "stop cancels active epoch");
+        gate.arm(3);
+        gate.cancel();
+        check(!gate.prepare(3, true, true), "stop before SurfaceView prevents auto restart");
         int gateChecks = 0;
         for (int bits = 0; bits < 128; bits++) {
             boolean playing = (bits & 1) != 0, intent = (bits & 2) != 0;

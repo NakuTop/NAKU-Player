@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'cinema_appearance.dart';
 import 'cinema_tv_motion.dart';
+import 'cinema_tv_focus.dart';
 import 'cinema_optical_glass.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/utils/constants.dart';
@@ -119,7 +120,7 @@ abstract final class CinemaTheme {
           ? NoSplash.splashFactory
           : InkRipple.splashFactory,
       focusColor: NakuDevice.isTV
-          ? Colors.white.withValues(alpha: .14)
+          ? Colors.white.withValues(alpha: .24)
           : const Color(0x24FFFFFF),
       hoverColor: const Color(0x0CFFFFFF),
       highlightColor: const Color(0x10FFFFFF),
@@ -249,50 +250,86 @@ abstract final class CinemaTheme {
             )
           : null,
       chipTheme: ChipThemeData(
-        labelStyle: const TextStyle(color: muted, fontWeight: FontWeight.w400),
+        labelStyle: NakuDevice.isTV
+            ? const TextStyle(
+                color: text,
+                fontSize: 17,
+                fontWeight: FontWeight.w500,
+              )
+            : const TextStyle(color: muted, fontWeight: FontWeight.w400),
         secondaryLabelStyle: const TextStyle(
           color: text,
           fontWeight: FontWeight.w600,
         ),
         checkmarkColor: text,
-        showCheckmark: false,
-        backgroundColor: const Color(0x08FFFFFF),
-        selectedColor: const Color(0x1FFFFFFF),
-        side: BorderSide.none,
+        showCheckmark: NakuDevice.isTV,
+        backgroundColor: NakuDevice.isTV
+            ? CinemaTVButtons.surface
+            : const Color(0x08FFFFFF),
+        selectedColor: NakuDevice.isTV
+            ? CinemaTVButtons.selected
+            : const Color(0x1FFFFFFF),
+        side: NakuDevice.isTV
+            ? WidgetStateBorderSide.resolveWith(
+                (states) => states.contains(WidgetState.focused)
+                    ? const BorderSide(color: Colors.white, width: 3)
+                    : const BorderSide(color: CinemaTVButtons.line),
+              )
+            : BorderSide.none,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
       ),
       filledButtonTheme: FilledButtonThemeData(
-        style: FilledButton.styleFrom(
-          backgroundColor: accent,
-          foregroundColor: refined ? controlInk : Colors.black,
-          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-          ),
-        ),
+        style: NakuDevice.isTV
+            ? CinemaTVButtons.style(primary: true)
+            : FilledButton.styleFrom(
+                backgroundColor: accent,
+                foregroundColor: refined ? controlInk : Colors.black,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 16,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
       ),
       outlinedButtonTheme: OutlinedButtonThemeData(
-        style:
-            OutlinedButton.styleFrom(
-              foregroundColor: text,
-              backgroundColor: const Color(0x0AFFFFFF),
-              side: BorderSide.none,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(12),
+        style: NakuDevice.isTV
+            ? CinemaTVButtons.style()
+            : OutlinedButton.styleFrom(
+                foregroundColor: text,
+                backgroundColor: const Color(0x0AFFFFFF),
+                side: BorderSide.none,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ).copyWith(
+                side: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.focused)
+                      ? const BorderSide(color: Color(0x80FFFFFF))
+                      : BorderSide.none,
+                ),
               ),
-            ).copyWith(
-              side: WidgetStateProperty.resolveWith(
-                (states) => states.contains(WidgetState.focused)
-                    ? const BorderSide(color: Color(0x80FFFFFF))
-                    : BorderSide.none,
-              ),
-            ),
       ),
       // Explicit roles prevent Material controls deriving tinted orange
       // containers from an older route's ColorScheme seed.
-      textButtonTheme: refined
+      textButtonTheme: NakuDevice.isTV
+          ? TextButtonThemeData(style: CinemaTVButtons.style())
+          : refined
           ? TextButtonThemeData(
               style: TextButton.styleFrom(foregroundColor: controlTint),
+            )
+          : null,
+      iconButtonTheme: NakuDevice.isTV
+          ? IconButtonThemeData(
+              style: ButtonStyle(
+                animationDuration: Duration.zero,
+                side: WidgetStateProperty.resolveWith(
+                  (states) => states.contains(WidgetState.focused)
+                      ? const BorderSide(color: Colors.white, width: 3)
+                      : BorderSide.none,
+                ),
+              ),
             )
           : null,
       switchTheme: refined
@@ -376,7 +413,9 @@ abstract final class CinemaTheme {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(15),
-          borderSide: const BorderSide(color: Color(0x80FFFFFF)),
+          borderSide: NakuDevice.isTV
+              ? const BorderSide(color: Colors.white, width: 3)
+              : const BorderSide(color: Color(0x80FFFFFF)),
         ),
       ),
       dividerColor: const Color(0x10FFFFFF),

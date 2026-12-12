@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'cinema_theme.dart';
 import 'cinema_tv_motion.dart';
+import 'cinema_tv_focus.dart';
 
 const _panelMargin = 24.0;
 
@@ -58,8 +58,13 @@ Future<T?> showCinemaTVPanel<T>(
           clipBehavior: Clip.antiAlias,
           child: FocusTraversalGroup(
             child: Column(
+              // Let a panel without a selected item fall back to its first
+              // action before the close button, while keeping the header up top.
+              verticalDirection: VerticalDirection.up,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                Expanded(child: Builder(builder: builder)),
+                const Divider(height: 1),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(24, 18, 20, 8),
                   child: Row(
@@ -74,14 +79,14 @@ Future<T?> showCinemaTVPanel<T>(
                         ),
                       ),
                       TextButton(
+                        key: const ValueKey('tv-panel-return'),
+                        style: CinemaTVButtons.style(),
                         onPressed: () => Navigator.pop(dialogContext),
                         child: const Text('返回'),
                       ),
                     ],
                   ),
                 ),
-                const Divider(height: 1),
-                Expanded(child: Builder(builder: builder)),
               ],
             ),
           ),
@@ -136,32 +141,13 @@ class CinemaTVAuxiliaryAction extends StatelessWidget {
         focusNode: focusNode,
         autofocus: autofocus,
         onPressed: onPressed,
-        style: ButtonStyle(
-          alignment: Alignment.centerLeft,
-          minimumSize: const WidgetStatePropertyAll(Size.fromHeight(56)),
-          padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-          ),
-          backgroundColor: WidgetStateProperty.resolveWith(
-            (states) => states.contains(WidgetState.focused)
-                ? CinemaTheme.raised
-                : CinemaTheme.surface,
-          ),
-          foregroundColor: WidgetStatePropertyAll(
-            selected ? CinemaTheme.copper : CinemaTheme.text,
-          ),
-          side: WidgetStateProperty.resolveWith(
-            (states) => BorderSide(
-              color: states.contains(WidgetState.focused)
-                  ? const Color(0xFFF5F5F7)
-                  : Colors.transparent,
-              width: 2,
+        style: CinemaTVButtons.style(chosen: selected, centered: false)
+            .copyWith(
+              minimumSize: const WidgetStatePropertyAll(Size.fromHeight(56)),
+              padding: const WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+              ),
             ),
-          ),
-          shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          ),
-        ),
         child: Row(
           children: [
             Expanded(
@@ -174,8 +160,8 @@ class CinemaTVAuxiliaryAction extends StatelessWidget {
                     Text(
                       subtitle!,
                       style: const TextStyle(
-                        fontSize: 15,
-                        color: Color(0xFFB3B0B5),
+                        fontSize: 16,
+                        fontWeight: FontWeight.w400,
                       ),
                     ),
                   ],

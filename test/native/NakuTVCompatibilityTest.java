@@ -11,6 +11,24 @@ public final class NakuTVCompatibilityTest {
     public static void main(String[] args) {
         check(NakuTVColorPolicy.legacyHuawei("HEGE-570"), "the reported 2019 panel is recognized");
         check(!NakuTVColorPolicy.legacyHuawei("HEGE-570B"), "no blanket assumption for other models");
+        check(NakuTVColorPolicy.legacyHuaweiAudio("HEGE-570",null), "actual HEGE-570 audio guard");
+        check(NakuTVColorPolicy.legacyHuaweiAudio("unknown","HongHu 818"), "reported SoC audio guard");
+        check(!NakuTVColorPolicy.legacyHuaweiAudio("HEGE-570B","HongHu 819"), "other hardware unchanged");
+        check(!NakuTVColorPolicy.preferFfmpegAudio(true,25), "FFmpeg must stay off below API 26");
+        check(NakuTVColorPolicy.preferFfmpegAudio(true,26), "HEGE-570 may use bundled FFmpeg");
+        check(!NakuTVColorPolicy.preferFfmpegAudio(false,35), "other hardware retains default renderers");
+        for (String mime : new String[]{"audio/ac3","audio/eac3","audio/eac3-joc"}) {
+            check(NakuTVColorPolicy.needsSoftwareAudio(true,mime), "no bypass or offload on affected ADEC");
+            check(!NakuTVColorPolicy.safeAudioDecoder(true,mime,"OMX.hisi.audio.decoder.ac3",false), "quarantined crashing OMX");
+            check(!NakuTVColorPolicy.safeAudioDecoder(true,mime,"OMX.HISI.audio.decoder.ac3",true), "ignore inaccurate OEM flags");
+            check(!NakuTVColorPolicy.safeAudioDecoder(true,mime,"c2.vendor.eac3.decoder",false), "no vendor fallback");
+            check(NakuTVColorPolicy.safeAudioDecoder(true,mime,"c2.android.ac3.decoder",false), "platform software candidate");
+            check(NakuTVColorPolicy.safeAudioDecoder(true,mime,"OMX.google.eac3.decoder",false), "legacy software candidate");
+            check(NakuTVColorPolicy.safeAudioDecoder(false,mime,"OMX.hisi.audio.decoder.ac3",false), "other televisions unchanged");
+            check(!NakuTVColorPolicy.needsSoftwareAudio(false,mime), "other televisions keep audio passthrough");
+        }
+        check(NakuTVColorPolicy.safeAudioDecoder(true,"audio/mp4a-latm","OMX.hisi.audio.decoder.aac",false), "keep fallback AAC decoder");
+        check(!NakuTVColorPolicy.needsSoftwareAudio(true,"audio/raw"), "PCM output remains enabled");
         check(mode("video/dolby-vision","dvhe.05.06",6,1,false,true,true)==-1,"DV5 cannot fall back to HEVC/PQ");
         check(mode("video/hevc","dvhe.05.06",6,1,false,true,true)==-1,"DV codec string guards mislabeled MIME");
         check(mode("video/dolby-vision","dvhe.05.06",6,1,true,true,true)==3,"actual DV display can use DV5");
@@ -31,6 +49,12 @@ public final class NakuTVCompatibilityTest {
         check(!NakuTVColorPolicy.allowDecoder("video/dolby-vision",true,false,false),"advertised DV codec blocked without display support");
         check(NakuTVColorPolicy.allowDecoder("video/hevc",true,false,false),"HDR10 hardware decoder preserved");
         check(!NakuTVColorPolicy.allowDecoder("video/hevc",false,true,true),"old television CPU never used for HEVC software fallback");
+        check(NakuTVColorPolicy.allowAvcFallback("video/avc",1920,800,23.976f,3),"cinemascope AVC fallback");
+        check(!NakuTVColorPolicy.allowAvcFallback("video/avc",3840,2160,24,3),"no software UHD");
+        check(!NakuTVColorPolicy.allowAvcFallback("video/avc",1920,1080,60,3),"no software high fps");
+        check(!NakuTVColorPolicy.allowAvcFallback("video/avc",1920,1080,24,6),"no software PQ");
+        check(!NakuTVColorPolicy.allowAvcFallback("video/avc",-1,-1,24,3),"no unknown resolution fallback");
+        check(!NakuTVColorPolicy.allowAvcFallback("video/hevc",1280,720,24,3),"no HEVC fallback");
         NakuTVFlightPath path = new NakuTVFlightPath(31.1443,121.8083,35.7647,140.3864);
         check(path.vertices.length==97*3,"bounded arc work");
         check(Math.abs(path.centerLongitude()-131.1)<2,"first route can face camera");

@@ -62,6 +62,84 @@ void main() {
   }
 
   testWidgets(
+    'TV focuses late actions and restores a modal and page without a key',
+    (tester) async {
+      final old = FocusManager.instance.highlightStrategy;
+      await mount(tester);
+      expect(
+        FocusManager.instance.highlightMode,
+        FocusHighlightMode.traditional,
+      );
+      final loaded = ValueNotifier(false);
+      final first = FocusNode(), second = FocusNode(), action = FocusNode();
+      addTearDown(() {
+        loaded.dispose();
+        first.dispose();
+        second.dispose();
+        action.dispose();
+      });
+      unawaited(
+        Navigator.of(buttonFocus.context!).push<void>(
+          MaterialPageRoute<void>(
+            builder: (_) => Scaffold(
+              body: ValueListenableBuilder<bool>(
+                valueListenable: loaded,
+                builder: (_, ready, _) => !ready
+                    ? const SizedBox.shrink()
+                    : Row(
+                        children: [
+                          TextButton(
+                            focusNode: first,
+                            onPressed: () {},
+                            child: const Text('播放'),
+                          ),
+                          TextButton(
+                            focusNode: second,
+                            onPressed: () {},
+                            child: const Text('选集'),
+                          ),
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      loaded.value = true;
+      await tester.pumpAndSettle();
+      expect(first.hasPrimaryFocus, isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(second.hasPrimaryFocus, isTrue);
+      unawaited(
+        showDialog<void>(
+          context: second.context!,
+          useRootNavigator: false,
+          builder: (_) => AlertDialog(
+            actions: [
+              TextButton(
+                focusNode: action,
+                onPressed: () {},
+                child: const Text('确定'),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(action.hasPrimaryFocus, isTrue);
+      Navigator.of(action.context!).pop();
+      await tester.pumpAndSettle();
+      expect(second.hasPrimaryFocus, isTrue);
+      Navigator.of(second.context!).pop();
+      await tester.pumpAndSettle();
+      expect(buttonFocus.hasPrimaryFocus, isTrue);
+      await cleanup(tester);
+      expect(FocusManager.instance.highlightStrategy, old);
+    },
+  );
+  testWidgets(
     'platform Back pops the inner TV route and wakes a saver without leaving the app',
     (tester) async {
       await tester.pumpWidget(

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'cinema_theme.dart';
 import 'cinema_tv_motion.dart';
+import 'cinema_tv_focus.dart';
 
 /// Remote arrows follow the rendered action rows, including controls that wrap.
 class CinemaTVControlNavigation extends StatefulWidget {
@@ -400,7 +401,7 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
               if (focus) selected = i;
             },
             onPressed: () => widget.onSelected(i),
-            style: ButtonStyle(
+            style: CinemaTVButtons.style(chosen: i == widget.current).copyWith(
               side: WidgetStateProperty.resolveWith(
                 (states) => BorderSide(
                   color: states.contains(WidgetState.focused)
@@ -418,12 +419,7 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
                 widget.labels[i],
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 19,
-                  color: i == widget.current
-                      ? CinemaTheme.copper
-                      : CinemaTheme.text,
-                ),
+                style: const TextStyle(fontSize: 19),
               ),
             ),
           ),

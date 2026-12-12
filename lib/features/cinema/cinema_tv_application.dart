@@ -39,7 +39,9 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
   final _clock = Stopwatch()..start();
   final _wakeKeys = <PhysicalKeyboardKey>{};
   late final _idle = CinemaTVIdleController(timeout: widget.idleTimeout);
-  late final _observer = _TVRouteActivity(activity);
+  late final _observer = _TVRouteActivity(activity, _queueFocusRepair);
+  late final FocusHighlightStrategy _previousHighlight;
+  bool _focusRepairQueued = false;
   final _playback = CinemaTVPlaybackActivity.instance;
   Timer? _timer;
   Route<void>? _saverRoute;
@@ -52,13 +54,78 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
   @override
   void initState() {
     super.initState();
+    // Android starts in touch mode and some remotes send pointer events.
+    // Waiting for a keyboard event hides the only cue to what OK will do.
+    _previousHighlight = FocusManager.instance.highlightStrategy;
+    FocusManager.instance.highlightStrategy =
+        FocusHighlightStrategy.alwaysTraditional;
     WidgetsBinding.instance.addObserver(this);
+    FocusManager.instance.addListener(_focusChanged);
     FocusManager.instance.addEarlyKeyEventHandler(_key);
     _playback.addListener(checkIdle);
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => checkIdle());
   }
 
   void activity() => _idle.activity(_now);
+
+  void _focusChanged() {
+    if (FocusManager.instance.primaryFocus is FocusScopeNode) {
+      _queueFocusRepair();
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+  }
+
+  void _queueFocusRepair() {
+    if (!mounted || _focusRepairQueued || !_foreground || screensaverVisible) {
+      return;
+    }
+    _focusRepairQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _focusRepairQueued = false;
+      if (!mounted || !_foreground || screensaverVisible || _restorePending) {
+        return;
+      }
+      final top = _observer.top;
+      if (top is! ModalRoute || !top.isCurrent) return;
+      final subtree = top.subtreeContext;
+      if (subtree == null || !subtree.mounted) return;
+      final scope = FocusScope.of(subtree, createDependency: false);
+      // Existing controls, text editing and the player's own transport scope
+      // own focus. Never pull focus from a covered or nested route.
+      if (!scope.hasPrimaryFocus) return;
+      // Let Flutter commit autofocus and restored route history first.
+      scheduleMicrotask(() {
+        if (!mounted ||
+            !_foreground ||
+            screensaverVisible ||
+            !top.isCurrent ||
+            !scope.hasPrimaryFocus) {
+          return;
+        }
+        for (final node in scope.traversalDescendants) {
+          final owner = node.context;
+          if (node is FocusScopeNode ||
+              owner == null ||
+              !owner.mounted ||
+              !TickerMode.getValuesNotifier(owner).value.enabled) {
+            continue;
+          }
+          final box = owner.findRenderObject();
+          if (box is! RenderBox ||
+              !box.attached ||
+              !box.hasSize ||
+              box.size.isEmpty) {
+            continue;
+          }
+          node.requestFocus();
+          return;
+        }
+        // A loading route may have no actions yet. Observe the next natural
+        // frame without polling or requesting a redraw on an idle television.
+        _queueFocusRepair();
+      });
+    });
+  }
 
   void checkIdle() {
     if (_idle.poll(
@@ -156,6 +223,7 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
     if (!_foreground && screensaverVisible) unawaited(dismissScreensaver());
     _idle.poll(_now, watching: _playback.isWatching, foreground: _foreground);
     if (_foreground && _restorePending) _restoreFocus();
+    if (_foreground) _queueFocusRepair();
   }
 
   @override
@@ -163,6 +231,8 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
     _timer?.cancel();
     _clock.stop();
     _playback.removeListener(checkIdle);
+    FocusManager.instance.removeListener(_focusChanged);
+    FocusManager.instance.highlightStrategy = _previousHighlight;
     FocusManager.instance.removeEarlyKeyEventHandler(_key);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
@@ -211,8 +281,16 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
 }
 
 class _TVRouteActivity extends NavigatorObserver {
-  _TVRouteActivity(this.onActivity);
+  _TVRouteActivity(this.onActivity, this.recover);
   final VoidCallback onActivity;
+  final VoidCallback recover;
+  Route<dynamic>? top;
+  @override
+  void didChangeTop(Route<dynamic> topRoute, Route<dynamic>? previousTopRoute) {
+    top = topRoute;
+    recover();
+  }
+
   @override
   void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) =>
       onActivity();

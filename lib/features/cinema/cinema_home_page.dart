@@ -26,7 +26,7 @@ import 'cinema_featured_wall.dart';
 import 'cinema_navigation_island.dart';
 import 'cinema_navigation_preferences.dart';
 import 'cinema_tv_focus.dart';
-import 'cinema_tv_motion.dart';
+import 'cinema_tv_web_cast.dart';
 import 'cinema_lan_cast.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/services/platform/desktop_window_controls.dart';
@@ -3076,8 +3076,14 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Future<void> _restoreTVSession() async {
+    // The NAS session is independent of local library migrations. A failed
+    // library load must not disable account access or TV handoff.
     try {
       await _store.load();
+    } catch (_) {
+      if (!mounted) return;
+    }
+    try {
       var session = await _nasPageCache.client.call('currentSession');
       if ((session['namespace'] as String? ?? '').isEmpty) {
         final saved = await _nasPageCache.client.call('savedLogin');
@@ -3175,6 +3181,25 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       _ordinaryCategory(title.category) &&
       !RegExp('动漫|番剧|里番').hasMatch(title.category);
 
+  Future<void> _receiveFromWeb() async {
+    final client = _nasPageCache.client;
+    final target = await showDialog<WebCastTarget>(
+      context:context,
+      builder:(_) => CinemaTVWebCast(
+        client:client,
+        sources:() => _store.enabledSources,
+        detail:_repository.detail,
+      ),
+    );
+    if (!mounted || target == null || ModalRoute.of(context)?.isCurrent != true ||
+        client.namespace != target.namespace) {
+      return;
+    }
+    _playTitle(target.title, target.source, target.road, target.episode,
+      [target.title], initialPositionSeconds:target.seconds,
+      autoSelectBestRoute:true, qualityMode:CinemaPlaybackQuality.fullHD);
+  }
+
   Widget _tvNav(
     String label,
     VoidCallback onPressed, {
@@ -3192,22 +3217,19 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         autofocus: autofocus,
         onPressed: onPressed,
         style: ButtonStyle(
-          animationDuration: CinemaTVMotion.duration(
-            context,
-            CinemaTVMotion.focus,
-          ),
+          animationDuration: Duration.zero,
           foregroundColor: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
                 ? const Color(0xFF111114)
                 : selected
                 ? Colors.white
-                : CinemaTheme.muted,
+                : const Color(0xffd0d2d8),
           ),
           backgroundColor: WidgetStateProperty.resolveWith(
             (states) => states.contains(WidgetState.focused)
                 ? const Color(0xFFF5F5F7)
                 : selected
-                ? const Color(0xFF252528)
+                ? CinemaTVButtons.selected
                 : Colors.transparent,
           ),
           textStyle: const WidgetStatePropertyAll(
@@ -3300,6 +3322,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                               () => unawaited(_tvSelect(_TVDestination.nas)),
                               selected: _tvDestination == _TVDestination.nas,
                               key: const ValueKey('tv-nav-nas'),
+                            ),
+                            _tvNav(
+                              '投屏',
+                              () => unawaited(_receiveFromWeb()),
+                              key: const ValueKey('tv-nav-webcast'),
                             ),
                             _tvNav(
                               '我的',
@@ -6540,13 +6567,15 @@ class _TitleDetailsState extends State<_TitleDetails> {
       widget.source.id != cinemaNASSource.id;
 
   CinemaPlaybackCandidate? _recommended, _streaming4K;
+  // The TV's primary action and remote focus always belong to the
+  // ordinary route. Only the dedicated 4K chip can request an original.
   bool get _onlyOriginalPlayable =>
+      !NakuDevice.isTV &&
       !_variantChosen &&
       !_routeChosen &&
       !_discovering &&
       !_comparison.running &&
       _recommended == null &&
-      (!NakuDevice.isTV || _unmeasuredTVRoute == null) &&
       _originalAnchor != null &&
       _originalEngine.preferred(_originalLookup?.matches) != null;
   CinemaPlaybackCandidate? get _unmeasuredTVRoute => _comparison.candidates
@@ -6732,6 +6761,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   void _discover() {
+    if (NakuDevice.isTV) {
+      debugPrint('NAKU-TV catalogue loaded=${widget.store.loaded} total=${widget.store.sources.length} enabled=${widget.store.enabledSources.where((s) => s.kind == CinemaSourceKind.maccms).length}');
+    }
     _discoverySubscription =
         discoverCinemaWorkSources(
           anchor: widget.title,
@@ -6742,6 +6774,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           repository: widget.repository,
           isCurrent: () => mounted && !_disposing,
           onSourceError: (source, error) {
+            if (NakuDevice.isTV) debugPrint('NAKU-TV catalogue failed=${error.runtimeType}');
             if (mounted && !_disposing) setState(() => _discoveryFailed = true);
           },
         ).listen(
@@ -6751,6 +6784,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 .map((s) => s.id)
                 .toList();
             setState(() => _variants = orderCinemaVariants(variants, priority));
+            if (NakuDevice.isTV) debugPrint('NAKU-TV catalogue variants=${variants.length}');
             _comparison.addVariants(variants);
             if (!_variantChosen &&
                 !_routeChosen &&
@@ -7111,7 +7145,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
           routeIndex: road,
           episodeIndex: _preferredEpisode(title, road),
         );
-        if (!_compactQuality ||
+        if (NakuDevice.isTV
+            ? _variantChosen || _routeChosen || !_comparison.isUltraHD(candidate)
+            : !_compactQuality ||
             !_comparison.isUltraHD(candidate) &&
                 (selection == null && streaming == null ||
                     _comparison.results[candidate.key]?.ok != false)) {
@@ -7192,6 +7228,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
         : null;
     final target = options.regular ?? original?.route;
     final playable = target != null;
+    final retryTV = NakuDevice.isTV &&
+        !playable &&
+        !waitingForRegular &&
+        widget.source.id != cinemaNASSource.id &&
+        !_discovering && !_comparison.running && _catalogueSettled(snapshot);
     title = target?.title ?? title;
     final source = target?.source ?? _selectedSource;
     final route = target?.routeIndex ?? 0;
@@ -7207,14 +7248,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
         FilledButton.icon(
           key: const ValueKey('cinema-detail-primary-play'),
           autofocus: NakuDevice.isTV,
-          style: FilledButton.styleFrom(
-            backgroundColor: Colors.white,
-            foregroundColor: const Color(0xFF111114),
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
-            textStyle: NakuDevice.isTV
-                ? const TextStyle(fontSize: 18, fontWeight: FontWeight.w600)
-                : null,
-          ),
+          style: NakuDevice.isTV
+              ? CinemaTVButtons.style(primary: true).copyWith(
+                  padding: const WidgetStatePropertyAll(
+                    EdgeInsets.symmetric(horizontal: 24, vertical: 18),
+                  ),
+                )
+              : FilledButton.styleFrom(
+                  backgroundColor: Colors.white,
+                  foregroundColor: const Color(0xFF111114),
+                  padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
+                ),
           onPressed: playable
               ? () => _playCompared(
                   title,
@@ -7228,10 +7272,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
                       ? CinemaPlaybackQuality.ultraHD
                       : null,
                 )
-              : null,
-          icon: const Icon(Icons.play_arrow_rounded, size: 25),
+              : retryTV ? _retryQualityOptions : null,
+          icon: Icon(retryTV ? Icons.refresh_rounded : Icons.play_arrow_rounded, size: 25),
           label: Text(
-            tvResume != null ||
+            retryTV ? '重试常规线路' : tvResume != null ||
                     saved != null &&
                         (NakuDevice.isTV || widget.historyEpisode != null)
                 ? '继续观看'
@@ -7381,6 +7425,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
       ].join(' · '),
       (_, _, true) => '正在查找常规线路…',
+      _ when retryTV && _originalEngine.preferred(_originalLookup?.matches) != null =>
+        '暂无常规线路，可手动选择 4K 原画',
       _ when !_uhdReady(snapshot) => '正在匹配原画…',
       _
           when !widget.store.enabledSources.any(
@@ -7392,6 +7438,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _ => '暂未找到可播放线路',
     };
     final canRetry =
+        !retryTV &&
         !waitingForRegular &&
         _catalogueSettled(snapshot) &&
         (target == null && _uhdReady(snapshot) ||
@@ -8535,7 +8582,15 @@ class _TitleDetailsState extends State<_TitleDetails> {
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _actions(title, snapshot),
+                        // Keep the play slot focused while its route resolves.
+                        // OK remains inert while disabled. Once available it
+                        // activates in place without stealing focus from 收藏.
+                        MediaQuery(
+                          data: MediaQuery.of(context).copyWith(
+                            navigationMode: NavigationMode.directional,
+                          ),
+                          child: _actions(title, snapshot),
+                        ),
                         const SizedBox(height: 10),
                         _sourceControls(title, snapshot),
                       ],

@@ -114,6 +114,9 @@ flutter {
 }
 
 dependencies {
+    if (nakuTvBuild) {
+        implementation 'io.put:media3-ffmpeg-decoder:1.11.1+2'
+    }
     // Media3 uses Android MediaCodec/AudioTrack and a real HDR-capable Surface.
     implementation "androidx.media3:media3-exoplayer:1.11.1"
     implementation "androidx.media3:media3-exoplayer-hls:1.11.1"

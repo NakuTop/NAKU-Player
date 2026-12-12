@@ -454,7 +454,9 @@ class CinemaMediaProbeResult {
     }
     if (w >= 7680 || h >= 4320) return 4320;
     if (w >= 3840 || h >= 2160) return 2160;
-    if (h >= 1080) return 1080;
+    // Scope encodes remove the letterbox. Keep the actual dimensions in
+    // qualityLabel and compare the 1920-wide image as the Full HD rendition.
+    if (h >= 1080 || w == 1920 && h >= 768) return 1080;
     return h;
   }
 

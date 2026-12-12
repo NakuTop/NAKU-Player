@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'cinema_nas_address.dart';
+import 'cinema_web_cast_ticket.dart';
 import 'cinema_home_display_authorization.dart';
 import 'cinema_home_display_snapshot.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
@@ -17,6 +18,7 @@ class CinemaAndroidNAS {
   static const _secure = MethodChannel('naku/secure');
   final _http = HttpClient()..connectionTimeout = const Duration(seconds: 10);
   final _random = Random.secure();
+  ({CinemaWebCastTicket ticket, String path})? _webCast;
   Future<void> _tail = Future.value();
   String _base = '', _token = '', _key = '', _staticToken = '', _auth = 'url';
   String _namespace = '', _username = '', _name = '', _remote = '', _hint = '';
@@ -304,6 +306,7 @@ class CinemaAndroidNAS {
           'address': _base,
         };
   Future<void> _logout() async {
+    _webCast = null;
     ++_homeDisplayGeneration;
     try {
       await _homeDisplayAuthorization.invalidate();
@@ -1045,11 +1048,16 @@ class CinemaAndroidNAS {
     return expected == _namespace;
   }
 
-  Future<String> _directory() async {
+  Future<String> _directory({bool cast = false}) async {
     var path =
         '${_map((await _file('v1/filemgr/getHomeShare'))['data'])['path'] ?? ''}';
     if (!path.startsWith('/') || path.split('/').contains('..')) _fail();
-    for (final name in ['NakuPlayer', 'sync-v1', _namespace]) {
+    for (final name in [
+      'NakuPlayer',
+      'sync-v1',
+      _namespace,
+      if (cast) 'web-cast-v1',
+    ]) {
       final files = await _list(path);
       final next = '$path/$name';
       if (!files.any((r) => r['name'] == name)) {
@@ -1727,6 +1735,60 @@ class CinemaAndroidNAS {
           'room': 'NP-$code',
           'username': 'N-${_namespace.substring(0, 8)}-${_hex(2)}',
         };
+      case 'webCastOpen':
+        if (!NakuDevice.isTV) _fail();
+        await _ensure(a['namespace'] as String);
+        _webCast = null;
+        final path = await _directory(cast: true);
+        final ticket = CinemaWebCastTicket.create(
+          _namespace,
+          _random,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        await _upload(path, ticket.ticketName, ticket.document);
+        _webCast = (ticket: ticket, path: path);
+        return {
+          'code': ticket.code,
+          'id': ticket.id,
+          'expires': ticket.expires,
+        };
+      case 'webCastClose':
+        if (_webCast?.ticket.id == a['id']) _webCast = null;
+        return {};
+      case 'webCastPoll':
+        final pending = _webCast;
+        final id = a['id'] as String;
+        if (pending == null ||
+            !pending.ticket.live(
+              _namespace,
+              id,
+              DateTime.now().millisecondsSinceEpoch,
+            )) {
+          return {'expired': true};
+        }
+        final ticket = pending.ticket;
+        List<int> bytes;
+        try {
+          bytes = await _read('${pending.path}/${ticket.requestName}');
+        } on PlatformException catch (error) {
+          if (error.code == 'nas_expired' || error.code == 'nas_forbidden')
+            rethrow;
+          // The command file is absent while the viewer is entering the code.
+          return {};
+        }
+        if (bytes.isEmpty) return {};
+        if (bytes.length > 8192) _fail();
+        final payload = _decode(bytes)['payload'];
+        if (payload is! String || payload.isEmpty) _fail();
+        final plain = await _crypto('open', payload, ticket.secret);
+        final request = ticket.consume(
+          plain,
+          _namespace,
+          id,
+          DateTime.now().millisecondsSinceEpoch,
+        );
+        _webCast = null;
+        return {'request': request};
       case 'castPublish':
         await _ensure('${a['namespace']}');
         final id = '${a['id']}', secret = '${a['secret']}';

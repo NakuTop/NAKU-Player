@@ -568,6 +568,7 @@ void main() {
         'series',
         'variety',
         'nas',
+        'webcast',
         'mine',
         'screensaver',
       ]) {
@@ -587,7 +588,7 @@ void main() {
       expect(find.byType(CinemaGlass), findsNothing);
       expect(find.byType(CinemaPaneTransition), findsNothing);
       expect(find.byType(BackdropFilter), findsNothing);
-      for (var destination = 0; destination < 6; destination++) {
+      for (var destination = 0; destination < 7; destination++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       }
       expect(
@@ -920,73 +921,85 @@ void main() {
     },
   );
 
-  testWidgets(
-    'TV archived favorite keeps searching for regular sources after finding Original',
-    (tester) async {
-      final fixtures = _ArchivedSourceRepository();
-      repository = fixtures;
-      final retired = _movie.copyWith(
-        sourceId: 'retired-movie-source',
-        id: 'old-movie',
-        doubanId: '100041',
-      );
-      await tester.runAsync(() async {
-        await store.toggleFavorite(_movie);
-        await store.toggleFavorite(retired);
-      });
-      CinemaPlayerPage? opened;
-      await mount(
-        tester,
-        originalSearch: CinemaOriginalSearch(
-          identity: (_) async => [
-            CinemaDiscoveryTitle(
-              id: '100041',
-              title: _movie.title,
-              year: _movie.year,
-              identityVerified: true,
-            ),
-          ],
-          get: (_) async => {
-            'hits': [],
-            'torrents': [
-              {
-                'name': '${_movie.title}.2026.2160p.WEB',
-                'infohash': 'b' * 40,
-                'size_bytes': 900000000,
-                'seeders': 5,
-              },
+  for (final regularFound in [true, false]) {
+    testWidgets(
+      'TV archived favorite never auto-promotes Original, regular route found: $regularFound',
+      (tester) async {
+        final fixtures = _ArchivedSourceRepository();
+        repository = fixtures;
+        final retired = _movie.copyWith(
+          sourceId: 'retired-movie-source',
+          id: 'old-movie',
+          doubanId: '100041',
+        );
+        await tester.runAsync(() async {
+          await store.toggleFavorite(_movie);
+          await store.toggleFavorite(retired);
+        });
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          originalSearch: CinemaOriginalSearch(
+            identity: (_) async => [
+              CinemaDiscoveryTitle(
+                id: '100041',
+                title: _movie.title,
+                year: _movie.year,
+                identityVerified: true,
+              ),
             ],
+            get: (_) async => {
+              'hits': [],
+              'torrents': [
+                {
+                  'name': '${_movie.title}.2026.2160p.WEB',
+                  'infohash': 'b' * 40,
+                  'size_bytes': 900000000,
+                  'seeders': 5,
+                },
+              ],
+            },
+          ),
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
           },
-        ),
-        playerPageBuilder: (page) {
-          opened = page;
-          return const SizedBox();
-        },
-      );
-      await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(ValueKey('title-card:${retired.key}')));
-      await tester.pumpAndSettle();
-      expect(find.text('正在查找常规线路…'), findsOneWidget);
-      expect(find.text('4K 原画'), findsOneWidget);
-      expect(find.text('已移除片源'), findsNothing);
-      expect(opened, isNull);
-      fixtures.late.complete(CinemaPage(items: [_movie]));
-      await tester.pumpAndSettle();
-      expect(find.text('4K 原画'), findsOneWidget);
-      expect(
-        find.byKey(ValueKey('source-variant:${_movie.key}')),
-        findsOneWidget,
-      );
-      final regular = find.byKey(const ValueKey('cinema-detail-primary-play'));
-      await tester.ensureVisible(regular);
-      await tester.tap(regular);
-      await tester.pumpAndSettle();
-      expect(opened?.source.id, _source.id);
-      expect(opened?.initialOriginal, isNull);
-      await clean(tester);
-    },
-  );
+        );
+        await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(ValueKey('title-card:${retired.key}')));
+        await tester.pumpAndSettle();
+        expect(find.text('正在查找常规线路…'), findsOneWidget);
+        expect(find.text('4K 原画'), findsOneWidget);
+        expect(find.text('已移除片源'), findsNothing);
+        expect(opened, isNull);
+        fixtures.late.complete(CinemaPage(items: [if (regularFound) _movie]));
+        await tester.pumpAndSettle();
+        expect(find.text('4K 原画'), findsOneWidget);
+        if (!regularFound) {
+          expect(find.text('重试常规线路'), findsOneWidget);
+          expect(opened, isNull);
+          await tester.tap(find.byKey(const ValueKey('tv-detail-original')));
+          await tester.pumpAndSettle();
+          expect(opened?.qualityMode, CinemaPlaybackQuality.ultraHD);
+          expect(opened?.initialOriginal, isNotNull);
+          await clean(tester);
+          return;
+        }
+        expect(
+          find.byKey(ValueKey('source-variant:${_movie.key}')),
+          findsOneWidget,
+        );
+        final regular = find.byKey(const ValueKey('cinema-detail-primary-play'));
+        await tester.ensureVisible(regular);
+        await tester.tap(regular);
+        await tester.pumpAndSettle();
+        expect(opened?.source.id, _source.id);
+        expect(opened?.initialOriginal, isNull);
+        await clean(tester);
+      },
+    );
+  }
 
   for (final (tab, id, providerTitle) in [
     ('home', '100001', _movie),
@@ -1045,6 +1058,8 @@ void main() {
       final primary = find.byKey(const ValueKey('cinema-detail-primary-play'));
       final beforeSources = tester.getTopLeft(primary);
       expect(tester.widget<FilledButton>(primary).onPressed, isNull);
+      final waitingFocus = FocusManager.instance.primaryFocus!;
+      expect(tester.getRect(primary).contains(waitingFocus.rect.center), isTrue);
       if (tab == 'home') {
         final original = find.byKey(const ValueKey('tv-detail-original'));
         expect(original, findsOneWidget);
@@ -1062,6 +1077,7 @@ void main() {
       expect(find.text('已移除片源'), findsNothing);
       expect(tester.getTopLeft(primary), beforeSources);
       expect(tester.widget<FilledButton>(primary).onPressed, isNotNull);
+      expect(FocusManager.instance.primaryFocus, same(waitingFocus));
       if (tab == 'home') {
         final original = find.byKey(const ValueKey('tv-detail-original'));
         expect(original, findsOneWidget);
@@ -1095,6 +1111,7 @@ void main() {
   ) async {
     await mount(tester);
     expect(find.byType(CinemaFeaturedWall), findsNothing);
+    expect(find.byKey(const ValueKey('tv-remote-focus-ring')), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('电影测试作品').first);

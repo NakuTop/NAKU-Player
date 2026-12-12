@@ -10,6 +10,43 @@ public final class NakuTVPlayerEvents {
     public static final long PLAYING_INTERVAL_MS = 250L;
     public static final long BUFFERING_INTERVAL_MS = 1000L;
 
+    /** Compare runtime class names so an R8 release uses the same predicate. */
+    public static boolean missingMkvFormat(Throwable failure, String queue, String extractor) {
+        if (!(failure instanceof NullPointerException)) return false;
+        boolean fromQueue = false;
+        for (StackTraceElement frame : failure.getStackTrace()) {
+            if (queue.equals(frame.getClassName())) fromQueue = true;
+            if (fromQueue && extractor.equals(frame.getClassName())) return true;
+        }
+        return false;
+    }
+
+    /** Platform view and Media3 are created independently. Only prepare once
+     * for an attached output, and never acknowledge a frame from a retired one. */
+    public static final class OutputGate {
+        private int pending;
+        private int active;
+        public void arm(int epoch) {
+            pending = epoch;
+            active = 0;
+        }
+        public void cancel() { arm(0); }
+        public boolean prepare(int epoch, boolean foreground, boolean validSurface) {
+            if (epoch <= 0 || epoch != pending || !foreground || !validSurface) return false;
+            pending = 0;
+            active = epoch;
+            return true;
+        }
+        public boolean active(int epoch) { return epoch > 0 && epoch == active; }
+        public boolean acceptsFrame(int epoch, boolean currentOutput) {
+            return active(epoch) && currentOutput;
+        }
+        public boolean shouldFail(int epoch, boolean unsupportedVideo,
+                boolean unsupportedAudio, boolean rendered) {
+            return active(epoch) && (unsupportedAudio || (unsupportedVideo && !rendered));
+        }
+    }
+
     public static long pollIntervalMs(boolean actuallyPlaying, boolean playIntent,
             boolean buffering, boolean foreground, boolean visible,
             boolean listening, boolean closed) {

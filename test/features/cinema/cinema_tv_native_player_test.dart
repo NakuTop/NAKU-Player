@@ -41,6 +41,37 @@ void main() {
     expect(capture.arguments, {'id': player.id, 'format': 'image/png'});
   });
 
+  test('TV rejects retired size, frame and error packets on retry', () async {
+    final failures = <String>[];
+    final sub = player.stream.error.listen(failures.add);
+    final first = player.waitUntilFirstFrameRendered;
+    await player.open(Media('https://fixture.invalid/first.mp4'));
+    events.add({'id': player.id, 'mediaEpoch': 1, 'width': 3840,
+      'height': 2160, 'firstFrame': true});
+    await first;
+    await player.open(Media('https://fixture.invalid/next.mp4'));
+    final epoch = calls.last.arguments['mediaEpoch'];
+    expect(epoch, 2);
+    var ready = false;
+    unawaited(player.waitUntilFirstFrameRendered.then((_) => ready = true));
+    events.add({'id': player.id, 'mediaEpoch': 1, 'width': 3840,
+      'height': 2160, 'firstFrame': true, 'error': 'old error'});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.width, 0);
+    expect(ready, false);
+    expect(failures, isEmpty);
+    events.add({'id': player.id, 'mediaEpoch': epoch, 'width': 1920,
+      'height': 800, 'firstFrame': true});
+    await player.waitUntilFirstFrameRendered;
+    expect(player.state.height, 800);
+    expect(ready, true);
+    await player.stop();
+    events.add({'id': player.id, 'mediaEpoch': epoch, 'error': 'retired'});
+    await Future<void>.delayed(Duration.zero);
+    expect(failures, isEmpty);
+    await sub.cancel();
+  });
+
   test(
     'open preserves signed request headers, seek position and paused intent',
     () async {

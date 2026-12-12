@@ -43,7 +43,9 @@ class CinemaTVNativePlayer extends PlatformPlayer
   final MethodChannel _channel;
   late final Future<void> _creation;
   late final StreamSubscription<dynamic> _subscription;
-  final Completer<void> _firstFrame = Completer<void>();
+  Completer<void> _firstFrame = Completer<void>();
+  int _mediaEpoch = 0;
+  bool _stopped = false;
   bool _disposed = false;
   double _captionBottomFraction = CinemaSubtitleAppearance.tvSafeBottomFraction;
   double _captionTextFraction = CinemaSubtitleAppearance.tvDefaultTextFraction;
@@ -125,7 +127,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
   }
 
   void _event(dynamic raw) {
-    if (_disposed || raw is! Map || raw['id'] != id) return;
+    if (_disposed || _stopped || raw is! Map || raw['id'] != id) return;
+    if (raw['mediaEpoch'] != null && raw['mediaEpoch'] != _mediaEpoch) return;
     if (raw['tvDiagnostics'] case final Map sample) diagnostics.sample(sample);
     if (raw['firstFrame'] == true && !_firstFrame.isCompleted) {
       _firstFrame.complete();
@@ -289,10 +292,19 @@ class CinemaTVNativePlayer extends PlatformPlayer
         ? playable
         : Playlist([playable as Media]);
     if (queue.medias.isEmpty) return stop();
+    // The widget may already be awaiting the first open. Preserve that future,
+    // but never let a previous open's frame or error finish a retry.
+    if (_mediaEpoch > 0) _firstFrame = Completer<void>();
+    _mediaEpoch++;
+    _stopped = false;
     final index = queue.index.clamp(0, queue.medias.length - 1);
     final media = queue.medias[index];
     state = state.copyWith(
       playlist: queue,
+      width: 0,
+      height: 0,
+      duration: Duration.zero,
+      buffer: Duration.zero,
       completed: false,
       position: media.start ?? Duration.zero,
       buffering: true,
@@ -311,6 +323,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
         ? Uri.file(media.uri).toString()
         : media.uri;
     await _call('open', {
+      'mediaEpoch': _mediaEpoch,
       'url': url,
       'mimeType': mediaMimeType,
       'audioLanguage': preferredAudioLanguage,
@@ -328,7 +341,11 @@ class CinemaTVNativePlayer extends PlatformPlayer
   @override
   Future<void> playOrPause() => state.playing ? pause() : play();
   @override
-  Future<void> stop() => _call('stop');
+  Future<void> stop() {
+    _event({'id': id, 'playing': false, 'buffering': false});
+    _stopped = true;
+    return _call('stop');
+  }
   @override
   Future<void> seek(Duration duration) =>
       _call('seek', {'positionMs': duration.inMilliseconds.clamp(0, 1 << 53)});

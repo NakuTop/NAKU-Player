@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.Bundle
 import android.util.Log
 import android.view.PixelCopy
+import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
@@ -41,9 +42,15 @@ import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.common.MimeTypes
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioOffloadSupport
 import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.SampleQueue
+import androidx.media3.exoplayer.upstream.Loader
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.mkv.MatroskaExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
@@ -140,7 +147,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 "open" -> session.open(call)
                 "play" -> session.player.play()
                 "pause" -> session.player.pause()
-                "stop" -> session.player.stop()
+                "stop" -> session.stop()
                 "seek" -> session.player.seekTo((call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0))
                 "volume" -> session.player.volume = (call.argument<Number>("value")?.toFloat() ?: 1f).coerceIn(0f, 1f)
                 "rate" -> session.player.setPlaybackSpeed((call.argument<Number>("value")?.toFloat() ?: 1f).coerceIn(.25f, 3f))
@@ -260,6 +267,11 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         private var rebufferTotalMs = 0L
         var closed = false
         private var mediaEpoch = 0
+        private val gate = NakuTVPlayerEvents.OutputGate()
+        private var pendingFrameOutput: Any? = null
+        private var retryWithoutCues: (() -> Unit)? = null
+        private var recoveringError: PlaybackException? = null
+        private var compatibilityCheck: Runnable? = null
         private var compatibilityError: String? = null
         private var droppedFrames = 0
         private var diagnosticSegment = 0
@@ -275,30 +287,78 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         private val packets = NakuTVPlayerEvents()
         private var scheduledInterval = 0L
         private val output = NakuTVCapabilities.display(activity)
+        private val guardedAudio = NakuTVColorPolicy.legacyHuaweiAudio(
+            Build.MODEL, Build.DEVICE, Build.PRODUCT, Build.BOARD, Build.HARDWARE,
+            if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null)
         private val rendererFactory = object : DefaultRenderersFactory(activity) {
+            override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
+                enableAudioOutputPlaybackParameters: Boolean): AudioSink? {
+                val sink = super.buildAudioSink(context, enableFloatOutput,
+                    enableAudioOutputPlaybackParameters) ?: return null
+                if (!guardedAudio) return sink
+                // Media3 checks direct AudioTrack support before asking the
+                // codec selector. Keep risky inputs on the software -> PCM path.
+                return object : ForwardingAudioSink(sink) {
+                    private fun requiresPcm(format: Format) =
+                        NakuTVColorPolicy.needsSoftwareAudio(guardedAudio, format.sampleMimeType)
+                    override fun supportsFormat(format: Format): Boolean =
+                        !requiresPcm(format) && super.supportsFormat(format)
+                    override fun getFormatSupport(format: Format): Int =
+                        if (requiresPcm(format)) AudioSink.SINK_FORMAT_UNSUPPORTED
+                        else super.getFormatSupport(format)
+                    override fun getFormatOffloadSupport(format: Format): AudioOffloadSupport =
+                        if (requiresPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED
+                        else super.getFormatOffloadSupport(format)
+                }
+            }
             override fun buildVideoRenderers(context: Context, extensionRendererMode: Int,
                 mediaCodecSelector: MediaCodecSelector, enableDecoderFallback: Boolean,
                 eventHandler: Handler, eventListener: VideoRendererEventListener,
                 allowedVideoJoiningTimeMs: Long, out: java.util.ArrayList<Renderer>) {
                 out.add(NakuTVVideoRenderer(context, mediaCodecSelector, enableDecoderFallback,
-                    eventHandler, eventListener, allowedVideoJoiningTimeMs))
+                    eventHandler, eventListener, allowedVideoJoiningTimeMs, getCodecAdapterFactory()))
             }
         }
+            .apply {
+                if (NakuTVColorPolicy.preferFfmpegAudio(guardedAudio, Build.VERSION.SDK_INT)) {
+                    // Media3 inserts FfmpegAudioRenderer first. Video still uses
+                    // the single SurfaceView hardware renderer built above.
+                    setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                }
+                if (NakuTVColorPolicy.legacyHuawei(Build.MODEL)) {
+                    forceDisableMediaCodecAsynchronousQueueing()
+                }
+            }
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector { mimeType, secure, tunneling ->
                 val decoders = MediaCodecSelector.DEFAULT.getDecoderInfos(mimeType, secure, tunneling)
-                // Older TV CPUs cannot replace video silicon without stalls.
-                // Reject unsupported software video so the page can choose a
-                // compatible NAS profile/source; audio PCM fallback stays valid.
+                if (guardedAudio && mimeType.startsWith("audio/")) {
+                    val safe = decoders.filter { NakuTVColorPolicy.safeAudioDecoder(
+                        guardedAudio, mimeType, it.name, it.softwareOnly) }
+                    if (safe.size != decoders.size) {
+                        Log.i("NAKU-TV", "id=$id guardedAudio=$mimeType softwareCandidates=${safe.size}")
+                    }
+                    return@setMediaCodecSelector safe.sortedByDescending { it.softwareOnly }
+                }
+                // Keep the default video list hardware-only. Only the renderer
+                // sees the exact format and can append a bounded AVC fallback.
                 decoders.filter { NakuTVColorPolicy.allowDecoder(mimeType,
                     it.hardwareAccelerated, it.softwareOnly, output.dolbyVision) }
             }
         private val trackSelector = DefaultTrackSelector(activity).apply {
+            val audioFormats = if (guardedAudio) {
+                // Prefer a TV-decodable mix to bitstream-only surround on the
+                // same language. Explicit track overrides still take priority.
+                arrayOf(MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_MPEG, MimeTypes.AUDIO_OPUS,
+                    MimeTypes.AUDIO_FLAC, MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3,
+                    MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_DTS_HD,
+                    MimeTypes.AUDIO_TRUEHD)
+            } else arrayOf(MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_TRUEHD,
+                MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_DTS_HD,
+                MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_AAC)
             parameters = buildUponParameters()
                 .setExceedRendererCapabilitiesIfNecessary(false)
-                .setPreferredAudioMimeTypes(MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_TRUEHD,
-                    MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_DTS_HD,
-                    MimeTypes.AUDIO_DTS, MimeTypes.AUDIO_AAC)
+                .setPreferredAudioMimeTypes(*audioFormats)
                 .build()
         }
         private val loadControl = DefaultLoadControl.Builder()
@@ -341,6 +401,27 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             if (interval > 0L) handler.postDelayed(ticker, interval)
         }
 
+        private fun cancelCompatibilityCheck() {
+            compatibilityCheck?.let { handler.removeCallbacks(it) }
+            compatibilityCheck = null
+        }
+
+        fun stop() {
+            gate.cancel()
+            retryWithoutCues = null
+            recoveringError = null
+            pendingFrameOutput = null
+            cancelCompatibilityCheck()
+            player.stop()
+        }
+
+        fun prepareIfReady() {
+            if (closed || disposed || !gate.prepare(mediaEpoch, foreground,
+                    surfaces[id]?.any { it.hasOutput(player) } == true)) return
+            Log.i("NAKU-TV", "id=$id session=$mediaEpoch surfaceReadyMs=${SystemClock.elapsedRealtime() - openedAtMs}")
+            player.prepare()
+        }
+
         fun open(call: MethodCall) {
             val url = call.argument<String>("url") ?: throw IllegalArgumentException()
             val uri = Uri.parse(url)
@@ -360,11 +441,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             val dataSource = DefaultDataSource.Factory(activity,
                 OkHttpDataSource.Factory(client).setDefaultRequestProperties(headers))
             val factory = DefaultMediaSourceFactory(dataSource)
+            // Keep teardown events on the old generation, including during a
+            // retry on the same PlayerView. A detached output must not prepare.
+            stop()
+            player.clearMediaItems()
+            mediaEpoch = call.argument<Number>("mediaEpoch")?.toInt() ?: (mediaEpoch + 1)
             firstFrame = false
             openedAtMs = SystemClock.elapsedRealtime()
             rebufferAtMs = 0L
             rebufferTotalMs = 0L
-            mediaEpoch++
             droppedFrames = 0
             resetDiagnostics()
             seekPosition = null
@@ -372,15 +457,29 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             trackRows = emptyList()
             cues = emptyList()
             packets.invalidate()
-            player.stop()
-            player.clearMediaItems()
             setAudioPreference(call.argument<String>("audioLanguage"), resetSelection = true)
-            val item = MediaItem.Builder().setUri(uri)
+            val item = MediaItem.Builder().setUri(uri).setMediaId("$id:$mediaEpoch")
             call.argument<String>("mimeType")?.let { item.setMimeType(it) }
-            player.setMediaSource(factory.createMediaSource(item.build()))
+            val media = item.build()
+            if (uri.scheme == "http" && uri.host == "127.0.0.1" &&
+                uri.lastPathSegment?.endsWith(".mkv", ignoreCase = true) == true) {
+                retryWithoutCues = {
+                    val linear = DefaultExtractorsFactory().setMatroskaExtractorFlags(
+                        MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES)
+                    val source = DefaultMediaSourceFactory(dataSource, linear).createMediaSource(media)
+                    pendingFrameOutput = null
+                    openedAtMs = SystemClock.elapsedRealtime()
+                    resetDiagnostics()
+                    player.setMediaSource(source)
+                    gate.arm(mediaEpoch)
+                    prepareIfReady()
+                }
+            }
+            player.setMediaSource(factory.createMediaSource(media))
             player.seekTo((call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0))
             player.playWhenReady = call.argument<Boolean>("play") ?: true
-            player.prepare()
+            gate.arm(mediaEpoch)
+            prepareIfReady()
             emit(full = true)
             refreshTicker()
         }
@@ -429,14 +528,19 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 // Requested play remains true during buffering; idle is stopped.
                 player.playWhenReady && (state == Player.STATE_READY || state == Player.STATE_BUFFERING),
                 state == Player.STATE_BUFFERING, state == Player.STATE_ENDED,
-                firstFrame, size.width, size.height)
-            val replayError = if (full) (compatibilityError ?: player.playerError?.let {
+                firstFrame,
+                if (firstFrame && size.width <= 0) player.videoFormat?.width ?: 0 else size.width,
+                if (firstFrame && size.height <= 0) player.videoFormat?.height ?: 0 else size.height)
+            val replayError = if (full) (compatibilityError ?: player.playerError?.takeUnless {
+                it === recoveringError
+            }?.let {
                 playbackError(it)
             })?.let { mapOf("error" to it) } ?: emptyMap() else emptyMap()
             val metadata = if (full) mapOf("tracks" to trackRows, "cues" to cues) + replayError + extra else extra
             val diagnostics = sampleDiagnostics(full)
             val packet = packets.packet(id, snapshot, if (diagnostics == null) metadata else
                 metadata + ("tvDiagnostics" to diagnostics), full) ?: return
+            packet["mediaEpoch"] = mediaEpoch
             sink?.success(packet)
         }
 
@@ -468,6 +572,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             Log.i("NAKU-TV", "audio-encoding=${audioTrackConfig.encoding} sampleRate=${audioTrackConfig.sampleRate} channels=${audioTrackConfig.channelConfig} offload=${audioTrackConfig.offload} tunneling=${audioTrackConfig.tunneling}")
             emit(mapOf("audioEncoding" to audioTrackConfig.encoding))
         }
+        override fun onAudioDecoderInitialized(eventTime: AnalyticsListener.EventTime,
+            decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
+            Log.i("NAKU-TV", "id=$id session=$mediaEpoch audio-decoder=${fact(decoderName)} initMs=$initializationDurationMs")
+        }
         override fun onPlaybackStateChanged(playbackState: Int) {
             val now = SystemClock.elapsedRealtime()
             if (playbackState == Player.STATE_BUFFERING && firstFrame && rebufferAtMs == 0L && player.playWhenReady) {
@@ -492,10 +600,30 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             emit(); refreshTicker()
         }
         override fun onVideoSizeChanged(videoSize: VideoSize) { emit() }
-        override fun onRenderedFirstFrame() {
-            if (!firstFrame && openedAtMs > 0L) Log.i("NAKU-TV",
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime,
+            output: Any, renderTimeMs: Long) {
+            if (closed || firstFrame || renderTimeMs < openedAtMs) return
+            if (!eventTime.timeline.isEmpty) {
+                if (eventTime.windowIndex !in 0 until eventTime.timeline.windowCount) return
+                val item = eventTime.timeline.getWindow(eventTime.windowIndex,
+                    androidx.media3.common.Timeline.Window()).mediaItem
+                if (item.mediaId != "$id:$mediaEpoch") return
+            }
+            pendingFrameOutput = output
+            publishFirstFrame()
+        }
+        private fun publishFirstFrame() {
+            val output = pendingFrameOutput ?: return
+            // The video renderer may beat an unsupported audio decision. Do
+            // not expose a silent frame then immediately jump back to loading.
+            if (player.currentTracks.unsupported(C.TRACK_TYPE_AUDIO)) return
+            pendingFrameOutput = null
+            if (!gate.acceptsFrame(mediaEpoch, surfaces[id]?.any {
+                    it.hasOutput(player, output) } == true)) return
+            Log.i("NAKU-TV",
                 "session=$mediaEpoch firstFrameMs=${SystemClock.elapsedRealtime() - openedAtMs} size=${player.videoSize.width}x${player.videoSize.height}")
             firstFrame = true
+            retryWithoutCues = null
             emit()
         }
         private fun playbackError(error: PlaybackException): String {
@@ -507,34 +635,65 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            if (!gate.active(mediaEpoch) || player.playerError !== error) return
+            cancelCompatibilityCheck()
+            if (error === recoveringError) return
+            val retry = retryWithoutCues
+            val loader = generateSequence(error.cause) { it.cause }.take(8)
+                .filterIsInstance<Loader.UnexpectedLoaderException>().firstOrNull()
+            if (!firstFrame && retry != null && NakuTVPlayerEvents.missingMkvFormat(
+                    loader?.cause, SampleQueue::class.java.name, MatroskaExtractor::class.java.name)) {
+                // Only local Matroska with this exact pre-frame failure loses
+                // index seeking. Healthy files retain normal seeking and Cues.
+                retryWithoutCues = null
+                recoveringError = error
+                val epoch = mediaEpoch
+                handler.post {
+                    if (closed || !gate.active(epoch) || recoveringError !== error || firstFrame) return@post
+                    Log.i("NAKU-TV", "id=$id session=$epoch retry=matroska-linear")
+                    try {
+                        retry()
+                    } catch (_: RuntimeException) {
+                        recoveringError = null
+                        emit(mapOf("error" to playbackError(error)))
+                    }
+                }
+                return
+            }
             emit(mapOf("error" to playbackError(error)))
         }
         override fun onCues(cueGroup: CueGroup) {
             cues = cueGroup.cues.mapNotNull { it.text?.toString() }
             emit(mapOf("cues" to cues))
         }
+        private fun Tracks.unsupported(type: Int) = containsType(type) && !isTypeSupported(type)
+
         override fun onTracksChanged(tracks: Tracks) {
             // With strict track support, Media3 can otherwise continue an
             // unsupported video as audio-only instead of raising an error.
-            val videos = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-            val audios = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
-            val unsupportedVideo = videos.isNotEmpty() && videos.none { group ->
-                (0 until group.length).any { group.isTrackSupported(it) }
-            }
-            val unsupportedAudio = audios.isNotEmpty() && audios.none { group ->
-                (0 until group.length).any { group.isTrackSupported(it) }
-            }
-            if ((unsupportedVideo || unsupportedAudio) && compatibilityError == null) {
-                val epoch = mediaEpoch
-                handler.post {
-                    if (!closed && epoch == mediaEpoch && compatibilityError == null) {
-                        compatibilityError = if (unsupportedVideo)
-                            "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
-                        else "电视及当前音响不支持此音轨，正在检查兼容播放（4005）"
-                        player.stop()
-                        emit(mapOf("error" to compatibilityError))
-                    }
+            // A provisional HLS track group can be replaced while the decoder
+            // starts. Re-read the active selection before retiring the route.
+            val epoch = mediaEpoch
+            if (!gate.shouldFail(epoch, tracks.unsupported(C.TRACK_TYPE_VIDEO),
+                    tracks.unsupported(C.TRACK_TYPE_AUDIO), firstFrame)) {
+                cancelCompatibilityCheck()
+                publishFirstFrame()
+            } else if (compatibilityError == null && compatibilityCheck == null) {
+                val check = Runnable {
+                    compatibilityCheck = null
+                    if (closed || !gate.active(epoch) || player.playerError != null) return@Runnable
+                    val current = player.currentTracks
+                    val video = current.unsupported(C.TRACK_TYPE_VIDEO)
+                    val audio = current.unsupported(C.TRACK_TYPE_AUDIO)
+                    if (!gate.shouldFail(epoch, video, audio, firstFrame)) return@Runnable
+                    compatibilityError = if (video && !firstFrame)
+                        "电视不支持此原片的编码或色彩格式，正在检查兼容播放（4005）"
+                    else "电视及当前音响不支持此音轨，正在检查兼容播放（4005）"
+                    stop()
+                    emit(mapOf("error" to compatibilityError))
                 }
+                compatibilityCheck = check
+                handler.postDelayed(check, 750L)
             }
             val rows = mutableListOf<Map<String, Any?>>()
             tracks.groups.forEachIndexed { groupIndex, group ->
@@ -599,6 +758,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         fun close() {
             if (closed) return
             closed = true
+            gate.cancel()
+            pendingFrameOutput = null
+            cancelCompatibilityCheck()
             handler.removeCallbacks(ticker)
             scheduledInterval = 0L
             player.removeListener(this)
@@ -607,14 +769,14 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
     }
 
-    private inner class TVView(context: Context, val id: Int) : PlatformView {
+    private inner class TVView(context: Context, val id: Int) : PlatformView, SurfaceHolder.Callback {
         private var ready = false
         private var attached = false
         val view: PlayerView = object : PlayerView(context) {
             override fun onAttachedToWindow() {
                 super.onAttachedToWindow()
                 attached = true
-                if (ready) { sessions[id]?.emit(full = true); sessions[id]?.refreshTicker() }
+                if (ready) { sessions[id]?.prepareIfReady(); sessions[id]?.emit(full = true); sessions[id]?.refreshTicker() }
             }
             override fun onDetachedFromWindow() {
                 attached = false
@@ -666,6 +828,19 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             surfaces.getOrPut(id) { mutableSetOf() }.add(this)
             ready = true
             attach()
+            (view.videoSurfaceView as SurfaceView).holder.addCallback(this)
+        }
+        // Let PlayerView bind the Surface first, regardless of the order in
+        // which Flutter creates the platform view and the native session.
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            handler.post { if (ready) sessions[id]?.prepareIfReady() }
+        }
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+        override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+        fun hasOutput(player: Player, output: Any? = null): Boolean {
+            if (!ready || !attached || view.player !== player) return false
+            val surface = (view.videoSurfaceView as SurfaceView).holder.surface
+            return surface.isValid && (output == null || output === surface)
         }
         fun visible(): Boolean = ready && attached && view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE
         fun updateCaptions() {
@@ -701,6 +876,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         fun attach() {
             view.player = sessions[id]?.player
+            sessions[id]?.prepareIfReady()
             updateCaptions()
             sessions[id]?.emit(full = true)
             sessions[id]?.refreshTicker()
@@ -709,6 +885,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         override fun dispose() {
             ready = false
             attached = false
+            (view.videoSurfaceView as SurfaceView).holder.removeCallback(this)
             view.player = null
             surfaces[id]?.remove(this)
             if (surfaces[id]?.isEmpty() == true) surfaces.remove(id)
@@ -719,7 +896,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     override fun onActivityResumed(value: Activity) {
         if (value !== activity) return
         foreground = true
-        sessions.values.forEach { it.resetDiagnostics() }
+        sessions.values.forEach { it.resetDiagnostics(); it.prepareIfReady() }
         sessions.values.forEach { it.emit(full = true); it.refreshTicker() }
     }
     override fun onActivityPaused(value: Activity) {
