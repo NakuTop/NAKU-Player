@@ -38,6 +38,8 @@ class CinemaOriginalStreamView {
   final _clients = <HttpClient>{};
   final _indexReads = <({int start, int end}), Future<Uint8List?>?>{};
   bool _closed = false;
+  Future<void>? _closing;
+  static const _upstreamIdle = Duration(seconds: 6);
   final _playbackReads = Stopwatch()..start();
   int _readRequests = 0;
   int _readBytes = 0;
@@ -222,7 +224,14 @@ class CinemaOriginalStreamView {
     final request = await client.getUrl(_origin);
     request.followRedirects = false;
     request.headers.set('Range', 'bytes=$start-${end - 1}');
-    final response = await request.close();
+    final response = await request.close().timeout(
+      _upstreamIdle,
+      onTimeout: () {
+        final timeout = TimeoutException('原画分段响应超时', _upstreamIdle);
+        request.abort(timeout);
+        throw timeout;
+      },
+    );
     if (response.statusCode != 206 ||
         response.headers.value('content-range') !=
             'bytes $start-${end - 1}/$_length') {
@@ -253,23 +262,24 @@ class CinemaOriginalStreamView {
     var retries = 0;
     while (offset < end && !_closed && !disconnected()) {
       final before = offset;
-      final response = await _requestRange(client, offset, end);
       try {
-        await for (final chunk in response) {
+        final response = await _requestRange(client, offset, end);
+        await for (final chunk in response.timeout(_upstreamIdle)) {
           if (chunk.length > end - offset) {
             throw const FormatException('原画分段响应长度无效');
           }
           offset += chunk.length;
           yield chunk;
         }
+      } on TimeoutException {
+        if (_closed || disconnected()) return;
+        if (retries >= 2) rethrow;
       } on IOException {
-        if (offset == before || retries >= 2 || _closed || disconnected())
-          rethrow;
+        if (_closed || disconnected()) return;
+        if (offset == before || retries >= 2) rethrow;
       }
       if (offset == end) return;
-      if (offset == before || retries >= 2) {
-        throw const HttpException('原画分段读取不完整');
-      }
+      if (retries >= 2) throw const HttpException('原画分段读取不完整');
       retries++;
     }
   }
@@ -277,10 +287,11 @@ class CinemaOriginalStreamView {
   Future<void> _loadMediaWindow(_OriginalMediaWindow window) async {
     final client = _directClient();
     _clients.add(client);
-    final timer = Timer(
-      const Duration(seconds: 10),
-      () => client.close(force: true),
-    );
+    var expired = false;
+    final timer = Timer(const Duration(seconds: 10), () {
+      expired = true;
+      client.close(force: true);
+    });
     _countRead();
     try {
       final response = await _requestRange(client, window.start, window.end);
@@ -289,6 +300,8 @@ class CinemaOriginalStreamView {
         window.append(chunk);
         _countBytes(chunk.length);
       }
+    } on StateError {
+      if (!_closed && !expired) rethrow;
     } on Exception {
       // Validated bytes already present can still serve a decoder's range.
     } finally {
@@ -314,10 +327,11 @@ class CinemaOriginalStreamView {
   Future<Uint8List?> _readIndex(int start, int end) async {
     final client = HttpClient()..findProxy = (_) => 'DIRECT';
     _clients.add(client);
-    final timer = Timer(
-      const Duration(seconds: 10),
-      () => client.close(force: true),
-    );
+    var expired = false;
+    final timer = Timer(const Duration(seconds: 10), () {
+      expired = true;
+      client.close(force: true);
+    });
     try {
       final req = await client.getUrl(_origin);
       req.followRedirects = false;
@@ -337,6 +351,9 @@ class CinemaOriginalStreamView {
       }
       if (used != data.length || _closed) return null;
       return data;
+    } on StateError {
+      if (!_closed && !expired) rethrow;
+      return null;
     } on Exception {
       return null;
     } finally {
@@ -483,34 +500,34 @@ class CinemaOriginalStreamView {
           );
           var received = 0;
           _OriginalMediaWindow? recent;
-          await response.addStream(
-            rsp.map((chunk) {
-              var copied = 0;
-              while (copied < chunk.length) {
-                final offset = original + received + copied;
-                recent ??= _reserveMediaWindow(
-                  offset,
-                  min(last, offset + _mediaWindow),
-                  loading: false,
-                );
-                final window = recent;
-                if (window == null) break;
-                final count = min(
-                  chunk.length - copied,
-                  window.data.length - window.used,
-                );
-                window.append(chunk, from: copied, count: count);
-                copied += count;
-                if (window.used == window.data.length ||
-                    !identical(_mediaReads[window.start], window)) {
-                  recent = null;
-                }
+          await for (final chunk in rsp) {
+            if (finished || _closed) break;
+            var copied = 0;
+            while (copied < chunk.length) {
+              final offset = original + received + copied;
+              recent ??= _reserveMediaWindow(
+                offset,
+                min(last, offset + _mediaWindow),
+                loading: false,
+              );
+              final window = recent;
+              if (window == null) break;
+              final count = min(
+                chunk.length - copied,
+                window.data.length - window.used,
+              );
+              window.append(chunk, from: copied, count: count);
+              copied += count;
+              if (window.used == window.data.length ||
+                  !identical(_mediaReads[window.start], window)) {
+                recent = null;
               }
-              received += chunk.length;
-              _countBytes(chunk.length);
-              return chunk;
-            }),
-          );
+            }
+            received += chunk.length;
+            _countBytes(chunk.length);
+            response.add(chunk);
+            await response.flush();
+          }
           if (received != last - original) {
             throw const HttpException('原画分段读取不完整');
           }
@@ -539,14 +556,16 @@ class CinemaOriginalStreamView {
     }
   }
 
-  Future<void> close() async {
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     _closed = true;
     for (final window in _mediaReads.values) {
       window.finish();
     }
     _mediaReads.clear();
     _mediaBytes = 0;
-    for (final c in _clients) {
+    for (final c in _clients.toList()) {
       c.close(force: true);
     }
     await _server.close(force: true);

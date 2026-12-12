@@ -29,6 +29,11 @@ internal object NakuTVCapabilities {
             !legacy && 1 in types, legacy || 2 in types || 4 in types, legacy || 3 in types)
     }
 
+    fun networkIdentity(connectivity: ConnectivityManager, proxy: android.net.ProxyInfo? = connectivity.defaultProxy): String {
+        val pac = proxy?.pacFileUrl
+        return "${connectivity.activeNetwork ?: "offline"}|${proxy?.host ?: ""}|${proxy?.port ?: -1}|${pac ?: ""}|${proxy?.exclusionList?.joinToString(",") ?: ""}"
+    }
+
     fun read(context: Context): Map<String, Any?> {
         val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
         val proxy = connectivity.defaultProxy
@@ -36,7 +41,7 @@ internal object NakuTVCapabilities {
         val output = display(context)
         val audio = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         return mapOf(
-            "key" to "${connectivity.activeNetwork ?: "offline"}|${proxy?.host ?: ""}|${proxy?.port ?: -1}|${pac ?: ""}|${proxy?.exclusionList?.joinToString(",") ?: ""}",
+            "key" to networkIdentity(connectivity, proxy),
             "proxyHost" to proxy?.host,
             "proxyPort" to proxy?.port,
             "proxyExclusionList" to (proxy?.exclusionList?.toList() ?: emptyList<String>()),

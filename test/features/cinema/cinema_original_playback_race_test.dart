@@ -84,6 +84,43 @@ class _WarmupFixture {
 
 void main() {
   testWidgets(
+    'a stalled primary can yield its decoder and recover the identical byte lease once',
+    (tester) async {
+      final fixture = _WarmupFixture(['primary', 'standby']);
+      final race = fixture.race(compare: true);
+      final first = race.take();
+      fixture.succeed('primary');
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.pump(const Duration(milliseconds: 550));
+      final primary = (await first)!;
+      fixture.succeed(
+        'standby',
+        sample: (
+          confirmed4K: true,
+          mediaBytes: 1 << 20,
+          readTime: const Duration(milliseconds: 200),
+          readyTime: const Duration(seconds: 1),
+          mediaMbps: 12,
+        ),
+      );
+      await tester.pump();
+      expect(race.hasSustainableBackup, isTrue);
+      expect(race.keepForRetry(primary), isTrue);
+      final standby = (await race.take())!;
+      expect(standby.selection.edition.hash, 'standby');
+      expect(fixture.closed, isEmpty);
+      await standby.stream.close();
+      final recovered = (await race.take())!;
+      expect(identical(recovered.stream, primary.stream), isTrue);
+      expect(race.keepForRetry(recovered), isFalse);
+      await recovered.stream.close();
+      expect(await race.take(), isNull);
+      race.close();
+      expect(fixture.closed, ['standby', 'primary']);
+    },
+  );
+
+  testWidgets(
     'slightly later 4K with sustained headroom beats the early dribble',
     (tester) async {
       final fixture = _WarmupFixture(['header-first', 'media-fast']);

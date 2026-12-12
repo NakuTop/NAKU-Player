@@ -1,3 +1,4 @@
+import 'cinema_playback_cut.dart';
 import 'dart:async';
 import 'package:kazumi/services/storage/personal_defaults.dart';
 import 'dart:convert';
@@ -96,7 +97,9 @@ class CinemaStore extends ChangeNotifier {
   List<CinemaSource> get enabledSources =>
       _sources.where((source) => source.enabled).toList();
   List<CinemaTitle> get favorites => List.unmodifiable(_favorites);
-  List<CinemaHistory> get history => List.unmodifiable(_history);
+  // Keep the browsing window separate from the account snapshot. Falling off
+  // this list is not a deletion, including on the next cold start.
+  List<CinemaHistory> get history => List.unmodifiable(_history.take(200));
 
   /// Include merged source identities so changing source does not orphan cache.
   Set<String> get historyCacheKeys => _historyDocuments.values
@@ -453,7 +456,7 @@ class CinemaStore extends ChangeNotifier {
             history,
             history: true,
             context: context,
-          ).take(200).toList(),
+          ).toList(),
           'appliedSourcePacks': {
             ..._readAppliedPacks(current),
             ..._readAppliedPacks(imported),
@@ -537,7 +540,7 @@ class CinemaStore extends ChangeNotifier {
             ).updatedAt.compareTo(CinemaHistory.fromJson(a).updatedAt),
           );
         }
-        next[field] = field == 'history' ? values.take(200).toList() : values;
+        next[field] = values;
       }
       _validatedLibrary(next);
       if (!_syncJSONEqual(next, current)) {
@@ -646,6 +649,7 @@ class CinemaStore extends ChangeNotifier {
     required int episodeIndex,
     required int positionSeconds,
     int durationSeconds = 0,
+    CinemaContentAnchor? contentAnchor,
     Iterable<CinemaTitle> variants = const [],
   }) async {
     await _ready();
@@ -680,6 +684,7 @@ class CinemaStore extends ChangeNotifier {
       episodeIndex: episodeIndex,
       positionSeconds: positionSeconds,
       durationSeconds: durationSeconds,
+      contentAnchor: contentAnchor,
       updatedAt: DateTime.now().toUtc(),
     );
     final sameSource =
@@ -689,6 +694,7 @@ class CinemaStore extends ChangeNotifier {
             .where((m) => _recordTitle(m, history: true).key == title.key)
             .firstOrNull;
     final document = _mergeKnownDocument(sameSource, item.toJson());
+    if (contentAnchor == null) document.remove('contentAnchor');
     final combined = _mergeRecordDocuments(
       document,
       previous.where((m) => _recordTitle(m, history: true).key != title.key),
@@ -698,15 +704,6 @@ class CinemaStore extends ChangeNotifier {
     _historyDocuments.removeWhere((key, _) => matches.contains(key));
     _history.insert(0, item);
     _historyDocuments[title.key] = combined;
-    if (_history.length > 200) {
-      identityChanged = true;
-      final removed = _history
-          .sublist(200)
-          .map((item) => item.title.key)
-          .toSet();
-      _history.removeRange(200, _history.length);
-      _historyDocuments.removeWhere((key, _) => removed.contains(key));
-    }
     if (identityChanged) _invalidateIdentityCache();
     _notify();
     await _persist();
@@ -807,7 +804,7 @@ class CinemaStore extends ChangeNotifier {
         });
       _history
         ..clear()
-        ..addAll(ordered.take(200).map((entry) => entry.$2));
+        ..addAll(ordered.map((entry) => entry.$2));
       final kept = _history.map((item) => item.title.key).toSet();
       _historyDocuments.removeWhere((key, _) => !kept.contains(key));
     }
@@ -1243,7 +1240,8 @@ String _canonicalUrl(String value) {
       ? uri.port
       : null;
   final path = uri.path.replaceFirst(RegExp(r'/+$'), '');
-  final ikunAlias = scheme == 'https' &&
+  final ikunAlias =
+      scheme == 'https' &&
       host == _ikunApiHost &&
       port == null &&
       !uri.hasQuery &&

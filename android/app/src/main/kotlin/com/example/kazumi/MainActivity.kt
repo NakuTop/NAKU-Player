@@ -134,7 +134,7 @@ class MainActivity: AudioServiceActivity() {
                     "originalHost" to java.io.File(applicationInfo.nativeLibraryDir, "libnaku_original_host.so").absolutePath))
             } else if (call.method == "mediaNetworkIdentity") {
                 val connectivity = getSystemService(ConnectivityManager::class.java)
-                result.success(connectivity?.activeNetwork?.toString() ?: "offline")
+                result.success(connectivity?.let { NakuTVCapabilities.networkIdentity(it) } ?: "offline")
             } else if (call.method == "mediaNetwork") {
                 result.success(NakuTVCapabilities.read(this))
             } else result.notImplemented()

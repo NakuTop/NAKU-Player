@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'package:flutter/widgets.dart';
 import 'package:dio/dio.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_models.dart';
@@ -13,7 +15,10 @@ class CinemaProgramme {
     ),
   );
   final _cache =
-      <(String, String), ({DateTime fetched, CinemaShowEpisode? latest})>{};
+      <
+        (String, String),
+        ({DateTime fetched, CinemaShowEpisode? latest, bool partial})
+      >{};
   final _pending = <(String, String), Future<CinemaShowEpisode?>>{};
 
   bool accepts(CinemaTitle title) =>
@@ -33,12 +38,18 @@ class CinemaProgramme {
     return info == null ? null : '正片至第${info.issue}期${info.part}';
   }
 
+  bool needsRetry(CinemaTitle title) =>
+      _cache[(title.title, title.year)]?.partial ?? true;
+
   Future<CinemaShowEpisode?> read(CinemaTitle title) async {
     if (!accepts(title)) return null;
     final key = (title.title, title.year);
     final recent = _cache[key];
     if (recent != null &&
-        DateTime.now().difference(recent.fetched) < const Duration(minutes: 5))
+        DateTime.now().difference(recent.fetched) <
+            (recent.partial
+                ? const Duration(seconds: 15)
+                : const Duration(minutes: 5)))
       return recent.latest;
     return _pending.putIfAbsent(key, () async {
       try {
@@ -62,14 +73,94 @@ class CinemaProgramme {
             broadcastDate: textValue(raw['date']),
           );
         }
-        if (_cache.length >= 128) _cache.remove(_cache.keys.first);
-        _cache[key] = (fetched: DateTime.now(), latest: latest);
+        final partial = result['partial'] == true;
+        if (partial) latest ??= cached(title);
+        if (_cache.length >= 128 && !_cache.containsKey(key))
+          _cache.remove(_cache.keys.first);
+        _cache[key] = (
+          fetched: DateTime.now(),
+          latest: latest,
+          partial: partial,
+        );
         return latest;
       } on DioException {
-        return null;
+        return cached(title);
       } finally {
         _pending.remove(key);
       }
     });
   }
+}
+
+// Visible catalogue tiles share two low-priority reads. A tile scrolled out
+// before its turn never starts a request. Opening a detail bypasses this queue.
+class CinemaProgrammeBadge extends StatefulWidget {
+  const CinemaProgrammeBadge({
+    super.key,
+    required this.title,
+    required this.builder,
+  });
+  final CinemaTitle title;
+  final Widget Function(String caption) builder;
+  @override
+  State<CinemaProgrammeBadge> createState() => _CinemaProgrammeBadgeState();
+}
+
+class _CinemaProgrammeBadgeState extends State<CinemaProgrammeBadge> {
+  static final _lanes = [Future<void>.value(), Future<void>.value()];
+  static int _lane = 0;
+  Timer? _timer;
+  @override
+  void initState() {
+    super.initState();
+    _schedule();
+  }
+
+  @override
+  void didUpdateWidget(CinemaProgrammeBadge old) {
+    super.didUpdateWidget(old);
+    if (old.title.key != widget.title.key ||
+        old.title.title != widget.title.title ||
+        old.title.year != widget.title.year)
+      _schedule();
+  }
+
+  void _schedule([int retries = 1]) {
+    _timer?.cancel();
+    final title = widget.title;
+    _timer = Timer(
+      retries > 0
+          ? const Duration(milliseconds: 300)
+          : const Duration(seconds: 16),
+      () {
+        final lane = _lane++ % _lanes.length;
+        bool current() =>
+            mounted &&
+            widget.title.key == title.key &&
+            widget.title.title == title.title &&
+            widget.title.year == title.year;
+        _lanes[lane] = _lanes[lane]
+            .then((_) async {
+              if (!current()) return;
+              await CinemaProgramme.instance.read(title);
+              if (!current()) return;
+              setState(() {});
+              if (retries > 0 && CinemaProgramme.instance.needsRetry(title))
+                _schedule(0);
+            })
+            .catchError((Object _) {});
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(
+    CinemaProgramme.instance.badge(widget.title) ?? widget.title.remarks,
+  );
 }

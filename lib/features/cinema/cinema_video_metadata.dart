@@ -171,17 +171,78 @@ List<({int start, int end})> cinemaMatroskaStartupRanges(
   return ranges;
 }
 
+/// Reads a top-level ISO BMFF box header without requiring its payload in RAM.
+({int type, int size, int header})? cinemaMp4Box(
+  Uint8List data,
+  int at,
+  int remaining,
+) {
+  if (at < 0 || remaining < 8 || at + 8 > data.length) return null;
+  final view = ByteData.sublistView(data);
+  var size = view.getUint32(at), header = 8;
+  if (size == 1) {
+    if (at + 16 > data.length) return null;
+    header = 16;
+    size = view.getUint64(at + 8);
+  } else if (size == 0) {
+    size = remaining;
+  }
+  if (size < header || size > remaining) return null;
+  return (type: view.getUint32(at + 4), size: size, header: header);
+}
+
+int? cinemaMp4AfterMedia(Uint8List head, int fileLength) {
+  if (head.length < 8 ||
+      ByteData.sublistView(head).getUint32(4) != 0x66747970) {
+    return null;
+  }
+  var at = 0;
+  for (var i = 0; i < 64; i++) {
+    final box = cinemaMp4Box(head, at, fileLength - at);
+    if (box == null) return null;
+    at += box.size;
+    if (box.type == 0x6d646174) return at + 8 <= fileLength ? at : null;
+  }
+  return null;
+}
+
 typedef CinemaOriginalPayload = ({int offset, Duration? duration, bool mp4});
+
+Duration? _mediaDuration(double seconds) =>
+    seconds.isFinite && seconds >= 1 && seconds <= 24 * 3600
+    ? Duration(microseconds: (seconds * 1000000).round())
+    : null;
+
+Duration? cinemaMp4IndexDuration(Uint8List index) {
+  final box = cinemaMp4Box(index, 0, index.length);
+  if (box == null || box.type != 0x6d6f6f76) return null;
+  final data = ByteData.sublistView(index);
+  for (var at = box.header; at + 8 <= box.size;) {
+    final child = cinemaMp4Box(index, at, box.size - at);
+    if (child == null) break;
+    if (child.type == 0x6d766864) {
+      final begin = at + child.header, end = at + child.size;
+      if (begin >= end) break;
+      final version = index[begin];
+      if (version > 1) break;
+      final scaleAt = begin + (version == 1 ? 20 : 12);
+      if (scaleAt + (version == 1 ? 12 : 8) > end) break;
+      final scale = data.getUint32(scaleAt);
+      final ticks = version == 1
+          ? data.getUint64(scaleAt + 4)
+          : data.getUint32(scaleAt + 4);
+      return scale == 0 ? null : _mediaDuration(ticks / scale);
+    }
+    at += child.size;
+  }
+  return null;
+}
 
 /// A structurally located media payload. Header and attachment bytes alone
 /// cannot establish the delivery rate of a 4K video.
 CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
   if (prefix.length < 12 || fileLength < prefix.length) return null;
   final data = ByteData.sublistView(prefix);
-  Duration? mediaDuration(double seconds) =>
-      seconds.isFinite && seconds >= 1 && seconds <= 24 * 3600
-      ? Duration(microseconds: (seconds * 1000000).round())
-      : null;
   try {
     if (data.getUint32(0) == 0x1a45dfa3) {
       final segment = _ebmlChildren(
@@ -218,7 +279,7 @@ CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
             }
           }
         }
-        if (ticks != null) duration = mediaDuration(ticks * nanoseconds / 1e9);
+        if (ticks != null) duration = _mediaDuration(ticks * nanoseconds / 1e9);
       }
       // Large attachments can hide the Cluster while Info is already present.
       return (offset: -1, duration: duration, mp4: false);
@@ -227,38 +288,16 @@ CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
     int? payload;
     Duration? duration;
     for (var at = 0; at + 8 <= prefix.length;) {
-      final type = data.getUint32(at + 4);
-      var size = data.getUint32(at);
-      var header = 8;
-      if (size == 1) {
-        if (at + 16 > prefix.length) break;
-        size = data.getUint64(at + 8);
-        header = 16;
-      } else if (size == 0) {
-        size = fileLength - at;
-      }
-      if (size < header || size > fileLength - at) break;
+      final box = cinemaMp4Box(prefix, at, fileLength - at);
+      if (box == null) break;
+      final (:type, :size, :header) = box;
       if (type == 0x6d646174 && size > header) payload ??= at + header;
       final end = at + size;
       if (end > prefix.length) break;
       if (type == 0x6d6f6f76) {
-        for (var pos = at + header; pos + 8 <= end;) {
-          final length = data.getUint32(pos);
-          if (length < 8 || length > end - pos) break;
-          if (data.getUint32(pos + 4) == 0x6d766864 && length >= 28) {
-            final version = prefix[pos + 8];
-            if (version == 0 || version == 1 && length >= 40) {
-              final scaleAt = pos + (version == 1 ? 28 : 20);
-              final scale = data.getUint32(scaleAt);
-              final ticks = version == 1
-                  ? data.getUint64(scaleAt + 4)
-                  : data.getUint32(scaleAt + 4);
-              if (scale > 0) duration = mediaDuration(ticks / scale);
-            }
-            break;
-          }
-          pos += length;
-        }
+        duration = cinemaMp4IndexDuration(
+          Uint8List.sublistView(prefix, at, end),
+        );
       }
       at = end;
     }

@@ -11,6 +11,7 @@ import 'package:kazumi/plugins/plugins.dart';
 
 import 'cinema_models.dart';
 import 'cinema_public_films.dart';
+import 'cinema_film_aliases.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_source_health.dart';
 import 'cinema_seasons.dart';
@@ -446,8 +447,17 @@ class CinemaRepository {
     int page,
   ) async {
     final short = cinemaShortVarietySeason(query);
+    final filmIdentity = cinemaFilmForAlias(query);
+    bool exact(CinemaTitle title) =>
+        cinemaMatchesWorkQuery(title, query) ||
+        cinemaMatchesIndexedFilm(title, filmIdentity);
+
     final queries = {
       ...cinemaWorkSearchQueries(query),
+      if (filmIdentity != null &&
+          cinemaPunctuationKey(filmIdentity.value.$3.first) !=
+              cinemaPunctuationKey(query))
+        filmIdentity.value.$3.first,
       if (short != null) short.work,
     }.toList();
     Object? failure;
@@ -462,7 +472,7 @@ class CinemaRepository {
                 ? found.items
                 : found.items.where(
                     (t) =>
-                        cinemaMatchesWorkQuery(t, query) ||
+                        exact(t) ||
                         short != null &&
                             cinemaVarietyCategory(t.category) &&
                             cinemaMatchesSeasonQuery(t, short),
@@ -476,7 +486,6 @@ class CinemaRepository {
       }),
     );
     final pages = results.whereType<CinemaPage>().toList();
-    bool exact(CinemaTitle title) => cinemaMatchesWorkQuery(title, query);
     bool film(CinemaTitle t) =>
         exact(t) &&
         (t.category.endsWith('片') ||

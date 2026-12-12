@@ -284,7 +284,11 @@ class CinemaOriginalSearch {
       if (cinemaVarietyCategory(title.category)) episode,
       title.doubanId.isEmpty ? title.key : title.doubanId,
       cinemaWorkTitleKey(title.title, title.year),
-      cinemaTitleAliases(title.aliases).toList()..sort(),
+      cinemaTitleAliases(title.aliases).toList(),
+      title.originalReference?.premiere,
+      title.originalReference?.season,
+      title.originalReference?.episode,
+      title.releaseDateText,
       title.year,
       title.subtitleImdbId,
       series ? 'series' : title.category,
@@ -447,6 +451,7 @@ class CinemaOriginalSearch {
       if (imdb.isNotEmpty && c.imdbId.isNotEmpty && !sameImdb ||
           t.doubanId.isNotEmpty &&
               !sameSubject &&
+              !sameImdb &&
               !c.id.startsWith('wikidata:')) {
         continue;
       }
@@ -480,6 +485,7 @@ class CinemaOriginalSearch {
         exact.add(c);
       }
     }
+    if (exact.map((c) => c.kind).toSet().length > 1) return null;
     final subject = exact.where((c) => c.id == t.doubanId).firstOrNull;
     final ids = exact.map((c) => c.imdbId).where((id) => id.isNotEmpty).toSet();
     final sameIdentity =
@@ -806,7 +812,8 @@ class CinemaOriginalSearch {
         for (final knaben in [true, false]) byName(broadQuery, knaben),
         for (final query in {
           if (work.imdbId.isNotEmpty) work.imdbId,
-          '$internationalName ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
+          for (final name in work.names.take(12))
+            '$name ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
         })
           collect(
             Uri.https('apibay.org', '/q.php', {'q': searchWords(query)}),
@@ -874,7 +881,8 @@ class CinemaOriginalSearch {
               .where((n) => RegExp(r'[\u3400-\u9fff]').hasMatch(n))
               .take(4),
           ...work.names.where((n) => RegExp(r'[ぁ-ヿ가-힣]').hasMatch(n)).take(2),
-        }.where((n) => n != primary))
+          ...work.names,
+        }.where((n) => n != primary).take(12))
           batch(alias),
         // Dated restorations often say 4K, UHD, or a pixel size instead of
         // 2160p. These narrower title/year lookups run before the ID indexes
@@ -959,21 +967,116 @@ class CinemaOriginalSearch {
       final local = knownKind ? await _work(t, label, const []) : null;
       // An index can already match a provider alias while the official title
       // is still resolving. Keep listening for both on this open detail page.
+      Future<List<CinemaDiscoveryTitle>> imdbTypes() async {
+        final id = t.subtitleImdbId;
+        if (knownKind || id.isEmpty) return const [];
+        final hits = await Future.wait([
+          for (final kind in ['movie', 'series'])
+            () async {
+              final uri = Uri.https(
+                'v3-cinemeta.strem.io',
+                '/meta/$kind/$id.json',
+              );
+              try {
+                final result = await requests.putIfAbsent(
+                  uri,
+                  () => _get(uri).timeout(const Duration(seconds: 8)),
+                );
+                final meta = result is Map ? result['meta'] : null;
+                if (meta is! Map ||
+                    meta['type'] != kind ||
+                    parseCinemaImdbId(meta['id']) != id ||
+                    meta['name'] is! String)
+                  return null;
+                final name = (meta['name'] as String).trim();
+                if (name.isEmpty || name.length > 150) return null;
+                final premiere =
+                    RegExp(r'^(?:18|19|20)\d{2}').firstMatch(
+                      '${meta['releaseInfo'] ?? meta['year'] ?? ''}',
+                    )?[0] ??
+                    '';
+                return CinemaDiscoveryTitle(
+                  id: 'imdb:$id',
+                  imdbId: id,
+                  title: t.title,
+                  originalTitle: name,
+                  year: premiere,
+                  kind: kind == 'movie' ? 'movie' : 'tv',
+                  identityVerified: true,
+                );
+              } on Exception {
+                return null;
+              }
+            }(),
+        ]);
+        return hits.nonNulls.toList();
+      }
+
       Future<void> enrich() async {
         final name = t.doubanId.isEmpty
             ? t.title
             : cinemaRegionalTitle(t.title, t.year);
-        final identity = await _readWithRetry(
-          () => _lookupIdentity(cinemaCleanWorkTitle(name, t.year), subject: t),
-        ).timeout(const Duration(seconds: 30));
-        if (!accepting || identity.isEmpty) return;
-        final verified = await _work(t, label, identity);
+        final typed = imdbTypes();
+        Future<List<CinemaDiscoveryTitle>> lookupNames() async {
+          try {
+            return await _readWithRetry(
+              () => _lookupIdentity(
+                cinemaCleanWorkTitle(name, t.year),
+                subject: t,
+              ),
+            ).timeout(lookupBudget);
+          } on Exception {
+            interrupted = true;
+            return const [];
+          }
+        }
+
+        final names = lookupNames();
+        final byId = await typed;
+        if (!accepting) return;
+        if (byId.length > 1) {
+          interrupted = true;
+          return;
+        }
+        Future<void> searchTyped() async {
+          if (byId.isEmpty) return;
+          final work = await _work(t, label, byId);
+          if (work != null && resolvedWork == null) {
+            await searchWork(work, verified: true, resolveName: false);
+          }
+        }
+
+        final typedSearch = searchTyped();
+        final supplied = await names;
+        if (!accepting) return;
+        if (byId.isNotEmpty &&
+            supplied.any(
+              (item) =>
+                  item.identityVerified &&
+                  item.imdbId == t.subtitleImdbId &&
+                  item.kind != byId.single.kind,
+            )) {
+          accepting = false;
+          rows.clear();
+          lookup._update(null);
+          interrupted = true;
+          await typedSearch;
+          return;
+        }
+        if (supplied.isEmpty) {
+          if (local == null && byId.isEmpty) interrupted = true;
+          await typedSearch;
+          return;
+        }
+        final verified = await _work(t, label, [...byId, ...supplied]);
+        final last = resolvedWork;
         if (verified != null &&
-            (verified.key != local?.key ||
-                verified.names.first != local?.names.first ||
-                verified.imdbId != local?.imdbId)) {
+            (verified.key != last?.key ||
+                verified.names.first != last?.names.first ||
+                verified.imdbId != last?.imdbId)) {
           await searchWork(verified, verified: true);
         }
+        await typedSearch;
       }
 
       await Future.wait([
@@ -1096,10 +1199,19 @@ OriginalEdition? parseOriginalIndexRow(
     work,
     name: row[knaben ? 'title' : 'name'],
     infoHash: row[knaben ? 'hash' : 'infohash'],
-    size: row[knaben ? 'bytes' : 'size_bytes'],
+    size: _originalBytes(row[knaben ? 'bytes' : 'size_bytes']),
     seeds: row['seeders'],
     magnet: row['magnetUrl'],
   );
+}
+
+int? _originalBytes(Object? value) {
+  final bytes = value is int
+      ? value
+      : value is String && RegExp(r'^[1-9]\d{0,15}$').hasMatch(value)
+      ? int.tryParse(value)
+      : null;
+  return bytes != null && bytes > 0 && bytes <= 1 << 50 ? bytes : null;
 }
 
 final _streamSize = RegExp(
@@ -1134,7 +1246,7 @@ OriginalEdition? parseOriginalStream(
       row['name'] is String &&
       originalQualityLabel(row['name'] as String) &&
       !originalLowerResolution(details.split('\n').first);
-  int? size = hints['videoSize'] is int ? hints['videoSize'] as int : null;
+  int? size = _originalBytes(hints['videoSize']);
   if (size == null || size <= 0) {
     final match = _streamSize.firstMatch(details);
     if (match == null) return null;

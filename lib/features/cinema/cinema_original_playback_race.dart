@@ -100,6 +100,26 @@ class OriginalPlaybackRace {
   bool _allowsHedge = false;
   bool _reportedBackup = false;
   Object? _lastFailure;
+  PreparedOriginal? _retry;
+  bool _keptPrevious = false;
+
+  bool get hasSustainableBackup => _ready.any((entry) {
+    final evidence = entry.stream.startup;
+    if (evidence == null ||
+        !evidence.confirmed4K ||
+        evidence.mediaBytes < 64 << 10)
+      return false;
+    return (originalStartupHeadroom(evidence) ?? 0) >= 1.3;
+  });
+
+  /// The challenged player can release its decoder while keeping its bytes.
+  /// One second chance is bounded to this same selection/race.
+  bool keepForRetry(PreparedOriginal previous) {
+    if (_closed || _keptPrevious || !hasPreparedBackup) return false;
+    _keptPrevious = true;
+    _retry = previous;
+    return true;
+  }
 
   Set<String> get attempted => Set.unmodifiable(_attempted);
   bool get hasPreparedBackup => _ready.isNotEmpty;
@@ -152,6 +172,9 @@ class OriginalPlaybackRace {
       token.cancel('原画换线结束');
     }
     _pending.clear();
+    final retry = _retry;
+    _retry = null;
+    if (retry != null) unawaited(_release(retry.stream));
     while (_ready.isNotEmpty) {
       unawaited(_release(_ready.removeFirst().stream));
     }
@@ -191,12 +214,23 @@ class OriginalPlaybackRace {
       request.complete(choice);
       if (_firstExclusive) _allowsHedge = true;
     }
+    if (_ready.isEmpty && _taker != null && _retry != null) {
+      final retry = _retry!;
+      _retry = null;
+      _ready.add(retry);
+      _advance();
+      return;
+    }
     final limit = _allowsHedge ? 2 : 1;
     // After exhaustion, let the caller observe newly matched versions before
     // claiming them. The next take starts their preparation.
     while (!_closed &&
         (_hasSelection || _taker != null) &&
-        _pending.length + _ready.length + (_hasSelection ? 1 : 0) < limit) {
+        _pending.length +
+                _ready.length +
+                (_retry == null ? 0 : 1) +
+                (_hasSelection ? 1 : 0) <
+            limit) {
       final alternate = _alternate;
       _alternate = null;
       final selection =

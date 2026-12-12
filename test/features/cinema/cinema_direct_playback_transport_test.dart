@@ -145,44 +145,47 @@ void main() {
     },
   );
 
-  test(
-    'ordinary direct media is measured again after a new network ID',
-    () async {
-      var identity = 'wifi-one';
-      final network = CinemaMediaNetwork(
-        readAndroidNetwork: () async => identity,
-      );
-      var requests = 0;
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      addTearDown(() => server.close(force: true));
-      server.listen((request) async {
-        requests++;
-        if (request.uri.path.endsWith('.m3u8')) {
-          request.response.write('#EXTM3U\n#EXTINF:5,\nsample.ts\n');
-        } else {
-          request.response.add([...metadataTs(), ...Uint8List(2048)]);
-        }
-        await request.response.close();
-      });
-      final url = 'http://127.0.0.1:${server.port}/master.m3u8';
-      final probe = CinemaMediaProbe(routingPolicy: _policy, network: network);
-      addTearDown(() => probe.transport.dio.close(force: true));
+  for (final policy in CinemaMediaRoutingPolicy.values) {
+    test(
+      'ordinary ${policy.name} media is measured again after a new network ID',
+      () async {
+        var identity = 'wifi-one';
+        final network = CinemaMediaNetwork(
+          readAndroidNetwork: () async => identity,
+        );
+        var requests = 0;
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((request) async {
+          requests++;
+          if (request.uri.path.endsWith('.m3u8')) {
+            request.response.write('#EXTM3U\n#EXTINF:5,\nsample.ts\n');
+          } else {
+            request.response.add([...metadataTs(), ...Uint8List(2048)]);
+          }
+          await request.response.close();
+        });
+        final url = 'http://127.0.0.1:${server.port}/master.m3u8';
+        final probe = CinemaMediaProbe(routingPolicy: policy, network: network);
+        addTearDown(() => probe.transport.dio.close(force: true));
 
-      final first = await probe.measure(url, {}, hls: true);
-      expect(first.ok, isTrue);
-      expect(first.viaProxy, isFalse);
-      expect(first.networkRevision, network.revision);
-      expect(first.confirmedQualityTier, 720);
-      expect(requests, 2);
-      expect(await probe.measure(url, {}, hls: true), same(first));
-      expect(requests, 2);
+        final first = await probe.measure(url, {}, hls: true);
+        expect(first.ok, isTrue);
+        if (policy == CinemaMediaRoutingPolicy.directOnly)
+          expect(first.viaProxy, isFalse);
+        expect(first.networkRevision, network.revision);
+        expect(first.confirmedQualityTier, 720);
+        expect(requests, 2);
+        expect(await probe.measure(url, {}, hls: true), same(first));
+        expect(requests, 2);
 
-      identity = 'wifi-two';
-      await network.refresh(force: true);
-      final second = await probe.measure(url, {}, hls: true);
-      expect(second.ok, isTrue);
-      expect(second.networkRevision, isNot(first.networkRevision));
-      expect(requests, 4);
-    },
-  );
+        identity = 'wifi-two';
+        await network.refresh(force: true);
+        final second = await probe.measure(url, {}, hls: true);
+        expect(second.ok, isTrue);
+        expect(second.networkRevision, isNot(first.networkRevision));
+        expect(requests, 4);
+      },
+    );
+  }
 }

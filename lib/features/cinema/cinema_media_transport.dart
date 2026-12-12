@@ -466,10 +466,56 @@ typedef _HlsVariantRetry = ({
   bool hasUhdVariant,
 });
 
+/// Manifests may be read together. Bound the large media ranges competing for
+/// the same connection, allowing one extra slot if both front-runners hang.
+class CinemaMediaReadBudget {
+  final _waiting = <Completer<bool>>[];
+  var _active = 0;
+  Timer? _hedge;
+
+  Future<bool> acquire(CancelToken token) async {
+    if (token.isCancelled) return false;
+    if (_active < 2) {
+      _active++;
+      return true;
+    }
+    final waiter = Completer<bool>();
+    _waiting.add(waiter);
+    unawaited(token.whenCancel.then((_) {
+      if (_waiting.remove(waiter)) waiter.complete(false);
+    }));
+    _scheduleHedge();
+    return waiter.future;
+  }
+
+  void _scheduleHedge() {
+    if (_active != 2 || _waiting.isEmpty || _hedge != null) return;
+    _hedge = Timer(const Duration(milliseconds: 550), () {
+      _hedge = null;
+      if (_waiting.isNotEmpty && _active == 2) {
+        _active++;
+        _waiting.removeAt(0).complete(true);
+      }
+    });
+  }
+
+  void release() {
+    _active--;
+    _hedge?.cancel();
+    _hedge = null;
+    if (_active < 2 && _waiting.isNotEmpty) {
+      _active++;
+      _waiting.removeAt(0).complete(true);
+    }
+    _scheduleHedge();
+  }
+}
+
 class CinemaMediaProbe {
   CinemaMediaProbe({
     CinemaMediaTransport? transport,
     this.quick = false,
+    this.mediaReadBudget,
     this.preferFullHD = false,
     this.allowHlsVariantFallback = false,
     this.routingPolicy = CinemaMediaRoutingPolicy.configured,
@@ -502,6 +548,7 @@ class CinemaMediaProbe {
   );
   static final _detailResults = CinemaMediaProbeCache();
   final CinemaMediaTransport transport;
+  final CinemaMediaReadBudget? mediaReadBudget;
   final CinemaMediaRoutingPolicy routingPolicy;
   final CinemaMediaNetwork _network;
   final bool quick, preferFullHD, allowHlsVariantFallback;
@@ -523,7 +570,8 @@ class CinemaMediaProbe {
             jsonEncode([
               url,
               routingPolicy.name,
-              networkRevision ?? transport.router?.networkRevision.toString(),
+              networkRevision,
+              transport.router?.networkRevision.toString(),
               hls,
               quick,
               preferFullHD,
@@ -543,8 +591,9 @@ class CinemaMediaProbe {
     Duration timeout = const Duration(seconds: 8),
     bool hls = false,
   }) async {
-    if (_isDirectOnly) await _network.refresh();
-    final networkRevision = _isDirectOnly ? _network.revision : null;
+    final tracksNetwork = _isDirectOnly || _network.tracksAndroid;
+    if (tracksNetwork) await _network.refresh();
+    final networkRevision = tracksNetwork ? _network.revision : null;
     final key = _key(url, headers, hls, networkRevision);
     final cached = _cache.remove(key);
     if (cached != null &&
@@ -565,6 +614,7 @@ class CinemaMediaProbe {
       networkRevision: networkRevision,
     );
     if (cancel?.isCancelled != true &&
+        result.reason != '测速超时或已取消' &&
         (networkRevision == null || networkRevision == _network.revision)) {
       _cache[key] = (at: DateTime.now(), result: result);
       while (_cache.length > 128) {
@@ -603,6 +653,7 @@ class CinemaMediaProbe {
     _HlsVariantRetry? alternate;
     var stage = CinemaMediaStage.file;
     var playlistRead = false, reusableVod = false;
+    bool hasMediaSlot = false;
     try {
       final source = Uri.parse(url);
       var target = rendition?.uri ?? source;
@@ -684,6 +735,11 @@ class CinemaMediaProbe {
         if (sampleResource == null) throw const FormatException('清单嵌套层数过多');
         playlistRead = true;
         stage = CinemaMediaStage.segment;
+      }
+      final budget = mediaReadBudget;
+      if (budget != null) {
+        hasMediaSlot = await budget.acquire(token);
+        if (!hasMediaSlot || token.isCancelled) throw const FormatException('测速已取消');
       }
       CinemaVideoMetadata? metadata;
       final keys = <Uri, Uint8List?>{};
@@ -876,6 +932,10 @@ class CinemaMediaProbe {
             444,
             451,
           }.contains(error.response?.statusCode)) {
+        if (hasMediaSlot) {
+          mediaReadBudget!.release();
+          hasMediaSlot = false;
+        }
         final result = await _measure(
           url,
           headers,
@@ -915,6 +975,7 @@ class CinemaMediaProbe {
         qualityEvidence: evidence,
       );
     } finally {
+      if (hasMediaSlot) mediaReadBudget!.release();
       deadline.cancel();
       token.cancel();
     }

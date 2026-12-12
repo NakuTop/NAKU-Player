@@ -68,6 +68,41 @@ CinemaRepository _repository(_Adapter adapter, {DateTime Function()? now}) =>
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  test('a foreign alias retrieves only the identified local release', () async {
+    final adapter = _Adapter((options, _) {
+      final q = options.uri.queryParameters['wd'];
+      final rows = [
+        for (final (id, year, category, imdb) in [
+          ('1', '2000', '剧情片', ''),
+          ('2', '2001', '剧情片', ''),
+          ('3', '2000', '国产剧', ''),
+          ('4', '2000', '剧情片', 'tt9999999'),
+        ])
+          {
+            'vod_id': id,
+            'vod_name': '花样年华',
+            'vod_year': year,
+            'type_name': category,
+            'vod_imdb_id': imdb,
+          },
+      ];
+      return ResponseBody.fromString(
+        jsonEncode({
+          'code': 1,
+          'pagecount': 1,
+          'list': q == '花样年华' ? rows : [],
+        }),
+        200,
+        headers: {
+          Headers.contentTypeHeader: ['application/json'],
+        },
+      );
+    });
+    final result = await _repository(
+      adapter,
+    ).search(_source, 'In the Mood for Love');
+    expect(result.items.map((t) => t.id), ['1']);
+  });
   test(
     'literal MacCMS replies join punctuated anime across sources and exclude another arc',
     () async {
@@ -499,17 +534,16 @@ void main() {
             ],
           }),
           200,
-          headers: {Headers.contentTypeHeader: ['application/json']},
+          headers: {
+            Headers.contentTypeHeader: ['application/json'],
+          },
         ),
       );
       final repository = _repository(adapter);
       final exact = await repository.search(_source, '美国恐怖故事第10季');
       expect(exact.items.single.doubanId, '30301247');
       expect(exact.items.single.routes.single.episodes, hasLength(2));
-      expect(
-        (await repository.search(_source, '美国恐怖故事第9季')).items,
-        isEmpty,
-      );
+      expect((await repository.search(_source, '美国恐怖故事第9季')).items, isEmpty);
     },
   );
 

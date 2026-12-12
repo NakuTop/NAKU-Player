@@ -734,16 +734,44 @@ class CinemaOriginalEngine {
       if (readFailure != null) throw readFailure;
       final leading = layout, first = cluster;
       final prefix = Uint8List.sublistView(head, 0, used);
-      final metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
+      var metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
+      ({int offset, Uint8List bytes})? index;
+      final afterMedia = metadata == null
+          ? cinemaMp4AfterMedia(prefix, stream.file.length)
+          : null;
+      if (afterMedia != null && !cancel.isCancelled) {
+        final room =
+            remaining - readClock.elapsed - const Duration(milliseconds: 100);
+        if (room > Duration.zero) {
+          try {
+            index =
+                await _readMp4Index(
+                  afterMedia,
+                  stream.file.length,
+                  readRange,
+                ).timeout(
+                  room < const Duration(milliseconds: 900)
+                      ? room
+                      : const Duration(milliseconds: 900),
+                );
+            if (index != null) metadata = cinemaVideoMetadata(index.bytes);
+          } on Exception {
+            // Leave unconfirmed layouts available to the decoder.
+          }
+        }
+      }
       final payload =
           earlyPayload ??
-          (stream._measurePayload
+          (stream._measurePayload || index != null
               ? cinemaOriginalPayload(
                   leading?.header ?? prefix,
                   stream.file.length,
                 )
               : null);
       stream._duration = payload?.duration;
+      if (stream._duration == null && index != null) {
+        stream._duration = cinemaMp4IndexDuration(index.bytes);
+      }
       final mkv =
           used >= 4 &&
           head[0] == 0x1a &&
@@ -775,6 +803,7 @@ class CinemaOriginalEngine {
               leading.end: first
             else
               0: prefix,
+            if (metadata != null && index != null) index.offset: index.bytes,
           },
           mp4: mp4,
           deferIndexes: sampleMedia,
@@ -803,6 +832,34 @@ class CinemaOriginalEngine {
       timer.cancel();
       client.close(force: true);
     }
+  }
+
+  static Future<({int offset, Uint8List bytes})?> _readMp4Index(
+    int start,
+    int length,
+    Future<Uint8List> Function(int, int) read,
+  ) async {
+    for (var i = 0; i < 4 && start + 8 <= length; i++) {
+      final header = await read(start, min(start + 16, length));
+      final box = cinemaMp4Box(header, 0, length - start);
+      if (box == null) break;
+      if (box.type == 0x6d6f6f76) {
+        if (box.size > 256 << 10) break;
+        final bytes = Uint8List(box.size);
+        final startBytes = min(header.length, bytes.length);
+        bytes.setRange(0, startBytes, header);
+        if (startBytes < bytes.length) {
+          bytes.setRange(
+            startBytes,
+            bytes.length,
+            await read(start + startBytes, start + bytes.length),
+          );
+        }
+        return (offset: start, bytes: bytes);
+      }
+      start += box.size;
+    }
+    return null;
   }
 
   static Future<void> _remove(Directory d) async {

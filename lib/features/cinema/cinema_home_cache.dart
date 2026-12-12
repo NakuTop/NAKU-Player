@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 import 'dart:isolate';
 import 'cinema_models.dart';
+import 'cinema_film_aliases.dart';
 import 'cinema_filters.dart' show cinemaMatchesKeyword;
 
 import 'package:crypto/crypto.dart';
@@ -109,10 +110,15 @@ class CinemaHomeCache {
     Iterable<CinemaSource> sources,
     String query,
   ) sync* {
+    final film = cinemaFilmForAlias(query);
     for (final source in sources) {
-      yield* _works(
-        source,
-      ).values.where((t) => cinemaMatchesKeyword(t, query)).take(100);
+      yield* _works(source).values
+          .where(
+            (t) =>
+                cinemaMatchesKeyword(t, query) ||
+                cinemaMatchesIndexedFilm(t, film),
+          )
+          .take(100);
     }
   }
 

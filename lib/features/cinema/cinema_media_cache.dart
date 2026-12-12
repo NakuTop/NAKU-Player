@@ -13,6 +13,7 @@ import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 import 'cinema_media_routing.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_hls_ads.dart';
+import 'cinema_playback_cut.dart';
 import 'cinema_playback_buffer.dart';
 import 'cinema_store.dart';
 
@@ -93,9 +94,19 @@ class CinemaCacheSession {
   final bool detectAds;
   final Map<Uri, List<CinemaHlsAdBreak>> _adTimelines = {};
   List<CinemaHlsAdBreak> adBreaks = const [];
+  final Map<Uri, CinemaPlaybackCut?> _cuts = {};
+  CinemaPlaybackCut? get playbackCut {
+    final cut = _cuts.values.firstOrNull;
+    return cut != null &&
+            _cuts.values.every((other) => other?.scope == cut.scope)
+        ? cut
+        : null;
+  }
 
   void _observeAdTimeline(Uri uri, String manifest) {
-    if (!detectAds || manifest.contains('#EXT-X-STREAM-INF:')) return;
+    if (manifest.contains('#EXT-X-STREAM-INF:')) return;
+    _cuts[uri] = CinemaPlaybackCut.fromManifest(manifest, uri);
+    if (!detectAds) return;
     _adTimelines[uri] = cinemaHlsAdBreaks(manifest);
     final first = _adTimelines.values.first;
     adBreaks =
@@ -683,7 +694,7 @@ class CinemaMediaCache extends ChangeNotifier {
           return;
         }
         if (request.method == 'GET' && !resource.rendition) {
-          session._observeAdTimeline(resource.uri, selected);
+          session._observeAdTimeline(document.uri, selected);
         }
         final rewritten = _rewrite(
           session,

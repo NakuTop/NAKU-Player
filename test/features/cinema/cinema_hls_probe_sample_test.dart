@@ -2,6 +2,43 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_hls_probe_sample.dart';
 
 void main() {
+  test(
+    'only confirmed ad and missing ranges are skipped, advancing underlying byte offsets and IV',
+    () {
+      final base = Uri.parse('https://example.test/main/');
+      final result = cinemaHlsProbeSample("""#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:5
+#EXT-X-KEY:METHOD=AES-128,URI="key"
+#EXT-X-CUE-OUT:3
+#EXTINF:3,
+#EXT-X-BYTERANGE:70@2
+video.bin
+#EXT-X-CUE-IN
+#EXT-X-GAP
+#EXTINF:2,
+#EXT-X-BYTERANGE:20
+video.bin
+#EXT-X-DISCONTINUITY
+#EXTINF:2,
+#EXT-X-BYTERANGE:90
+video.bin
+#EXT-X-ENDLIST
+""", base);
+      expect(result.media.range(100), 'bytes=92-181');
+      expect(result.media.encryption?.iv?.last, 7);
+      final uncertain = cinemaHlsProbeSample("""#EXTM3U
+#EXT-X-CUE-OUT:4
+#EXTINF:2,
+first.ts
+#EXT-X-DISCONTINUITY
+#EXTINF:2,
+second.ts
+#EXT-X-ENDLIST
+""", base);
+      expect(uncertain.media.uri.pathSegments.last, 'first.ts');
+    },
+  );
+
   final base = Uri.parse('https://video.example/folder/list.m3u8');
   test(
     'init and first segment retain their own range, key and explicit IV',

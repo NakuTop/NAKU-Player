@@ -2,6 +2,79 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_original_startup_guard.dart';
 
 void main() {
+  test('only persistent read demand below media bitrate hands off early', () {
+    CinemaOriginalStartupTimeout? decision({
+      required bool backup,
+      required bool demanding,
+      required bool decoding,
+      required int bytesPerSecond,
+    }) {
+      final guard = CinemaOriginalStartupGuard();
+      for (var t = 0; t < 11; t++) {
+        guard.observe(
+          deliveredBytes: t * bytesPerSecond,
+          videoTrackReady: true,
+          decoderInputs: decoding ? t : 0,
+        );
+        final result = guard.tick(
+          foreground: true,
+          backupReady: backup,
+          primed: true,
+          awaitingBytesWithHealthyBackup: demanding,
+          neededMbps: 12,
+        );
+        if (result != null) return result;
+      }
+      return null;
+    }
+
+    expect(
+      decision(
+        backup: true,
+        demanding: true,
+        decoding: false,
+        bytesPerSecond: 128 << 10,
+      ),
+      CinemaOriginalStartupTimeout.insufficientSupply,
+    );
+    expect(
+      decision(
+        backup: true,
+        demanding: false,
+        decoding: false,
+        bytesPerSecond: 128 << 10,
+      ),
+      isNull,
+    );
+    expect(
+      decision(
+        backup: false,
+        demanding: true,
+        decoding: false,
+        bytesPerSecond: 128 << 10,
+      ),
+      isNull,
+    );
+    expect(
+      decision(
+        backup: true,
+        demanding: true,
+        decoding: true,
+        bytesPerSecond: 128 << 10,
+      ),
+      isNull,
+    );
+    expect(
+      decision(
+        backup: true,
+        demanding: true,
+        decoding: false,
+        bytesPerSecond: 1 << 20,
+      ),
+      isNull,
+    );
+  });
+
   CinemaOriginalStartupTimeout? tick(
     CinemaOriginalStartupGuard guard, {
     bool finallyVisible = true,

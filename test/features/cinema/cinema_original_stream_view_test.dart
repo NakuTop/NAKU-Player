@@ -99,6 +99,35 @@ Future<Uint8List> _collect(HttpClientResponse response) async {
 }
 
 void main() {
+  test(
+    'a silent partial response reconnects at the exact missing byte',
+    () async {
+      const length = 384 << 10, cut = 96 << 10;
+      final origin = await _Origin.start(length, pauseAt: cut);
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        length,
+        null,
+        {},
+      );
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() async {
+        client.close(force: true);
+        await Future.wait([view.close(), view.close()]);
+        await origin.close();
+      });
+      final bytes = await _range(
+        client,
+        view.url,
+        'bytes=0-',
+      ).then(_collect).timeout(const Duration(seconds: 12));
+      expect(bytes, origin.data);
+      expect(origin.ranges, [
+        (start: 0, end: length),
+        (start: cut, end: length),
+      ]);
+    },
+  );
   for (final size in [384 << 10, 2 << 20]) {
     test(
       'an interrupted $size-byte decoder read resumes at its exact offset',

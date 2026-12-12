@@ -1,4 +1,5 @@
 import 'dart:typed_data';
+import 'cinema_hls_ads.dart';
 
 /// Metadata inspection uses the encryption and byte range belonging to the
 /// sampled segment, not a later key rotation elsewhere in the playlist.
@@ -26,7 +27,7 @@ class CinemaHlsProbeResource {
 
 ({CinemaHlsProbeResource media, CinemaHlsProbeResource? initialization})
 cinemaHlsProbeSample(String manifest, Uri base) {
-  final sequence =
+  var sequence =
       BigInt.tryParse(
         RegExp(r'#EXT-X-MEDIA-SEQUENCE:(\d+)').firstMatch(manifest)?[1] ?? '0',
       ) ??
@@ -34,6 +35,12 @@ cinemaHlsProbeSample(String manifest, Uri base) {
   Map<String, String>? key;
   CinemaHlsProbeResource? initialization;
   String? range;
+  List<CinemaHlsAdBreak>? breaks;
+  bool gap = false;
+  double time = 0;
+  double? segmentDuration;
+  ({Uri uri, int end})? previous;
+
   Uri resolve(String path) {
     final uri = base.resolve(path);
     if (!['http', 'https'].contains(uri.scheme)) {
@@ -80,6 +87,8 @@ cinemaHlsProbeSample(String manifest, Uri base) {
         ? int.tryParse(parts[1])
         : map
         ? 0
+        : previous?.uri == resolve(path)
+        ? previous?.end
         : null;
     if (start == null ||
         start < 0 ||
@@ -96,7 +105,13 @@ cinemaHlsProbeSample(String manifest, Uri base) {
 
   for (final raw in manifest.split('\n')) {
     final line = raw.trim();
-    if (line.startsWith('#EXT-X-KEY:')) {
+    if (line == '#EXT-X-CUE-OUT' || line.startsWith('#EXT-X-CUE-OUT:')) {
+      breaks ??= cinemaHlsAdBreaks(manifest);
+    } else if (line == '#EXT-X-GAP') {
+      gap = true;
+    } else if (line.startsWith('#EXTINF:')) {
+      segmentDuration = double.tryParse(line.substring(8).split(',').first);
+    } else if (line.startsWith('#EXT-X-KEY:')) {
       final next = _attributes(line);
       // Ignore alternative key formats when an identity key is also supplied.
       if ((next['KEYFORMAT'] ?? 'identity') == 'identity' || key == null) {
@@ -110,7 +125,38 @@ cinemaHlsProbeSample(String manifest, Uri base) {
     } else if (line.startsWith('#EXT-X-BYTERANGE:')) {
       range = line.substring('#EXT-X-BYTERANGE:'.length);
     } else if (line.isNotEmpty && !line.startsWith('#')) {
-      return (media: resource(line, range), initialization: initialization);
+      final length = segmentDuration;
+      final end = length != null && length.isFinite && length > 0
+          ? time + length
+          : time;
+      final isConfirmedAd =
+          end > time &&
+          (breaks?.any(
+                (ad) =>
+                    ad.start.inMicroseconds <= time * 1e6 + .5 &&
+                    end * 1e6 <= ad.end.inMicroseconds + .5,
+              ) ??
+              false);
+      if (!gap && !isConfirmedAd) {
+        return (media: resource(line, range), initialization: initialization);
+      }
+      // A missing segment may have a placeholder URI. Only retain a valid
+      // byte offset when the following segment might use an implicit range.
+      if (range != null) {
+        try {
+          final media = resource(line, range);
+          previous = (uri: media.uri, end: media.start + media.length!);
+        } on FormatException {
+          previous = null;
+        }
+      } else {
+        previous = null;
+      }
+      time = end;
+      sequence += BigInt.one;
+      gap = false;
+      range = null;
+      segmentDuration = null;
     }
   }
   throw const FormatException('媒体清单没有片段');

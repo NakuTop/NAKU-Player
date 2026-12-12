@@ -171,6 +171,40 @@ void main() {
     },
   );
 
+  test(
+    'delayed old progress cannot replace a newer rewatch or deliberate deletion',
+    () {
+      final key = 'ch:${movie.key}';
+      Map<String, dynamic> record(int watched, int position) => CinemaHistory(
+        title: movie,
+        routeIndex: 0,
+        episodeIndex: 0,
+        positionSeconds: position,
+        updatedAt: DateTime.fromMillisecondsSinceEpoch(watched),
+      ).toJson();
+      final a = CinemaNASSyncState(account, deviceA),
+          b = CinemaNASSyncState(account, deviceB);
+      for (final state in [a, b]) {
+        state.observe({key: record(10, 10)});
+      }
+      a.observe({key: record(20, 700)}, now: 10000);
+      b.observe({key: record(30, 3)}, now: 100);
+      // Earlier clients stamped delayed uploads using the upload time.
+      a.entries[key]!['clock'] = 10000;
+      b.merge(b.decode(a.encode()));
+      expect(b.visible[key]['positionSeconds'], 3);
+      a.merge(a.decode(b.encode()));
+      expect(a.visible[key]['positionSeconds'], 3);
+      b.observe({}, now: 11000);
+      a.merge(a.decode(b.encode()));
+      expect(a.visible.containsKey(key), isFalse);
+      a.observe({key: record(25, 800)}, now: 12000);
+      expect(a.visible.containsKey(key), isFalse);
+      a.observe({key: record(13000, 2)});
+      expect(a.visible[key]['positionSeconds'], 2);
+    },
+  );
+
   late Directory root;
   late PathProviderPlatform originalPaths;
   setUpAll(() async {
@@ -185,6 +219,58 @@ void main() {
     PathProviderPlatform.instance = originalPaths;
     await root.delete(recursive: true);
   });
+  test(
+    'the visible history window never becomes a deletion on another device',
+    () async {
+      final store = CinemaStore(
+        file: File('${root.path}/window.json'),
+        defaults: [],
+      );
+      addTearDown(store.dispose);
+      final histories = [
+        for (var i = 0; i < 220; i++)
+          CinemaHistory(
+            title: CinemaTitle(
+              id: '$i',
+              sourceId: 'test',
+              title: 'Film $i',
+              category: '电影',
+              year: '2020',
+            ),
+            routeIndex: 0,
+            episodeIndex: 0,
+            positionSeconds: i,
+            updatedAt: DateTime.fromMillisecondsSinceEpoch(1700000000000 + i),
+          ),
+      ];
+      final all = {
+        for (final row in histories) 'ch:${row.title.key}': row.toJson(),
+      };
+      await store.restoreLibrary({
+        'version': 1,
+        'sources': [],
+        'favorites': [],
+        'history': histories.map((e) => e.toJson()).toList(),
+      }, merge: false);
+      expect(store.history.length, 200);
+      Future<Map<String, dynamic>> capture() async => {
+        for (final row in (await store.exportLibrary())['history'])
+          'ch:${row['title']['sourceId']}::${row['title']['id']}': row,
+      };
+      final state = CinemaNASSyncState(account, deviceA);
+      state.observe(all);
+      expect(state.observe(await capture()), isFalse);
+      expect(state.visible.length, 220);
+      await store.removeHistory(histories.first.title);
+      state.observe(await capture());
+      expect(state.visible.length, 219);
+      expect(
+        state.entries.values.where((v) => v['deleted'] == true),
+        hasLength(1),
+      );
+    },
+  );
+
   test(
     'account sync uploads cinema and anime, restores another device, propagates removals, retries offline',
     () async {

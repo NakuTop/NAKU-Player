@@ -26,6 +26,7 @@ class CinemaOriginalStallMonitor {
   final _spells = ListQueue<({DateTime start, DateTime end})>();
   ({DateTime time, Duration position, int rendered, int dropped})?
   _frameBaseline;
+  ({DateTime time, int inputs, int rendered, Duration position})? _frozenVideo;
 
   void reset() {
     _last = null;
@@ -37,6 +38,7 @@ class CinemaOriginalStallMonitor {
 
   void _resetDecoder() {
     _frameBaseline = null;
+    _frozenVideo = null;
     _decoderReadySince = null;
     _dropSince = null;
   }
@@ -49,6 +51,7 @@ class CinemaOriginalStallMonitor {
     required Duration bufferedAhead,
     int? renderedFrames,
     int? droppedFrames,
+    int? decoderInputs,
     double playbackRate = 1,
     double? videoFrameRate,
   }) {
@@ -130,13 +133,20 @@ class CinemaOriginalStallMonitor {
     }
     final readySince = _decoderReadySince ??= now;
     if (now.difference(readySince) < _decoderSettle) return null;
-    if (_sampleDecoder(
-      now,
-      position,
-      renderedFrames,
-      droppedFrames,
-      videoFrameRate,
-    )) {
+    if (_videoInputsWithoutOutput(
+          now,
+          position,
+          renderedFrames,
+          decoderInputs,
+          videoFrameRate,
+        ) ||
+        _sampleDecoder(
+          now,
+          position,
+          renderedFrames,
+          droppedFrames,
+          videoFrameRate,
+        )) {
       reset();
       return OriginalStallReason.decoder;
     }
@@ -180,6 +190,40 @@ class CinemaOriginalStallMonitor {
       }
     }
     return spells >= 2 && rolling >= _rollingStarvation;
+  }
+
+  bool _videoInputsWithoutOutput(
+    DateTime now,
+    Duration position,
+    int rendered,
+    int? inputs,
+    double? fps,
+  ) {
+    if (inputs == null ||
+        inputs <= 0 ||
+        fps == null ||
+        !fps.isFinite ||
+        fps < 8) {
+      _frozenVideo = null;
+      return false;
+    }
+    final baseline = _frozenVideo;
+    if (baseline == null ||
+        rendered != baseline.rendered ||
+        inputs < baseline.inputs) {
+      _frozenVideo = (
+        time: now,
+        inputs: inputs,
+        rendered: rendered,
+        position: position,
+      );
+      return false;
+    }
+    // Audio can continue to advance the clock while no video reaches the
+    // surface. A held still frame alone does not prove the decoder is stuck.
+    return now.difference(baseline.time) >= _sustainedDecoderPressure &&
+        position - baseline.position >= const Duration(seconds: 4) &&
+        inputs - baseline.inputs >= 16;
   }
 
   bool _sampleDecoder(

@@ -1,4 +1,6 @@
-enum CinemaOriginalStartupTimeout { noProgress, deadline }
+import 'dart:collection';
+
+enum CinemaOriginalStartupTimeout { noProgress, deadline, insufficientSupply }
 
 /// A single clock for the interval between handing off the stream and a frame.
 /// Only foreground samples count. File headers and decoder setup are not
@@ -12,7 +14,8 @@ class CinemaOriginalStartupGuard {
 
   int _foregroundSeconds = 0;
   int _bytesAtLastProgress = 0, _decoderInputs = 0;
-  int? _lastProgress, _trackAt;
+  int? _lastProgress, _trackAt, _lastDecoderInput;
+  final _inputWindow = Queue<({int second, int bytes})>();
   CinemaOriginalStartupTimeout? _pending;
 
   int get foregroundSeconds => _foregroundSeconds;
@@ -27,6 +30,20 @@ class CinemaOriginalStartupGuard {
     int? decoderInputs,
     required bool videoTrackReady,
   }) {
+    if (deliveredBytes != null) {
+      if (_inputWindow.isNotEmpty &&
+          (deliveredBytes < _inputWindow.last.bytes ||
+              _inputWindow.last.second == _foregroundSeconds)) {
+        if (deliveredBytes < _inputWindow.last.bytes)
+          _inputWindow.clear();
+        else
+          _inputWindow.removeLast();
+      }
+      _inputWindow.add((second: _foregroundSeconds, bytes: deliveredBytes));
+      while (_inputWindow.length > 9) {
+        _inputWindow.removeFirst();
+      }
+    }
     if (deliveredBytes != null &&
         deliveredBytes - _bytesAtLastProgress >= _minimumBytes) {
       _bytesAtLastProgress = deliveredBytes;
@@ -36,7 +53,9 @@ class CinemaOriginalStartupGuard {
       );
     }
     if (decoderInputs != null) {
-      if (decoderInputs > _decoderInputs) _lastProgress = _foregroundSeconds;
+      if (decoderInputs > _decoderInputs) {
+        _lastDecoderInput = _lastProgress = _foregroundSeconds;
+      }
       _decoderInputs = decoderInputs;
     }
     if (videoTrackReady && _trackAt == null) {
@@ -48,9 +67,12 @@ class CinemaOriginalStartupGuard {
     required bool foreground,
     required bool backupReady,
     required bool primed,
+    bool awaitingBytesWithHealthyBackup = false,
+    double? neededMbps,
   }) {
     if (!foreground) {
       _pending = null;
+      _inputWindow.clear();
       return null;
     }
     _foregroundSeconds++;
@@ -58,8 +80,27 @@ class CinemaOriginalStartupGuard {
       _hardLimit,
       _maxLimit,
     );
+    bool constrained = false;
+    if (backupReady &&
+        awaitingBytesWithHealthyBackup &&
+        neededMbps != null &&
+        neededMbps.isFinite &&
+        neededMbps > 0 &&
+        _inputWindow.length >= 8 &&
+        (_lastDecoderInput == null ||
+            _foregroundSeconds - _lastDecoderInput! > 4) &&
+        (_trackAt == null || _foregroundSeconds - _trackAt! >= _trackGrace)) {
+      final elapsed = _inputWindow.last.second - _inputWindow.first.second;
+      final bytes = _inputWindow.last.bytes - _inputWindow.first.bytes;
+      // Demand from the decoder distinguishes a starved reader from a decoder
+      // that already has everything needed and is still producing its frame.
+      constrained =
+          elapsed >= 7 && bytes * 8 < neededMbps * 1e6 * elapsed * .25;
+    }
     final decision = _foregroundSeconds >= absolute
         ? CinemaOriginalStartupTimeout.deadline
+        : constrained
+        ? CinemaOriginalStartupTimeout.insufficientSupply
         : _foregroundSeconds >=
                   (backupReady
                       ? 12

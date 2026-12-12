@@ -5403,7 +5403,25 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     Widget? nasPoster,
   }) {
     final desktop = Platform.isMacOS && !NakuDevice.isTV;
-    final note = CinemaProgramme.instance.badge(title) ?? title.remarks;
+    final watchProgramme = CinemaProgramme.instance.accepts(title);
+    Widget badge(String text) => text.isEmpty
+        ? const SizedBox.shrink()
+        : Container(
+            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+            decoration: BoxDecoration(
+              color: Colors.black.withValues(alpha: .8),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Text(
+              text,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: NakuDevice.isTV ? 14 : 10,
+                color: Colors.white,
+              ),
+            ),
+          );
     final sourceCount = variants
         .where(
           (v) =>
@@ -5476,32 +5494,20 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                 ),
                               ),
                             ),
-                          if (!NakuDevice.isTV && note.isNotEmpty)
+                          if (watchProgramme ||
+                              !NakuDevice.isTV && title.remarks.isNotEmpty)
                             Positioned(
                               bottom: 8,
                               left: 8,
                               right: 8,
                               child: Align(
                                 alignment: Alignment.bottomRight,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 7,
-                                    vertical: 4,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withValues(alpha: .8),
-                                    borderRadius: BorderRadius.circular(4),
-                                  ),
-                                  child: Text(
-                                    note,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      fontSize: 10,
-                                      color: Colors.white,
-                                    ),
-                                  ),
-                                ),
+                                child: watchProgramme
+                                    ? CinemaProgrammeBadge(
+                                        title: title,
+                                        builder: badge,
+                                      )
+                                    : badge(title.remarks),
                               ),
                             ),
                         ],
@@ -6237,6 +6243,21 @@ class _TitleDetailsState extends State<_TitleDetails> {
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
   );
+  Timer? _programmeRetry;
+  Future<void> _readProgramme(int retries) async {
+    final title = widget.title;
+    final latest = await CinemaProgramme.instance.read(title);
+    if (!mounted || _disposing || widget.title.key != title.key) return;
+    if (_officialMain != latest) setState(() => _officialMain = latest);
+    if (retries > 0 && CinemaProgramme.instance.needsRetry(title)) {
+      _programmeRetry?.cancel();
+      _programmeRetry = Timer(
+        const Duration(seconds: 16),
+        () => _readProgramme(retries - 1),
+      );
+    }
+  }
+
   CinemaShowEpisode? _officialMain;
   OriginalLookup? _originalLookup;
   CinemaTitle? _originalAnchor;
@@ -6486,9 +6507,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     super.initState();
     _comparison.addListener(_comparisonChanged);
     if (CinemaProgramme.instance.accepts(widget.title)) {
-      CinemaProgramme.instance.read(widget.title).then((latest) {
-        if (mounted && latest != null) setState(() => _officialMain = latest);
-      });
+      _readProgramme(2);
     }
     if (Platform.isMacOS) {
       MacOSSystemProxy.changes.addListener(_retryOriginalOnNetworkChange);
@@ -6734,6 +6753,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   @override
   void dispose() {
     _disposing = true;
+    _programmeRetry?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
     _comparison.removeListener(_comparisonChanged);

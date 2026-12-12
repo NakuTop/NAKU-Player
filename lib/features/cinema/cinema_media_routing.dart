@@ -13,7 +13,7 @@ import 'cinema_tv_media_policy.dart';
 
 enum CinemaMediaRoutingPolicy { configured, directOnly }
 
-/// Identity for ordinary automatic playback. TV keeps its own network policy.
+/// Epoch for measurements. TV keeps its own proxy and decoder policy.
 class CinemaMediaNetwork {
   CinemaMediaNetwork({this.readAndroidNetwork});
 
@@ -26,6 +26,8 @@ class CinemaMediaNetwork {
   DateTime? _lastRead;
   Future<void>? _reading;
 
+  bool get tracksAndroid => Platform.isAndroid || readAndroidNetwork != null;
+
   int get revision => Platform.isMacOS && readAndroidNetwork == null
       ? MacOSSystemProxy.revision
       : _androidRevision;
@@ -35,8 +37,7 @@ class CinemaMediaNetwork {
       if (force) await MacOSSystemProxy.initialize();
       return;
     }
-    if (readAndroidNetwork == null &&
-        (!Platform.isAndroid || NakuDevice.isTV)) {
+    if (!tracksAndroid) {
       return;
     }
     if (_reading != null) return _reading;

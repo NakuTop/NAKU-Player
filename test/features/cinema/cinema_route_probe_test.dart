@@ -96,6 +96,33 @@ class _Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  testWidgets(
+    'media ranges share two slots, hedge a third and discard cancelled waiters',
+    (tester) async {
+      final budget = CinemaMediaReadBudget();
+      final tokens = List.generate(5, (_) => CancelToken());
+      expect(await budget.acquire(tokens[0]), isTrue);
+      expect(await budget.acquire(tokens[1]), isTrue);
+      var third = false, fifth = false;
+      final next = budget.acquire(tokens[2]).then((ok) => third = ok);
+      final cancelled = budget.acquire(tokens[3]);
+      budget.acquire(tokens[4]).then((ok) => fifth = ok);
+      tokens[3].cancel();
+      await tester.pump(const Duration(milliseconds: 549));
+      expect(await cancelled, isFalse);
+      expect(third, isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(await next, isTrue);
+      expect(fifth, isFalse);
+      budget.release();
+      budget.release();
+      await tester.pump();
+      expect(fifth, isTrue);
+      budget.release();
+      budget.release();
+    },
+  );
+
   test(
     'recommendation rejects failed and invalid speeds, preserves sufficient bitrate and tie order',
     () {

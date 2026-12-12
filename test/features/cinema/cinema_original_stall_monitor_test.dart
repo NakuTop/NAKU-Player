@@ -15,6 +15,7 @@ void main() {
     double ahead = 6,
     int? rendered,
     int? dropped,
+    int? inputs,
     double rate = 1,
     double? fps,
   }) => monitor.sample(
@@ -25,8 +26,52 @@ void main() {
     bufferedAhead: Duration(milliseconds: (ahead * 1000).round()),
     renderedFrames: rendered,
     droppedFrames: dropped,
+    decoderInputs: inputs,
     playbackRate: rate,
     videoFrameRate: fps,
+  );
+
+  test(
+    'clock and input continue but no video output with a healthy buffer',
+    () {
+      for (var second = 0; second < 14; second += 2) {
+        expect(
+          sample(
+            second,
+            position: second,
+            rendered: 120,
+            dropped: 0,
+            inputs: 120 + second * 24,
+            fps: 24,
+          ),
+          isNull,
+        );
+      }
+      expect(
+        sample(
+          14,
+          position: 14,
+          rendered: 120,
+          dropped: 0,
+          inputs: 456,
+          fps: 24,
+        ),
+        OriginalStallReason.decoder,
+      );
+      for (var second = 0; second <= 24; second += 2) {
+        expect(
+          sample(
+            second,
+            position: second,
+            rendered: 120,
+            dropped: 0,
+            inputs: 120,
+            fps: 24,
+          ),
+          isNull,
+        );
+      }
+    },
   );
 
   test('classifies ten seconds of continuously empty buffer while playing', () {

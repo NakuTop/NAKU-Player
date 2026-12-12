@@ -90,9 +90,18 @@ class CinemaNASSyncState {
     for (final item in incoming.entries) {
       final v = item.value;
       final old = entries[item.key];
-      final order = old == null
-          ? 1
-          : (v['clock'] as int).compareTo(old['clock'] as int);
+      var order = old == null ? 1 : 0;
+      if (old != null && item.key.startsWith('ch:')) {
+        int when(Map<String, dynamic> row) => row['deleted'] == true
+            ? row['clock'] as int
+            : DateTime.parse(
+                row['value']['updatedAt'] as String,
+              ).millisecondsSinceEpoch;
+        order = when(v).compareTo(when(old));
+      }
+      if (old != null && order == 0) {
+        order = (v['clock'] as int).compareTo(old['clock'] as int);
+      }
       if (order > 0 ||
           order == 0 &&
               (v['device'] as String).compareTo(old!['device'] as String) > 0) {
@@ -127,6 +136,21 @@ class CinemaNASSyncState {
           'af:' => v?['time'] is int ? v['time'] as int : 1,
           _ => 1,
         };
+      } else if (key.startsWith('ch:') && v != null) {
+        // Use the playback action's time. A delayed upload must not turn an
+        // old checkpoint into a newer watch, or defeat a subsequent replay.
+        final watchedAt = DateTime.parse(
+          v['updatedAt'] as String,
+        ).millisecondsSinceEpoch;
+        final saved = entries[key];
+        final previous = saved?['clock'] as int? ?? 0;
+        final priorWatch = DateTime.tryParse(
+          (saved?['value']?['updatedAt'] ?? '').toString(),
+        )?.millisecondsSinceEpoch;
+        if (priorWatch != null && priorWatch > watchedAt ||
+            saved?['deleted'] == true && previous > watchedAt)
+          continue;
+        stamp = watchedAt > previous ? watchedAt : previous + 1;
       } else {
         final time = now ?? DateTime.now().millisecondsSinceEpoch;
         stamp = time > clock ? time : clock + 1;
