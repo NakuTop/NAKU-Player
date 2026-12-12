@@ -65,6 +65,19 @@ do {
   _ = try NakuPCMConverter(inputFormat: mono)
   fatalError("unsupported channel format must be rejected")
 } catch NakuPCMTapError.format { print("PASS unsupported format rejected") }
+// A finished converter must be reusable with neither tail history nor a stuck EOF.
+let stereo = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true)!
+let reused = try NakuPCMConverter(inputFormat: stereo)
+for gain: Float in [0.2, 0, -0.2, 0] {
+  let clip = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 960)!
+  clip.frameLength = 960
+  for i in 0..<1920 { clip.floatChannelData![0][i] = gain }
+  let data = try reused.convert(clip) + reused.finish()
+  expect(abs(data.count / 4 - 882) <= 2, "short sound lost after converter restart")
+  if gain == 0 { expect(data.allSatisfy { $0 == 0 }, "old converter tail reached new stream") }
+  else { expect(data.contains { $0 != 0 }, "short sound is silent") }
+}
+print("PASS 48 kHz converter reused across independent clips without stale audio")
 let unstarted = NakuVirtualAudioCapture { _ in fatalError("unstarted driver reader emitted audio") }
 unstarted.stop(); unstarted.stop()
 print("PASS unstarted stop is idempotent; no capture or hardware API started")

@@ -50,6 +50,7 @@ final class NakuAirPlayDriftBuffer {
     private var writeFrame = 0
     private var position = 0.0
     private var priming = true
+    private var finishing = false
     private var transitionPending = false
     private var lastLeft: Int16 = 0, lastRight: Int16 = 0
     private var filteredDepth: Double, integral = 0.0
@@ -66,11 +67,12 @@ final class NakuAirPlayDriftBuffer {
     var bufferedFrames: Int { max(0, Int(Double(writeFrame)-position)) }
     var driftPPM: Double { (ratio-1)*1_000_000 }
     var isPriming: Bool { priming }
+    var hasAudio: Bool { position < Double(writeFrame) || !priming }
     static func prepare() { _ = kernel }
 
     func reset(clearCounters: Bool = false) {
         writeFrame = 0; position = 0; priming = true; ratio = 1; integral = 0
-        transitionPending = false; lastLeft = 0; lastRight = 0
+        finishing = false; transitionPending = false; lastLeft = 0; lastRight = 0
         filteredDepth = configuration.targetMs*Self.rate/1000
         headroomMs = 0; stableSeconds = 0; recentStarvation = false
         if clearCounters { underruns = 0; droppedFrames = 0 }
@@ -79,6 +81,10 @@ final class NakuAirPlayDriftBuffer {
     func append(_ pcm: Data) {
         let frames = pcm.count/4
         guard frames > 0 else { return }
+        // If a new client starts before the previous tail leaves the queue,
+        // preserve both. The earlier tail is already tapered to zero.
+        let join = finishing
+        finishing = false
         // Retain filter history as well as unread samples. An oversized write
         // keeps its newest bounded window without allocating an oversized queue.
         let keep = min(frames, Self.capacity)
@@ -92,12 +98,35 @@ final class NakuAirPlayDriftBuffer {
                 }
             }
         }
+        if join { taper(start: writeFrame, length: min(88, frames), rising: true) }
         writeFrame += frames
         let oldest = max(0, writeFrame-Self.capacity+23)
         if position < Double(oldest) {
             droppedFrames &+= UInt64(Double(oldest)-position)
             position = Double(oldest); priming = true
             transitionPending = true
+        }
+    }
+
+    /// Only called after HAL's final writer stopped and all of its PCM (including
+    /// the sample-rate converter tail) is in the queue. Empty polls are not EOF.
+    func finishInput() {
+        guard !finishing else { return }
+        guard position < Double(writeFrame) else { reset(); return }
+        finishing = true
+        let length = min(88, bufferedFrames, writeFrame / 4)
+        taper(start: writeFrame - length, length: length, rising: false)
+    }
+
+    // A two-millisecond raised-cosine edge avoids a hard cut at a nonzero sample.
+    private func taper(start: Int, length: Int, rising: Bool) {
+        guard length > 1 else { return }
+        for frame in 0..<length {
+            let phase = Double(rising ? frame : length-1-frame) / Double(length-1)
+            let gain = Float(0.5 - 0.5 * cos(.pi * phase))
+            let index = ((start+frame) % Self.capacity)*2
+            samples[index] *= gain
+            samples[index+1] *= gain
         }
     }
 
@@ -118,7 +147,7 @@ final class NakuAirPlayDriftBuffer {
             depth = Double(writeFrame)-position
         }
         if priming {
-            guard depth >= target else { return silence(count: count) }
+            guard finishing || depth >= target else { return silence(count: count) }
             priming = false; filteredDepth = depth
         }
         // The one-second queue filter and PI gains come from the reference.
@@ -131,8 +160,10 @@ final class NakuAirPlayDriftBuffer {
         else { correction = error*0.05+integral*0.002 }
         ratio = 1+min(limit, max(-limit, correction))
 
-        let end = Int(position+ratio*Double(count-1))+24
-        guard end < writeFrame else {
+        // A full packet need not be discarded just because the FIR lacks
+        // its final lookahead. Extend the last sample at that boundary.
+        let lastCenter = Int(position+ratio*Double(count-1))
+        guard finishing || lastCenter < writeFrame else {
             if recentStarvation && stableSeconds < 30 {
                 headroomMs = min(configuration.starvationHeadroomMs, headroomMs+8)
             }
@@ -155,6 +186,7 @@ final class NakuAirPlayDriftBuffer {
                 coefficients.withUnsafeBufferPointer { table in
                     for frame in 0..<count {
                         let center = Int(position)
+                        if center >= writeFrame { break } // remaining packet bytes are already zero
                         let phase = (position-Double(center))*Double(Self.phases)
                         let row = min(Self.phases-1, Int(phase))
                         let fraction = Float(phase-Double(row))
@@ -162,7 +194,7 @@ final class NakuAirPlayDriftBuffer {
                         for tap in 0..<Self.taps {
                             let source = center-23+tap
                             if source < 0 { continue }
-                            let slot = (source%Self.capacity)*2
+                            let slot = (min(source, writeFrame-1)%Self.capacity)*2
                             let a = table[row*Self.taps+tap], b = table[(row+1)*Self.taps+tap]
                             left0 += input[slot]*a; left1 += input[slot]*b
                             right0 += input[slot+1]*a; right1 += input[slot+1]*b
@@ -177,6 +209,9 @@ final class NakuAirPlayDriftBuffer {
             }
         }
         continueWaveform(&output)
+        if finishing && position >= Double(writeFrame) {
+            reset() // no old FIR history, PI correction or extra priming on the next start
+        }
         return output
     }
 

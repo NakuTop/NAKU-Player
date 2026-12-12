@@ -15,6 +15,7 @@ enum NakuVirtualAudioDriver {
 }
 final class NakuVirtualAudioCapture {
   var onError: ((Error) -> Void)?
+  var onInputEnded: ((Data) -> Void)?
   let droppedFrames: UInt64 = 0
   let isRefreshingRoute = false
   init(_ receive: @escaping (Data) -> Void) {}
@@ -28,11 +29,12 @@ final class NakuAirPlaySender {
   var onDiagnostic: ((String) -> Void)?
   let initialReceiverVolume: Double? = 0.4
   let packetsSent: UInt64 = 0, underruns: UInt64 = 0, droppedFrames: UInt64 = 0
-  let lateSends: UInt64 = 0, clockResets: UInt64 = 0, retransmitRequests: UInt64 = 0
+  let idleLateSends: UInt64 = 0, lateSends: UInt64 = 0, clockResets: UInt64 = 0, retransmitRequests: UInt64 = 0
   let bufferedFrames = 0, driftPPM = 0.0
   init(address: String, port: UInt16, latencyMs: Int, systemCapture: Bool) { self.address = address }
   func connect() throws {}
   func setReceiverVolume(_ volume: Double) throws {}
   func writePCM(_ data: Data) {}
+  func finishPCM(_ tail: Data) {}
   func close() {}
 }

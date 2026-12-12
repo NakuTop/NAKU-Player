@@ -458,6 +458,7 @@ public final class NakuAirPlaySender {
     public var bufferedFrames: Int { state.withLock { pcmSource.bufferedFrames } }
     public var driftPPM: Double { state.withLock { pcmSource.driftPPM } }
     public var lateSends: UInt64 { state.withLock { lateSendCount } }
+    public var idleLateSends: UInt64 { state.withLock { idleLateSendCount } }
     public var clockResets: UInt64 { state.withLock { clockResetCount } }
     public var retransmitRequests: UInt64 { state.withLock { retransmitCount } }
     public var lastError: String? { state.withLock { errorText } }
@@ -467,6 +468,8 @@ public final class NakuAirPlaySender {
     private let state = NSLock(), lifecycle = NSLock()
     private var networkActive = false
     private var running = false, packetCount: UInt64 = 0, errorText: String?
+    private var idleLateSendCount: UInt64 = 0
+    private var lastInputTime: TimeInterval?
     private var lateSendCount: UInt64 = 0, clockResetCount: UInt64 = 0, retransmitCount: UInt64 = 0
     private var reportedInitialVolume: Double?
     // Unisson's observed default DriftCompensatedSource configuration at
@@ -505,7 +508,7 @@ public final class NakuAirPlaySender {
             if connection != nil { state.withLock { running = false; networkActive = false }; events?.close(); _ = workerGroup.wait(timeout: .now()+5); cleanup() }
             state.withLock {
                 errorText = nil; reportedInitialVolume = nil; packetCount = 0
-                lateSendCount = 0; clockResetCount = 0; retransmitCount = 0
+                lastInputTime = nil; idleLateSendCount = 0; lateSendCount = 0; clockResetCount = 0; retransmitCount = 0
                 pcmSource.reset(clearCounters: true)
             }
             // Build the FIR table on this connection queue before pacing starts.
@@ -577,9 +580,20 @@ public final class NakuAirPlaySender {
         guard !data.isEmpty else { return }
         state.withLock {
             guard running else { return }
+            lastInputTime = ProcessInfo.processInfo.systemUptime
             pcmSource.append(data)
         }
     }
+
+    func finishPCM(_ tail: Data) {
+        state.withLock {
+            guard running else { return }
+            pcmSource.append(tail)
+            pcmSource.finishInput()
+            lastInputTime = nil
+        }
+    }
+
     public func setVolume(_ normalized: Double) {
         guard normalized.isFinite, isConnected else { return }
         do { try setReceiverVolume(max(0, min(normalized, 1))) }
@@ -604,7 +618,7 @@ public final class NakuAirPlaySender {
     public func flush() throws {
         guard let conn = connection, isConnected else { return }
         // Keep the continuously paced RTP timeline; only discard queued pre-seek samples.
-        state.withLock { pcmSource.reset() }
+        state.withLock { lastInputTime = nil; pcmSource.reset() }
         _ = try conn.request("FLUSH", uri)
     }
     public func close() {
@@ -722,9 +736,6 @@ public final class NakuAirPlaySender {
             mach_wait_until(clock.deadline)
             guard isConnected else { break }
             let wake = clock.observeWake(ticks: mach_absolute_time(), wall: Date().timeIntervalSince1970)
-            if wake.lateness > NakuAirPlayAudioClock.lateThreshold {
-                state.withLock { lateSendCount &+= 1 }
-            }
             if wake.reset {
                 state.withLock { clockResetCount &+= 1 }
                 firstSync = true; packetsUntilSync = 0
@@ -732,18 +743,28 @@ public final class NakuAirPlaySender {
             }
             do {
                 if packetsUntilSync == 0 { try syncPacket(unixTime: clock.syncWall); packetsUntilSync = 126 }
-                let snapshot = state.withLock { () -> (Data, UInt64, UInt64, Int) in
+                let snapshot = state.withLock { () -> (pcm: Data, underruns: UInt64, drops: UInt64,
+                        depth: Int, lateAudio: Bool, lastInput: TimeInterval?, drained: Bool) in
+                    let active = pcmSource.hasAudio || lastInputTime != nil
+                    let late = wake.lateness > NakuAirPlayAudioClock.lateThreshold
+                    if late {
+                        if active { lateSendCount &+= 1 } else { idleLateSendCount &+= 1 }
+                    }
                     let pcm = pcmSource.read(lateness: wake.reset ? 0 : wake.lateness)
-                    return (pcm, pcmSource.underruns, pcmSource.droppedFrames, pcmSource.bufferedFrames)
+                    return (pcm, pcmSource.underruns, pcmSource.droppedFrames, pcmSource.bufferedFrames,
+                            active && late, lastInputTime, active && !pcmSource.hasAudio && lastInputTime == nil)
                 }
                 let now = ProcessInfo.processInfo.systemUptime
-                if (snapshot.1 != observedUnderruns || snapshot.2 != observedDrops || wake.lateness > 0.005), now - lastFaultReport >= 1 {
-                    onDiagnostic?("audio discontinuity: underruns=\(snapshot.1) dropped=\(snapshot.2) queue=\(snapshot.3) lateMs=\(String(format: "%.2f", wake.lateness*1000))")
+                let fault = snapshot.underruns != observedUnderruns || snapshot.drops != observedDrops
+                if fault || (snapshot.lateAudio && now - lastFaultReport >= 1) {
+                    let gap = snapshot.lastInput.map { Int(max(0, now-$0)*1000) } ?? -1
+                    let event = fault ? "audio discontinuity" : "audio wake late"
+                    onDiagnostic?("\(event): underruns=\(snapshot.underruns) dropped=\(snapshot.drops) queue=\(snapshot.depth) inputGapMs=\(gap) lateMs=\(String(format: "%.2f", wake.lateness*1000))")
                     lastFaultReport = now
                 }
-                observedUnderruns = snapshot.1; observedDrops = snapshot.2
-                let pcm = snapshot.0
-                let packet = try audioPacket(pcm)
+                observedUnderruns = snapshot.underruns; observedDrops = snapshot.drops
+                if snapshot.drained { onDiagnostic?("input drained: queue=0 underruns=\(snapshot.underruns)") }
+                let packet = try audioPacket(snapshot.pcm)
                 try sendUDP(packet, fd: audioFD, destination: audioDest)
                 history[seq] = packet; historyOrder.append(seq)
                 if historyOrder.count > 256 { history.removeValue(forKey: historyOrder.removeFirst()) }

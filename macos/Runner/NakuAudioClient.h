@@ -15,6 +15,9 @@ NAKUAudioReader *NAKUAudioReaderOpen(char *error, size_t errorCapacity, int *err
 // reader-state mutex; performs no allocation or IPC. droppedFrames is cumulative.
 size_t NAKUAudioReaderRead(NAKUAudioReader *reader, float *interleavedStereo,
                            size_t maxFrames, uint64_t *droppedFrames);
+// True only for a connected reader caught up with a stopped HAL writer.
+// A gap between active callbacks does not end the current audio segment.
+bool NAKUAudioReaderIsDrained(NAKUAudioReader *reader);
 bool NAKUAudioReaderIsConnected(NAKUAudioReader *reader);
 bool NAKUAudioReaderArm(NAKUAudioReader *reader, const char *previousOutputUID,
                         const char *previousSystemUID, char *error, size_t errorCapacity);

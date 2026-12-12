@@ -69,7 +69,61 @@ int main(void) {
     // Producer counter reset without a generation bump also discards old timeline.
     atomic_store(&ring->writeFrame, 0);
     assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0 && reader.cursor == 0);
+    assert(!NAKUAudioReaderIsDrained(NULL));
+    assert(NAKUAudioReaderIsDrained(&reader));
+    // StartIO can publish the first complete callback before the next poll.
+    atomic_fetch_add(&ring->generation, 1);
+    atomic_fetch_add(&ring->writerStarts, 1);
+    atomic_store(&ring->writerActive, 1);
+    writeFrames(ring, 0, 12);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    assert(NAKUAudioReaderRead(&reader, out, 32, &dropped) == 12);
+    assert(out[0] == 0 && out[22] == 11 && out[23] == -11);
+    assert(dropped == 12000 - 26 - NAKU_READER_KEEP_FRAMES);
+    // An empty ring during playback must never look like end of audio.
+    assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    writeFrames(ring, 12, 24);
+    atomic_store(&ring->writerActive, 0);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    assert(NAKUAudioReaderRead(&reader, out, 8, NULL) == 8);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    assert(NAKUAudioReaderRead(&reader, out, 8, NULL) == 4);
+    assert(NAKUAudioReaderIsDrained(&reader));
+    // Short sounds can both start and finish between two polls.
+    atomic_fetch_add(&ring->generation, 1);
+    atomic_fetch_add(&ring->writerStarts, 1);
+    writeFrames(ring, 24, 28);
+    assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 4 && out[0] == 24);
+    assert(NAKUAudioReaderIsDrained(&reader));
+    // A reattachment changes generation without a new StartIO.
+    atomic_fetch_add(&ring->generation, 1);
+    writeFrames(ring, 28, 31);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0 && reader.cursor == 31);
+    assert(NAKUAudioReaderIsDrained(&reader));
+    atomic_fetch_add(&ring->generation, 2);
+    atomic_fetch_add(&ring->writerStarts, 2);
+    writeFrames(ring, 31, 36);
+    assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0 && reader.cursor == 36);
+    // A restart with unread audio from the previous segment is ambiguous.
+    atomic_store(&ring->writerActive, 1);
+    writeFrames(ring, 36, 48);
+    assert(NAKUAudioReaderRead(&reader, out, 4, NULL) == 4);
+    atomic_fetch_add(&ring->generation, 1);
+    atomic_fetch_add(&ring->writerStarts, 1);
+    writeFrames(ring, 48, 56);
+    assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0 && reader.cursor == 56);
+    atomic_store(&ring->writerActive, 0);
+    assert(NAKUAudioReaderIsDrained(&reader));
+    atomic_store(&reader.connected, false);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    atomic_store(&reader.connected, true);
+    atomic_store(&reader.closing, true);
+    assert(!NAKUAudioReaderIsDrained(&reader));
+    atomic_store(&reader.closing, false);
     ring->magic = 0;
+    assert(!NAKUAudioReaderIsDrained(&reader));
     assert(NAKUAudioReaderRead(&reader, out, 32, NULL) == 0 && !NAKUAudioReaderIsConnected(&reader));
     char error[128]; int code = 0;
     xpc_object_t reply = xpc_dictionary_create(NULL,NULL,0);
@@ -83,6 +137,6 @@ int main(void) {
     assert(replyOK(reply,error,sizeof(error),&code));
     xpc_release(reply);
     pthread_mutex_destroy(&reader.mutex); free(ring);
-    puts("PASS: exact-source ring validation, reads, capture jitter and bounded backlog, generation/counter reset, wraparound, disconnect, broker reply classification");
+    puts("PASS: ring reads, idle drain, first callback, stale generation, bounded backlog, wraparound, disconnect, broker reply classification");
     return 0;
 }

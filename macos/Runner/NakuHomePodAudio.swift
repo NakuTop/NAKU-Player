@@ -138,6 +138,7 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
      "senderDroppedFrames": NSNumber(value: sender.droppedFrames),
      "senderDriftPPM": sender.driftPPM,
      "senderLateSends": NSNumber(value: sender.lateSends),
+     "senderIdleLateSends": NSNumber(value: sender.idleLateSends),
      "senderClockResets": NSNumber(value: sender.clockResets),
      "senderRetransmitRequests": NSNumber(value: sender.retransmitRequests)]
   }
@@ -356,7 +357,8 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
           self.map { $0.generation == token && $0.enabled } ?? false
         }
         guard wanted else { throw NakuAirPlayError.invalid("连接已取消。") }
-        let tap = NakuVirtualAudioCapture { [weak self, weak newSender] pcm in
+        let recordPCM: (Data) -> Void = { [weak self] pcm in
+          guard !pcm.isEmpty else { return }
           // Statistics are computed on the conversion queue, never in the HAL callback.
           var nonzero: UInt64 = 0
           var peak = 0
@@ -374,7 +376,14 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
             self.peakSample = max(self.peakSample, peak)
             self.counterLock.unlock()
           }
+        }
+        let tap = NakuVirtualAudioCapture { [weak newSender] pcm in
           newSender?.writePCM(pcm)
+          recordPCM(pcm)
+        }
+        tap.onInputEnded = { [weak newSender] tail in
+          newSender?.finishPCM(tail)
+          recordPCM(tail)
         }
         tap.onError = { [weak self] error in
           DispatchQueue.main.async {
@@ -426,12 +435,12 @@ final class NakuHomePodAudio: NSObject, NetServiceBrowserDelegate, NetServiceDel
         let frames = self.capturedBytes / 4, nonzero = self.nonzeroSamples
         let peak = self.peakSample
         self.counterLock.unlock()
-        NakuAudioLog.write("NAKUHomePod audio: frames=%llu captureDrops=%llu nonzero=%llu peak=%d packets=%llu queue=%d underruns=%llu dropped=%llu drift=%.1fppm late=%llu resets=%llu retransmits=%llu",
+        NakuAudioLog.write("NAKUHomePod audio: frames=%llu captureDrops=%llu nonzero=%llu peak=%d packets=%llu queue=%d underruns=%llu dropped=%llu drift=%.1fppm late=%llu resets=%llu retransmits=%llu idleLate=%llu",
               frames, self.capture?.droppedFrames ?? 0, nonzero, peak, self.sender?.packetsSent ?? 0,
               self.sender?.bufferedFrames ?? 0, self.sender?.underruns ?? 0,
               self.sender?.droppedFrames ?? 0, self.sender?.driftPPM ?? 0,
               self.sender?.lateSends ?? 0, self.sender?.clockResets ?? 0,
-              self.sender?.retransmitRequests ?? 0)
+              self.sender?.retransmitRequests ?? 0, self.sender?.idleLateSends ?? 0)
       }
       if let sender = self.sender, !sender.isConnected || sender.lastError != nil {
         self.fail(sender.lastError ?? "HomePod 连接已断开，已恢复本机声音。", reconnect: true)

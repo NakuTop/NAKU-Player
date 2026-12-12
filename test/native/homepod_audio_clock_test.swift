@@ -86,6 +86,51 @@ func runHomePodAudioClockTests() throws {
     buffer.reset()
     try require(buffer.bufferedFrames == 0 && buffer.driftPPM == 0 && buffer.isPriming, "flush resets sample phase and controller")
 
+    let ended = NakuAirPlayDriftBuffer(configuration: NakuAirPlaySender.systemCaptureBuffer)
+    let silence = Data(count: frames*4)
+    for tail in [51, 83, 121, 181, 306, 357, 0, 1, 351, 352, 375] {
+        ended.append(pcm(frames*21 + tail))
+        let live = ended.read()
+        try require(live != silence, "ordinary playback started")
+        ended.finishInput()
+        ended.finishInput()
+        for _ in 0..<24 { _ = ended.read() }
+        try require(ended.isPriming && !ended.hasAudio && ended.bufferedFrames == 0 &&
+                    ended.headroomMs == 0 && ended.underruns == 0 && ended.droppedFrames == 0 &&
+                    ended.driftPPM == 0 && ended.read() == silence,
+                    "clean stop drains final \(tail) frames just once without starvation, stale audio or extra delay")
+    }
+    ended.append(pcm(193))
+    try require(ended.read() == silence, "live short writes wait for the next batch")
+    ended.finishInput()
+    let tailOnly = ended.read()
+    try require(sample(tailOnly, frame: 80) > 7900 && abs(sample(tailOnly, frame: 192)) < 50 &&
+                sample(tailOnly, frame: 193) == 0 && ended.bufferedFrames == 0,
+                "even sub-packet sounds play with a tapered tail and zero padding")
+    ended.append(pcm(frames*21, left: 0, right: 0))
+    try require(ended.read() == silence, "next client never receives old FIR history")
+    ended.reset()
+    ended.append(pcm(frames*21))
+    _ = ended.read()
+    ended.finishInput()
+    ended.append(pcm(frames*20, left: -8192))
+    var joined = [Int]()
+    for _ in 0..<23 {
+        let packet = ended.read()
+        joined += (0..<frames).map { sample(packet, frame: $0) }
+    }
+    try require(joined.first! > 7900 && joined.last! < -7900 &&
+                zip(joined,joined.dropFirst()).allSatisfy { abs($1-$0) < 500 },
+                "back-to-back opposite polarity clients join without a click or discarded queued audio")
+    let lookahead = NakuAirPlayDriftBuffer(configuration: configuration)
+    lookahead.append(pcm(frames*2+5))
+    _ = lookahead.read()
+    let wholePacket = lookahead.read()
+    try require(lookahead.underruns == 0 && sample(wholePacket, frame: frames-1) > 7900,
+                "a complete packet with only five future frames is still playable")
+    _ = lookahead.read()
+    try require(lookahead.underruns == 1, "a real active interruption still counts")
+
     // System capture may deliver eleven packet periods in a single burst.
     for (settings, shouldDrop) in [(configuration, true), (NakuAirPlaySender.systemCaptureBuffer, false)] {
         let burst = NakuAirPlayDriftBuffer(configuration: settings)
@@ -139,6 +184,41 @@ func runHomePodAudioClockTests() throws {
     }
     try require(didStart && system.underruns == 0 && system.droppedFrames == 0,
                 "system headroom absorbs a 136 ms delivery delay with no muted or skipped packet")
+
+    // A counter alone cannot detect a phase jump or a muted packet. Feed a
+    // known waveform in 48 kHz/512-frame callback-sized batches (470.4 after
+    // conversion) and withhold input for 17 packet slots several times.
+    let wave = NakuAirPlayDriftBuffer(configuration: NakuAirPlaySender.systemCaptureBuffer)
+    let frequency = 997.0, amplitude = 12000.0
+    let maxStep = Int(ceil(2*amplitude*sin(.pi*frequency/44100*1.001))) + 6
+    var written = 0, previous: Int?, checkedPackets = 0
+    for tick in 0..<1250 {
+        if !(200..<217).contains(tick % 251) {
+            let through = Int(floor(Double((tick+1)*frames)/470.4)*470.4)
+            var signal = [Int16]()
+            for t in written..<through {
+                let value = Int16((amplitude*sin(2 * .pi * frequency * Double(t)/44100)).rounded())
+                signal.append(value); signal.append(-value)
+            }
+            written = through
+            wave.append(signal.withUnsafeBytes { Data($0) })
+        }
+        let packet = wave.read()
+        if wave.isPriming { continue }
+        var peak = 0, jump = 0, phaseError = 0
+        for i in 0..<frames {
+            let left = sample(packet, frame: i)
+            phaseError = max(phaseError, abs(left+sample(packet, frame: i, channel: 1)))
+            peak = max(peak, abs(left))
+            if let previous { jump = max(jump, abs(previous-left)) }
+            previous = left
+        }
+        try require(peak > 11800 && peak < 12100 && jump <= maxStep && phaseError <= 1,
+                    "no muted packet, click or stereo imbalance across capture jitter")
+        checkedPackets += 1
+    }
+    try require(checkedPackets > 1200 && wave.underruns == 0 && wave.droppedFrames == 0,
+                "continuous waveform across repeated 136 ms capture delays")
 
     // Exercise the actual FIR/PI consumer against a deterministic source clock,
     // with fixed 352-frame deadlines and source clocks 300 ppm faster/slower.

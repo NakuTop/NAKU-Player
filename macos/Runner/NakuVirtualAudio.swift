@@ -181,6 +181,8 @@ final class NakuVirtualAudioCapture {
   private var reader: OpaquePointer?
   private var timer: DispatchSourceTimer?
   private var converter: NakuPCMConverter?
+  var onInputEnded: ((Data) -> Void)?
+  private var inputActivity: NSObjectProtocol?
   private var previous: [String: String] = [:]
   private var scratch: AVAudioPCMBuffer?
   private let statisticsLock = NSLock()
@@ -253,7 +255,21 @@ final class NakuVirtualAudioCapture {
         var drops: UInt64 = 0
         let count = NAKUAudioReaderRead(reader, scratch.floatChannelData![0], Int(scratch.frameCapacity), &drops)
         statisticsLock.withLock { readerDrops = drops }
-        if count == 0 { break }
+        if count == 0 {
+          // Most empty reads are just the interval between HAL callbacks.
+          if inputActivity != nil && NAKUAudioReaderIsDrained(reader) {
+            let tail = try converter.finish()
+            if let onInputEnded { onInputEnded(tail) }
+            else if !tail.isEmpty { onPCM(tail) }
+            endInputActivity()
+          }
+          break
+        }
+        if inputActivity == nil {
+          inputActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "NAKU HomePod active audio capture")
+        }
         scratch.frameLength = AVAudioFrameCount(count)
         let data = try converter.convert(scratch)
         if !data.isEmpty { onPCM(data) }
@@ -263,8 +279,14 @@ final class NakuVirtualAudioCapture {
     }
   }
 
+  private func endInputActivity() {
+    if let inputActivity { ProcessInfo.processInfo.endActivity(inputActivity) }
+    inputActivity = nil
+  }
+
   private func stopAvailable() {
     timer?.cancel(); timer = nil
+    endInputActivity()
     if !previous.isEmpty { NakuVirtualAudioDriver.restore(previous); previous = [:] }
     if let reader { NAKUAudioReaderClose(reader) }
     reader = nil; converter = nil; scratch = nil

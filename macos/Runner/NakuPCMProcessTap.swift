@@ -42,8 +42,11 @@ final class NakuPCMConverter {
     return try perform(input, finishing: false)
   }
 
-  /// Flushes the rate-converter tail for deterministic fixtures, not after every IO block.
-  func finish() throws -> Data { try perform(nil, finishing: true) }
+  /// Drain exactly once per completed HAL stream, not after each IO block.
+  func finish() throws -> Data {
+    defer { converter.reset() }
+    return try perform(nil, finishing: true)
+  }
 
   private func perform(_ input: AVAudioPCMBuffer?, finishing: Bool) throws -> Data {
     var supplied = false

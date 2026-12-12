@@ -31,6 +31,8 @@ struct NAKUAudioReader {
     size_t mappedSize;
     uint64_t cursor;
     uint64_t generation;
+    uint64_t drainedStarts;
+    bool drained;
     uint64_t dropped;
 };
 
@@ -76,6 +78,19 @@ static bool headerValid(const NakuAudioShared *shared, size_t size) {
     if (!shared || (size != minimum && size != maximum)) return false;
     return shared->magic == NAKU_AUDIO_MAGIC && shared->version == NAKU_AUDIO_ABI &&
         shared->capacity == NAKU_AUDIO_CAPACITY && shared->sampleRate == NAKU_AUDIO_RATE;
+}
+// Called with the reader mutex held and a validated mapping. StopIO publishes
+// inactivity after the last write. A subsequent StartIO bumps generation
+// before publishing any new samples, so check that generation last.
+static bool observeDrain(NAKUAudioReader *reader) {
+    const NakuAudioShared *shared = reader->shared;
+    if (atomic_load_explicit(&shared->writerActive, memory_order_acquire) != 0 ||
+        atomic_load_explicit(&shared->writeFrame, memory_order_acquire) != reader->cursor) return false;
+    uint64_t starts = atomic_load_explicit(&shared->writerStarts, memory_order_acquire);
+    if (atomic_load_explicit(&shared->generation, memory_order_acquire) != reader->generation) return false;
+    reader->drainedStarts = starts;
+    reader->drained = true;
+    return true;
 }
 static xpc_object_t baseRequest(const char *operation) {
     xpc_object_t message = xpc_dictionary_create(NULL, NULL, 0);
@@ -247,6 +262,7 @@ NAKUAudioReader *NAKUAudioReaderOpen(char *error, size_t errorCapacity, int *err
     reader->mappedSize = mappedSize;
     reader->generation = atomic_load_explicit(&reader->shared->generation, memory_order_acquire);
     reader->cursor = atomic_load_explicit(&reader->shared->writeFrame, memory_order_acquire);
+    observeDrain(reader);
     atomic_store_explicit(&reader->connected, true, memory_order_release);
     pthread_mutex_unlock(&reader->mutex);
     return reader;
@@ -270,13 +286,23 @@ size_t NAKUAudioReaderRead(NAKUAudioReader *reader, float *output, size_t maxFra
     }
     uint64_t generation = atomic_load_explicit(&shared->generation, memory_order_acquire);
     uint64_t write = atomic_load_explicit(&shared->writeFrame, memory_order_acquire);
-    if (generation != reader->generation || write < reader->cursor) {
-        reader->generation = generation;
-        reader->cursor = write;
+    // Only a single ordinary StartIO after an observed drain continues the
+    // monotonic timeline. Reattachment, missed generations and counter resets
+    // must still skip old data. Retry a racing transition on the next poll.
+    bool restart = reader->drained && generation == reader->generation + 1 &&
+        write >= reader->cursor &&
+        atomic_load_explicit(&shared->writerStarts, memory_order_acquire) == reader->drainedStarts + 1;
+    if (atomic_load_explicit(&shared->generation, memory_order_acquire) != generation) {
         pthread_mutex_unlock(&reader->mutex);
         return 0;
     }
+    if (generation != reader->generation || write < reader->cursor) {
+        reader->generation = generation;
+        reader->drained = false;
+        if (!restart) reader->cursor = write;
+    }
     uint64_t available = write - reader->cursor;
+    if (available) reader->drained = false;
     if (available > NAKU_READER_KEEP_FRAMES) {
         uint64_t excess = available - NAKU_READER_KEEP_FRAMES;
         reader->cursor += excess;
@@ -292,10 +318,13 @@ size_t NAKUAudioReaderRead(NAKUAudioReader *reader, float *output, size_t maxFra
             memcpy(output + frame * NAKU_AUDIO_CHANNELS + channel, &bits, sizeof(bits));
         }
     }
-    uint64_t generationAfter = atomic_load_explicit(&shared->generation, memory_order_acquire);
     uint64_t writeAfter = atomic_load_explicit(&shared->writeFrame, memory_order_acquire);
-    if (generationAfter != generation || writeAfter < write) {
-        reader->generation = generationAfter;
+    uint64_t generationAfter = atomic_load_explicit(&shared->generation, memory_order_acquire);
+    if (generationAfter != generation) {
+        // Keep the old cursor so the next poll can classify the transition.
+        count = 0;
+    } else if (writeAfter < write) {
+        reader->drained = false;
         reader->cursor = writeAfter;
         count = 0;
     } else if (writeAfter - start > NAKU_AUDIO_CAPACITY) {
@@ -306,6 +335,7 @@ size_t NAKUAudioReaderRead(NAKUAudioReader *reader, float *output, size_t maxFra
     } else {
         reader->cursor += count;
     }
+    if (generationAfter == generation && reader->cursor == writeAfter) observeDrain(reader);
     if (droppedFrames) *droppedFrames = reader->dropped;
     pthread_mutex_unlock(&reader->mutex);
     return count;
@@ -314,6 +344,14 @@ size_t NAKUAudioReaderRead(NAKUAudioReader *reader, float *output, size_t maxFra
 bool NAKUAudioReaderIsConnected(NAKUAudioReader *reader) {
     return reader && atomic_load_explicit(&reader->connected, memory_order_acquire) &&
         !atomic_load_explicit(&reader->closing, memory_order_acquire);
+}
+bool NAKUAudioReaderIsDrained(NAKUAudioReader *reader) {
+    if (!reader) return false;
+    pthread_mutex_lock(&reader->mutex);
+    bool drained = headerValid(reader->shared, reader->mappedSize) &&
+        observeDrain(reader) && NAKUAudioReaderIsConnected(reader);
+    pthread_mutex_unlock(&reader->mutex);
+    return drained;
 }
 bool NAKUAudioReaderArm(NAKUAudioReader *reader, const char *previousOutputUID,
                         const char *previousSystemUID, char *error, size_t errorCapacity) {
