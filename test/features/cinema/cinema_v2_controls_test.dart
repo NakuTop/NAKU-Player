@@ -349,11 +349,20 @@ void main() {
   ) async {
     final backend = _Tracks();
     final player = _Player(backend);
+    final intents = <Map<String, dynamic>>[];
+    final selectedTypes = <bool>[];
     await tester.pumpWidget(
       MaterialApp(
         theme: CinemaTheme.data,
         home: Scaffold(
-          body: CinemaTracksPanel(player: player, store: store),
+          body: CinemaTracksPanel(
+            player: player,
+            store: store,
+            beforeSelection: (subtitle) async {
+              selectedTypes.add(subtitle);
+            },
+            onSelection: (choice) => intents.add(choice.toJson()),
+          ),
         ),
       ),
     );
@@ -370,6 +379,15 @@ void main() {
     await tester.tap(subtitle);
     await tester.pumpAndSettle();
     expect(player.state.track.subtitle.id, '3');
+    expect(intents, [
+      {
+        'audio': {'mode': 'track', 'language': 'en', 'label': 'English'},
+      },
+      {
+        'subtitle': {'mode': 'track', 'language': 'zh', 'label': '中文字幕'},
+      },
+    ]);
+    expect(selectedTypes, [false, true]);
     await tester.tap(find.text('显示'));
     await tester.pumpAndSettle();
     final appearance = find.byKey(const ValueKey('subtitle-font-size'));

@@ -47,6 +47,7 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       const channel = MethodChannel('test/tv-audio-tracks');
       final calls = <MethodCall>[];
+      final explicitTracks = <Map<String, dynamic>>[];
       final messenger =
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -96,7 +97,8 @@ void main() {
             'id': '2:0',
             'type': 'audio',
             'language': 'eng',
-            'label': 'Original',
+            'label': 'Director',
+            'role': 'commentary',
             'codec': 'audio/mp4a-latm',
             'channels': 2,
             'supported': true,
@@ -142,6 +144,8 @@ void main() {
                               store: store,
                               originalPlayback: true,
                               workLanguage: '英语',
+                              onSelected: (track) =>
+                                  explicitTracks.add(track.toJson()),
                             );
                             audioControl.requestFocus();
                           },
@@ -184,6 +188,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(calls.map((call) => call.method), ['track']);
       expect(calls.single.arguments, containsPair('type', 'audio'));
+      expect(explicitTracks.single, containsPair('language', 'en'));
+      expect(explicitTracks.single, containsPair('role', 'commentary'));
       expect(calls.single.arguments, containsPair('track', '2:0'));
       stream.add(mediaPacket('2:0'));
       await tester.pumpAndSettle();

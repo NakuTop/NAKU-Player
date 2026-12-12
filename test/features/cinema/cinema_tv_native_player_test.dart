@@ -60,16 +60,19 @@ void main() {
       await subscription.cancel();
     },
   );
-  test('native caption panel clearance changes and resets without reopen', () async {
-    await player.open(Media('https://fixture.invalid/movie.mkv'));
-    calls.clear();
-    await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
-    await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
-    await player.setSubtitleBottomFraction(.08);
-    expect(calls.map((c) => c.method), ['captionInset', 'captionInset']);
-    expect(calls.map((c) => c.arguments['rightInsetFraction']), [.4, 0]);
-    expect(player.state.playing, true);
-  });
+  test(
+    'native caption panel clearance changes and resets without reopen',
+    () async {
+      await player.open(Media('https://fixture.invalid/movie.mkv'));
+      calls.clear();
+      await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
+      await player.setSubtitleBottomFraction(.08, rightInsetFraction: .4);
+      await player.setSubtitleBottomFraction(.08);
+      expect(calls.map((c) => c.method), ['captionInset', 'captionInset']);
+      expect(calls.map((c) => c.arguments['rightInsetFraction']), [.4, 0]);
+      expect(player.state.playing, true);
+    },
+  );
 
   test(
     'offline downloads reach Media3 as file URIs with literal reserved characters',
@@ -99,20 +102,82 @@ void main() {
       expect(player.state.playing, true);
     },
   );
-  test('diagnostic-only packets reach the HUD without updating the media clock', () async {
-    final positions = <Duration>[];
-    final sub = player.stream.position.listen(positions.add);
-    var updates = 0;
-    player.diagnostics.addListener(() => updates++);
-    final sample = {'segment': 1, 'time': 2000, 'phase': 'paused', 'ahead': 1500, 'hz': 60.0};
-    events.add({'id': player.id + 1, 'tvDiagnostics': sample});
-    events.add({'id': player.id, 'tvDiagnostics': sample});
-    await Future<void>.delayed(Duration.zero);
-    expect(updates, 1);
-    expect(player.diagnostics.status, '已暂停');
-    expect(positions, isEmpty);
-    await sub.cancel();
-  });
+  test(
+    'diagnostic-only packets reach the HUD without updating the media clock',
+    () async {
+      final positions = <Duration>[];
+      final sub = player.stream.position.listen(positions.add);
+      var updates = 0;
+      player.diagnostics.addListener(() => updates++);
+      final sample = {
+        'segment': 1,
+        'time': 2000,
+        'phase': 'paused',
+        'ahead': 1500,
+        'hz': 60.0,
+      };
+      events.add({'id': player.id + 1, 'tvDiagnostics': sample});
+      events.add({'id': player.id, 'tvDiagnostics': sample});
+      await Future<void>.delayed(Duration.zero);
+      expect(updates, 1);
+      expect(player.diagnostics.status, '已暂停');
+      expect(positions, isEmpty);
+      await sub.cancel();
+    },
+  );
+
+  test(
+    'track roles and decoder support travel with the current Media3 track list',
+    () async {
+      events.add({
+        'id': player.id,
+        'tracks': [
+          {
+            'id': '1:0',
+            'type': 'audio',
+            'language': 'eng',
+            'role': 'commentary',
+            'supported': true,
+          },
+          {'id': '1:1', 'type': 'audio', 'language': 'eng', 'supported': false},
+          {
+            'id': '2:0',
+            'type': 'subtitle',
+            'language': 'eng',
+            'role': 'forced',
+            'supported': true,
+          },
+          {
+            'id': '2:1',
+            'type': 'subtitle',
+            'language': 'eng',
+            'role': 'sdh',
+            'supported': false,
+          },
+        ],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(player.trackRole('audio', '1:0'), 'commentary');
+      expect(player.trackRole('subtitle', '2:0'), 'forced');
+      expect(
+        player.supportsSubtitleTrack(player.state.tracks.subtitle.last),
+        isFalse,
+      );
+      expect(
+        player.supportsAudioTrack(player.state.tracks.audio.last),
+        isFalse,
+      );
+      events.add({
+        'id': player.id,
+        'tracks': [
+          {'id': '1:0', 'type': 'audio', 'language': 'fra', 'supported': true},
+        ],
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(player.trackRole('audio', '1:0'), isNull);
+      expect(player.state.tracks.subtitle.where((t) => t.id == '2:1'), isEmpty);
+    },
+  );
 
   test('dimensions cannot complete the first-frame gate', () async {
     var rendered = false;

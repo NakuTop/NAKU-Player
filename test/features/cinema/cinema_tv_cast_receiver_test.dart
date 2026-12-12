@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'package:flutter/services.dart';
+import 'package:kazumi/features/cinema/cinema_lan_cast.dart';
 import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +9,7 @@ import 'package:kazumi/features/cinema/cinema_nas_media.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
 import 'package:kazumi/features/cinema/cinema_tv_cast_receiver.dart';
+import 'package:kazumi/features/cinema/cinema_playback_preferences.dart';
 
 final _accountA = 'a' * 64, _accountB = 'b' * 64;
 const _source = CinemaSource(
@@ -46,6 +50,101 @@ class _NAS extends CinemaNASClient {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'sender seals portable preferences with the existing cast session',
+    () async {
+      const secure = MethodChannel('naku/secure');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final envelopes = <Map<String, dynamic>>[];
+      messenger.setMockMethodCallHandler(CinemaNASClient.channel, (call) async {
+        return {
+          'namespace': _accountA,
+          if (call.method == 'castSecret') ...{
+            'secret': 'b' * 32,
+            'expires': DateTime.now()
+                .add(const Duration(minutes: 2))
+                .millisecondsSinceEpoch,
+          },
+        };
+      });
+      messenger.setMockMethodCallHandler(secure, (call) async {
+        expect(call.method, 'seal');
+        envelopes.add(
+          Map<String, dynamic>.from(jsonDecode(call.arguments['text']) as Map),
+        );
+        return 'synthetic-sealed-payload';
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(CinemaNASClient.channel, null);
+        messenger.setMockMethodCallHandler(secure, null);
+      });
+      final cast = CinemaLanCast();
+      // This non-LAN test destination is rejected immediately after sealing.
+      final target = {'id': 'c' * 32, 'host': 'not-a-lan-host'};
+      for (final prefs in [
+        const CinemaPlaybackPreferences(
+          audio: CinemaTrackPreference(mode: 'auto'),
+          subtitle: CinemaTrackPreference(mode: 'off'),
+          danmakuSources: [],
+        ),
+        null,
+      ]) {
+        await expectLater(
+          cast.send(target, _title(), _source, 0, 0, 23, preferences: prefs),
+          throwsFormatException,
+        );
+      }
+      expect(envelopes[0]['playbackPreferences'], {
+        'audio': {'mode': 'auto'},
+        'subtitle': {'mode': 'off'},
+        'danmakuSources': [],
+      });
+      expect(envelopes[0]['position'], 23);
+      expect(envelopes[1].containsKey('playbackPreferences'), isFalse);
+    },
+  );
+
+  test(
+    'accepted cast carries only portable track and danmaku choices with a legacy fallback',
+    () async {
+      final title = _title();
+      final received = <CinemaPlaybackPreferences?>[];
+      final receiver = CinemaTVCastReceiver(
+        client: _NAS(),
+        play: (title, source, road, episode, position, prefs) {
+          received.add(prefs);
+        },
+      );
+      final prefs = CinemaPlaybackPreferences.parse({
+        'audio': {
+          'mode': 'track',
+          'language': 'eng',
+          'role': 'commentary',
+          'id': '1:2',
+        },
+        'subtitle': {'mode': 'off'},
+        'danmakuSources': ['aiyifan', 'renren'],
+      });
+      await receiver.receive(
+        title,
+        _source,
+        0,
+        0,
+        17,
+        CinemaPlaybackPreferences.parse(prefs!.toJson()),
+      );
+      await receiver.receive(title, _source, 0, 0, 0);
+      expect(received.first?.audio?.language, 'en');
+      expect(received.first?.audio?.role, 'commentary');
+      expect(received.first?.subtitle?.mode, 'off');
+      expect(received.first?.danmakuSources, ['aiyifan', 'renren']);
+      expect(received.first!.toJson().toString(), isNot(contains('1:2')));
+      expect(received.last, isNull);
+    },
+  );
   test(
     'original cast preserves the exact movie or episode across the wire',
     () async {
@@ -82,7 +181,7 @@ void main() {
           var played = false;
           final receiver = CinemaTVCastReceiver(
             client: _NAS(),
-            play: (title, source, route, episode, position) {
+            play: (title, source, route, episode, position, _) {
               expect(source.id, originalCatalogSource.id);
               expect(title.originalReference?.hash, edition.hash);
               expect(title.originalReference?.imdbId, work.imdbId);
@@ -116,7 +215,7 @@ void main() {
         wakeScreensaver: () async {
           events.add('wake');
         },
-        play: (_, _, _, _, position) {
+        play: (_, _, _, _, position, _) {
           events.add('play:$position');
         },
       );
@@ -143,7 +242,7 @@ void main() {
           expect(position, 42);
           return true;
         },
-        play: (title, source, route, episode, position) {
+        play: (title, source, route, episode, position, _) {
           order.add('play');
           expect(position, 42);
         },
@@ -162,7 +261,7 @@ void main() {
       final receiver = CinemaTVCastReceiver(
         client: client,
         confirm: (_, _, _, _, _) async => false,
-        play: (_, _, _, _, _) {
+        play: (_, _, _, _, _, _) {
           plays++;
         },
       );
@@ -183,7 +282,7 @@ void main() {
           prompts++;
           return decision.future;
         },
-        play: (_, _, _, _, _) {
+        play: (_, _, _, _, _, _) {
           plays++;
         },
       );
@@ -210,7 +309,7 @@ void main() {
         prompts++;
         return true;
       },
-      play: (_, _, _, _, _) {
+      play: (_, _, _, _, _, _) {
         plays++;
       },
     );
@@ -229,7 +328,7 @@ void main() {
           prompts++;
           return decision.future;
         },
-        play: (_, _, _, _, _) {},
+        play: (_, _, _, _, _, _) {},
       );
       final first = receiver.receive(_title(), _source, 0, 0, 42);
       await Future<void>.delayed(Duration.zero);
@@ -251,7 +350,7 @@ void main() {
           if (++prompts == 1) throw StateError('fixture');
           return true;
         },
-        play: (_, _, _, _, _) {
+        play: (_, _, _, _, _, _) {
           plays++;
         },
       );
@@ -270,7 +369,7 @@ void main() {
         prompts++;
         return true;
       },
-      play: (_, _, _, _, _) {
+      play: (_, _, _, _, _, _) {
         plays++;
       },
     );
@@ -314,7 +413,7 @@ void main() {
           prompts++;
           return true;
         },
-        play: (_, _, _, _, _) => fail('must not play'),
+        play: (_, _, _, _, _, _) => fail('must not play'),
       );
       for (final indices in [
         [-1, 0, 0],
@@ -352,7 +451,7 @@ void main() {
         active = false;
         return true;
       },
-      play: (_, _, _, _, _) {
+      play: (_, _, _, _, _, _) {
         plays++;
       },
     );
@@ -371,7 +470,7 @@ void main() {
           prompts++;
           return prompts == 1;
         },
-        play: (_, _, _, _, _) => lifetime.future,
+        play: (_, _, _, _, _, _) => lifetime.future,
       );
       final first = receiver.receive(_title(), _source, 0, 0, 0);
       await Future<void>.delayed(Duration.zero);

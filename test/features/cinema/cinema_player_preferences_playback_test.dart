@@ -1,3 +1,4 @@
+import 'package:kazumi/features/cinema/cinema_playback_preferences.dart';
 import 'dart:async';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
@@ -174,6 +175,11 @@ class _Backend extends PlatformPlayer {
   Media? opened;
   int pauses = 0;
   final subtitles = <SubtitleTrack>[];
+  final audios = <AudioTrack>[];
+  void reportTracks(Tracks next) {
+    state = state.copyWith(tracks: next);
+    tracksController.add(next);
+  }
   bool disposed = false;
   @override
   Future<void> open(Playable playable, {bool play = true}) async {
@@ -290,6 +296,11 @@ class _Player implements Player {
   Future<void> setSubtitleTrack(SubtitleTrack track) async {
     backend.subtitles.add(track);
   }
+  @override
+  Future<void> setAudioTrack(AudioTrack track) async {
+    backend.audios.add(track);
+  }
+
 
   @override
   Future<void> dispose() => backend.dispose();
@@ -660,6 +671,7 @@ void main() {
     CinemaHistory? resumeHistory,
     CinemaShowPlaylist? showPlaylist,
     bool castHandoff = false,
+    CinemaPlaybackPreferences? initialPlaybackPreferences,
     CinemaTitle? selectedTitle,
     CinemaSource? selectedSource,
     List<CinemaTitle> variants = const [],
@@ -693,6 +705,7 @@ void main() {
       variants: variants,
       episodeIndex: initialEpisode,
       castHandoff: castHandoff,
+      initialPlaybackPreferences: initialPlaybackPreferences,
       subtitleClientFactory:
           subtitleClientFactory ??
           (originalEngine == null ? null : _EpisodeSubtitleClient.new),
@@ -830,6 +843,72 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   }
+
+  testWidgets(
+    'handoff waits for unambiguous tracks and restores semantic selection after a late manifest',
+    (tester) async {
+      await mount(
+        tester,
+        {},
+        initialPlaybackPreferences: const CinemaPlaybackPreferences(
+          audio: CinemaTrackPreference(language: 'en'),
+          subtitle: CinemaTrackPreference(language: 'zh-hant'),
+        ),
+      );
+      final b = backends.single;
+      b.reportTracks(
+        const Tracks(
+          audio: [
+            AudioTrack('1', 'Original', 'fr'),
+            AudioTrack('2', 'Alternative', 'en'),
+            AudioTrack('3', 'Original', 'en'),
+          ],
+          subtitle: [SubtitleTrack('7', '简体', 'zh-hans')],
+        ),
+      );
+      await tester.pump();
+      expect(b.audios, isEmpty);
+      expect(b.subtitles.where((t) => t.id == '7'), isEmpty);
+      b.reportTracks(
+        const Tracks(
+          audio: [
+            AudioTrack('1', 'Original', 'fr'),
+            AudioTrack('9', 'Home mix', 'eng'),
+            AudioTrack('2', 'Commentary', 'en'),
+          ],
+          subtitle: [
+            SubtitleTrack('7', '简体', 'zh-hans'),
+            SubtitleTrack('12', '繁體', 'zh-TW'),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(b.audios.map((t) => t.id), ['9']);
+      expect(b.subtitles.last.id, '12');
+      await unmount(tester);
+    },
+  );
+
+  testWidgets(
+    'handoff explicit subtitle off survives late manifest updates',
+    (tester) async {
+      await mount(
+        tester,
+        {},
+        initialPlaybackPreferences: const CinemaPlaybackPreferences(
+          subtitle: CinemaTrackPreference(mode: 'off'),
+        ),
+      );
+      final b = backends.single;
+      b.reportTracks(
+        const Tracks(subtitle: [SubtitleTrack('7', 'English', 'en')]),
+      );
+      await tester.pump();
+      expect(b.subtitles.map((t) => t.id), ['no']);
+      expect(b.audios, isEmpty);
+      await unmount(tester);
+    },
+  );
 
   Future<void> waitForSubtitles(WidgetTester tester, _Backend backend) async {
     for (

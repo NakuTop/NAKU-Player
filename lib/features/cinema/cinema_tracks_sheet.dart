@@ -9,6 +9,8 @@ import 'cinema_season_subtitle_controller.dart';
 import 'cinema_subtitle_auto_sync.dart';
 import 'package:media_kit/media_kit.dart';
 import 'cinema_store.dart';
+import 'cinema_playback_preferences.dart';
+import 'cinema_tv_native_player.dart';
 import 'cinema_online_subtitles.dart';
 import 'cinema_subtitle_appearance.dart';
 import 'cinema_live_subtitles.dart';
@@ -51,6 +53,8 @@ Future<void> showCinemaTracksSheet(
   int? episodeNumber,
   CinemaSeasonSubtitleController? automation,
   CinemaSubtitleAutoSync? autoSync,
+  ValueChanged<CinemaPlaybackPreferences>? onSelection,
+  Future<void> Function(bool subtitle)? beforeSelection,
   Future<void> Function(CinemaOnlineSubtitleSelection selection)?
   onSubtitleApplied,
 }) => NakuDevice.isTV
@@ -70,6 +74,8 @@ Future<void> showCinemaTracksSheet(
           automation: automation,
           autoSync: autoSync,
           onSubtitleApplied: onSubtitleApplied,
+          onSelection: onSelection,
+          beforeSelection: beforeSelection,
         ),
       )
     : showCinemaPlayerPanel<void>(
@@ -97,6 +103,8 @@ Future<void> showCinemaTracksSheet(
               automation: automation,
               autoSync: autoSync,
               onSubtitleApplied: onSubtitleApplied,
+              onSelection: onSelection,
+              beforeSelection: beforeSelection,
             ),
           ),
         ),
@@ -118,6 +126,8 @@ class CinemaTracksPanel extends StatefulWidget {
     this.automation,
     this.autoSync,
     this.onSubtitleApplied,
+    this.onSelection,
+    this.beforeSelection,
   });
   final Player player;
   final CinemaStore store;
@@ -127,6 +137,8 @@ class CinemaTracksPanel extends StatefulWidget {
   final int? episodeNumber;
   final CinemaSeasonSubtitleController? automation;
   final CinemaSubtitleAutoSync? autoSync;
+  final ValueChanged<CinemaPlaybackPreferences>? onSelection;
+  final Future<void> Function(bool subtitle)? beforeSelection;
   final Future<void> Function(CinemaOnlineSubtitleSelection selection)?
   onSubtitleApplied;
   @override
@@ -183,10 +195,46 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
     }
   }
 
+  Future<void> _selectNativeAudio(AudioTrack track) async {
+    await widget.beforeSelection?.call(false);
+    await widget.player.setAudioTrack(track);
+    final player = widget.player;
+    final choice = CinemaTrackPreference.describe(
+      language: track.language,
+      label: track.title,
+      role: player is CinemaTVNativePlayer
+          ? player.trackRole('audio', track.id)
+          : null,
+    );
+    widget.onSelection?.call(
+      CinemaPlaybackPreferences(
+        audio: choice ?? const CinemaTrackPreference(mode: 'auto'),
+      ),
+    );
+  }
+
   Future<void> _selectNativeSubtitle(SubtitleTrack track) async {
+    await widget.beforeSelection?.call(true);
     widget.automation?.beginManualSelection();
     await widget.player.setSubtitleTrack(track);
     final session = cinemaExternalSubtitleState(widget.player);
+    final player = widget.player;
+    final choice = track.id == 'no'
+        ? const CinemaTrackPreference(mode: 'off')
+        : CinemaTrackPreference.describe(
+            language: track.language,
+            label: track.uri || track.data || session.ownsTrack(track)
+                ? null
+                : track.title,
+            role: player is CinemaTVNativePlayer
+                ? player.trackRole('subtitle', track.id)
+                : null,
+          );
+    widget.onSelection?.call(
+      CinemaPlaybackPreferences(
+        subtitle: choice ?? const CinemaTrackPreference(mode: 'auto'),
+      ),
+    );
     if (!session.ownsTrack(track)) {
       if (widget.automation != null) {
         await widget.automation!.rememberNativeSelection(track);
@@ -209,6 +257,7 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
         throw const FormatException('字幕文件过大');
       }
       widget.automation?.beginManualSelection();
+      await widget.beforeSelection?.call(true);
       final text = CinemaOnlineSubtitles.decodeSubtitle(
         await file.readAsBytes(),
       );
@@ -217,6 +266,11 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
         text,
         title: files.files.single.name,
         language: 'und',
+      );
+      widget.onSelection?.call(
+        const CinemaPlaybackPreferences(
+          subtitle: CinemaTrackPreference(mode: 'auto'),
+        ),
       );
       await widget.automation?.rememberCurrent();
     });
@@ -253,6 +307,7 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
     field.dispose();
     if (url == null || !mounted) return;
     await _act(() async {
+      await widget.beforeSelection?.call(true);
       final client = CinemaOnlineSubtitles();
       widget.automation?.beginManualSelection();
       try {
@@ -271,6 +326,11 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
               : '链接字幕',
           language: 'und',
         );
+        widget.onSelection?.call(
+          const CinemaPlaybackPreferences(
+            subtitle: CinemaTrackPreference(mode: 'auto'),
+          ),
+        );
         await widget.automation?.rememberCurrent();
       } finally {
         client.close();
@@ -279,12 +339,23 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
   }
 
   Future<void> _language(String key, String value) async {
+    final subtitle = key == 'subtitleLanguage';
+    await widget.beforeSelection?.call(subtitle);
     final raw = widget.store.extras['trackPreferences'];
     await widget.store.setExtra('trackPreferences', {
       if (raw is Map) ...Map<String, dynamic>.from(raw),
       key: value,
     });
     await applyCinemaTrackPreferences(widget.player, widget.store);
+    final choice =
+        CinemaTrackPreference.describe(language: value) ??
+        const CinemaTrackPreference(mode: 'auto');
+    widget.onSelection?.call(
+      CinemaPlaybackPreferences(
+        audio: subtitle ? null : choice,
+        subtitle: subtitle ? choice : null,
+      ),
+    );
   }
 
   Widget _languages(String key, String label) {
@@ -515,6 +586,8 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
                             episodeName: widget.episodeName,
                             episodeNumber: widget.episodeNumber,
                             onApplied: widget.onSubtitleApplied,
+                            beforeApply: () async =>
+                                widget.beforeSelection?.call(true),
                           );
                         },
                   icon: const Icon(Icons.search, size: 18),
@@ -636,9 +709,7 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
                 ? '关闭音轨'
                 : '${track.title ?? '音轨 ${track.id}'} · ${track.language ?? ''} · ${track.codec ?? ''}',
           ),
-          onTap: _busy
-              ? null
-              : () => _act(() => widget.player.setAudioTrack(track)),
+          onTap: _busy ? null : () => _act(() => _selectNativeAudio(track)),
         ),
       const SizedBox(height: 16),
       _languages('audioLanguage', '音轨默认语言'),
@@ -873,6 +944,8 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
                       episodeName: widget.episodeName,
                       episodeNumber: widget.episodeNumber,
                       onApplied: widget.onSubtitleApplied,
+                      beforeApply: () async =>
+                          widget.beforeSelection?.call(true),
                     );
                     if (mounted) setState(() {});
                   },

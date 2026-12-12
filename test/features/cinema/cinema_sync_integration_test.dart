@@ -732,7 +732,9 @@ void main() {
         isTrue,
       );
       await a.detachPlayback(owner);
-      await _eventually(() => b.peers.single.media == null);
+      await _eventually(
+        () => b.peers.length == 1 && b.peers.single.media == null,
+      );
       expect(a.session.connected, isTrue);
       expect(a.isPaired, isTrue);
       final nextOwner = _bind(a, player);
@@ -741,11 +743,17 @@ void main() {
       await a.detachPlayback(
         owner,
       ); // A late old-player dispose cannot unbind its replacement.
-      await _eventually(() => b.peers.single.media?.episodeName == '第02集');
+      await _eventually(
+        () =>
+            b.peers.length == 1 && b.peers.single.media?.episodeName == '第02集',
+      );
       await a.session
           .disconnect(); // Simulate a dropped connection; pairing is retained.
       await _eventually(() => a.session.connected);
-      await _eventually(() => b.peers.single.media?.episodeName == '第02集');
+      await _eventually(
+        () =>
+            b.peers.length == 1 && b.peers.single.media?.episodeName == '第02集',
+      );
       a.dispose();
       await _eventually(() => server.peers.every((p) => p.name != 'Alice'));
       restarted = _coordinator(aFile);

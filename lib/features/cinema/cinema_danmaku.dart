@@ -253,6 +253,8 @@ class CinemaDanmakuController extends ChangeNotifier {
     this.store,
     String mediaIdentity, {
     this.autoQuery,
+    List<String>? initialSources,
+    this.onSelectedSources,
     this.offlineDirectory,
     this.backfillOffline = false,
     this.checkOfflineConnectivity,
@@ -265,7 +267,7 @@ class CinemaDanmakuController extends ChangeNotifier {
         ? store.extras['cinemaDanmakuEnabled'] == true
         : store.extras['danmakuAutoMatch'] != false;
     _selectedSources = cinemaDanmakuSourcesFrom(
-      store.extras[cinemaDanmakuSourcesPreference],
+      initialSources ?? store.extras[cinemaDanmakuSourcesPreference],
     );
     if (NakuDevice.isTV) fontSize = 28;
     final style = store.extras['cinemaDanmakuStyle'];
@@ -296,6 +298,7 @@ class CinemaDanmakuController extends ChangeNotifier {
   final Player player;
   final CinemaStore store;
   final String? offlineDirectory;
+  final ValueChanged<List<String>>? onSelectedSources;
   final bool backfillOffline;
   final Future<bool> Function()? checkOfflineConnectivity;
   CancelToken? _offlineCapture;
@@ -402,6 +405,7 @@ class CinemaDanmakuController extends ChangeNotifier {
     await ready;
     if (_closed) return;
     final next = ids.where(cinemaSelectableDanmakuSources.containsKey).toSet();
+    onSelectedSources?.call(next.toList());
     if (setEquals(next, _selectedSources)) return;
     final revision = ++_sourcePreferenceRevision;
     final timeline = _timeline;

@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_android_nas.dart';
 import 'cinema_models.dart';
+import 'cinema_playback_preferences.dart';
 import 'cinema_nas_media.dart';
 
 /// Reject stale, cross-account and replayed commands after authenticated decryption.
@@ -117,7 +118,15 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
   String _discoveryNamespace = '';
   final _tickets = CinemaCastTicketCache();
   int _generation = 0;
-  Future<void> Function(CinemaTitle, CinemaSource, int, int, int)? onPlay;
+  Future<void> Function(
+    CinemaTitle,
+    CinemaSource,
+    int,
+    int,
+    int, [
+    CinemaPlaybackPreferences?,
+  ])?
+  onPlay;
   String _randomHex() => List.generate(
     16,
     (_) => _random.nextInt(256).toRadixString(16).padLeft(2, '0'),
@@ -308,7 +317,16 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
       response.statusCode = 200;
       response.bufferOutput = false;
       response.write(frame == null ? 'accepted' : 'accepted\n');
-      unawaited(onPlay!(title, source, road, episode, position));
+      unawaited(
+        onPlay!(
+          title,
+          source,
+          road,
+          episode,
+          position,
+          CinemaPlaybackPreferences.parse(data['playbackPreferences']),
+        ),
+      );
       if (frame != null) {
         await response.flush();
         response.write(await frame ? 'first-frame\n' : 'unconfirmed\n');
@@ -360,6 +378,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     int road,
     int episode,
     int position, {
+    CinemaPlaybackPreferences? preferences,
     void Function()? onAccepted,
   }) async {
     final current = await _nas.call('currentSession'),
@@ -381,6 +400,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
         'road': road,
         'episode': episode,
         'position': position,
+        if (preferences != null) 'playbackPreferences': preferences.toJson(),
         'frameReceipt': true,
       }),
     });
@@ -435,6 +455,7 @@ Future<void> showCinemaCast(
   int road = 0,
   int episode = 0,
   int position = 0,
+  CinemaPlaybackPreferences? preferences,
 }) async {
   final cast = CinemaLanCast.instance;
   try {
@@ -487,9 +508,11 @@ Future<void> showCinemaCast(
                                 road,
                                 episode,
                                 position,
+                                preferences: preferences,
                                 onAccepted: () {
                                   if (!context.mounted ||
-                                      ModalRoute.of(context)?.isCurrent != true) {
+                                      ModalRoute.of(context)?.isCurrent !=
+                                          true) {
                                     return;
                                   }
                                   Navigator.pop(context);

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'cinema_store.dart';
+import 'cinema_playback_preferences.dart';
 import 'cinema_tv_auxiliary.dart';
 import 'cinema_tv_native_player.dart';
 
@@ -82,6 +83,8 @@ Future<void> showCinemaTVAudioTracks(
   required CinemaStore store,
   required bool originalPlayback,
   required String workLanguage,
+  ValueChanged<CinemaTrackPreference>? onSelected,
+  Future<void> Function()? beforeSelect,
 }) => showCinemaTVPanel<void>(
   context,
   title: '音轨',
@@ -90,6 +93,8 @@ Future<void> showCinemaTVAudioTracks(
     store: store,
     originalPlayback: originalPlayback,
     workLanguage: workLanguage,
+    onSelected: onSelected,
+    beforeSelect: beforeSelect,
   ),
 );
 
@@ -100,12 +105,16 @@ class CinemaTVAudioTracksPanel extends StatefulWidget {
     required this.store,
     required this.originalPlayback,
     required this.workLanguage,
+    this.onSelected,
+    this.beforeSelect,
   });
 
   final Player player;
   final CinemaStore store;
   final bool originalPlayback;
   final String workLanguage;
+  final ValueChanged<CinemaTrackPreference>? onSelected;
+  final Future<void> Function()? beforeSelect;
 
   @override
   State<CinemaTVAudioTracksPanel> createState() =>
@@ -129,6 +138,23 @@ class _CinemaTVAudioTracksPanelState extends State<CinemaTVAudioTracksPanel> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+
+  Future<void> _select(AudioTrack track) async {
+    final native = widget.player;
+    final onSelected = widget.onSelected;
+    final selected = track.id == 'auto'
+        ? const CinemaTrackPreference(mode: 'auto')
+        : CinemaTrackPreference.describe(
+            language: track.language,
+            label: track.title,
+            role: native is CinemaTVNativePlayer
+                ? native.trackRole('audio', track.id)
+                : null,
+          );
+    await widget.beforeSelect?.call();
+    await native.setAudioTrack(track);
+    onSelected?.call(selected ?? const CinemaTrackPreference(mode: 'auto'));
   }
 
   Future<void> _changeDefault() async {
@@ -201,8 +227,7 @@ class _CinemaTVAudioTracksPanelState extends State<CinemaTVAudioTracksPanel> {
               key: const ValueKey('tv-audio-auto'),
               label: '自动选择',
               autofocus: !active,
-              onPressed: () =>
-                  _act(() => widget.player.setAudioTrack(AudioTrack.auto())),
+              onPressed: () => _act(() => _select(AudioTrack.auto())),
             ),
             CinemaTVAuxiliaryAction(
               key: const ValueKey('tv-audio-language'),
@@ -261,9 +286,7 @@ class _CinemaTVAudioTracksPanelState extends State<CinemaTVAudioTracksPanel> {
         subtitle: details.isEmpty ? null : details.join(' · '),
         selected: selected,
         autofocus: selected && supported,
-        onPressed: supported
-            ? () => _act(() => widget.player.setAudioTrack(track))
-            : null,
+        onPressed: supported ? () => _act(() => _select(track)) : null,
       ),
     );
   }

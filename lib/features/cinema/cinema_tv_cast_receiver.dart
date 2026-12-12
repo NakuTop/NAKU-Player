@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'cinema_models.dart';
+import 'cinema_playback_preferences.dart';
 import 'cinema_nas_media.dart';
 
 typedef CinemaTVCastConfirmation =
@@ -18,6 +19,7 @@ typedef CinemaTVCastPlayback =
       int routeIndex,
       int episodeIndex,
       int positionSeconds,
+      CinemaPlaybackPreferences? preferences,
     );
 
 /// Playback dispatch after CinemaLanCast's authenticated decryption and replay
@@ -98,8 +100,9 @@ class CinemaTVCastReceiver {
     CinemaSource source,
     int routeIndex,
     int episodeIndex,
-    int positionSeconds,
-  ) async {
+    int positionSeconds, [
+    CinemaPlaybackPreferences? preferences,
+  ]) async {
     if (_promptPending || !_active()) return;
     _promptPending = true;
     var accepted = false;
@@ -134,7 +137,14 @@ class CinemaTVCastReceiver {
     // Future for a player route. A whole movie must not block the next prompt.
     try {
       await Future<void>.sync(
-        () => play(title, source, routeIndex, episodeIndex, positionSeconds),
+        () => play(
+          title,
+          source,
+          routeIndex,
+          episodeIndex,
+          positionSeconds,
+          preferences,
+        ),
       );
     } catch (_) {
       // The host player owns visible playback errors and retry behavior.

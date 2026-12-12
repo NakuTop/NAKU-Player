@@ -1,4 +1,5 @@
 import 'cinema_playback_cut.dart';
+import 'cinema_playback_preferences.dart';
 import 'dart:async';
 import 'package:kazumi/services/storage/personal_defaults.dart';
 import 'dart:convert';
@@ -650,6 +651,7 @@ class CinemaStore extends ChangeNotifier {
     required int positionSeconds,
     int durationSeconds = 0,
     CinemaContentAnchor? contentAnchor,
+    CinemaPlaybackPreferences? playbackPreferences,
     Iterable<CinemaTitle> variants = const [],
   }) async {
     await _ready();
@@ -674,6 +676,12 @@ class CinemaStore extends ChangeNotifier {
         for (final v in [record.title, ...record.variants]) v.key: v,
       for (final v in variants) v.key: v,
     }..remove(title.key);
+    final previousPreferences = previous
+        .map(
+          (doc) => CinemaPlaybackPreferences.parse(doc['playbackPreferences']),
+        )
+        .nonNulls
+        .firstOrNull;
     final item = CinemaHistory(
       variants: known.values
           .take(32)
@@ -685,6 +693,10 @@ class CinemaStore extends ChangeNotifier {
       positionSeconds: positionSeconds,
       durationSeconds: durationSeconds,
       contentAnchor: contentAnchor,
+      playbackPreferences: playbackPreferences == null
+          ? previousPreferences
+          : previousPreferences?.merge(playbackPreferences) ??
+                playbackPreferences,
       updatedAt: DateTime.now().toUtc(),
     );
     final sameSource =

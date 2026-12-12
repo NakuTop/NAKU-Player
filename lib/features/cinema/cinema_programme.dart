@@ -49,8 +49,9 @@ class CinemaProgramme {
         DateTime.now().difference(recent.fetched) <
             (recent.partial
                 ? const Duration(seconds: 15)
-                : const Duration(minutes: 5)))
+                : const Duration(minutes: 5))) {
       return recent.latest;
+    }
     return _pending.putIfAbsent(key, () async {
       try {
         final response = await _client.getUri<Object?>(
@@ -75,8 +76,9 @@ class CinemaProgramme {
         }
         final partial = result['partial'] == true;
         if (partial) latest ??= cached(title);
-        if (_cache.length >= 128 && !_cache.containsKey(key))
+        if (_cache.length >= 128 && !_cache.containsKey(key)) {
           _cache.remove(_cache.keys.first);
+        }
         _cache[key] = (
           fetched: DateTime.now(),
           latest: latest,
@@ -121,8 +123,9 @@ class _CinemaProgrammeBadgeState extends State<CinemaProgrammeBadge> {
     super.didUpdateWidget(old);
     if (old.title.key != widget.title.key ||
         old.title.title != widget.title.title ||
-        old.title.year != widget.title.year)
+        old.title.year != widget.title.year) {
       _schedule();
+    }
   }
 
   void _schedule([int retries = 1]) {
@@ -145,8 +148,9 @@ class _CinemaProgrammeBadgeState extends State<CinemaProgrammeBadge> {
               await CinemaProgramme.instance.read(title);
               if (!current()) return;
               setState(() {});
-              if (retries > 0 && CinemaProgramme.instance.needsRetry(title))
+              if (retries > 0 && CinemaProgramme.instance.needsRetry(title)) {
                 _schedule(0);
+              }
             })
             .catchError((Object _) {});
       },

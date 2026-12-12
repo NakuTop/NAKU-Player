@@ -408,7 +408,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       AppLifecycleState.resumed),
           wakeScreensaver: () async =>
               CinemaTVApplication.maybeOf(context)?.dismissScreensaver(),
-          play: (title, source, road, episode, position) {
+          play: (title, source, road, episode, position, preferences) {
             if (!mounted) return;
             final homeRoute = ModalRoute.of(context);
             if (homeRoute != null) {
@@ -433,6 +433,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                         episodeIndex: episode,
                         initialPositionSeconds: position,
                         castHandoff: true,
+                        initialPlaybackPreferences: preferences,
                         // The phone has already selected this route. Open it
                         // immediately; probing first would delay LAN handoff.
                         autoSelectBestRoute: false,
@@ -450,7 +451,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         );
         cast.onPlay = _tvCastReceiver!.receive;
       } else {
-        cast.onPlay = (title, source, road, episode, position) async {
+        cast.onPlay = (title, source, road, episode, position, [preferences]) async {
           if (!mounted) return;
           final homeRoute = ModalRoute.of(context);
           final accepted = homeRoute?.isCurrent == true
@@ -494,6 +495,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   episodeIndex: episode,
                   initialPositionSeconds: position,
                   castHandoff: true,
+                  initialPlaybackPreferences: preferences,
                   autoSelectBestRoute: false,
                   manualRouteSelection: true,
                 ),
@@ -7104,6 +7106,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
               title: title,
               source: source,
               road: route,
+              episode: target.episodeIndex,
+              preferences: saved?.playbackPreferences,
             ),
             icon: const Icon(Icons.cast, size: 20),
           ),

@@ -1,6 +1,7 @@
 import 'package:html/parser.dart' as html;
 import 'cinema_media_identity.dart';
 import 'cinema_playback_cut.dart';
+import 'cinema_playback_preferences.dart';
 
 enum CinemaSourceKind { maccms, kazumi, direct }
 
@@ -555,6 +556,7 @@ class CinemaHistory {
     required this.positionSeconds,
     this.durationSeconds = 0,
     this.contentAnchor,
+    this.playbackPreferences,
     this.variants = const [],
     required this.updatedAt,
   });
@@ -564,6 +566,7 @@ class CinemaHistory {
   final int positionSeconds;
   final int durationSeconds;
   final CinemaContentAnchor? contentAnchor;
+  final CinemaPlaybackPreferences? playbackPreferences;
   final List<CinemaTitle> variants;
   final DateTime updatedAt;
   Map<String, dynamic> toJson() => {
@@ -588,6 +591,8 @@ class CinemaHistory {
     'positionSeconds': positionSeconds,
     'durationSeconds': durationSeconds,
     if (contentAnchor != null) 'contentAnchor': contentAnchor!.toJson(),
+    if (playbackPreferences != null)
+      'playbackPreferences': playbackPreferences!.toJson(),
     'updatedAt': updatedAt.toIso8601String(),
   };
   factory CinemaHistory.fromJson(
@@ -620,6 +625,9 @@ class CinemaHistory {
       positionSeconds: intValue(json['positionSeconds']),
       durationSeconds: intValue(json['durationSeconds']),
       contentAnchor: CinemaContentAnchor.parse(json['contentAnchor']),
+      playbackPreferences: CinemaPlaybackPreferences.parse(
+        json['playbackPreferences'],
+      ),
       updatedAt:
           DateTime.tryParse(textValue(json['updatedAt'])) ??
           DateTime.fromMillisecondsSinceEpoch(0),

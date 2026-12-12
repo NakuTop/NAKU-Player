@@ -506,6 +506,13 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     val format = group.getTrackFormat(i)
                     rows.add(mapOf("id" to "$groupIndex:$i", "type" to type,
                         "label" to format.label, "language" to format.language,
+                        "role" to when {
+                            (format.roleFlags and C.ROLE_FLAG_COMMENTARY) != 0 -> "commentary"
+                            (format.roleFlags and C.ROLE_FLAG_DESCRIBES_VIDEO) != 0 -> "description"
+                            (format.selectionFlags and C.SELECTION_FLAG_FORCED) != 0 -> "forced"
+                            (format.roleFlags and (C.ROLE_FLAG_CAPTION or C.ROLE_FLAG_TRANSCRIBES_DIALOG)) != 0 -> "sdh"
+                            else -> null
+                        },
                         "codec" to format.sampleMimeType, "width" to format.width,
                         "height" to format.height, "channels" to format.channelCount,
                         "supported" to group.isTrackSupported(i),
@@ -542,7 +549,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 require(group.type == trackType)
                 val index = pair[1].toInt()
                 require(index in 0 until group.length)
-                if (trackType == C.TRACK_TYPE_AUDIO) require(group.isTrackSupported(index))
+                if (trackType != C.TRACK_TYPE_VIDEO) require(group.isTrackSupported(index))
                 builder.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
             }
             player.trackSelectionParameters = builder.build()

@@ -92,11 +92,17 @@ void main() {
     store.dispose();
     await dir.delete(recursive: true);
   });
-  CinemaDanmakuController make(String key) {
+  CinemaDanmakuController make(
+    String key, {
+    List<String>? initial,
+    void Function(List<String>)? changed,
+  }) {
     final controller = CinemaDanmakuController(
       _Player(backend),
       store,
       key,
+      initialSources: initial,
+      onSelectedSources: changed,
       autoQuery: const CinemaLogvarQuery(title: '测试剧集', series: true),
       directClientFactory: () => CinemaMultiSourceDanmakuClient(
         sourceFactory: (id) => _Source(id, calls),
@@ -106,6 +112,25 @@ void main() {
     return controller;
   }
 
+  test(
+    'an incoming source selection stays local until explicitly edited',
+    () async {
+      await store.setExtra(cinemaDanmakuSourcesPreference, ['youku']);
+      final changes = <List<String>>[];
+      final c = make(
+        'handoff',
+        initial: ['renren', 'aiyifan'],
+        changed: changes.add,
+      );
+      await c.ready;
+      expect(c.selectedSources, {'renren', 'aiyifan'});
+      expect(changes, isEmpty);
+      expect(store.extras[cinemaDanmakuSourcesPreference], ['youku']);
+      await c.setSelectedSources({});
+      expect(changes, [<String>[]]);
+      expect(store.extras[cinemaDanmakuSourcesPreference], isEmpty);
+    },
+  );
   test(
     'both overseas selections are merged and persisted; deselect/reselect reuses matches',
     () async {

@@ -1290,6 +1290,7 @@ Future<void> showCinemaOnlineSubtitles(
   String episodeName = '',
   int? episodeNumber,
   Future<void> Function(CinemaOnlineSubtitleSelection selection)? onApplied,
+  Future<void> Function()? beforeApply,
 }) async {
   try {
     await player.pause();
@@ -1316,6 +1317,7 @@ Future<void> showCinemaOnlineSubtitles(
         episodeName: episodeName,
         episodeNumber: episodeNumber,
         onApplied: onApplied,
+        beforeApply: beforeApply,
       ),
     );
     return;
@@ -1341,6 +1343,7 @@ Future<void> showCinemaOnlineSubtitles(
               episodeName: episodeName,
               episodeNumber: episodeNumber,
               onApplied: onApplied,
+              beforeApply: beforeApply,
             ),
           ),
         ),
@@ -1361,6 +1364,7 @@ class CinemaOnlineSubtitlesPanel extends StatefulWidget {
     this.episodeName = '',
     this.episodeNumber,
     this.onApplied,
+    this.beforeApply,
   });
   final Player player;
   final String title, imdbId, year;
@@ -1369,6 +1373,7 @@ class CinemaOnlineSubtitlesPanel extends StatefulWidget {
   final CinemaOnlineSubtitles? client;
   final Future<void> Function(CinemaOnlineSubtitleSelection selection)?
   onApplied;
+  final Future<void> Function()? beforeApply;
   @override
   State<CinemaOnlineSubtitlesPanel> createState() =>
       _CinemaOnlineSubtitlesPanelState();
@@ -1591,6 +1596,8 @@ class _CinemaOnlineSubtitlesPanelState
         '${row['url']}',
         archiveEntry: row['archiveEntry'] as String?,
       );
+      if (!mounted) return;
+      await widget.beforeApply?.call();
       if (!mounted) return;
       await applyCinemaExternalSubtitle(
         widget.player,

@@ -21,19 +21,21 @@ final _filmAliasIndex = () {
   return result;
 }();
 
-typedef _Film = MapEntry<String, (String, String, List<String>)>;
-_Film? cinemaFilmForAlias(String query) {
+typedef CinemaIndexedFilm = MapEntry<String, (String, String, List<String>)>;
+CinemaIndexedFilm? cinemaFilmForAlias(String query) {
   final subject = _filmAliasIndex[cinemaPunctuationKey(query)];
   final film = cinemaPublicFilms[subject];
   return subject == null || film == null ? null : MapEntry(subject, film);
 }
 
-bool cinemaMatchesIndexedFilm(CinemaTitle title, _Film? film) {
-  if (film == null || !RegExp(r'电影|電影|片$').hasMatch(title.category))
+bool cinemaMatchesIndexedFilm(CinemaTitle title, CinemaIndexedFilm? film) {
+  if (film == null || !RegExp(r'电影|電影|片$').hasMatch(title.category)) {
     return false;
+  }
   if (title.imdbId.isNotEmpty && title.imdbId != film.value.$1 ||
-      title.doubanId.isNotEmpty && title.doubanId != film.key)
+      title.doubanId.isNotEmpty && title.doubanId != film.key) {
     return false;
+  }
   return (title.year == film.value.$2 ||
           title.imdbId == film.value.$1 ||
           title.doubanId == film.key) &&

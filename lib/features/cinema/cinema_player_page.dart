@@ -78,6 +78,7 @@ import 'package:kazumi/services/video_source/video_source_service.dart';
 import 'package:kazumi/services/video_source/webview_video_source_service.dart';
 
 import 'cinema_models.dart';
+import 'cinema_playback_preferences.dart';
 import 'cinema_ratings.dart';
 import 'cinema_ratings_panel.dart';
 import 'cinema_douban_reviews.dart';
@@ -328,6 +329,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.initialPositionSeconds,
     this.resumeHistory,
     this.castHandoff = false,
+    this.initialPlaybackPreferences,
     this.mediaProbe,
     this.mediaCache,
     this.autoSelectBestRoute,
@@ -360,6 +362,7 @@ class CinemaPlayerPage extends StatefulWidget {
   final int? initialPositionSeconds;
   final CinemaHistory? resumeHistory;
   final bool castHandoff;
+  final CinemaPlaybackPreferences? initialPlaybackPreferences;
   @visibleForTesting
   final CinemaMediaProbe? mediaProbe;
   @visibleForTesting
@@ -558,6 +561,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       road: selection.road,
       episode: selection.episode,
       position: _playback?.position.inSeconds ?? 0,
+      preferences: _playback?.playbackPreferences,
     );
   }
 
@@ -881,6 +885,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   final Set<String> _detailAttempts = {};
   CinemaPlaybackCandidate? _failoverAnchor;
   _CinemaPlayback? _playback;
+  CinemaPlaybackPreferences? _sessionPlaybackPreferences;
   final _recovery = CinemaPlaybackRecovery();
   bool _savedAddressChecked = false;
   int? _refreshingAddressGeneration;
@@ -2201,7 +2206,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       duration: current.duration.inSeconds,
       completed: current.completed,
     );
-    if (current.persistedProgress == progress) return;
+    final revision = current.preferenceRevision;
+    if (current.persistedProgress == progress &&
+        current.persistedPreferenceRevision == revision) {
+      return;
+    }
     try {
       await widget.store.recordProgress(
         title: current.title,
@@ -2210,9 +2219,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         episodeIndex: current.episodeIndex,
         positionSeconds: progress.position,
         durationSeconds: progress.duration,
+        playbackPreferences: current.playbackPreferences,
         contentAnchor: current.cacheSession?.playbackCut?.anchorAt(current.position),
       );
       current.persistedProgress = progress;
+      current.persistedPreferenceRevision = revision;
       if (mounted && _historyError != null) {
         setState(() => _historyError = null);
       }
@@ -2571,6 +2582,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             !NakuDevice.isTV &&
             widget.createPlayer == null,
       );
+      final savedPreferences =
+          widget.resumeHistory?.playbackPreferences ??
+          widget.store.historyForWork(selectedTitle)?.playbackPreferences;
+      final incoming = widget.initialPlaybackPreferences;
+      _sessionPlaybackPreferences ??= incoming == null
+          ? savedPreferences
+          : (savedPreferences?.merge(incoming) ?? incoming);
+      candidate.playbackPreferences = _sessionPlaybackPreferences;
+      candidate.pendingAudio = _sessionPlaybackPreferences?.audio;
+      candidate.pendingSubtitle = _sessionPlaybackPreferences?.subtitle;
       candidate.keyboardTransport = CinemaKeyboardTransport(
         player: candidate.player,
         skipSeconds: _preferences.arrowSkipSeconds,
@@ -2622,6 +2643,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           candidate.player,
           widget.store,
           '${selectedTitle.key}|${episode.url}',
+          initialSources: candidate.playbackPreferences?.danmakuSources,
+          onSelectedSources: (sources) => _rememberPlaybackPreferences(candidate,
+            CinemaPlaybackPreferences(danmakuSources: sources)),
           backfillOffline: Platform.isMacOS && localFile != null,
           offlineDirectory: localFile == null
               ? null
@@ -3566,6 +3590,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       year: _title.year,
       liveSubtitles: playback.liveSubtitles,
       automation: playback.subtitles,
+      beforeSelection: (subtitle) => _beforeTrackSelection(playback, subtitle),
+      onSelection: (selected) => _rememberPlaybackPreferences(playback, selected),
       autoSync: playback.subtitleAutoSync,
       category: _title.category,
       episodeName: _subtitleEpisodeName,
@@ -3595,6 +3621,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     CinemaOnlineSubtitleSelection selection,
   ) async {
     if (!mounted || _closing || !identical(_playback, playback)) return;
+    await _beforeTrackSelection(playback, true);
+    final descriptor = CinemaTrackPreference.describe(
+      language: selection.row['lang']?.toString(),
+    );
+    _rememberPlaybackPreferences(
+      playback,
+      CinemaPlaybackPreferences(
+        subtitle: descriptor ?? const CinemaTrackPreference(mode: 'auto'),
+      ),
+    );
     await playback.subtitles?.remember(selection);
   }
 
@@ -3612,6 +3648,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       episodeName: _subtitleEpisodeName,
       episodeNumber: _episodeIndex + 1,
       onApplied: (selection) => _rememberSubtitle(playback, selection),
+      beforeApply: () => _beforeTrackSelection(playback, true),
     );
   }
 
@@ -3622,6 +3659,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.player,
       widget.store,
       '${_title.key}|${_episode?.url ?? ''}',
+      initialSources: playback.playbackPreferences?.danmakuSources,
+      onSelectedSources: (sources) => _rememberPlaybackPreferences(playback,
+        CinemaPlaybackPreferences(danmakuSources: sources)),
       autoQuery: CinemaLogvarQuery.parse(
         _title.title,
         category: _title.category,
@@ -4010,6 +4050,134 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               .elementAtOrNull(_episodeIndex)
               ?.url;
 
+  Future<void> _beforeTrackSelection(
+    _CinemaPlayback playback,
+    bool subtitle,
+  ) async {
+    if (subtitle) {
+      playback.pendingSubtitle = null;
+    } else {
+      playback.pendingAudio = null;
+    }
+    await playback.trackRestore;
+  }
+
+  void _rememberPlaybackPreferences(
+    _CinemaPlayback playback,
+    CinemaPlaybackPreferences choice,
+  ) {
+    if (!identical(_playback, playback) || !_isCurrent(playback.generation)) {
+      return;
+    }
+    if (choice.audio != null) playback.pendingAudio = null;
+    if (choice.subtitle != null) playback.pendingSubtitle = null;
+    playback.playbackPreferences =
+        playback.playbackPreferences?.merge(choice) ?? choice;
+    _sessionPlaybackPreferences = playback.playbackPreferences;
+    playback.preferenceRevision++;
+    unawaited(_persistProgress(playback));
+  }
+
+  void _restorePlaybackTracks(_CinemaPlayback playback) {
+    if (!playback.ready ||
+        !identical(_playback, playback) ||
+        !_isCurrent(playback.generation) ||
+        playback.pendingAudio == null && playback.pendingSubtitle == null) {
+      return;
+    }
+    if (playback.trackRestore != null) {
+      playback.recheckTracks = true;
+      return;
+    }
+    playback.trackRestore = _applyPlaybackTracks(playback).whenComplete(() {
+      playback.trackRestore = null;
+      if (playback.recheckTracks) {
+        playback.recheckTracks = false;
+        _restorePlaybackTracks(playback);
+      }
+    });
+  }
+
+  Future<void> _applyPlaybackTracks(_CinemaPlayback playback) async {
+    final player = playback.player;
+    final tracks = player.state.tracks;
+    final tv = player is CinemaTVNativePlayer ? player : null;
+    final audio = playback.pendingAudio;
+    bool current() =>
+        identical(_playback, playback) && _isCurrent(playback.generation);
+    if (audio != null && current()) {
+      final available = tracks.audio
+          .where(
+            (t) =>
+                t.id != 'auto' &&
+                t.id != 'no' &&
+                (tv?.supportsAudioTrack(t) ?? true),
+          )
+          .toList();
+      final match = audio.match([
+        for (final t in available)
+          CinemaTrackPreference.describe(
+            language: t.language,
+            label: t.title,
+            role: tv?.trackRole('audio', t.id),
+          ),
+      ]);
+      if (audio.mode == 'auto' || match >= 0) {
+        try {
+          if (match >= 0 &&
+              player.state.track.audio.id != available[match].id) {
+            await player.setAudioTrack(available[match]);
+          }
+          if (identical(playback.pendingAudio, audio)) {
+            playback.pendingAudio = null;
+          }
+        } catch (_) {
+          // A track list can be replaced while the backend applies it.
+        }
+      }
+    }
+    final sub = playback.pendingSubtitle;
+    if (sub == null || !current()) return;
+    final available = player.state.tracks.subtitle
+        .where(
+          (t) =>
+              t.id != 'auto' &&
+              t.id != 'no' &&
+              !t.uri &&
+              !t.data &&
+              (tv?.supportsSubtitleTrack(t) ?? true),
+        )
+        .toList();
+    final match = sub.match([
+      for (final t in available)
+        CinemaTrackPreference.describe(
+          language: t.language,
+          label: t.title,
+          role: tv?.trackRole('subtitle', t.id),
+        ),
+    ]);
+    if (sub.mode == 'track' && match < 0) return;
+    try {
+      if (sub.mode != 'auto') {
+        playback.subtitles?.beginManualSelection();
+        final selected = sub.mode == 'off'
+            ? SubtitleTrack.no()
+            : available[match];
+        // Pin 'off' even when the backend currently has no text track; the
+        // manifest may announce a default caption later.
+        if (sub.mode == 'off' ||
+            player.state.track.subtitle.id != selected.id) {
+          await player.setSubtitleTrack(selected);
+        }
+      }
+      if (identical(playback.pendingSubtitle, sub)) {
+        playback.pendingSubtitle = null;
+      }
+    } catch (_) {
+      // Retain the semantic intent if a later manifest supplies new tracks.
+    }
+  }
+
   void _listenTo(_CinemaPlayback playback, int generation) {
     bool current() => _isCurrent(generation) && identical(_playback, playback);
     void observeFailure(String message) {
@@ -4049,6 +4217,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
 
     playback.subscriptions.addAll([
+      playback.player.stream.tracks.listen((_) => _restorePlaybackTracks(playback)),
       playback.player.stream.log.listen((event) {
         if (playback.useMpvOriginalFrameSignal &&
             event.text.trim() == 'first video frame after restart shown') {
@@ -4540,6 +4709,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.ready = true;
+    _restorePlaybackTracks(playback);
     if (original != null && !playback.firstFrameRendered) {
       _logOriginalDecode(playback, 'video-track-ready');
     }
@@ -7091,6 +7261,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     store: widget.store,
                     originalPlayback: _original != null,
                     workLanguage: playback.title.language,
+                    beforeSelect: () => _beforeTrackSelection(playback, false),
+                    onSelected: (track) => _rememberPlaybackPreferences(
+                      playback, CinemaPlaybackPreferences(audio: track),
+                    ),
                   ),
                   _tvAudioFocus,
                 ),
@@ -9226,6 +9400,11 @@ class _CinemaPlayback {
   final int generation;
   final CinemaPlayerPreferences preferences;
   final Player Function(PlayerConfiguration configuration)? createPlayer;
+  CinemaPlaybackPreferences? playbackPreferences;
+  CinemaTrackPreference? pendingAudio, pendingSubtitle;
+  int preferenceRevision = 0, persistedPreferenceRevision = 0;
+  Future<void>? trackRestore;
+  bool recheckTracks = false;
   late final Player player = _createPlayer();
   late final CinemaHomePodPlayerRoute homepodAudioRoute;
 

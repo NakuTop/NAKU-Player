@@ -54,6 +54,16 @@ class CinemaTVNativePlayer extends PlatformPlayer
   bool supportsAudioTrack(AudioTrack track) =>
       !_unsupportedAudioIds.contains(track.id);
 
+  bool supportsSubtitleTrack(SubtitleTrack track) =>
+      _trackRow('subtitle', track.id)?['supported'] != false;
+
+  Map<Object?, Object?>? _trackRow(String type, String id) => _lastTrackRows
+      ?.where((row) => row['type'] == type && row['id'] == id)
+      .firstOrNull;
+
+  String? trackRole(String type, String id) =>
+      _trackRow(type, id)?['role'] as String?;
+
   Future<void> setPreferredAudioLanguage(String? language) async {
     preferredAudioLanguage = language;
     await _call('audioPreference', {'language': language});
@@ -340,15 +350,16 @@ class CinemaTVNativePlayer extends PlatformPlayer
 
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) async {
-    final selected = state.track.copyWith(subtitle: track);
-    state = state.copyWith(track: selected);
-    trackController.add(selected);
-    // Existing CinemaExternalSubtitleState renders normalized external data
-    // above the SurfaceView; suppress native text to avoid double subtitles.
+    // External text is drawn above the SurfaceView. Announce the new track
+    // only after the native selector accepts it.
     await _call('track', {
       'type': 'subtitle',
       'track': track.data || track.uri ? 'no' : track.id,
     });
+    if (_disposed) return;
+    final selected = state.track.copyWith(subtitle: track);
+    state = state.copyWith(track: selected);
+    trackController.add(selected);
   }
 
   @override
