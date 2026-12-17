@@ -13,7 +13,7 @@
 
 ## 原画起播与续播
 
-电视向同一账号配对的服务器提供解码能力。自动模式结合实测视频编码和尺寸选择直送、转封装、HEVC 或 1080p 转码。卡顿时可以在「播放信息」查看近期供数与掉帧情况，按提示试用其他处理方式。服务器支持复用同一会话、同一媒体的输入，减少切换时的重复连接。
+电视向同一账号配对的服务器提供解码能力。自动模式结合实测视频编码和尺寸选择直送、转封装、HEVC 或 1080p 转码。卡顿时可以在「播放信息」查看近期供数与掉帧情况，按提示试用其他处理方式。备用转封装只复用相同播放位置。恢复播放时，服务器确认同一会话和同一媒体支持分段读取后，可从新位置继续。
 
 电视 4.3.0 搭配 Mini 1.0.6，电视端保留「自动」即可。两端仍兼容旧版。直接输出协商成功才支持复用输入，强制选定的播放模式保持不变。
 
@@ -36,7 +36,7 @@
 
 ```sh
 python3 -B scripts/prepare_mini_ffmpeg.py --output build/mini-ffmpeg
-flutter build macos --release --target=lib/mini_main.dart --build-name=1.0.6 --build-number=7 --dart-define=NAKU_MINI=true
+flutter build macos --release --target=lib/mini_main.dart --build-name=1.0.6 --build-number=8 --dart-define=NAKU_MINI=true
 python3 -B scripts/package_mini.py --app build/macos/Build/Products/Release/NAKUPlayer.app --ffmpeg-dir build/mini-ffmpeg --output-dir build/mini
 ```
 

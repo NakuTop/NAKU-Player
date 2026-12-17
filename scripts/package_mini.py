@@ -22,7 +22,7 @@ IDENTIFIER = "com.nakutop.naku.mini-server"
 SERVER = ROOT / "macos/Runner/Mini.entitlements"
 INHERIT = ROOT / "macos/OriginalMedia/inherit.plist"
 VERSION = "1.0.6"
-BUILD = "7"
+BUILD = "8"
 DMG_NAME = f"NAKU-Mini-Server-{VERSION}.dmg"
 
 
