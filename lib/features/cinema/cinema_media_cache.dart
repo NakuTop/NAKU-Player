@@ -210,6 +210,9 @@ class CinemaCacheSession {
   final Set<CancelToken> _requests = {};
   Timer? _timer;
   DateTime? _lastPrefetchAt;
+  static final _mediaSuffix = RegExp(
+    r'\.(?:ts|m2ts|m4s|m4a|m4v|mp4|cmfv|cmfa|aac|ac3|ec3|mp3|vtt|webvtt)$',
+  );
   Uri register(
     Uri uri, {
     bool manifest = false,
@@ -229,8 +232,12 @@ class CinemaCacheSession {
       _resources[index] = _Resource(uri, manifest, persist, rendition);
       cache._protectionRevision++;
     }
+    // Strict HLS demuxers check segment extensions. Keep a known type only,
+    // never the upstream filename, query string, or an arbitrary extension.
+    final suffix = _mediaSuffix.firstMatch(uri.path.toLowerCase())?[0] ?? '';
+    final name = manifest ? 'stream.m3u8' : 'segment$suffix';
     return Uri.parse(
-      'http://127.0.0.1:${cache._server!.port}/${cache._secret}/$id/$index${manifest ? '/stream.m3u8' : '/segment'}',
+      'http://127.0.0.1:${cache._server!.port}/${cache._secret}/$id/$index/$name',
     );
   }
 

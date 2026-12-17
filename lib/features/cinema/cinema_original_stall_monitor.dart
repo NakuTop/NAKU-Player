@@ -17,6 +17,13 @@ class CinemaOriginalStallMonitor {
   static const _activeSpellMinimum = Duration(seconds: 4);
   static const _starvationRecovery = Duration(seconds: 6);
   static const _healthyBuffer = Duration(seconds: 3);
+  // A TV may show a preview frame before Media3 opens its 3.5 s start
+  // gate. After 6 s of rebuffering it can resume at the normal 2.5 s gate.
+  static const _tvStartBuffer = Duration(milliseconds: 3500);
+  static const _tvResumeBuffer = Duration(milliseconds: 2500);
+  static const _tvRebufferGrace = Duration(seconds: 6);
+  static const _tvStartupGrace = Duration(seconds: 14);
+  static const _growthWindow = Duration(seconds: 4);
   static const _decoderSettle = Duration(seconds: 6);
   static const _frameWindow = Duration(seconds: 2);
   static const _sustainedDecoderPressure = Duration(seconds: 8);
@@ -24,6 +31,8 @@ class CinemaOriginalStallMonitor {
   ({DateTime time, Duration position, int? rendered, int? dropped})? _last;
   DateTime? _starvingSince, _healthySince, _decoderReadySince, _dropSince;
   final _spells = ListQueue<({DateTime start, DateTime end})>();
+  final _tvBuffer = ListQueue<({DateTime time, Duration ahead})>();
+  bool _tvAdvanced = false;
   ({DateTime time, Duration position, int rendered, int dropped})?
   _frameBaseline;
   ({DateTime time, int inputs, int rendered, Duration position})? _frozenVideo;
@@ -33,6 +42,8 @@ class CinemaOriginalStallMonitor {
     _starvingSince = null;
     _healthySince = null;
     _spells.clear();
+    _tvBuffer.clear();
+    _tvAdvanced = false;
     _resetDecoder();
   }
 
@@ -54,6 +65,7 @@ class CinemaOriginalStallMonitor {
     int? decoderInputs,
     double playbackRate = 1,
     double? videoFrameRate,
+    bool television = false,
   }) {
     if (!expectedPlaying) {
       reset();
@@ -96,11 +108,26 @@ class CinemaOriginalStallMonitor {
     final noProgress =
         !videoAdvanced &&
         (last == null || position - last.position <= _minimalProgress);
+    if (television && !_tvAdvanced && !noProgress) {
+      // The initial fill is not evidence of a repeated stall.
+      _tvAdvanced = true;
+      _starvingSince = null;
+      _spells.clear();
+    }
     final starving =
         buffering &&
         noProgress &&
         !wallBuffer.isNegative &&
-        wallBuffer <= _nearlyEmpty;
+        (television ? wallBuffer < _tvStartBuffer : wallBuffer <= _nearlyEmpty);
+    if (television && starving) {
+      _tvBuffer.addLast((time: now, ahead: wallBuffer));
+      while (_tvBuffer.length > 1 &&
+          now.difference(_tvBuffer.elementAt(1).time) >= _growthWindow) {
+        _tvBuffer.removeFirst();
+      }
+    } else {
+      _tvBuffer.clear();
+    }
     // A recovered stream earns a clean slate. Short gaps separated by sustained
     // healthy playback are weaker evidence than persistent rebuffers.
     if (!buffering && !noProgress && wallBuffer >= _healthyBuffer) {
@@ -109,7 +136,8 @@ class CinemaOriginalStallMonitor {
     } else {
       _healthySince = null;
     }
-    if (_sampleStarvation(now, starving, last?.time)) {
+    if (_sampleStarvation(now, starving, last?.time) &&
+        (!television || !_allowTVRefill(now))) {
       reset();
       return OriginalStallReason.starvation;
     }
@@ -151,6 +179,28 @@ class CinemaOriginalStallMonitor {
       return OriginalStallReason.decoder;
     }
     return null;
+  }
+
+  bool _allowTVRefill(DateTime now) {
+    final stalled = now.difference(_starvingSince!);
+    if (stalled < (_tvAdvanced ? _tvRebufferGrace : _tvStartupGrace)) {
+      return true;
+    }
+    final first = _tvBuffer.first;
+    final last = _tvBuffer.last;
+    final gain = last.ahead - first.ahead;
+    final elapsed = last.time.difference(first.time);
+    // Ignore timestamp noise. Require a recent burst, or enough sustained
+    // growth to reach the gate within one more short allowance. A plateau
+    // loses the allowance without resetting the accumulated waiting time.
+    if (gain < const Duration(milliseconds: 250) || elapsed <= Duration.zero) {
+      return false;
+    }
+    final target = _tvAdvanced ? _tvResumeBuffer : _tvStartBuffer;
+    final grace = _tvAdvanced ? const Duration(seconds: 2) : _tvRebufferGrace;
+    return gain * 2 >= elapsed ||
+        last.ahead + gain * (grace.inMicroseconds / elapsed.inMicroseconds) >=
+            target;
   }
 
   bool _sampleStarvation(DateTime now, bool starving, DateTime? lastTime) {

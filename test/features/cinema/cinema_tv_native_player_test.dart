@@ -29,6 +29,98 @@ void main() {
         .setMockMethodCallHandler(channel, null);
   });
 
+  test(
+    'mini HLS translates Media3 positions, seek, buffer and duration',
+    () async {
+      final lengths = <Duration>[];
+      final sub = player.stream.duration.listen(lengths.add);
+      const url = 'http://192.168.1.5/index.m3u8';
+      player.miniOffset = const Duration(minutes: 18);
+      player.miniDuration = const Duration(minutes: 90);
+      await player.open(Media(url, start: const Duration(seconds: 1083)));
+      expect(calls.last.arguments['positionMs'], 3000);
+      expect(player.state.position, const Duration(seconds: 1083));
+      expect(player.state.duration, const Duration(minutes: 90));
+      events.add({
+        'id': player.id,
+        'positionMs': 5000,
+        'durationMs': 18000,
+        'bufferMs': 12000,
+      });
+      events.add({'id': player.id, 'playing': true});
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state.position, const Duration(seconds: 1085));
+      expect(player.state.buffer, const Duration(seconds: 1092));
+      expect(lengths, [const Duration(minutes: 90)]);
+      await player.seek(const Duration(seconds: 1090));
+      expect(calls.last.arguments['positionMs'], 10000);
+      await player.seek(const Duration(seconds: 1050));
+      expect(calls.last.arguments['positionMs'], 0);
+      await sub.cancel();
+    },
+  );
+
+  test(
+    'growing Mini HLS must not count the transcoded prefix as film length',
+    () async {
+      player.miniOffset = const Duration(seconds: 30);
+      await player.open(Media('http://192.168.1.5/index.m3u8'));
+      expect(calls.last.arguments['positionMs'], 0);
+      expect(player.state.position, const Duration(seconds: 30));
+      events.add({'id': player.id, 'durationMs': 20000, 'positionMs': 1000});
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state.duration, Duration.zero);
+      events.add({'id': player.id, 'durationMs': 48000, 'bufferMs': 12500});
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state.duration, Duration.zero);
+      expect(player.state.buffer, const Duration(milliseconds: 42500));
+      events.add({'id': player.id, 'finalWindowMs': 7200000});
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state.duration, const Duration(seconds: 7230));
+      player.miniOffset = null;
+      await player.open(
+        Media(
+          'https://fixture.invalid/file.mp4',
+          start: const Duration(seconds: 31),
+        ),
+      );
+      expect(calls.last.arguments['positionMs'], 31000);
+      events.add({
+        'id': player.id,
+        'mediaEpoch': 2,
+        'positionMs': 32000,
+        'durationMs': 80000,
+        'bufferMs': 36000,
+      });
+      events.add({'id': player.id, 'mediaEpoch': 1, 'positionMs': 2000});
+      await Future<void>.delayed(Duration.zero);
+      expect(player.state.position, const Duration(seconds: 32));
+      expect(player.state.duration, const Duration(seconds: 80));
+      expect(player.state.buffer, const Duration(seconds: 36));
+    },
+  );
+
+  test('zero or stale film length never obscures non-Mini playback', () async {
+    player.miniOffset = Duration.zero;
+    player.miniDuration = Duration.zero;
+    await player.open(Media('http://127.0.0.1:60000/x/index.m3u8'));
+    events.add({
+      'id': player.id,
+      'positionMs': 258000,
+      'durationMs': 286000,
+      'bufferMs': 272000,
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.duration, Duration.zero);
+    expect(player.state.buffer, const Duration(seconds: 272));
+    player.miniOffset = null;
+    player.miniDuration = const Duration(minutes: 102);
+    await player.open(Media('https://fixture.invalid/file.mp4'));
+    events.add({'id': player.id, 'durationMs': 5400000});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.duration, const Duration(minutes: 90));
+  });
+
   test('implements Player without allocating the mpv NativePlayer', () async {
     final Player api = player;
     expect(api.platform, same(player));
@@ -41,27 +133,57 @@ void main() {
     expect(capture.arguments, {'id': player.id, 'format': 'image/png'});
   });
 
+  test(
+    'the original buffer profile is sent only for local peer playback',
+    () async {
+      player.originalPlayback = true;
+      await player.open(Media('http://127.0.0.1:30123/temporary/video.mkv'));
+      expect(calls.last.arguments['originalPlayback'], true);
+      await player.open(Media('https://fixture.invalid/video.mkv'));
+      expect(calls.last.arguments['originalPlayback'], false);
+      player.originalPlayback = false;
+      await player.open(Media('http://127.0.0.1:30123/fallback/video.mp4'));
+      expect(calls.last.arguments['originalPlayback'], false);
+    },
+  );
+
   test('TV rejects retired size, frame and error packets on retry', () async {
     final failures = <String>[];
     final sub = player.stream.error.listen(failures.add);
     final first = player.waitUntilFirstFrameRendered;
     await player.open(Media('https://fixture.invalid/first.mp4'));
-    events.add({'id': player.id, 'mediaEpoch': 1, 'width': 3840,
-      'height': 2160, 'firstFrame': true});
+    events.add({
+      'id': player.id,
+      'mediaEpoch': 1,
+      'width': 3840,
+      'height': 2160,
+      'firstFrame': true,
+    });
     await first;
     await player.open(Media('https://fixture.invalid/next.mp4'));
     final epoch = calls.last.arguments['mediaEpoch'];
     expect(epoch, 2);
     var ready = false;
     unawaited(player.waitUntilFirstFrameRendered.then((_) => ready = true));
-    events.add({'id': player.id, 'mediaEpoch': 1, 'width': 3840,
-      'height': 2160, 'firstFrame': true, 'error': 'old error'});
+    events.add({
+      'id': player.id,
+      'mediaEpoch': 1,
+      'width': 3840,
+      'height': 2160,
+      'firstFrame': true,
+      'error': 'old error',
+    });
     await Future<void>.delayed(Duration.zero);
     expect(player.state.width, 0);
     expect(ready, false);
     expect(failures, isEmpty);
-    events.add({'id': player.id, 'mediaEpoch': epoch, 'width': 1920,
-      'height': 800, 'firstFrame': true});
+    events.add({
+      'id': player.id,
+      'mediaEpoch': epoch,
+      'width': 1920,
+      'height': 800,
+      'firstFrame': true,
+    });
     await player.waitUntilFirstFrameRendered;
     expect(player.state.height, 800);
     expect(ready, true);

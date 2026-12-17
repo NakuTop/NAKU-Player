@@ -406,6 +406,27 @@ bool cinemaSubtitleCandidateMatches(
   return false;
 }
 
+/// Catalogue minutes are only a display estimate. Never use them to detect EOF.
+Duration? cinemaMovieRuntime(String text) {
+  final clock = RegExp(
+    r'^(\d{1,2}):([0-5]\d):([0-5]\d)$',
+  ).firstMatch(text.trim());
+  if (clock != null) {
+    final value = Duration(
+      hours: int.parse(clock[1]!),
+      minutes: int.parse(clock[2]!),
+      seconds: int.parse(clock[3]!),
+    );
+    return value.inMinutes >= 1 && value.inHours < 24 ? value : null;
+  }
+  final minutes = RegExp(
+    r'^(\d{1,3})\s*(?:min(?:ute)?s?\.?|分钟|分鐘|分)?$',
+    caseSensitive: false,
+  ).firstMatch(text.trim());
+  final n = int.tryParse(minutes?[1] ?? '') ?? 0;
+  return n > 0 ? Duration(minutes: n) : null;
+}
+
 class CinemaOnlineSubtitles {
   CinemaOnlineSubtitles({Dio? dio, this.useFallbackCatalog = true})
     : _dio = dio ?? _createDio();
@@ -541,6 +562,96 @@ class CinemaOnlineSubtitles {
     }
   }
 
+  List<String> _originalTitles = const [];
+
+  void useOriginalTitles(Iterable<String> names) {
+    _originalTitles = names
+        .map((s) => s.trim())
+        .where(
+          (s) =>
+              s.isNotEmpty &&
+              s.length <= 160 &&
+              !RegExp(
+                r'[/\\?&=]|(?:magnet|https?|file):|\.(?:mkv|mp4|mov|m3u8)\b|[\x00-\x1f]',
+                caseSensitive: false,
+              ).hasMatch(s),
+        )
+        .take(8)
+        .toList(growable: false);
+  }
+
+  // The selected original often already has an international title that
+  // the regular source lacks. Keep this identity scoped to one player.
+  Future<String> resolveOriginal({
+    required String type,
+    required String year,
+    required String imdbId,
+    required Iterable<String> names,
+  }) async {
+    final known = parseCinemaImdbId(imdbId);
+    if (known.isNotEmpty) return known;
+    final release = cinemaCatalogYear(year);
+    if (type != 'movie' || !RegExp(r'^(19|20)\d\d$').hasMatch(release)) {
+      return '';
+    }
+    useOriginalTitles(names);
+    final latin = _originalTitles
+        .where((s) => RegExp(r'[a-zA-Z]').hasMatch(s))
+        .firstOrNull;
+    if (latin == null) return '';
+    try {
+      final list = await search(
+        latin,
+        type,
+      ).timeout(const Duration(seconds: 4));
+      final ids = <String>{};
+      for (final hit in list) {
+        final id = parseCinemaImdbId(hit['id']);
+        if (id.isEmpty ||
+            (hit['type'] != null && hit['type'] != type) ||
+            cinemaCatalogYear('${hit['year'] ?? hit['releaseInfo'] ?? ''}') !=
+                release) {
+          continue;
+        }
+        if ([hit['name'], hit['original_name'], hit['originalTitle']]
+            .whereType<String>()
+            .any((n) => cinemaSameSearchTitle(n, latin, release))) {
+          ids.add(id);
+        }
+      }
+      return ids.length == 1 ? ids.single : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  final _movieDetails = <String, Future<Map<String, dynamic>?>>{};
+  Future<Map<String, dynamic>?> _meta(String type, String id) async {
+    final data = (await _dio.getUri<dynamic>(
+      Uri.https('v3-cinemeta.strem.io', '/meta/$type/$id.json'),
+    )).data;
+    if (data is! Map || data['meta'] is! Map) return null;
+    return Map<String, dynamic>.from(data['meta']);
+  }
+
+  Future<Map<String, dynamic>?> _movie(String id) =>
+      _movieDetails.putIfAbsent(id, () => _meta('movie', id));
+
+  Future<Duration?> originalMovieRuntime(String id) async {
+    if (!RegExp(r'^tt\d+$').hasMatch(id)) return null;
+    try {
+      final meta = await _movie(id).timeout(const Duration(seconds: 6));
+      if (meta == null ||
+          meta['id'] != id ||
+          (meta['type'] != null && meta['type'] != 'movie')) {
+        return null;
+      }
+      return cinemaMovieRuntime('${meta["runtime"] ?? ""}');
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<CinemaSubtitleCatalogResult> aggregate(
     String query,
     String type, {
@@ -555,6 +666,7 @@ class CinemaOnlineSubtitles {
     final fallbackNames = cinemaSubtitleAliases(query, imdbId: imdbId);
     final searchNames = {
       ...fallbackNames,
+      ..._originalTitles,
       CinemaSubtitleQuery.parse(query).title,
     }..removeWhere((name) => name.isEmpty || RegExp(r'^tt\d+$').hasMatch(name));
     var resolvedType = fallbackNames.contains('American Horror Story')
@@ -730,15 +842,12 @@ class CinemaOnlineSubtitles {
     try {
       final metadataId = RegExp(r'^tt\d+$').hasMatch(imdbId) ? imdbId : query;
       if (RegExp(r'^tt\d+$').hasMatch(metadataId)) {
-        final response = await _dio.getUri<dynamic>(
-          Uri.https(
-            'v3-cinemeta.strem.io',
-            '/meta/$resolvedType/$metadataId.json',
-          ),
-        );
-        if (response.data is Map && response.data['meta'] is Map) {
-          works = [Map<String, dynamic>.from(response.data['meta'])];
-        }
+        final entry =
+            await (resolvedType == 'movie' &&
+                    _movieDetails.containsKey(metadataId)
+                ? _movie(metadataId)
+                : _meta(resolvedType, metadataId));
+        if (entry != null) works = [entry];
       } else {
         works = await search(query, resolvedType);
       }

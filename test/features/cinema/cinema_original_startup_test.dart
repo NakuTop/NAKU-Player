@@ -22,8 +22,9 @@ OriginalEdition _edition(String hash, int seeds, {bool chinese = false}) =>
     );
 
 class _RangeEngine extends CinemaOriginalEngine {
-  _RangeEngine(this.origin);
+  _RangeEngine(this.origin, {this.discovery = Duration.zero});
   final Uri origin;
+  final Duration discovery;
   final opened = <String>[], closed = <String>[];
   @override
   Future<OriginalStream> open(
@@ -35,6 +36,7 @@ class _RangeEngine extends CinemaOriginalEngine {
   }) async {
     onMetadataRequested?.call();
     opened.add(edition.hash);
+    if (discovery > Duration.zero) await Future<void>.delayed(discovery);
     return OriginalStream(
       origin.resolve(edition.hash),
       const {},
@@ -47,6 +49,102 @@ class _RangeEngine extends CinemaOriginalEngine {
 }
 
 void main() {
+  test('starvation stays on this episode, and never blocks a manual choice', () {
+    final a = _edition('a', 158);
+    final b = _edition('b', 8);
+    OriginalMatches episode(int number) => OriginalMatches(
+      OriginalWork(names: ['Series'], years: {'2025'}, season: 1, episode: number),
+      [a, b],
+    );
+    final engine = CinemaOriginalEngine();
+    final first = episode(1);
+    expect(engine.preferred(first)?.edition, same(a));
+    engine.noteStarvation((matches: first, edition: a));
+    expect(engine.preferred(first)?.edition, same(b));
+    expect(engine.preferred(first, preferredHash: a.hash)?.edition, same(a));
+    expect(engine.preferred(first, excluding: {b.hash})?.edition, same(a));
+    expect(engine.preferred(episode(2))?.edition, same(a));
+  });
+
+  test('smaller movie joins even against an inflated seed count until it starves', () {
+    OriginalEdition version(String hash, int gb, int seeds) => OriginalEdition(
+      hash: hash, name: 'Film UHD', size: gb << 30, seeds: seeds, pack: false, magnet: '',
+    );
+    final primary = version('primary', 18, 600);
+    final large = version('large', 16, 380);
+    final small = version('small', 7, 30);
+    final matches = OriginalMatches(OriginalWork(names: ['Film'], years: {'2026'}), [
+      primary, large, small,
+    ]);
+    final selection = (matches: matches, edition: primary);
+    final engine = CinemaOriginalEngine();
+    expect(engine.alternate(selection)?.edition, same(small));
+    engine.noteStarvation((matches: matches, edition: small));
+    expect(engine.alternate(selection)?.edition, same(large));
+  });
+
+  test('tiny bursts, cached headers and below-bitrate samples do not earn preference', () {
+    bool safe(int bytes, int ms, double? required) => originalSustainedSupply((
+      confirmed4K: true,
+      mediaBytes: bytes,
+      readTime: Duration(milliseconds: ms),
+      readyTime: const Duration(seconds: 2),
+      mediaMbps: required,
+    ));
+    expect(safe(163840, 804, 15.57), isFalse);
+    expect(safe(3 << 20, 8, 15.57), isFalse);
+    expect(safe(1 << 20, 1000, 15.57), isFalse);
+    expect(safe(3 << 20, 1000, null), isFalse);
+    expect(safe(3 << 20, 1000, 15.57), isTrue);
+  });
+
+  test('TV reserves time to read a late file, but caps a silent peer', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final engine = _RangeEngine(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      discovery: const Duration(milliseconds: 180),
+    );
+    final work = OriginalWork(names: ['River'], years: {'2020'});
+    final releaseStall = Completer<void>();
+    server.listen((r) async {
+      try {
+        if (r.uri.path == '/silent') {
+          await releaseStall.future;
+        } else {
+          await Future<void>.delayed(const Duration(milliseconds: 210));
+        }
+        r.response
+          ..statusCode = 206
+          ..headers.set('Content-Range', 'bytes 0-65535/65536')
+          ..add(Uint8List(65536));
+        await r.response.close();
+      } on IOException {}
+    });
+    try {
+      for (final hash in ['late', 'silent']) {
+        final edition = _edition(hash, 8);
+        final opening = engine.openPlayable(
+          (matches: OriginalMatches(work, [edition]), edition: edition),
+          budget: const Duration(milliseconds: 320),
+          minimumReadBudget: const Duration(milliseconds: 480),
+          progressGrace: const Duration(milliseconds: 200),
+          cancel: CancelToken(),
+        );
+        if (hash == 'silent') {
+          await expectLater(
+            opening.timeout(const Duration(seconds: 2)),
+            throwsFormatException,
+          );
+        } else {
+          await (await opening).stream.close();
+        }
+      }
+    } finally {
+      releaseStall.complete();
+      await server.close(force: true);
+    }
+  });
+
   test(
     'a selected 4K stream opens before the rest of its head arrives',
     () async {
@@ -496,6 +594,80 @@ void main() {
       }
     },
   );
+
+  test(
+    'an incompatible original does not wait for a stalled video body',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final finish = Completer<void>();
+      server.listen((r) async {
+        r.response
+          ..statusCode = 206
+          ..headers.set('Content-Range', 'bytes 0-65535/65536')
+          ..add(
+            Uint8List(
+              24576,
+            )..setAll(0, metadataMp4(width: 3840, height: 2160, codec: 'hvc1')),
+          );
+        await r.response.flush();
+        await finish.future;
+        await r.response.close();
+      });
+      final engine = _RangeEngine(Uri.parse('http://127.0.0.1:${server.port}'));
+      final a = _edition('unlabelled', 82), b = _edition('other', 1);
+      final matches = OriginalMatches(
+        OriginalWork(names: ['Film'], years: {'2020'}),
+        [a, b],
+      );
+      bool supported(CinemaVideoMetadata v) => v.codec != 'HEVC';
+      try {
+        await expectLater(
+          engine.openPlayable(
+            (matches: matches, edition: a),
+            cancel: CancelToken(),
+            measurePayload: true,
+            budget: const Duration(seconds: 2),
+            acceptsVideo: supported,
+          ),
+          throwsA(
+            isA<OriginalVideoRejected>().having(
+              (e) => e.diagnostic,
+              'safe reason',
+              'reason=unsupported-format codec=HEVC size=3840x2160',
+            ),
+          ),
+        );
+        expect(
+          engine.preferred(matches, acceptsMeasured: supported)?.edition,
+          same(b),
+        );
+        expect(
+          engine.alternate((
+            matches: matches,
+            edition: b,
+          ), acceptsMeasured: supported),
+          isNull,
+        );
+        expect(
+          engine.preferred(matches, acceptsMeasured: (_) => true)?.edition,
+          same(a),
+        );
+        // The engine releases the rejected lease in its asynchronous finally.
+        await Future<void>.delayed(Duration.zero);
+        expect(engine.closed, [a.hash]);
+      } finally {
+        finish.complete();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  test('format diagnostics never record untrusted codec strings', () {
+    const reject = OriginalVideoRejected(
+      CinemaVideoMetadata(1920, 1080, 'private-sample'),
+    );
+    expect(reject.diagnostic, 'reason=below-uhd codec=unknown size=1920x1080');
+  });
 
   test(
     'the measured codec rejects an unlabelled HEVC edition before opening the decoder',

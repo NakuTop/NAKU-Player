@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_media_transport.dart';
@@ -59,6 +60,130 @@ void main() {
       );
     },
   );
+  test('TV checks actual VOD payload and rechecks a slow 256 KiB HD prefix', () {
+    CinemaMediaProbeResult sample(double speed, {bool vod = true, int bytes = 262144}) =>
+        CinemaMediaProbeResult(
+          ok: true, elapsedMs: 5034, mbps: speed, bitrate: 800000,
+          sampleBytes: bytes, segmentBytes: vod ? 3000000 : 0,
+          sampledRange: vod ? (start: 90.0, end: 94.0) : null,
+          width: 1920, height: 800, qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+    expect(cinemaTVStartupBitrate(sample(6)), 6000000);
+    expect(cinemaSustainableStartup(sample(6), television: true), isFalse);
+    expect(cinemaSustainableStartup(sample(6), television: false), isTrue);
+    expect(cinemaSustainableStartup(sample(8), television: true), isTrue);
+    expect(cinemaSustainableStartup(sample(8), television: true, playbackRate: 2), isFalse);
+    final prefix = sample(2.11, vod: false);
+    expect(cinemaSustainableStartup(prefix, television: true), isFalse);
+    expect(cinemaTVNeedsFullSample(prefix, playbackRate: 1), isTrue);
+    expect(cinemaSustainableStartup(prefix, television: false), isTrue);
+    expect(cinemaTVNeedsFullSample(sample(2.11, bytes: 1572864), playbackRate: 1), isFalse);
+  });
+
+  test('TV fallback distinguishes failed manifests, soft range errors and pending reads', () {
+    const source = CinemaSource(
+      id: 'test', name: 'fixture', kind: CinemaSourceKind.maccms,
+      url: 'https://example.invalid/api',
+    );
+    final title = CinemaTitle(
+      id: 'movie', sourceId: source.id, title: '电影', category: '电影',
+      routes: [
+        for (final name in ['main', 'range', 'pending'])
+          CinemaRoute(name: name, episodes: [
+            CinemaEpisode(name: '正片', url: 'https://example.invalid/$name.m3u8'),
+          ]),
+      ],
+    );
+    final choices = [
+      for (var i = 0; i < 3; i++)
+        CinemaPlaybackCandidate(title: title, source: source, routeIndex: i, episodeIndex: 0),
+    ];
+    const denied = CinemaMediaProbeResult(
+      ok: false, elapsedMs: 10, stage: CinemaMediaStage.playlist,
+      reason: 'HTTP 403 · 片源鉴权失败',
+    );
+    const range = CinemaMediaProbeResult(
+      ok: false, elapsedMs: 20, stage: CinemaMediaStage.segment,
+      playlistRead: true, reason: 'HTTP 403 · 片源鉴权失败',
+    );
+    final samples = {choices[0].key: denied, choices[1].key: range};
+    expect(cinemaTVUnmeasuredRegular(choices, samples), choices[2]);
+    samples[choices[2].key] = denied;
+    expect(cinemaTVUnmeasuredRegular(choices, samples), choices[1]);
+    samples[choices[1].key] = denied;
+    expect(cinemaTVUnmeasuredRegular(choices, samples), isNull);
+  });
+
+  testWidgets('TV handoff timeout releases only the overdue source', (tester) async {
+    const source = CinemaSource(
+      id: 'tv', name: 'fixture', kind: CinemaSourceKind.maccms,
+      url: 'https://example.invalid/api',
+    );
+    const title = CinemaTitle(
+      id: 'movie', sourceId: 'tv', title: '电影', routes: [
+        CinemaRoute(name: 'hls', episodes: [
+          CinemaEpisode(name: '正片', url: 'https://example.invalid/movie.m3u8'),
+        ]),
+      ],
+    );
+    final target = CinemaRouteProbeBatch.plan(const [
+      CinemaPlaybackCandidate(title: title, source: source, routeIndex: 0, episodeIndex: 0),
+    ]).single;
+    final other = CinemaRouteProbeTarget('https://other.invalid/movie.m3u8', {}, true);
+    final slow = CancelToken(), alternate = CancelToken();
+    final handoff = CinemaProbeHandoff({target: slow, other: alternate});
+    final inherited = handoff.take(target, maxWait: const Duration(milliseconds: 1500))!;
+    await tester.pump(const Duration(milliseconds: 1501));
+    expect(await inherited, isNull);
+    expect(slow.isCancelled, isTrue);
+    expect(alternate.isCancelled, isFalse);
+    handoff.complete(target, const CinemaMediaProbeResult(ok: true, elapsedMs: 2200));
+    handoff.cancel();
+    await handoff.drained;
+  });
+
+  test('TV regular picks stable scope or full-height HD by sustained speed', () {
+    const source = CinemaSource(
+      id: 'same', name: 'fixture', kind: CinemaSourceKind.maccms,
+      url: 'https://example.invalid/api',
+    );
+    final title = CinemaTitle(
+      id: 'movie', sourceId: source.id, title: '同一电影', category: '电影',
+      routes: [
+        for (final name in ['scope', 'hd', 'sd'])
+          CinemaRoute(name: name, episodes: [
+            CinemaEpisode(name: '正片', url: 'https://example.invalid/$name.m3u8'),
+          ]),
+      ],
+    );
+    final choices = [
+      for (var i = 0; i < 3; i++)
+        CinemaPlaybackCandidate(title: title, source: source, routeIndex: i, episodeIndex: 0),
+    ];
+    CinemaMediaProbeResult sample(int height, double mbps, int ms) =>
+        CinemaMediaProbeResult(
+          ok: true, elapsedMs: ms, mbps: mbps, bitrate: 6000000,
+          width: height == 720 ? 1280 : 1920, height: height,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+          sampleBytes: 262144, segmentBytes: 2097152,
+        );
+    final results = {
+      choices[0].key: sample(800, 3, 80),
+      choices[1].key: sample(1080, 12, 180),
+      choices[2].key: sample(720, 90, 25),
+    };
+    int? selected() => cinemaTVBestRegularCandidate(choices, results)?.routeIndex;
+    expect(selected(), 1);
+    expect(cinemaTVNeedsFullSample(results[choices[0].key]!, playbackRate: 1), isTrue);
+    expect(cinemaTVNeedsFullSample(results[choices[1].key]!, playbackRate: 1), isFalse);
+    expect(cinemaTVNeedsFullSample(results[choices[1].key]!, playbackRate: 2), isTrue);
+    results[choices[0].key] = sample(800, 21, 250);
+    expect(selected(), 0);
+    results[choices[0].key] = sample(800, 4, 80);
+    results[choices[1].key] = sample(1080, 5, 90);
+    expect(selected(), 2);
+  });
+
   test('unresolved PAC is not silently bypassed', () async {
     final environment = CinemaTVMediaEnvironment(
       supported: () => true,
@@ -332,6 +457,48 @@ void main() {
         expect(attempts, 0);
         expect(result, hd);
       }
+    });
+    test('TV can upgrade an expensive 720p to efficient HD without selecting UHD', () {
+      final lower = CinemaHlsVariant(Uri.parse('https://test.invalid/720'), 7000000, 1280, 720);
+      final other = CinemaHlsVariant(Uri.parse('https://test.invalid/alt'), 5500000, 1920, 1080);
+      final variants = [uhd, lower, other, hd, low];
+      expect(cinemaTVHlsUpgradeTarget(variants, lower.uri.toString(), {}), hd);
+      expect(cinemaTVHlsUpgradeTarget(variants, lower.uri.toString(), {hd.uri.toString()}), other);
+      expect(cinemaTVHlsUpgradeTarget(variants, 'expired', {}), isNull);
+    });
+    test('TV bills one request delay per segment, but rejects a slow body or tiny burst', () {
+      CinemaMediaProbeResult probe(int wait, int bytes) => CinemaMediaProbeResult(
+        ok: true, elapsedMs: 525, firstByteMs: wait, mbps: 4, bitrate: 5000000,
+        sampleBytes: bytes, segmentBytes: 2500000,
+        width: 1920, height: 1080, qualityEvidence: CinemaQualityEvidence.videoHeader,
+      );
+      expect(cinemaSustainableStartup(probe(410, 262144)), true);
+      expect(cinemaSustainableStartup(probe(410, 262144), playbackRate: 2), false);
+      expect(cinemaSustainableStartup(probe(30, 262144)), false);
+      expect(cinemaSustainableStartup(probe(40, 32768)), false);
+      expect(probe(410, 262144).mbps, 4);
+    });
+    test('TV picks the actual HD stream over inverted master labels', () async {
+      final selected = await cinemaTVResolveHlsVariant(
+        [hd, low],
+        playbackRate: 1,
+        supported: (_) => true,
+        measure: (v) async => CinemaMediaProbeResult(
+          ok: true, elapsedMs: 30, mbps: 20,
+          width: v == low ? 1920 : 1280, height: v == low ? 1080 : 720,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        ),
+      );
+      expect(selected, low);
+    });
+    test('TV does not drop to an untested third variant after two timeouts', () async {
+      final selected = await cinemaTVResolveHlsVariant(
+        [hd, low, unknown],
+        playbackRate: 1,
+        supported: (_) => true,
+        measure: (v) async => throw TimeoutException('origin'),
+      );
+      expect(selected, hd);
     });
     testWidgets('a sustainable TV Full HD rendition does not wait for the spare', (tester) async {
       final pending = Completer<CinemaMediaProbeResult>();

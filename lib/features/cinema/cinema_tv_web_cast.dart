@@ -3,7 +3,12 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/material.dart';
 
+import 'package:flutter/services.dart' show PlatformException;
+import 'cinema_media_identity.dart';
+import 'cinema_movie_versions.dart';
 import 'cinema_models.dart';
+import 'cinema_repository.dart' show CinemaRepository;
+import 'cinema_store.dart' show bundledCinemaSources;
 import 'cinema_nas_media.dart';
 import 'cinema_tv_focus.dart';
 
@@ -16,19 +21,80 @@ typedef WebCastTarget = ({
   String namespace,
 });
 
+typedef WebCastSearch =
+    Future<List<CinemaTitle>> Function(CinemaSource, String);
+
+bool _fullFilmLabel(String value) => RegExp(
+  r'^(?:播放|正片|高清|蓝光|超清|完整版|(?:F?HD|BD|SD|DVD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?)$',
+  caseSensitive: false,
+).hasMatch(value.replaceAll(RegExp(r'\s+'), ''));
+
+bool _movieRecord(CinemaTitle row) =>
+    !RegExp(
+      '解说|影评|预告|花絮|片段|速看|短剧|连续剧|电视剧|动漫|综艺|剧集',
+    ).hasMatch('${row.title} ${row.category}') &&
+    RegExp('电影|電影|片|movie|film', caseSensitive: false).hasMatch(row.category);
+
+bool _castMedia(CinemaEpisode episode) {
+  try {
+    requireHttpUrl(episode.url);
+    return !isNASMediaReference(episode.url);
+  } on FormatException {
+    return false;
+  }
+}
+
+Future<List<CinemaTitle>> webCastFilmSearch(
+  CinemaRepository repository,
+  CinemaSource source,
+  String title,
+) async {
+  final partial = <String, CinemaTitle>{};
+  void accept(List<CinemaTitle> rows) {
+    for (final row in rows) {
+      if (row.sourceId != source.id ||
+          !_movieRecord(row) ||
+          !cinemaSameSearchTitle(row.title, title, row.year)) {
+        continue;
+      }
+      if (!partial.containsKey(row.id) || row.routes.isNotEmpty) {
+        partial[row.id] = row;
+      }
+    }
+  }
+
+  try {
+    final page = await repository
+        .searchProgressive(source, title, onBatch: accept)
+        .timeout(const Duration(milliseconds: 3500));
+    accept(page.items);
+  } on Exception {
+    // An alternate keyword can time out after the primary title already hit.
+  }
+  return partial.values.toList();
+}
+
 /// Resolve only local, enabled providers. The sender cannot supply a URL,
 /// playback headers, credentials or an arbitrary local network destination.
 Future<WebCastTarget> resolveTVWebCast(
   Map<String, dynamic> input,
   String namespace,
   Iterable<CinemaSource> enabled,
-  Future<CinemaTitle> Function(CinemaSource, CinemaTitle) detail,
-) async {
+  Future<CinemaTitle> Function(CinemaSource, CinemaTitle) detail, {
+  WebCastSearch? search,
+  void Function()? onFallback,
+}) async {
   String field(String key, int limit, {bool required = true}) {
     final value = input[key] ?? '';
     if (value is! String ||
         value.length > limit ||
         (required && value.trim().isEmpty)) {
+      throw const FormatException();
+    }
+    if (RegExp(
+      r'[\x00-\x1f\x7f]|://|(?:^|\s)(?:magnet|data|file|blob):',
+      caseSensitive: false,
+    ).hasMatch(value)) {
       throw const FormatException();
     }
     return value.trim();
@@ -51,52 +117,186 @@ Future<WebCastTarget> resolveTVWebCast(
       position > 604800) {
     throw const FormatException();
   }
-  final source = enabled
-      .where(
-        (s) => s.enabled && s.id == src && s.kind == CinemaSourceKind.maccms,
-      )
-      .firstOrNull;
-  if (source == null) throw const FormatException();
-  final actual = await detail(
-    source,
-    CinemaTitle(id: id, sourceId: src, title: title),
-  );
-  if (actual.sourceId != src || actual.id != id) throw const FormatException();
-
+  final providers = enabled
+      .where((s) => s.enabled && s.kind == CinemaSourceKind.maccms)
+      .toList();
+  final source = providers.where((s) => s.id == src).firstOrNull;
+  final film = !id.contains('~s') && _fullFilmLabel(name);
+  // A phone may have an enabled preset which the TV has turned off. In that
+  // case never query it, only look on TV-enabled services for the full movie.
+  if (source == null &&
+      (!film ||
+          search == null ||
+          !bundledCinemaSources.any(
+            (s) => s.id == src && s.kind == CinemaSourceKind.maccms,
+          ))) {
+    throw const FormatException('source');
+  }
   String normalize(String label) =>
       label.replaceAll(RegExp(r'\s+'), '').toLowerCase();
-  final hits = <({int road, int episode, int rank})>[];
-  for (final (i, road) in actual.routes.indexed) {
-    for (final (j, ep) in road.episodes.indexed) {
-      final exact =
-          hash.isNotEmpty &&
-          sha256.convert(utf8.encode(ep.url)).toString() == hash;
-      final sameLabel = normalize(ep.name) == normalize(name);
-      if (!exact && !sameLabel) continue;
-      hits.add((
-        road: i,
-        episode: j,
-        rank:
-            (exact ? 4 : 0) +
-            (sameLabel ? 2 : 0) +
-            (route.isNotEmpty && road.name == route ? 1 : 0),
-      ));
+
+  WebCastTarget? match(
+    CinemaSource provider,
+    CinemaTitle actual, {
+    bool alternate = false,
+  }) {
+    if (actual.sourceId != provider.id) return null;
+    final hits = <({int road, int episode, int rank})>[];
+    for (final (i, road) in actual.routes.indexed) {
+      final edition =
+          film && _movieRecord(actual) && cinemaHasMovieVersions(actual, i);
+      for (final (j, ep) in road.episodes.indexed) {
+        if (!_castMedia(ep)) continue;
+        final exact =
+            !alternate &&
+            hash.isNotEmpty &&
+            sha256.convert(utf8.encode(ep.url)).toString() == hash;
+        final sameLabel = normalize(ep.name) == normalize(name);
+        if (alternate ? !edition : !exact && !sameLabel && !edition) continue;
+        // Do not reinterpret a series part, preview or commentary as a film.
+        if (film &&
+            !exact &&
+            !edition &&
+            (!sameLabel || RegExp('解说|预告|花絮').hasMatch(actual.category))) {
+          continue;
+        }
+        final preferred = edition && j == cinemaPreferredEpisode(actual, i);
+        final playable =
+            edition &&
+            RegExp(
+              r'\.m3u8(?:[?#]|$)|\.mp4(?:[?#]|$)',
+              caseSensitive: false,
+            ).hasMatch(ep.url);
+        hits.add((
+          road: i,
+          episode: j,
+          rank:
+              (exact ? 64 : 0) +
+              (sameLabel ? 32 : 0) +
+              (!alternate && route.isNotEmpty && road.name == route ? 16 : 0) +
+              (playable ? 8 : 0) +
+              (preferred ? 4 : 0),
+        ));
+      }
     }
+    hits.sort((a, b) => b.rank.compareTo(a.rank));
+    if (hits.isEmpty || hits.length > 1 && hits[0].rank == hits[1].rank) {
+      return null;
+    }
+    return (
+      title: actual,
+      source: provider,
+      road: hits.first.road,
+      episode: hits.first.episode,
+      seconds: position,
+      namespace: namespace,
+    );
   }
-  hits.sort((a, b) => b.rank.compareTo(a.rank));
-  if (hits.isEmpty || hits.length > 1 && hits[0].rank == hits[1].rank) {
-    throw const FormatException('Episode missing or ambiguous');
+
+  final original = CinemaTitle(id: id, sourceId: src, title: title);
+  CinemaTitle? record;
+  try {
+    if (source != null) {
+      record = await detail(
+        source,
+        original,
+      ).timeout(const Duration(seconds: 5));
+    }
+  } on Exception {
+    if (!film || search == null) rethrow;
   }
-  final match = hits.first;
-  requireHttpUrl(actual.routes[match.road].episodes[match.episode].url);
-  return (
-    title: actual,
-    source: source,
-    road: match.road,
-    episode: match.episode,
-    seconds: position,
-    namespace: namespace,
+  if (record != null && source != null) {
+    if (record.id != id || record.sourceId != src) {
+      throw const FormatException('identity');
+    }
+    if (film &&
+        !cinemaSameSearchTitle(record.title, title, record.year) &&
+        !cinemaTitleAliases(
+          record.aliases,
+        ).any((alias) => cinemaSameSearchTitle(alias, title, record!.year))) {
+      throw const FormatException('identity');
+    }
+    final hit = match(source, record);
+    if (hit != null) return hit;
+  }
+  if (!film || search == null) throw const FormatException('episode');
+  onFallback?.call();
+
+  // Legacy PWA requests do not contain a year. Only recover a full movie
+  // when the TV catalogues agree; require confirmation with the year shown.
+  final year = cinemaCatalogYear(record?.year ?? '');
+  final options = await Future.wait(
+    providers.map((provider) async {
+      try {
+        final found = await search(
+          provider,
+          title,
+        ).timeout(const Duration(seconds: 4));
+        return found
+            .where(
+              (item) =>
+                  item.sourceId == provider.id &&
+                  RegExp(r'^\d{1,20}$').hasMatch(item.id) &&
+                  _movieRecord(item) &&
+                  cinemaSameSearchTitle(item.title, title, item.year) &&
+                  RegExp(
+                    r'^(19|20)\d\d$',
+                  ).hasMatch(cinemaCatalogYear(item.year)) &&
+                  (year.isEmpty || cinemaCatalogYear(item.year) == year),
+            )
+            .map((item) => (provider, item))
+            .toList();
+      } on Exception {
+        return <(CinemaSource, CinemaTitle)>[];
+      }
+    }),
   );
+  final candidates = options.expand((rows) => rows).toList();
+  if (candidates.isEmpty) throw const FormatException('missing');
+  bool conflicts(String Function(CinemaTitle) key) =>
+      [
+        ?record,
+        ...candidates.map((e) => e.$2),
+      ].map(key).where((s) => s.isNotEmpty).toSet().length >
+      1;
+  if (conflicts((t) => cinemaCatalogYear(t.year)) ||
+      conflicts((t) => t.imdbId) ||
+      conflicts((t) => t.doubanId)) {
+    throw const FormatException('ambiguous');
+  }
+  // MacCMS search uses ac=detail. Reuse that independently verified response,
+  // even if a second request by ID would fail. Prefer another host after an
+  // outage, but keep an exact same-source record as a last resort.
+  final ordered = [
+    ...candidates.where((entry) => entry.$1.id != src),
+    ...candidates.where((entry) => entry.$1.id == src),
+  ];
+  for (final (provider, row) in ordered) {
+    final found = match(provider, row, alternate: true);
+    if (found != null) return found;
+  }
+  final results = await Future.wait(
+    ordered.take(8).map((pair) async {
+      final (provider, row) = pair;
+      try {
+        final full = await detail(
+          provider,
+          row,
+        ).timeout(const Duration(seconds: 4));
+        if (full.id != row.id ||
+            !cinemaSameSearchTitle(full.title, title, row.year) ||
+            cinemaCatalogYear(full.year) != cinemaCatalogYear(row.year)) {
+          return null;
+        }
+        return match(provider, full, alternate: true);
+      } on Exception {
+        return null;
+      }
+    }),
+  );
+  final backup = results.whereType<WebCastTarget>().firstOrNull;
+  if (backup == null) throw const FormatException('missing');
+  return backup;
 }
 
 class CinemaTVWebCast extends StatefulWidget {
@@ -105,10 +305,12 @@ class CinemaTVWebCast extends StatefulWidget {
     required this.client,
     required this.sources,
     required this.detail,
+    this.search,
   });
   final CinemaNASClient client;
   final Iterable<CinemaSource> Function() sources;
   final Future<CinemaTitle> Function(CinemaSource, CinemaTitle) detail;
+  final WebCastSearch? search;
 
   @override
   State<CinemaTVWebCast> createState() => _CinemaTVWebCastState();
@@ -119,6 +321,7 @@ class _CinemaTVWebCastState extends State<CinemaTVWebCast> {
   String _window = '', _code = '', _status = '正在获取投屏码…';
   bool _retry = false, _checking = false;
   Timer? _timer;
+  int _readFailures = 0;
   final _action = FocusNode();
   bool get _visible => mounted && ModalRoute.of(context)?.isCurrent == true;
   @override
@@ -167,6 +370,7 @@ class _CinemaTVWebCastState extends State<CinemaTVWebCast> {
     setState(() {
       _status = '正在获取投屏码…';
       _retry = false;
+      _readFailures = 0;
       _target = null;
       _code = '';
     });
@@ -210,6 +414,7 @@ class _CinemaTVWebCastState extends State<CinemaTVWebCast> {
       }
       try {
         final result = await widget.client.call('webCastPoll', {'id': id});
+        _readFailures = 0;
         if (!mounted || _window != id) return;
         if (result['expired'] == true) {
           _message('投屏码已过期');
@@ -229,14 +434,42 @@ class _CinemaTVWebCastState extends State<CinemaTVWebCast> {
           ns,
           widget.sources(),
           widget.detail,
+          search: widget.search,
+          onFallback: () {
+            if (mounted && _window == id) {
+              setState(() => _status = '正在查找同一部电影的其他片源…');
+            }
+          },
         ).timeout(const Duration(seconds: 15));
         if (!mounted || _window != id) return;
         setState(() {
           _target = target;
         });
         _focus();
-      } catch (_) {
-        _message('未能匹配本集，请检查账号和片源后重试');
+      } catch (error) {
+        if (!mounted || _window != id) return;
+        final reading = _code.isNotEmpty;
+        if (reading &&
+            error is PlatformException &&
+            const {'nas_expired', 'nas_forbidden'}.contains(error.code)) {
+          _message('电视无法读取 NAS 投屏请求，请检查登录和目录权限');
+        } else if (reading &&
+            error is! FormatException &&
+            ++_readFailures <= 3) {
+          _poll(id, ns, expires);
+        } else if (reading) {
+          _message('未能读取投屏请求，请重新获取投屏码');
+        } else if (error is FormatException) {
+          _message(switch (error.message) {
+            'source' => '电视未启用手机选中的片源',
+            'identity' || 'ambiguous' => '存在不同版本，无法确认同一部影片',
+            'missing' => '电视暂时找不到这部电影的可用正片',
+            'episode' => '片源没有唯一匹配的集数，请换一条线路',
+            _ => '投屏信息不完整，请重新投屏',
+          });
+        } else {
+          _message('电视未能读取片源，请换一条线路再投屏');
+        }
       }
     });
   }
@@ -287,10 +520,17 @@ class _CinemaTVWebCastState extends State<CinemaTVWebCast> {
           Text(
             target == null
                 ? _status
-                : '${target.title.routes[target.road].episodes[target.episode].name} · ${target.source.name}' +
-                      (target.seconds > 0
-                          ? ' · 从 ${target.seconds ~/ 60}:${(target.seconds % 60).toString().padLeft(2, "0")} 继续'
-                          : ''),
+                : [
+                    if (target.title.year.isNotEmpty) target.title.year,
+                    target
+                        .title
+                        .routes[target.road]
+                        .episodes[target.episode]
+                        .name,
+                    target.source.name,
+                    if (target.seconds > 0)
+                      '从 ${target.seconds ~/ 60}:${(target.seconds % 60).toString().padLeft(2, "0")} 继续',
+                  ].join(' · '),
             maxLines: 3,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 18, color: Color(0xffdedee3)),

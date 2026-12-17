@@ -842,6 +842,118 @@ void main() {
     },
   );
 
+  for (final finished in [false, true]) {
+    testWidgets(
+      'TV card maps the same feature across providers and ignores credits: $finished',
+      (tester) async {
+        final previous = _movie.copyWith(
+          id: 'previous-movie',
+          sourceId: 'other-source',
+          routes: const [
+            CinemaRoute(
+              name: '另一个源',
+              episodes: [
+                CinemaEpisode(
+                  name: 'HD中字',
+                  url: 'https://old.invalid/full.mp4',
+                ),
+              ],
+            ),
+          ],
+        );
+        await tester.runAsync(
+          () => store.recordProgress(
+            title: previous,
+            routeIndex: 0,
+            episodeIndex: 0,
+            positionSeconds: finished ? 7196 : 139,
+            durationSeconds: 7200,
+          ),
+        );
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
+          },
+        );
+        await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(ValueKey('title-card:${_movie.key}')).first,
+        );
+        await tester.pumpAndSettle();
+        final primary = find.byKey(
+          const ValueKey('cinema-detail-primary-play'),
+        );
+        expect(
+          find.descendant(
+            of: primary,
+            matching: find.text(finished ? '开始观看' : '继续观看'),
+          ),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(primary);
+        await tester.tap(primary);
+        await tester.pumpAndSettle();
+        expect(opened?.source.id, _source.id);
+        expect(opened?.initialPositionSeconds, finished ? isNull : 139);
+        await clean(tester);
+      },
+    );
+  }
+
+  for (final original in [true, false, null]) {
+    testWidgets(
+      'TV continue honours the last rendered mode after a restart, original=$original',
+      (tester) async {
+        final watched = _movie.copyWith(
+          originalReference: CinemaOriginalReference(
+            premiere: '2026',
+            hash: original == true ? '' : 'a' * 40,
+          ),
+        );
+        await tester.runAsync(() async {
+          await store.recordProgress(
+            title: watched,
+            routeIndex: 0,
+            episodeIndex: 0,
+            positionSeconds: 510,
+            durationSeconds: 6299,
+            playedOriginal: original,
+          );
+          final reopened = CinemaStore(
+            file: File('${directory.path}/library.json'),
+            defaults: const [_source],
+          );
+          await reopened.load();
+          store = reopened;
+        });
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
+          },
+        );
+        await tester.tap(
+          find.byKey(ValueKey('title-card:${watched.key}')).first,
+        );
+        await tester.pumpAndSettle();
+        expect(opened?.initialPositionSeconds, 510);
+        expect(
+          opened?.qualityMode,
+          original == false
+              ? CinemaPlaybackQuality.fullHD
+              : CinemaPlaybackQuality.ultraHD,
+        );
+        await clean(tester);
+      },
+    );
+  }
+
   testWidgets(
     'TV recovers an archived second-season episode without forcing 4K or losing progress',
     (tester) async {
@@ -990,7 +1102,9 @@ void main() {
           find.byKey(ValueKey('source-variant:${_movie.key}')),
           findsOneWidget,
         );
-        final regular = find.byKey(const ValueKey('cinema-detail-primary-play'));
+        final regular = find.byKey(
+          const ValueKey('cinema-detail-primary-play'),
+        );
         await tester.ensureVisible(regular);
         await tester.tap(regular);
         await tester.pumpAndSettle();
@@ -1059,7 +1173,10 @@ void main() {
       final beforeSources = tester.getTopLeft(primary);
       expect(tester.widget<FilledButton>(primary).onPressed, isNull);
       final waitingFocus = FocusManager.instance.primaryFocus!;
-      expect(tester.getRect(primary).contains(waitingFocus.rect.center), isTrue);
+      expect(
+        tester.getRect(primary).contains(waitingFocus.rect.center),
+        isTrue,
+      );
       if (tab == 'home') {
         final original = find.byKey(const ValueKey('tv-detail-original'));
         expect(original, findsOneWidget);
@@ -1345,6 +1462,58 @@ void main() {
     },
   );
 
+  for (final label in [
+    'The.Avengers.2012.2160p.HEVC.mkv',
+    '4K',
+    '蓝光原盘',
+    'UHD',
+    '1080p',
+  ]) {
+    testWidgets(
+      'TV NAS plays the actual file regardless of its quality label $label',
+      (tester) async {
+        final title = createCinemaNASTitle(
+          namespace: 'b' * 64,
+          row: {
+            'ug_video_info_id': 42,
+            'media_lib_set_id': 2,
+            'name': 'NAS 测试影片',
+            'year': 2012,
+            'type': 1,
+          },
+          files: [(label: label, path: '/volume1/$label')],
+        );
+        await tester.runAsync(() => store.toggleFavorite(title));
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          size: const Size(960, 540),
+          playerPageBuilder: (page) {
+            opened = page;
+            return const Scaffold(body: Text('NAS 播放测试'));
+          },
+        );
+        await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('NAS 测试影片').first);
+        await tester.pumpAndSettle();
+        final primary = find.byKey(
+          const ValueKey('cinema-detail-primary-play'),
+        );
+        expect(tester.widget<FilledButton>(primary).onPressed, isNotNull);
+        expect(find.byKey(const ValueKey('tv-detail-original')), findsNothing);
+        await tester.tap(primary);
+        await tester.pumpAndSettle();
+        expect(opened?.source.id, cinemaNASSource.id);
+        expect(opened?.initialOriginal, isNull);
+        expect(
+          opened?.title.routes.single.episodes.single.url,
+          title.routes.single.episodes.single.url,
+        );
+        await clean(tester);
+      },
+    );
+  }
   testWidgets(
     'fresh NAS TV details enrich exact identity before loading all three scores',
     (tester) async {

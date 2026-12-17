@@ -110,6 +110,23 @@ class CinemaSourceHealth extends ChangeNotifier {
       _records[_key(source, media)];
   List<CinemaHealthRecord> history(CinemaSource source, {bool media = false}) =>
       List.unmodifiable(_events[_key(source, media)] ?? []);
+  int? _networkEpoch;
+  void networkChanged(int revision) {
+    final previous = _networkEpoch;
+    _networkEpoch = revision;
+    if (previous == null || previous == revision) return;
+    // Network failures belong to the last route. Keep format errors and user preferences.
+    final n = _records.length;
+    _records.removeWhere(
+      (key, value) =>
+          !value.ok && !RegExp('格式|解析|证书|不兼容').hasMatch(value.reason),
+    );
+    if (_records.length != n) {
+      _notify();
+      unawaited(flush());
+    }
+  }
+
   bool cooling(CinemaSource source) =>
       record(source)?.retryAt?.isAfter(_now()) == true;
   List<CinemaSource> available(Iterable<CinemaSource> sources) =>

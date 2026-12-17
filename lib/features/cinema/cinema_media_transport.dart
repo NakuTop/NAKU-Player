@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:isolate';
@@ -392,6 +393,7 @@ class CinemaMediaProbeResult {
     required this.elapsedMs,
     this.mediaQueueMs = 0,
     this.sampleBytes = 0,
+    this.segmentBytes = 0,
     this.segmentHost,
     this.sampledRange,
     this.firstByteMs,
@@ -421,7 +423,24 @@ class CinemaMediaProbeResult {
   final CinemaQualityEvidence qualityEvidence;
   final bool ok;
   final int elapsedMs;
-  final int mediaQueueMs, sampleBytes;
+  final int mediaQueueMs, sampleBytes, segmentBytes;
+
+  /// Keep the measured rate for display. A TV reads a small HLS range when
+  /// starting. Charge its connection latency once per complete segment rather
+  /// than once per 256 KiB of that segment. Never extrapolate a tiny burst.
+  double? get startupMbps {
+    final speed = mbps;
+    final wait = firstByteMs ?? 0;
+    if (speed == null || !speed.isFinite || speed <= 0 ||
+        wait <= 0 || sampleBytes < 128 * 1024 || segmentBytes <= sampleBytes) {
+      return speed;
+    }
+    final totalMs = sampleBytes * 8 / (speed * 1000);
+    final bodyMs = totalMs - wait;
+    if (bodyMs < 12) return speed;
+    final expected = wait + bodyMs * segmentBytes / sampleBytes;
+    return (segmentBytes * 8 / (expected * 1000)).clamp(speed, speed * 2.5);
+  }
   final String? segmentHost;
   final ({double start, double end})? sampledRange;
   bool covers(int position) {
@@ -483,7 +502,38 @@ class CinemaMediaProbeResult {
 /// and a wall-clock deadline. Throughput includes time to first byte.
 class CinemaMediaProbeCache {
   final entries = <String, ({DateTime at, CinemaMediaProbeResult result})>{};
-  void clear() => entries.clear();
+  final _jobs = <String, _CinemaProbeJob>{};
+  void clear() {
+    entries.clear();
+    // Detach old reads without cancelling a different page's active subscriber.
+    _jobs.clear();
+  }
+}
+
+class _CinemaProbeJob {
+  final token = CancelToken();
+  int subscribers = 0;
+  bool finished = false;
+  late final Future<CinemaMediaProbeResult> future;
+  static const cancelled = CinemaMediaProbeResult(
+    ok: false,
+    elapsedMs: 0,
+    reason: '测速超时或已取消',
+  );
+  Future<CinemaMediaProbeResult> listen(
+    CancelToken? client,
+    Duration timeout,
+  ) async {
+    subscribers++;
+    try {
+      return await Future.any<CinemaMediaProbeResult>([
+        future,
+        if (client != null) client.whenCancel.then((_) => cancelled),
+      ]).timeout(timeout, onTimeout: () => cancelled);
+    } finally {
+      if (--subscribers == 0 && !finished) token.cancel('已无测速请求');
+    }
+  }
 }
 
 typedef _HlsVariantRetry = ({
@@ -570,10 +620,17 @@ class CinemaMediaProbe {
     preferFullHD: preferFullHD,
     allowHlsVariantFallback: allowHlsVariantFallback,
     routingPolicy: routingPolicy,
-    cache: _detailResults,
+    cache: sharedResults,
     network: network,
   );
-  static final _detailResults = CinemaMediaProbeCache();
+  static final sharedResults = CinemaMediaProbeCache();
+  int _reads = 0;
+  bool _closing = false;
+  void closeWhenIdle() {
+    _closing = true;
+    if (_reads == 0) transport.dio.close(force: true);
+  }
+
   final CinemaMediaTransport transport;
   final CinemaMediaReadBudget? mediaReadBudget;
   final CinemaMediaRoutingPolicy routingPolicy;
@@ -588,8 +645,9 @@ class CinemaMediaProbe {
     String url,
     Map<String, String> headers,
     bool hls,
-    int? networkRevision,
-  ) {
+    int? networkRevision, {
+    bool? sampleQuick,
+  }) {
     final names = headers.keys.toList()..sort();
     return sha256
         .convert(
@@ -600,7 +658,7 @@ class CinemaMediaProbe {
               networkRevision,
               transport.router?.networkRevision.toString(),
               hls,
-              quick,
+              sampleQuick ?? quick,
               preferFullHD,
               allowHlsVariantFallback,
               {for (final name in names) name: headers[name]},
@@ -610,7 +668,7 @@ class CinemaMediaProbe {
         .toString();
   }
 
-  void invalidate() => _cache.clear();
+  void invalidate() => _results.clear();
   Future<CinemaMediaProbeResult> measure(
     String url,
     Map<String, String> headers, {
@@ -637,34 +695,81 @@ class CinemaMediaProbe {
         ? positionSeconds
         : 0;
     final key = '${_key(url, headers, hls, networkRevision)}:$at';
+    if (_closing || cancel?.isCancelled == true) {
+      return _CinemaProbeJob.cancelled;
+    }
     final cached = _cache.remove(key);
     if (cached != null &&
-        cancel?.isCancelled != true &&
         DateTime.now().difference(cached.at) <
             (cached.result.ok
                 ? const Duration(minutes: 1)
-                : const Duration(seconds: 30))) {
+                : const Duration(seconds: 4))) {
       _cache[key] = cached;
       return cached.result;
     }
-    final result = await _measure(
-      url,
-      headers,
-      atSeconds: at,
-      cancel: cancel,
-      timeout: timeout,
-      hls: hls,
-      networkRevision: networkRevision,
-    );
-    if (cancel?.isCancelled != true &&
-        result.reason != '测速超时或已取消' &&
-        (networkRevision == null || networkRevision == _network.revision)) {
-      _cache[key] = (at: DateTime.now(), result: result);
-      while (_cache.length > 128) {
-        _cache.remove(_cache.keys.first);
+    // Only a verified, strong detail sample may replace a full foreground read.
+    // Never use a sample from another position or a failed verification pass.
+    if (!quick &&
+        preferFullHD &&
+        identical(_results, sharedResults) &&
+        !NakuDevice.isTV) {
+      final prefixKey =
+          '${_key(url, headers, hls, networkRevision, sampleQuick: true)}:$at';
+      final done = _cache[prefixKey];
+      if (done != null &&
+          DateTime.now().difference(done.at) < const Duration(seconds: 12)) {
+        final r = done.result;
+        if (r.confirmedQualityTier == 1080 &&
+            r.sampleBytes >= 192 * 1024 &&
+            (r.mbps ?? 0) >=
+                ((r.bitrate ?? 0) > 0 ? r.bitrate! * 2 / 1000000 : 12)) {
+          return r;
+        }
       }
     }
-    return result;
+    var job = _results._jobs[key];
+    if (job == null || job.token.isCancelled) {
+      final owner = _CinemaProbeJob();
+      _results._jobs[key] = owner;
+      _reads++;
+      owner.future =
+          _measure(
+                url,
+                headers,
+                atSeconds: at,
+                cancel: owner.token,
+                // The independent subscriber timers below release the transport as
+                // soon as the last caller times out. A short hover must not expire
+                // a concurrent full playback request.
+                timeout: timeout < const Duration(seconds: 12)
+                    ? const Duration(seconds: 12)
+                    : timeout,
+                hls: hls,
+                networkRevision: networkRevision,
+              )
+              .then((result) {
+                if (identical(_results._jobs[key], owner) &&
+                    !owner.token.isCancelled &&
+                    result.reason != '测速超时或已取消' &&
+                    (networkRevision == null ||
+                        networkRevision == _network.revision)) {
+                  _cache[key] = (at: DateTime.now(), result: result);
+                  while (_cache.length > 128) {
+                    _cache.remove(_cache.keys.first);
+                  }
+                }
+                return result;
+              })
+              .whenComplete(() {
+                owner.finished = true;
+                if (identical(_results._jobs[key], owner)) {
+                  _results._jobs.remove(key);
+                }
+                if (--_reads == 0 && _closing) transport.dio.close(force: true);
+              });
+      job = owner;
+    }
+    return job.listen(cancel, timeout);
   }
 
   Future<CinemaMediaProbeResult> _measure(
@@ -904,10 +1009,19 @@ class CinemaMediaProbe {
       final contentRange = response.headers.value('content-range') ?? '';
       final total = int.tryParse(contentRange.split('/').last) ?? 0;
       final duration = sampleResource?.durationSeconds;
+      final fullSegment =
+          (NakuDevice.isTV || !preferFullHD && !quick) &&
+          sampleResource != null &&
+          response.statusCode == 200 &&
+          sampleResource.start == 0 &&
+          response.headers.value('content-encoding') == null;
       final segmentBytes =
           sampleResource?.length ??
           (response.statusCode == 206 && contentRange.startsWith('bytes 0-')
               ? total
+              : fullSegment
+              ? int.tryParse(response.headers.value('content-length') ?? '') ??
+                    0
               : 0);
       if (bitrate == null &&
           duration != null &&
@@ -918,6 +1032,10 @@ class CinemaMediaProbe {
         if (estimate >= 100000 && estimate <= 500000000) {
           bitrate = estimate.ceil();
         }
+      }
+      Duration? fileDuration;
+      if (!quick && !preferFullHD && sampleResource == null && total > 0) {
+        fileDuration = cinemaOriginalPayload(bytes, total)?.duration;
       }
       if (sampleResource == null &&
           metadata == null &&
@@ -946,12 +1064,21 @@ class CinemaMediaProbe {
             }
             final tailBytes = suffix.takeBytes();
             metadata = await _inspectVideoHeader(tailBytes, mp4Tail: true);
+            if (!quick && !preferFullHD && metadata != null) {
+              fileDuration ??= cinemaMp4IndexDuration(tailBytes);
+            }
           } else {
             await tail.data!.stream.listen((_) {}).cancel();
           }
         } catch (_) {
           if (token.isCancelled) rethrow;
         }
+      }
+      if (fileDuration != null &&
+          fileDuration.inSeconds > 0 &&
+          total >= count) {
+        final rate = total * 8 / fileDuration.inSeconds;
+        if (rate >= 100000 && rate <= 500000000) bitrate = rate.ceil();
       }
       if (metadata != null) {
         width = metadata.width;
@@ -967,6 +1094,14 @@ class CinemaMediaProbe {
         elapsedMs: timer.elapsedMilliseconds,
         mediaQueueMs: mediaQueueMs,
         sampleBytes: count,
+        segmentBytes:
+            (NakuDevice.isTV || !preferFullHD && !quick) &&
+                duration != null &&
+                duration >= 1 &&
+                duration.isFinite &&
+                segmentBytes * 8 / duration <= 500000000
+            ? segmentBytes
+            : 0,
         segmentHost: response.realUri.host,
         sampledRange:
             reusableVod &&

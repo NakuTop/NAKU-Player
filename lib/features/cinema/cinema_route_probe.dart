@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_source.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_playback_buffer.dart';
@@ -27,14 +28,40 @@ class CinemaRouteMeasurement {
           result.bitrate! * 1.3 * CinemaPlaybackBufferPolicy(playbackRate).rate;
 }
 
+/// Some HLS masters advertise a placeholder BANDWIDTH for every rendition.
+/// The TV also knows the size and play time of the *actual* VOD segment,
+/// including the one at a resume point. Never use the prefix length as its size.
+int cinemaTVStartupBitrate(CinemaMediaProbeResult sample) {
+  final advertised = sample.bitrate ?? 0;
+  final range = sample.sampledRange;
+  if (range == null || sample.segmentBytes <= 0 ||
+      sample.segmentBytes < sample.sampleBytes) return advertised;
+  final seconds = range.end - range.start;
+  if (!seconds.isFinite || seconds < 1) return advertised;
+  final measured = sample.segmentBytes * 8 / seconds;
+  return measured > advertised && measured <= 500000000
+      ? measured.ceil()
+      : advertised;
+}
+
 /// A fast response wins only when its measured media can sustain playback.
 bool cinemaSustainableStartup(
   CinemaMediaProbeResult result, {
   double playbackRate = 1,
+  bool? television,
 }) {
   final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
-  final speed = result.mbps;
-  final bitrate = result.bitrate;
+  final speed = result.startupMbps;
+  final tv = television ?? NakuDevice.isTV;
+  // A slow prefix is a fallback, not enough evidence to stop the race.
+  // Let a larger sample prove that a genuinely light encode is sustainable.
+  if (tv && result.confirmedQualityTier == 1080 &&
+      result.sampleBytes > 0 && result.sampleBytes <= 256 * 1024 &&
+      (result.segmentBytes <= 0 || result.segmentBytes > result.sampleBytes) &&
+      (result.mbps ?? 0) < 4 * rate) {
+    return false;
+  }
+  final bitrate = tv ? cinemaTVStartupBitrate(result) : result.bitrate;
   // Progressive files do not always expose bitrate in their initial bytes.
   final minimumMbps = bitrate != null && bitrate > 0
       ? bitrate * 1.3 / 1000000
@@ -57,7 +84,9 @@ Duration? cinemaFullHDComparisonWindow(
     return null;
   }
   final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
-  final bitrate = result.bitrate ?? 0;
+  final bitrate = NakuDevice.isTV
+      ? cinemaTVStartupBitrate(result)
+      : result.bitrate ?? 0;
   final strongMbps = bitrate > 0 ? bitrate * 2 / 1000000 : 12.0;
   if (result.sampleBytes >= 192 * 1024 && result.mbps! >= strongMbps * rate) {
     return Duration.zero;
@@ -128,7 +157,10 @@ class CinemaProbeHandoff {
     if (job != null && !job.result.isCompleted) job.result.complete(result);
   }
 
-  Future<CinemaMediaProbeResult?>? take(CinemaRouteProbeTarget target) {
+  Future<CinemaMediaProbeResult?>? take(
+    CinemaRouteProbeTarget target, {
+    Duration? maxWait,
+  }) {
     for (final entry in _jobs.entries) {
       final key = entry.key;
       if (key.identity == target.identity &&
@@ -136,7 +168,17 @@ class CinemaProbeHandoff {
             (a) => target.candidates.any((b) => a.key == b.key),
           ) &&
           _claimed.add(key)) {
-        return entry.value.result.future;
+        final job = entry.value;
+        if (maxWait == null) return job.result.future;
+        return job.result.future.timeout(maxWait, onTimeout: () {
+          // Stop this inherited read before the player retries it. Other
+          // sources still belong to the race and must remain eligible.
+          if (!job.result.isCompleted) {
+            job.token.cancel('详情读取未完成，由播放页重试');
+            job.result.complete(null);
+          }
+          return null;
+        });
       }
     }
     return null;

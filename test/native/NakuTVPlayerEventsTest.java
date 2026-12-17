@@ -31,6 +31,64 @@ public final class NakuTVPlayerEventsTest {
         return expected;
     }
     public static void main(String[] args) {
+        NakuTVPlayerEvents.OriginalResume resume = new NakuTVPlayerEvents.OriginalResume();
+        resume.arm(7, 510_000);
+        check(resume.recover(6, 40, true, 0, 6_299_000) < 0, "ignore old frame");
+        check(resume.recover(7, 50, false, 0, 0) < 0, "wait for the seek map");
+        check(resume.recover(7, 200, true, 150, 6_299_000) == 510_000, "repair a reset to the opening");
+        check(resume.recover(7, 300, true, 40, 6_299_000) < 0, "only one correction");
+        resume.arm(8, 510_000);
+        check(resume.recover(8, 60, true, 509_000, 6_299_000) < 0, "keep a nearby keyframe");
+        check(resume.recover(8, 70, true, 510_520, 6_299_000) < 0, "position advancing normally");
+        check(resume.recover(8, 80, true, 50, 6_299_000) < 0, "do not snap back on later playback");
+        resume.arm(9, 510_000);
+        resume.cancel();
+        check(resume.recover(9, 90, true, 0, 6_299_000) < 0, "explicit seek or stop wins");
+        resume.arm(10, 510_000);
+        check(resume.recover(10, 30, false, 0, 0) < 0, "duration not ready");
+        check(resume.recover(10, 7_000, true, 0, 6_299_000) < 0, "no very late jump");
+        resume.arm(11, 510_000);
+        check(resume.recover(11, 100, true, 0, 490_000) < 0, "no seek past end");
+        resume.arm(12, 0);
+        check(resume.recover(12, 100, true, 0, 6_299_000) < 0, "start at zero");
+        check(NakuTVPlayerEvents.canDeferIndex(true, true, false, false, true, 0), "fresh local MKV");
+        check(!NakuTVPlayerEvents.canDeferIndex(true, true, false, false, true, 90000), "retain resume offset");
+        check(!NakuTVPlayerEvents.canDeferIndex(true, true, true, false, true, 0), "do not replace a rendered frame");
+        check(!NakuTVPlayerEvents.canDeferIndex(true, true, false, true, true, 0), "a decoder is already starting");
+        check(!NakuTVPlayerEvents.canDeferIndex(true, false, false, false, true, 0), "retired request");
+        check(!NakuTVPlayerEvents.canDeferIndex(false, true, false, false, true, 0), "not an original");
+        check(!NakuTVPlayerEvents.canDeferIndex(true, true, false, false, false, 0), "paused by user");
+        check(!NakuTVPlayerEvents.regularBufferReady(1_000_000, 1f, false, 0, 0), "one cached HLS burst");
+        check(NakuTVPlayerEvents.regularBufferReady(2_500_000, 1f, false, 0, 0), "ordinary start");
+        check(!NakuTVPlayerEvents.regularBufferReady(3_067_000, 1f, true, 444, 0), "avoid a second short rebuffer");
+        check(NakuTVPlayerEvents.regularBufferReady(5_000_000, 1f, true, 1500, 0), "ordinary recovery");
+        check(NakuTVPlayerEvents.regularBufferReady(2_655_000, 1f, true, 4000, 0), "bounded recovery");
+        check(NakuTVPlayerEvents.regularBufferReady(1_000_000, 1f, false, 0, 64 << 20), "allocator full");
+        NakuTVPlayerEvents.PeerReserve reserve = new NakuTVPlayerEvents.PeerReserve();
+        check(reserve.ready(3_500_000L, 1f, false, 0L, 0L, 0), "normal startup is unchanged");
+        check(reserve.ready(6_500_000L, 1f, true, 500L, 1200L, 0), "first underrun");
+        check(reserve.ready(6_500_000L, 1f, true, 500L, 1900L, 0), "same underrun polling");
+        check(!reserve.ready(6_500_000L, 1f, true, 20500L, 6200L, 0), "avoid repeat stutter");
+        check(reserve.ready(9_500_000L, 1f, true, 20500L, 7200L, 0), "resume with reserve");
+        check(reserve.ready(3_000_000L, 1f, true, 20500L, 10000L, 0), "bounded recovery");
+        check(reserve.ready(3_000_000L, 1f, true, 20500L, 700L, 64 << 20), "RAM cap");
+        check(reserve.ready(6_500_000L, 1f, true, 80000L, 3100L, 0), "old stall expires");
+        reserve.reset();
+        check(reserve.ready(6_500_000L, 1f, true, 80300L, 500L, 0), "seek resets reserve");
+        check(!NakuTVPlayerEvents.originalBufferReady(1_000_000L, 1f, false, 0L, 0),
+            "a one-second burst is too short on a peer stream");
+        check(NakuTVPlayerEvents.originalBufferReady(3_500_000L, 1f, false, 0L, 0),
+            "initial reserve in seconds of playout");
+        check(!NakuTVPlayerEvents.originalBufferReady(3_500_000L, 2f, false, 0L, 0),
+            "double speed consumes twice the media");
+        check(!NakuTVPlayerEvents.originalBufferReady(3_500_000L, 1f, true, 4500L, 0),
+            "a starved peer stream replenishes a larger reserve");
+        check(NakuTVPlayerEvents.originalBufferReady(6_500_000L, 1f, true, 2500L, 0),
+            "full recovery buffer releases the player");
+        check(NakuTVPlayerEvents.originalBufferReady(2_500_000L, 1f, true, 6000L, 0),
+            "extra rebuffering cannot trap slow peers");
+        check(NakuTVPlayerEvents.originalBufferReady(1_000_000L, 1f, false, 0L, 64 << 20),
+            "a high bitrate file at the allocation ceiling can always start");
         NullPointerException missing = new NullPointerException();
         StackTraceElement queue = new StackTraceElement("H0.g0","a","SourceFile",278);
         StackTraceElement controlled = new StackTraceElement("H0.U","a","SourceFile",10);

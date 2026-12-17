@@ -68,9 +68,16 @@ enum NASMovieSavedLogin {
     }
 }
 
+enum NakuMiniBundle {
+    static let isServer = Bundle.main.object(forInfoDictionaryKey: "NAKUMiniServer") as? Bool == true
+}
+
 struct NASMovieCredentialStore {
     let service: String
-    init(service: String = "com.nakutop.naku.nas-movies.credentials") { self.service=service }
+    init(service: String = "com.nakutop.naku.nas-movies.credentials", server: Bool = NakuMiniBundle.isServer) {
+        // The separate server app must never overwrite or remove the player's saved login.
+        self.service = server ? service + ".mini-server" : service
+    }
     private var query: [String:Any] {
         [kSecClass as String:kSecClassGenericPassword, kSecAttrService as String:service,
          kSecAttrAccount as String:"nas", kSecAttrSynchronizable as String:false]
@@ -1018,14 +1025,46 @@ actor NASMovieSession {
         }
     }
 
-    func syncDirectory() async throws -> String {
-        let attempt=generation
-        guard !namespace.isEmpty else { throw NASMovieError.expired }
+    private func syncHome(generation attempt: Int) async throws -> String {
+        guard attempt == generation, !namespace.isEmpty else { throw NASMovieError.expired }
         let response=try await fileJSON("v1/filemgr/getHomeShare")
         guard attempt == generation else { throw NASMovieError.expired }
         guard let home=(response["data"] as? [String:Any])?["path"] as? String,
               home.hasPrefix("/"), !home.split(separator:"/").contains("..") else { throw NASMovieError.configuration }
-        var path=home
+        return home
+    }
+
+    static func validCastID(_ value: String) -> Bool {
+        value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    // An mDNS announcement is untrusted. Read only the TV's existing document
+    // in this user's private home. Discovery must never create folders/files.
+    func castSecret(expected: String, id: String) async throws -> [String:Any] {
+        guard Self.validCastID(id), !expected.isEmpty, namespace == expected,
+              !token.isEmpty else { throw NASMovieError.configuration }
+        return try await withSyncSession(expected: expected) {
+            let attempt = generation
+            guard namespace == expected else { throw NASMovieError.expired }
+            let home = try await syncHome(generation: attempt)
+            let data = try await syncRead(
+                path: "\(home)/NakuPlayer/sync-v1/\(expected)/cast-\(id).json",
+                expectedGeneration: attempt)
+            guard attempt == generation, namespace == expected else { throw NASMovieError.expired }
+            guard data.count <= 8192, let record = try? json(data),
+                  record["namespace"] as? String == expected,
+                  let secret = record["secret"] as? String, Self.validCastID(secret),
+                  let expires = record["expires"] as? Int64,
+                  expires >= Int64(Date().timeIntervalSince1970 * 1000)
+            else { throw NASMovieError.response }
+            return ["secret": secret, "namespace": expected, "expires": expires]
+        }
+    }
+
+    func syncDirectory() async throws -> String {
+        let attempt=generation
+        var path=try await syncHome(generation: attempt)
+        guard attempt == generation else { throw NASMovieError.expired }
         for name in ["NakuPlayer", "sync-v1", namespace] {
             let next=path+"/"+name
             // Read before create, never turn an arbitrary read failure into an empty library.
@@ -1631,6 +1670,7 @@ final class NakuNASMovies {
                 case "autoConnect": value=try await session.autoConnect(expected:args["namespace"] as? String ?? "",force:args["force"] as? Bool ?? false)
                 case "pairingIdentity": value=try await session.pairingIdentity(code:args["code"] as? String ?? "")
                 case "homeDisplayAuthorize": value=await session.homeDisplayAuthorize(force:args["force"] as? Bool == true)
+                case "castSecret": value=try await session.castSecret(expected:args["namespace"] as? String ?? "",id:args["id"] as? String ?? "")
                 case "syncPull": value=try await session.syncPull(expected:args["namespace"] as? String ?? "",knownRevision:args["revision"] as? String,knownSnapshots:args["snapshots"] as? [String],forceScan:args["forceScan"] as? Bool ?? false)
                 case "syncPush": value=try await session.syncPush(expected:args["namespace"] as? String ?? "",device:args["device"] as? String ?? "",sequence:args["sequence"] as? Int ?? 0,document:args["document"] as? String ?? "")
                 case "restoreAt": value=try await session.restoreAt(address:args["address"] as? String ?? "",expected:args["namespace"] as? String ?? "",remember:args["remember"] as? Bool ?? true)

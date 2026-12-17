@@ -1,4 +1,6 @@
 import 'dart:math' as math;
+import 'dart:convert';
+import 'package:crypto/crypto.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_variety_episode.dart';
 
@@ -393,6 +395,25 @@ bool originalChineseSubtitles(String value) {
       );
 }
 
+enum OriginalTransport { torrent, archive, hls, file }
+
+/// Exists for the current playback only. Never store signed links in a
+/// torrent reference or send a provider's headers to a paired device.
+class OriginalOnline {
+  const OriginalOnline(
+    this.kind,
+    this.uri, {
+    this.headers = const {},
+    this.seconds = 0,
+    this.source = '',
+  });
+  final OriginalTransport kind;
+  final Uri uri;
+  final Map<String, String> headers;
+  final int seconds;
+  final String source;
+}
+
 class OriginalEdition {
   const OriginalEdition({
     required this.hash,
@@ -402,7 +423,31 @@ class OriginalEdition {
     required this.pack,
     required this.magnet,
     this.subtitleHint = false,
+    this.online,
   });
+  factory OriginalEdition.fromOnline(
+    String name,
+    OriginalOnline online, {
+    int size = 0,
+  }) {
+    final keys = online.headers.keys.toList()..sort();
+    final key = jsonEncode([
+      online.kind.name,
+      online.uri.toString(),
+      for (final key in keys) [key, online.headers[key]],
+    ]);
+    return OriginalEdition(
+      hash: 'web-${sha256.convert(utf8.encode(key))}',
+      name: name,
+      size: size,
+      seeds: 0,
+      pack: false,
+      magnet: '',
+      online: online,
+    );
+  }
+  final OriginalOnline? online;
+  OriginalTransport get transport => online?.kind ?? OriginalTransport.torrent;
   final String hash, name, magnet;
   final int size, seeds;
   final bool pack;
@@ -448,6 +493,14 @@ class OriginalEdition {
   }
 
   String get label {
+    if (online case final media?) {
+      return switch (media.kind) {
+        OriginalTransport.archive =>
+          '公开原文件 · ${(size / 1e9).toStringAsFixed(1)} GB',
+        OriginalTransport.hls => '${media.source} · HLS',
+        _ => '${media.source} · 直连',
+      };
+    }
     final s = name.toLowerCase();
     final format = s.contains('remux')
         ? 'Remux'

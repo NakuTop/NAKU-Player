@@ -75,6 +75,7 @@ class _Client extends CinemaOnlineSubtitles {
   List<Map<String, dynamic>> rows = [];
   List<Map<String, dynamic>>? earlyRows;
   Completer<void>? aggregateGate, downloadGate;
+  final aggregateStarted = Completer<void>();
   final downloadStarted = Completer<void>();
   bool emitEarly = false;
   int closes = 0;
@@ -107,6 +108,7 @@ class _Client extends CinemaOnlineSubtitles {
       release: mediaRelease,
     ));
     if (emitEarly) onVerified?.call(List.of(earlyRows ?? rows));
+    if (!aggregateStarted.isCompleted) aggregateStarted.complete();
     await aggregateGate?.future;
     return CinemaSubtitleCatalogResult(List.of(rows), const {});
   }
@@ -331,6 +333,33 @@ void main() {
       expect(client.downloads, [bad['url'], right['url']]);
       expect(applied.single.language, 'zh');
       expect(applied.single.text, _line3);
+      expect((session.player as _Player).pauses, 0);
+    },
+  );
+
+  test(
+    'verified original captions appear while slower sites are still searching',
+    () async {
+      final slow = Completer<void>();
+      final client = _Client()
+        ..emitEarly = true
+        ..earlyRows = [_row(3)]
+        ..aggregateGate = slow;
+      final session = controller(
+        3,
+        playing: true,
+        originalPlayback: true,
+        client: client,
+      );
+      final pending = session.load();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      try {
+        expect(applied.single.text, _line3);
+      } finally {
+        slow.complete();
+        await pending;
+      }
+      expect(client.downloads, hasLength(1));
       expect((session.player as _Player).pauses, 0);
     },
   );
@@ -613,9 +642,7 @@ void main() {
         ..aggregateGate = gate;
       final next = controller(3, client: client);
       final pending = next.load();
-      for (var index = 0; index < 8; index++) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await client.aggregateStarted.future.timeout(const Duration(seconds: 5));
       expect(client.requests, hasLength(1));
       next.beginManualSelection();
       gate.complete();
@@ -759,9 +786,7 @@ void main() {
         ..aggregateGate = gate;
       final next = controller(3, client: client);
       final pending = next.load();
-      for (var index = 0; index < 8; index++) {
-        await Future<void>.delayed(Duration.zero);
-      }
+      await client.aggregateStarted.future.timeout(const Duration(seconds: 5));
       expect(applied, isEmpty);
       expect(client.downloads, isEmpty);
       gate.complete();

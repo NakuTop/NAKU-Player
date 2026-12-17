@@ -910,7 +910,7 @@ class _CinemaNASPageState extends State<CinemaNASPage> {
         context: context,
         useRootNavigator: !NakuDevice.isTV,
         animationStyle: NakuDevice.isTV ? AnimationStyle.noAnimation : null,
-        builder: (_) => _NASQRDialog(
+        builder: (_) => CinemaNASQRDialog(
           client: _client,
           address: _address.text.trim(),
           remember: true,
@@ -1685,8 +1685,9 @@ class _NASPosterState extends State<_NASPoster> {
   );
 }
 
-class _NASQRDialog extends StatefulWidget {
-  const _NASQRDialog({
+class CinemaNASQRDialog extends StatefulWidget {
+  const CinemaNASQRDialog({
+    super.key,
     required this.client,
     required this.address,
     required this.remember,
@@ -1695,10 +1696,10 @@ class _NASQRDialog extends StatefulWidget {
   final String address;
   final bool remember;
   @override
-  State<_NASQRDialog> createState() => _NASQRDialogState();
+  State<CinemaNASQRDialog> createState() => _NASQRDialogState();
 }
 
-class _NASQRDialogState extends State<_NASQRDialog> {
+class _NASQRDialogState extends State<CinemaNASQRDialog> {
   Timer? _timer;
   String? _url, _error;
   late final TextEditingController _target;

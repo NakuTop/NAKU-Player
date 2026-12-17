@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -97,6 +98,52 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  test('TV probes regular HLS hidden behind a 4K label if ordinary versions are SD', () async {
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = false);
+    final probe = Probe()
+      ..respond = (url) {
+        final hd = url.contains('4K');
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: 10, mbps: hd ? 12 : 80,
+          width: hd ? 1920 : 1280, height: hd ? 1080 : 720,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+      };
+    final comparison = CinemaDetailComparison(
+      title: movie(first), source: first, variants: [],
+      sources: [first], repository: Repository(), probe: probe,
+      preferFullHD: true, fastStart: true,
+    );
+    addTearDown(comparison.dispose);
+    addTearDown(() => probe.transport.dio.close(force:true));
+    await comparison.start();
+    expect(comparison.measuredRecommendation?.episode.name, '4K');
+    expect(probe.calls, isNot(contains(contains('/TD.m3u8'))));
+  });
+  test('TV recommends and opens the same HD edition, even with a faster SD one', () async {
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = false);
+    final probe = Probe()
+      ..respond = (url) {
+        final hd = url.contains('4K');
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: 10, mbps: hd ? 12 : 80,
+          width: hd ? 1920 : 1280, height: hd ? 1080 : 720,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+      };
+    final comparison = CinemaDetailComparison(
+      title: movie(first), source: first, variants: [],
+      sources: [first], repository: Repository(), probe: probe,
+      preferFullHD: true, fastStart: true,
+    );
+    addTearDown(comparison.dispose);
+    addTearDown(() => probe.transport.dio.close(force:true));
+    await comparison.start();
+    expect(comparison.forVariant(movie(first))?.key, comparison.measuredRecommendation?.key);
+    expect(comparison.measuredForSource(first.id)?.key, comparison.measuredRecommendation?.key);
+  });
   test(
     'opening playback adopts only identical outstanding reads and cancels the rest',
     () async {

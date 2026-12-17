@@ -2,6 +2,41 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_original_startup_guard.dart';
 
 void main() {
+  test(
+    'Mini prepares on stalled direct input, promotes only after a quiet interval',
+    () {
+      final guard = CinemaOriginalStartupGuard();
+      void advance(int n, {bool active = true}) {
+        for (var i = 0; i < n; i++) {
+          guard.tick(foreground: active, backupReady: false, primed: true);
+        }
+      }
+
+      advance(20, active: false);
+      advance(5);
+      expect(guard.canWarmMini, isFalse);
+      advance(1);
+      expect(guard.canWarmMini, isTrue);
+      expect(guard.canPromoteMini, isFalse);
+      advance(2);
+      expect(guard.canPromoteMini, isTrue);
+      guard.observe(deliveredBytes: 300000, videoTrackReady: false);
+      expect(guard.canPromoteMini, isFalse);
+      advance(3);
+      expect(guard.canPromoteMini, isTrue);
+      guard.observe(videoTrackReady: true);
+      advance(5);
+      expect(guard.canPromoteMini, isFalse);
+      advance(1);
+      expect(guard.canPromoteMini, isTrue);
+      guard.observe(decoderInputs: 1, videoTrackReady: true);
+      guard.observe(decoderInputs: 0, videoTrackReady: true);
+      advance(5);
+      expect(guard.canPromoteMini, isFalse);
+      expect(guard.canWarmMini, isFalse);
+    },
+  );
+
   test('only persistent read demand below media bitrate hands off early', () {
     CinemaOriginalStartupTimeout? decision({
       required bool backup,

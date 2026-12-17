@@ -515,6 +515,9 @@ class CinemaDanmakuController extends ChangeNotifier {
     _windowRetryAfter = null;
   }
 
+  // Temporary playback pressure never changes saved density or selected sources.
+  bool reduceLoad = false;
+  int _emittedUnderLoad = 0;
   void _tick(Duration position) {
     final time = position.inMilliseconds / 1000 - offset;
     final emit = enabled && player.state.playing && !player.state.buffering;
@@ -550,6 +553,7 @@ class CinemaDanmakuController extends ChangeNotifier {
     if (!emit) return;
     for (final entry in batch) {
       if (entry.type == 4) continue;
+      if (reduceLoad && ++_emittedUnderLoad % 3 != 1) continue;
       _canvas?.addDanmaku(
         canvas.DanmakuContentItem(
           entry.message,

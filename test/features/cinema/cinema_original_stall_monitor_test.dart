@@ -31,6 +31,139 @@ void main() {
     videoFrameRate: fps,
   );
 
+  OriginalStallReason? tv(
+    int timeMs,
+    int positionMs,
+    int aheadMs, {
+    bool buffering = true,
+    bool playing = true,
+    int? frames,
+    double rate = 1,
+  }) => monitor.sample(
+    television: true,
+    now: epoch.add(Duration(milliseconds: timeMs)),
+    position: Duration(milliseconds: positionMs),
+    expectedPlaying: playing,
+    buffering: buffering,
+    bufferedAhead: Duration(milliseconds: aheadMs),
+    renderedFrames: frames ?? 1 + positionMs * 24 ~/ 1000,
+    droppedFrames: 0,
+    playbackRate: rate,
+    videoFrameRate: 24,
+  );
+
+  test('TV first frame, then the 818 slow refills at 3.8s and 6.5s', () {
+    // Interpolate the observations at the two-second watchdog cadence.
+    // A preview frame appeared while the initial reserve was still growing.
+    for (var t = 0; t <= 18000; t += 2000) {
+      expect(tv(t, 0, t * 3500 ~/ 19000), isNull, reason: 'start $t');
+    }
+    expect(tv(19000, 0, 3500, buffering: false), isNull);
+    expect(tv(21000, 2000, 1800, buffering: false), isNull);
+    expect(tv(22800, 3800, 40), isNull);
+    for (var dt = 2000; dt <= 10000; dt += 2000) {
+      expect(tv(22800 + dt, 3800, 300 + dt * 2258 ~/ 16300), isNull);
+    }
+    expect(tv(34800, 3800, 1962), OriginalStallReason.starvation);
+
+    // Replay the second stall independently of the previous recovery signal.
+    expect(tv(39100, 3800, 2558, buffering: false), isNull);
+    expect(tv(41100, 5800, 700, buffering: false), isNull);
+    expect(tv(41800, 6500, 0), isNull);
+    for (var dt = 2000; dt <= 10000; dt += 2000) {
+      expect(tv(41800 + dt, 6500, 300 + dt * 2350 ~/ 17300), isNull);
+    }
+    expect(tv(53800, 6500, 1930), OriginalStallReason.starvation);
+  });
+
+  test(
+    'TV rolls up repeated stalls without mistaking the reserve for a hang',
+    () {
+      expect(tv(0, 0, 3600, buffering: false), isNull);
+      expect(tv(2000, 2000, 2000, buffering: false), isNull);
+      for (var t = 4000; t <= 10000; t += 2000) {
+        expect(tv(t, 2000, 1500), isNull);
+      }
+      expect(tv(12000, 3000, 2150, buffering: false), isNull);
+      for (var t = 14000; t < 20000; t += 2000) {
+        expect(tv(t, 3000, 1400), isNull);
+      }
+      expect(tv(20000, 3000, 1400), OriginalStallReason.starvation);
+    },
+  );
+
+  test('TV grants a real refill near restart time but not a frozen buffer', () {
+    expect(tv(0, 0, 3600, buffering: false), isNull);
+    expect(tv(2000, 2000, 1750, buffering: false), isNull);
+    for (var t = 4000; t <= 12000; t += 2000) {
+      expect(tv(t, 2000, 510), isNull);
+    }
+    expect(tv(14000, 2000, 2300), isNull);
+    expect(tv(16000, 2000, 2490), isNull);
+    expect(tv(18000, 2000, 2490), OriginalStallReason.starvation);
+  });
+
+  test(
+    'TV measures reserve in playout seconds and never waits indefinitely',
+    () {
+      for (var t = 0; t < 14000; t += 2000) {
+        expect(tv(t, 0, 5100, rate: 2), isNull);
+      }
+      expect(tv(14000, 0, 5100, rate: 2), OriginalStallReason.starvation);
+      for (var t = 16000; t <= 36000; t += 2000) {
+        expect(tv(t, 0, 7000, rate: 2), isNull);
+      }
+    },
+  );
+
+  test(
+    'TV recovery ignores a completed startup and an earlier unrelated stall',
+    () {
+      for (var t = 0; t <= 12000; t += 2000) {
+        expect(tv(t, 0, 1400), isNull);
+      }
+      expect(tv(14000, 1800, 2200, buffering: false), isNull);
+      for (var t = 16000; t <= 24000; t += 2000) {
+        expect(tv(t, 1800, 1500), isNull);
+      }
+      for (var t = 26000; t <= 32000; t += 2000) {
+        expect(tv(t, t - 24000, 6000, buffering: false), isNull);
+      }
+      for (var t = 34000; t <= 42000; t += 2000) {
+        expect(tv(t, 8000, 1500), isNull);
+      }
+      expect(tv(44000, 8000, 1500), OriginalStallReason.starvation);
+    },
+  );
+
+  test('non-TV partial buffers retain the existing starvation threshold', () {
+    for (var t = 0; t <= 20; t += 2) {
+      expect(sample(t, buffering: true, ahead: 1.6), isNull);
+    }
+  });
+
+  test(
+    'TV does not count pauses, seeks, missing data or new rendered frames',
+    () {
+      for (var t = 0; t <= 12000; t += 2000) {
+        expect(tv(t, 0, 1400), isNull);
+      }
+      expect(tv(14000, 0, 1400, playing: false), isNull);
+      for (var t = 16000; t <= 24000; t += 2000) {
+        expect(tv(t, 0, 1400), isNull);
+      }
+      for (var t = 26000; t <= 36000; t += 2000) {
+        expect(tv(t, 34000, 1400), isNull);
+      }
+      for (var t = 38000; t <= 58000; t += 2000) {
+        expect(tv(t, 34000, -1), isNull);
+      }
+      for (var t = 60000; t <= 80000; t += 2000) {
+        expect(tv(t, 34000, 1400, frames: t), isNull);
+      }
+    },
+  );
+
   test(
     'clock and input continue but no video output with a healthy buffer',
     () {

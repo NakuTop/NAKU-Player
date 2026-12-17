@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:dio/dio.dart' show CancelToken;
+import 'package:kazumi/services/platform/naku_device.dart';
 
 import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
@@ -21,15 +22,16 @@ double? originalStartupMbps(OriginalStartupEvidence? sample) =>
 double? originalStartupHeadroom(OriginalStartupEvidence? sample) {
   final rate = originalStartupMbps(sample);
   final required = sample?.mediaMbps;
-  return rate == null || required == null || required <= 0
+  return rate == null || required == null || !required.isFinite || required <= 0
       ? null
       : rate / required;
 }
 
 bool preferOriginalStartup(
   OriginalStartupEvidence? challenger,
-  OriginalStartupEvidence? incumbent,
-) {
+  OriginalStartupEvidence? incumbent, {
+  bool television = false,
+}) {
   if (challenger == null) return false;
   if (incumbent == null) return challenger.confirmed4K;
   if (challenger.confirmed4K != incumbent.confirmed4K) {
@@ -39,10 +41,19 @@ bool preferOriginalStartup(
   final currentRate = originalStartupMbps(incumbent);
   final room = originalStartupHeadroom(challenger);
   final currentRoom = originalStartupHeadroom(incumbent);
+  final sustained = originalSustainedSupply(challenger);
+  if (sustained != originalSustainedSupply(incumbent)) return sustained;
   if (room != null && currentRoom != null) {
     final safe = room >= 1.3, currentSafe = currentRoom >= 1.3;
     if (safe != currentSafe) return safe;
     if (!safe && room != currentRoom) return room > currentRoom;
+    // Prefer a materially larger margin until both have ample headroom.
+    // A TV relayed via a Mini has an additional network hop to absorb.
+    if (room < 2 || currentRoom < 2) {
+      final margin = television ? 1.35 : 1.5;
+      if (room > currentRoom * margin) return true;
+      if (currentRoom > room * margin) return false;
+    }
   }
   if (rate == null || currentRate == null) return rate != null;
   if (room == null || currentRoom == null) {
@@ -60,6 +71,8 @@ class OriginalPlaybackRace {
   OriginalPlaybackRace({
     required OriginalSelection first,
     OriginalSelection? alternate,
+    this.independentCandidate,
+    this.miniWaiting,
     required OriginalSelection? Function(Set<String> attempted) nextCandidate,
     required Future<OriginalStream> Function(OriginalSelection, CancelToken)
     prepare,
@@ -78,6 +91,15 @@ class OriginalPlaybackRace {
        _onBackupReady = onBackupReady,
        _onFailure = onFailure;
 
+  /// Only an automatic pair still waiting for the first byte on the Mini
+  /// can borrow the third slot if no other transport was available.
+  final bool Function(String hash)? miniWaiting;
+  Timer? _miniHedge;
+  bool _borrowedSlot = false;
+
+  final OriginalSelection? Function(Set<String>, Set<OriginalTransport>)?
+  independentCandidate;
+  final _activeKinds = <String, OriginalTransport>{};
   final OriginalSelection _first;
   OriginalSelection? _alternate;
   final OriginalSelection? Function(Set<String> attempted) _nextCandidate;
@@ -93,7 +115,6 @@ class OriginalPlaybackRace {
   final _ready = Queue<PreparedOriginal>();
   Completer<PreparedOriginal?>? _taker;
   Timer? _hedge, _comparison;
-  bool _comparisonFinished = false;
   bool _started = false;
   bool _closed = false;
   bool _hasSelection = false;
@@ -105,11 +126,7 @@ class OriginalPlaybackRace {
 
   bool get hasSustainableBackup => _ready.any((entry) {
     final evidence = entry.stream.startup;
-    if (evidence == null ||
-        !evidence.confirmed4K ||
-        evidence.mediaBytes < 64 << 10)
-      return false;
-    return (originalStartupHeadroom(evidence) ?? 0) >= 1.3;
+    return evidence != null && originalSustainedSupply(evidence);
   });
 
   /// The challenged player can release its decoder while keeping its bytes.
@@ -164,6 +181,7 @@ class OriginalPlaybackRace {
     if (_closed) return;
     _closed = true;
     _hedge?.cancel();
+    _miniHedge?.cancel();
     _comparison?.cancel();
     final request = _taker;
     _taker = null;
@@ -172,6 +190,7 @@ class OriginalPlaybackRace {
       token.cancel('原画换线结束');
     }
     _pending.clear();
+    _activeKinds.clear();
     final retry = _retry;
     _retry = null;
     if (retry != null) unawaited(_release(retry.stream));
@@ -180,37 +199,69 @@ class OriginalPlaybackRace {
     }
   }
 
-  void _advance() {
+  void _tryMiniHedge() {
+    if (_closed ||
+        _hasSelection ||
+        _taker == null ||
+        _ready.isNotEmpty ||
+        _pending.length != 2 ||
+        !_pending.keys.every(miniWaiting!)) {
+      return;
+    }
+    final extra = _nextCandidate(attempted);
+    if (extra == null || _attempted.contains(extra.edition.hash)) return;
+    _borrowedSlot = true;
+    _start(extra);
+  }
+
+  void _returnMiniSlot() {
+    _miniHedge?.cancel();
+    if (!_borrowedSlot) return;
+    _borrowedSlot = false;
+    // The decoder and one standby keep their readers. Free the spare Mini
+    // slot for a same-input remux. A cancelled probe is not a failed edition.
+    if (_pending.isEmpty || _pending.length + _ready.length <= 1) return;
+    final hash =
+        _pending.keys.where(miniWaiting!).firstOrNull ?? _pending.keys.last;
+    final token = _pending.remove(hash);
+    _activeKinds.remove(hash);
+    _attempted.remove(hash);
+    token?.cancel('已有可用原画和备用线路');
+  }
+
+  void _advance({bool comparisonExpired = false}) {
     if (_closed) return;
     if (_ready.isNotEmpty && _taker != null) {
-      if (!_firstExclusive &&
-          !_comparisonFinished &&
+      // The manual first remains alone until success or failure. From then
+      // on, each take can compare the pair already in flight. A prepared
+      // standby never waits for a third version to start.
+      if (!comparisonExpired &&
           _comparisonWindow > Duration.zero &&
           _ready.length == 1 &&
           _pending.isNotEmpty) {
-        _comparison ??= Timer(_comparisonWindow, () {
-          _comparisonFinished = true;
-          _advance();
-        });
+        _comparison ??= Timer(
+          _comparisonWindow,
+          () => _advance(comparisonExpired: true),
+        );
         return;
       }
       _comparison?.cancel();
-      _comparisonFinished = true;
+      _comparison = null;
       final request = _taker!;
       _taker = null;
       _hasSelection = true;
       var choice = _ready.first;
-      if (!_firstExclusive) {
-        for (final version in _ready.skip(1)) {
-          if (preferOriginalStartup(
-            version.stream.startup,
-            choice.stream.startup,
-          )) {
-            choice = version;
-          }
+      for (final version in _ready.skip(1)) {
+        if (preferOriginalStartup(
+          version.stream.startup,
+          choice.stream.startup,
+          television: NakuDevice.isTV,
+        )) {
+          choice = version;
         }
       }
       _ready.remove(choice);
+      _returnMiniSlot();
       request.complete(choice);
       if (_firstExclusive) _allowsHedge = true;
     }
@@ -220,6 +271,22 @@ class OriginalPlaybackRace {
       _ready.add(retry);
       _advance();
       return;
+    }
+    if (independentCandidate != null &&
+        _allowsHedge &&
+        !_hasSelection &&
+        _taker != null &&
+        _ready.isEmpty) {
+      while (_pending.length < 3) {
+        final busy = _activeKinds.values.toSet();
+        final extra = independentCandidate!(attempted, busy);
+        if (extra == null ||
+            busy.contains(extra.edition.transport) ||
+            _attempted.contains(extra.edition.hash)) {
+          break;
+        }
+        _start(extra);
+      }
     }
     final limit = _allowsHedge ? 2 : 1;
     // After exhaustion, let the caller observe newly matched versions before
@@ -242,6 +309,14 @@ class OriginalPlaybackRace {
       }
       _start(selection);
     }
+    if (!_firstExclusive &&
+        miniWaiting != null &&
+        !_hasSelection &&
+        _pending.length == 2 &&
+        _taker != null &&
+        _ready.isEmpty) {
+      _miniHedge ??= Timer(const Duration(seconds: 7), _tryMiniHedge);
+    }
     if (_pending.isEmpty && _taker != null) {
       final request = _taker!;
       _taker = null;
@@ -255,6 +330,7 @@ class OriginalPlaybackRace {
 
   void _start(OriginalSelection selection) {
     final hash = selection.edition.hash;
+    _activeKinds[hash] = selection.edition.transport;
     final token = _pending[hash] = CancelToken();
     _attempted.add(hash);
     unawaited(_prepareSelection(selection, token));
@@ -268,8 +344,9 @@ class OriginalPlaybackRace {
     try {
       stream = await Future.sync(() => _prepare(selection, token));
     } catch (error) {
-      if (_closed) return;
+      if (_closed || token.isCancelled) return;
       _pending.remove(selection.edition.hash);
+      _activeKinds.remove(selection.edition.hash);
       _lastFailure = error;
       if (_firstExclusive && selection.edition.hash == _first.edition.hash) {
         _allowsHedge = true;
@@ -278,11 +355,12 @@ class OriginalPlaybackRace {
       _advance();
       return;
     }
-    if (_closed) {
+    if (_closed || token.isCancelled) {
       await _release(stream);
       return;
     }
     _pending.remove(selection.edition.hash);
+    _activeKinds.remove(selection.edition.hash);
     _ready.add((selection: selection, stream: stream));
     _advance();
   }

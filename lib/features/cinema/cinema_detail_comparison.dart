@@ -58,9 +58,7 @@ class CinemaDetailComparison extends ChangeNotifier {
                  ? CinemaMediaRoutingPolicy.directOnly
                  : CinemaMediaRoutingPolicy.configured,
              allowHlsVariantFallback:
-                 preferFullHD &&
-                 !NakuDevice.isTV &&
-                 (Platform.isMacOS || Platform.isAndroid),
+                 preferFullHD && (Platform.isMacOS || Platform.isAndroid),
            ),
        _ownsProbe = probe == null,
        _initialTitle = title;
@@ -119,16 +117,20 @@ class CinemaDetailComparison extends ChangeNotifier {
         _ => 3,
       };
 
+  bool _autoEligible(CinemaPlaybackCandidate candidate) =>
+      candidate.source.changeable ||
+      candidate.source.id == _initialTitle.sourceId;
+
   CinemaPlaybackCandidate? get recommended {
     if (!preferFullHD) {
       return cinemaRecommendedCandidate(
-        candidates,
+        candidates.where(_autoEligible).toList(),
         sourceOrder: catalogue.sourceOrder,
         results: results,
       );
     }
     final options = candidates.where(
-      (c) => !isUltraHD(c) && results[c.key]?.ok != false,
+      (c) => _autoEligible(c) && !isUltraHD(c) && results[c.key]?.ok != false,
     );
     CinemaPlaybackCandidate? best;
     for (final c in options) {
@@ -138,9 +140,12 @@ class CinemaDetailComparison extends ChangeNotifier {
   }
 
   CinemaPlaybackCandidate? get measuredRecommendation {
-    final options = preferFullHD
-        ? candidates.where((c) => !isUltraHD(c)).toList()
-        : candidates;
+    final options = candidates
+        .where((c) => _autoEligible(c) && (!preferFullHD || !isUltraHD(c)))
+        .toList();
+    if (NakuDevice.isTV && preferFullHD) {
+      return cinemaTVBestRegularCandidate(options, results);
+    }
     if (fastStart || cinemaVarietyCategory(_initialTitle.category)) {
       final winner = cinemaFastestFullHD(
         options,
@@ -176,18 +181,27 @@ class CinemaDetailComparison extends ChangeNotifier {
     );
   }
 
-  CinemaPlaybackCandidate? measuredForSource(String id) =>
-      cinemaBestConfirmedCandidate(
-        candidates.where((candidate) => candidate.source.id == id),
-        results: results,
-        preferSpeed: Platform.isMacOS || Platform.isAndroid,
-      );
+  CinemaPlaybackCandidate? measuredForSource(String id) {
+    final options = candidates.where((candidate) => candidate.source.id == id);
+    if (NakuDevice.isTV && preferFullHD) {
+      return cinemaTVBestRegularCandidate(options, results);
+    }
+    return cinemaBestConfirmedCandidate(
+      options,
+      results: results,
+      preferSpeed: Platform.isMacOS || Platform.isAndroid,
+    );
+  }
 
   bool _supported(CinemaMediaProbeResult result) =>
       !NakuDevice.isTV || CinemaTVMediaEnvironment.instance.supports(result);
 
   CinemaPlaybackCandidate? forVariant(CinemaTitle title) {
     final options = candidates.where((c) => c.title.key == title.key);
+    if (NakuDevice.isTV && preferFullHD) {
+      final best = cinemaTVBestRegularCandidate(options, results);
+      if (best != null) return best;
+    }
     return cinemaBestConfirmedCandidate(
           options,
           results: results,
@@ -362,8 +376,14 @@ class CinemaDetailComparison extends ChangeNotifier {
     Iterable<CinemaPlaybackCandidate> fairCandidates() sync* {
       final groups = <String, List<CinemaPlaybackCandidate>>{};
       for (final candidate in candidates) {
+        // "4K" in a catalogue is often the name of a multivariant HLS
+        // master. The full-HD probe reads only its ordinary renditions.
+        final inspectMaster = NakuDevice.isTV &&
+            CinemaRouteProbeBatch.isHls(candidate) &&
+            !results.containsKey(candidate.key);
         if (preferFullHD &&
-            (isUltraHD(candidate) || cinemaCandidateQuality(candidate) < 0)) {
+            (isUltraHD(candidate) && !inspectMaster ||
+                cinemaCandidateQuality(candidate) < 0)) {
           continue;
         }
         groups.putIfAbsent(candidate.title.key, () => []).add(candidate);
@@ -680,7 +700,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     pause();
     if (_ownsProbe) {
       final transfer = _transfer;
-      void close() => _probe.transport.dio.close(force: true);
+      void close() => _probe.closeWhenIdle();
       if (transfer == null) {
         close();
       } else {

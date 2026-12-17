@@ -1,3 +1,4 @@
+import 'cinema_archive_media.dart';
 import 'dart:async';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
@@ -40,6 +41,50 @@ typedef OriginalStartupEvidence = ({
   double? mediaMbps,
 });
 
+// A cached piece can arrive in one event-loop tick. It is still useful to
+// the decoder, but its apparent throughput is weak evidence for switching.
+bool originalSustainedSupply(OriginalStartupEvidence sample) =>
+    sample.confirmed4K &&
+    sample.mediaBytes >= 256 << 10 &&
+    sample.readTime >= const Duration(milliseconds: 100) &&
+    (sample.mediaMbps ?? 0) > 0 &&
+    sample.mediaBytes * 8 >=
+        1.3 * sample.mediaMbps! * sample.readTime.inMicroseconds;
+
+/// Confirm sustained underdelivery only after a full read window. A cached
+/// burst or a missing duration is not evidence of an unusable peer.
+bool originalMeasuredStarvation(OriginalStartupEvidence evidence) =>
+    evidence.confirmed4K &&
+    evidence.readTime >= const Duration(seconds: 1) &&
+    (evidence.mediaMbps ?? 0) > 0 &&
+    evidence.mediaBytes * 8 <
+        evidence.mediaMbps! * evidence.readTime.inMicroseconds;
+
+typedef OriginalPeerSnapshot = ({
+  int active,
+  int seeders,
+  int available,
+  double mbps,
+});
+
+/// Only report measured track metadata. Errors from readers can contain
+/// private loopback playback URLs and must never be interpolated into logs.
+class OriginalVideoRejected extends FormatException {
+  const OriginalVideoRejected(this.video) : super('本机无法播放此版本的实测格式');
+  final CinemaVideoMetadata video;
+  String get diagnostic {
+    final name = video.codec.toUpperCase();
+    final codec =
+        const {'HEVC', 'H.265', 'H.264', 'AVC', 'AV1', 'VP9'}.contains(name)
+        ? name
+        : 'unknown';
+    final reason = video.width < 3840 && video.height < 2160
+        ? 'below-uhd'
+        : 'unsupported-format';
+    return 'reason=$reason codec=$codec size=${video.width}x${video.height}';
+  }
+}
+
 class OriginalStream {
   OriginalStream(
     this.originalUrl,
@@ -47,18 +92,35 @@ class OriginalStream {
     this.file,
     this._release, {
     OriginalStartupEvidence? startup,
-  }) : _startup = startup;
+    this.archive,
+    this.miniMode,
+    this.miniOffset,
+    this.miniRead,
+    this.miniSlowIndex,
+    this.miniSharedInput = false,
+    Duration? containerDuration,
+  }) : _startup = startup, _duration = containerDuration;
+  final CinemaArchiveOrigin? archive;
+  final Duration? miniOffset;
+  final OriginalReadActivity Function()? miniRead;
+  final bool Function()? miniSlowIndex;
+  final bool miniSharedInput;
   OriginalStartupEvidence? _startup;
+  final String? miniMode;
   OriginalStartupEvidence? get startup => _startup;
   ({int bytes, Duration elapsed})? _startupSample;
   Duration? _duration;
   Duration? get containerDuration => _duration;
   bool _measurePayload = false;
+  Duration _resumeAt = Duration.zero;
+  bool _allowSlow = false;
+  bool Function(CinemaVideoMetadata)? _acceptsHeader;
   final Uri originalUrl;
   CinemaOriginalStreamView? _view;
   Uri get url => _view?.url ?? originalUrl;
-  bool get hasPrimedMedia => _view != null;
-  OriginalReadActivity? get readActivity => _view?.readActivity;
+  bool get hasPrimedMedia => _view != null || miniMode != null;
+  bool get slowDecoderIndex => _view?.slowDecoderIndex ?? miniSlowIndex?.call() ?? false;
+  OriginalReadActivity? get readActivity => _view?.readActivity ?? miniRead?.call();
   final Map<String, String> headers;
   final OriginalFile file;
   final Future<void> Function() _release;
@@ -102,6 +164,49 @@ class CinemaOriginalEngine {
       _manifests[hash.toLowerCase()];
   final _healthy = <(int, String), ({DateTime at, Duration ready})>{};
 
+  final _starved = <(int, String), DateTime>{};
+
+  (int, String) _supplyKey(OriginalSelection choice) => (
+    CinemaMediaNetwork.instance.revision,
+    _key(choice.matches, choice.edition),
+  );
+
+  bool _recentlyStarved(OriginalSelection choice, DateTime now) {
+    final at = _starved[_supplyKey(choice)];
+    return at != null && now.difference(at) < const Duration(minutes: 2);
+  }
+
+  void noteStarvation(OriginalSelection choice) {
+    final key = _supplyKey(choice);
+    _healthy.remove(key);
+    _starved.remove(key);
+    if (_starved.length >= 64) _starved.remove(_starved.keys.first);
+    _starved[key] = DateTime.now();
+  }
+
+  /// Use the local engine's live counters for diagnosis only. Traffic for
+  /// other pieces is not the same thing as playable data at the read head.
+  Future<OriginalPeerSnapshot?> peerSnapshot(OriginalEdition edition) async {
+    final hash = edition.hash.toLowerCase();
+    if (!_refs.containsKey(hash)) return null;
+    try {
+      final data = await _post('/torrents', {'action': 'get', 'hash': hash});
+      if (data is! Map || data['hash']?.toString().toLowerCase() != hash ||
+          !_refs.containsKey(hash)) {
+        return null;
+      }
+      int count(String name) => (data[name] as num?)?.toInt() ?? 0;
+      return (
+        active: count('active_peers'),
+        seeders: count('connected_seeders'),
+        available: count('total_peers'),
+        mbps: count('download_speed') * 8 / 1000000,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   final _changes = <String, Future<void>>{};
   final _tracks = <String, CinemaVideoMetadata>{};
   Process? _process;
@@ -122,7 +227,9 @@ class CinemaOriginalEngine {
     OriginalMatches? matches, {
     Set<String> excluding = const {},
     String preferredHash = '',
+    int Function(OriginalEdition)? historyRank,
     int Function(OriginalEdition)? compatibility,
+    bool Function(CinemaVideoMetadata)? acceptsMeasured,
   }) {
     if (matches == null) return null;
     OriginalEdition? best;
@@ -133,6 +240,9 @@ class CinemaOriginalEngine {
       if (preferredHash.isNotEmpty && edition.hash == preferredHash) {
         return (matches: matches, edition: edition);
       }
+      if (video != null && acceptsMeasured != null && !acceptsMeasured(video)) {
+        continue;
+      }
       final rank = compatibility?.call(edition) ?? 0;
       if (rank < 0) continue;
       if (best == null) {
@@ -140,17 +250,24 @@ class CinemaOriginalEngine {
         continue;
       }
       final bestRank = compatibility?.call(best) ?? 0;
-      var comparison = rank.compareTo(bestRank);
+      // A recent dry read demotes just this file on this network. It
+      // never removes the last candidate or overrides an explicit choice.
+      final now = DateTime.now();
+      int penalty(OriginalEdition e) =>
+          _recentlyStarved((matches: matches, edition: e), now) ? 1 : 0;
+      var comparison = penalty(edition).compareTo(penalty(best));
+      if (comparison == 0) comparison = rank.compareTo(bestRank);
+      if (comparison == 0 && historyRank != null) {
+        comparison = historyRank(edition).compareTo(historyRank(best));
+      }
       if (comparison == 0 && compatibility != null) {
         comparison = (edition.seeds == 0 ? 1 : 0).compareTo(
           best.seeds == 0 ? 1 : 0,
         );
       }
       if (comparison == 0) {
-        final now = DateTime.now();
         Duration? ready(OriginalEdition e) {
-          final sample =
-              _healthy[(CinemaMediaNetwork.instance.revision, e.hash)];
+          final sample = _healthy[_supplyKey((matches: matches, edition: e))];
           return sample != null &&
                   now.difference(sample.at) < const Duration(minutes: 10)
               ? sample.ready
@@ -176,6 +293,7 @@ class CinemaOriginalEngine {
     OriginalSelection primary, {
     Set<String> excluding = const {},
     int Function(OriginalEdition)? compatibility,
+    bool Function(CinemaVideoMetadata)? acceptsMeasured,
   }) {
     final first = primary.edition;
     final skipped = {...excluding, first.hash};
@@ -186,23 +304,29 @@ class CinemaOriginalEngine {
       final compact = preferred(
         primary.matches,
         compatibility: compatibility,
+        acceptsMeasured: acceptsMeasured,
         excluding: {
           ...skipped,
           for (final e in primary.matches.editions)
             if (e.pack ||
                 e.size <= 0 ||
                 e.size * 2 > first.size ||
-                e.seeds < max(1, (first.seeds + 1) ~/ 2) ||
+                // Popular listings can vastly overstate actual connections.
+                // Let a smaller encode with its own swarm enter the race.
+                e.seeds < min(12, max(1, (first.seeds + 1) ~/ 2)) ||
                 (compatibility?.call(e) ?? 0) > preferredRank)
               e.hash,
         },
       );
-      if (compact != null) return compact;
+      if (compact != null && !_recentlyStarved(compact, DateTime.now())) {
+        return compact;
+      }
     }
     return preferred(
       primary.matches,
       excluding: skipped,
       compatibility: compatibility,
+      acceptsMeasured: acceptsMeasured,
     );
   }
 
@@ -218,8 +342,33 @@ class CinemaOriginalEngine {
     await (_boot ??= _launch().whenComplete(() => _boot = null));
   }
 
+  static Future<bool> _hasPeerIPv6() async {
+    if (!Platform.isMacOS) return false;
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv6,
+      ).timeout(const Duration(milliseconds: 350));
+      // Only attempt dual stack on a globally addressed interface.
+      return interfaces.any((nic) => nic.addresses.any((addr) =>
+          addr.type == InternetAddressType.IPv6 &&
+          (addr.rawAddress.first & 0xe0) == 0x20));
+    } on Exception {
+      return false;
+    }
+  }
+
   Future<void> _launch() async {
     if (!available) throw const FormatException('本机原画引擎不可用');
+    final dual = await _hasPeerIPv6();
+    try {
+      await _launchWithPolicy(dual);
+    } on Exception {
+      if (!dual || _users == 0) rethrow;
+      await _launchWithPolicy(false);
+    }
+  }
+
+  Future<void> _launchWithPolicy(bool dual) async {
     final root = _dir = await CinemaDiskCacheFiles.instance.openOriginal();
     try {
       final secret = base64Url.encode(
@@ -230,6 +379,33 @@ class CinemaOriginalEngine {
         '${root.path}/accs.db',
       ).writeAsString(jsonEncode({'naku': secret}), flush: true);
       final disk = await Directory('${root.path}/cache').create();
+      // Configure the fresh, private session BEFORE creating the peer
+      // client. Changing settings after boot tears down its DHT sockets.
+      final policy = <String, Object>{
+        'StoreSettingsInJson': true,
+        'UseDisk': true,
+        'CacheSize': (const bool.fromEnvironment('NAKU_MINI') ? 768 : 128) << 20,
+        'PreloadCache': 4,
+        'ReaderReadAHead': 85,
+        'TorrentsSavePath': disk.path,
+        'RemoveCacheOnDrop': true,
+        'DisableUpload': true,
+        'DisableUPNP': true,
+        'EnableDLNA': false,
+        'EnableLPD': false,
+        'EnableBonjour': false,
+        'EnableIPv6': dual,
+        'TrackTimecode': false,
+        'ConnectionsLimit': 45,
+        'TorrentDisconnectTimeout': 30,
+        'RetrackersMode': 0,
+        'DefaultTrackers': '',
+        'TrackersListURL': '',
+        'ResponsiveMode': true,
+      };
+      await File('${root.path}/settings.json').writeAsString(
+        jsonEncode({'BitTorr': policy}), flush: true,
+      );
       final socket = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
           port = socket.port;
       await socket.close();
@@ -244,7 +420,7 @@ class CinemaOriginalEngine {
         '$port',
         '--httpauth',
         '--torrentaddr',
-        '0.0.0.0:0',
+        dual ? ':0' : '0.0.0.0:0',
         '--path',
         root.path,
       ]);
@@ -274,35 +450,20 @@ class CinemaOriginalEngine {
         }
       }
       if (settings == null) throw const FormatException('本机原画引擎启动超时');
-      await _post('/settings', {
-        'action': 'set',
-        'sets': {
-          ...settings,
-          'UseDisk': true,
-          'CacheSize': 128 << 20,
-          'PreloadCache': 4,
-          'ReaderReadAHead': 85,
-          'TorrentsSavePath': disk.path,
-          'RemoveCacheOnDrop': true,
-          'DisableUpload': true,
-          'DisableUPNP': true,
-          'EnableDLNA': false,
-          'EnableLPD': false,
-          'EnableBonjour': false,
-          'TrackTimecode': false,
-          'ConnectionsLimit': 45,
-          'RetrackersMode': 0,
-          'DefaultTrackers': '',
-          'TrackersListURL': '',
-          'ResponsiveMode': true,
-        },
-      });
-      final checked = await _post('/settings', {'action': 'get'});
-      if (checked is! Map ||
-          checked['UseDisk'] != true ||
-          checked['DisableUpload'] != true ||
-          checked['TorrentsSavePath'] != disk.path) {
-        throw const FormatException('本机缓存未就绪');
+      // A helper that predates JSON bootstrap can still apply the same
+      // policy through its authenticated settings endpoint.
+      bool configured(Map values) => policy.entries.every((entry) =>
+          entry.key == 'DefaultTrackers' || entry.key == 'TrackersListURL' ||
+          values[entry.key] == entry.value);
+      if (!configured(settings)) {
+        await _post('/settings', {
+          'action': 'set',
+          'sets': {...settings, ...policy},
+        });
+        final checked = await _post('/settings', {'action': 'get'});
+        if (checked is! Map || !configured(checked)) {
+          throw const FormatException('本机缓存未就绪');
+        }
       }
     } catch (_) {
       await _stop();
@@ -365,6 +526,21 @@ class CinemaOriginalEngine {
     Duration budget = const Duration(seconds: 15),
     void Function()? onMetadataRequested,
   }) async {
+    if (edition.online case final web?) {
+      if (web.kind != OriginalTransport.archive ||
+          cancel.isCancelled ||
+          web.seconds <= 0) {
+        throw const FormatException('原画文件未验证');
+      }
+      return OriginalStream(
+        web.uri,
+        const {},
+        OriginalFile(0, edition.name, edition.size),
+        () async {},
+        archive: CinemaArchiveOrigin(web.uri, edition.size),
+        containerDuration: Duration(seconds: web.seconds),
+      );
+    }
     _idle?.cancel();
     _users++;
     final hash = edition.hash;
@@ -471,8 +647,11 @@ class CinemaOriginalEngine {
     OriginalSelection? alternate,
     Duration hedge = const Duration(seconds: 2),
     Duration progressGrace = Duration.zero,
+    Duration minimumReadBudget = Duration.zero,
     Duration budget = const Duration(seconds: 18),
+    Duration resumeAt = Duration.zero,
     bool measurePayload = false,
+    bool allowSlow = false,
     bool Function(CinemaVideoMetadata)? acceptsVideo,
     void Function(OriginalSelection)? onFailure,
     void Function()? onFirstBytes,
@@ -487,6 +666,7 @@ class CinemaOriginalEngine {
         Completer<({OriginalSelection selection, OriginalStream stream})>();
     final tokens = <CancelToken>[];
     final clock = Stopwatch()..start();
+    var readDeadline = budget;
     var finished = 0;
     var receivedPayload = false;
     final active = <String, OriginalStartupPhase>{};
@@ -535,6 +715,13 @@ class CinemaOriginalEngine {
               : () => stageFor(choice, OriginalStartupPhase.findingNodes),
         );
         if (result.isCompleted || token.isCancelled) return;
+        // A slow cold start and peer discovery can consume most of the
+        // connection budget. Reserve one bounded read window only after a
+        // playable file has been selected, never for an idle swarm.
+        if (minimumReadBudget > Duration.zero && clock.elapsed < budget) {
+          final floor = clock.elapsed + minimumReadBudget;
+          if (floor > readDeadline) readDeadline = floor;
+        }
         stageFor(choice, OriginalStartupPhase.requestingVideo);
         lease._firstBytes = () {
           if (result.isCompleted || cancel.isCancelled || token.isCancelled) {
@@ -544,17 +731,21 @@ class CinemaOriginalEngine {
           receivedPayload = true;
           onFirstBytes?.call();
         };
-        lease._measurePayload = measurePayload;
+        lease._measurePayload = measurePayload || lease.archive!=null;
+        lease._resumeAt = resumeAt;
+        lease._allowSlow = allowSlow;
+        lease._acceptsHeader = acceptsVideo;
         final video = await readOriginalHead(
           lease,
           token,
-          budget + progressGrace - clock.elapsed,
+          readDeadline + progressGrace - clock.elapsed,
         );
         if (result.isCompleted || token.isCancelled) return;
+        lease._acceptsHeader = null;
         if (video != null) {
           record(choice.matches, choice.edition, video);
           if (acceptsVideo != null && !acceptsVideo(video)) {
-            throw const FormatException('本机无法播放此版本的实测格式');
+            throw OriginalVideoRejected(video);
           }
         }
         final duration = lease._duration;
@@ -569,12 +760,40 @@ class CinemaOriginalEngine {
               ? null
               : lease.file.length * 8 / duration.inMicroseconds,
         );
-        if (lease._startup!.confirmed4K && (sample?.bytes ?? 0) > 0) {
+        if (measurePayload &&
+            !allowSlow &&
+            originalMeasuredStarvation(lease._startup!)) {
+          final evidence = lease._startup!;
+          throw OriginalSupplyTooSlow(
+            evidence.mediaBytes,
+            evidence.readTime,
+            evidence.mediaMbps!,
+          );
+        }
+        if (lease.archive != null) {
+          final evidence = lease._startup!;
+          if (!evidence.confirmed4K ||
+              lease._view == null ||
+              evidence.mediaBytes < 64 << 10) {
+            throw const FormatException('未确认 4K 视频轨或有效视频数据');
+          }
+          if (!allowSlow &&
+              evidence.mediaMbps != null &&
+              evidence.mediaBytes * 8 <
+                  evidence.mediaMbps! *
+                      1.3 *
+                      evidence.readTime.inMicroseconds) {
+            throw OriginalSupplyTooSlow(
+              evidence.mediaBytes,
+              evidence.readTime,
+              evidence.mediaMbps!,
+            );
+          }
+        }
+        if (originalSustainedSupply(lease._startup!)) {
+          _starved.remove(_supplyKey(choice));
           if (_healthy.length >= 64) _healthy.remove(_healthy.keys.first);
-          _healthy[(
-            CinemaMediaNetwork.instance.revision,
-            choice.edition.hash,
-          )] = (
+          _healthy[_supplyKey(choice)] = (
             at: DateTime.now(),
             ready: clock.elapsed,
           );
@@ -583,6 +802,9 @@ class CinemaOriginalEngine {
         keep = true;
         result.complete((selection: choice, stream: lease));
       } catch (error) {
+        if (error is OriginalSupplyTooSlow && !token.isCancelled && !cancel.isCancelled) {
+          noteStarvation(choice);
+        }
         active.remove(choice.edition.hash);
         report();
         if (!result.isCompleted && !token.isCancelled) onFailure?.call(choice);
@@ -611,15 +833,19 @@ class CinemaOriginalEngine {
     }
 
     Timer? extended;
-    final deadline = Timer(budget, () {
-      if (receivedPayload &&
-          progressGrace > Duration.zero &&
-          !result.isCompleted) {
-        extended = Timer(progressGrace, expire);
+    void checkDeadline() {
+      if (result.isCompleted) return;
+      final remaining =
+          readDeadline + (receivedPayload ? progressGrace : Duration.zero) -
+          clock.elapsed;
+      if (remaining > Duration.zero) {
+        extended = Timer(remaining, checkDeadline);
       } else {
         expire();
       }
-    });
+    }
+
+    final deadline = Timer(budget, checkDeadline);
     final backup = choices.length > 1 ? Timer(hedge, tryNext) : null;
     unawaited(tryNext());
     try {
@@ -643,7 +869,8 @@ class CinemaOriginalEngine {
       throw const FormatException('原画首段等待结束');
     }
     final readClock = Stopwatch()..start();
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    final client =
+        stream.archive?.client() ?? (HttpClient()..findProxy = (_) => 'DIRECT');
     final timer = Timer(remaining, () => client.close(force: true));
     unawaited(cancel.whenCancel.then((_) => client.close(force: true)));
     try {
@@ -652,6 +879,8 @@ class CinemaOriginalEngine {
       final n = min(384 * 1024, stream.file.length);
       if (n < 1) throw const FormatException('原画文件为空');
       Future<HttpClientResponse> range(int start, int end) async {
+        if (stream.archive case final archive?)
+          return archive.range(client, start, end);
         final request = await client.getUrl(stream.originalUrl);
         request.followRedirects = false;
         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${end - 1}');
@@ -687,9 +916,28 @@ class CinemaOriginalEngine {
       CinemaMkvLayout? layout;
       Uint8List? cluster;
       Future<Object?>? media;
+      final tvStream =
+          NakuDevice.isTV || const bool.fromEnvironment('NAKU_MINI');
+      final tvResume = tvStream && stream._measurePayload &&
+          stream._resumeAt > Duration.zero;
+      ({int start, int end, Future<Uint8List?> bytes})? pendingIndex;
 
       void warmIndex() {
         final prefix = Uint8List.sublistView(head, 0, used);
+        // Overlap just the declared, bounded Cues range with the header.
+        // Never estimate a byte position from a time ratio in a VBR movie.
+        if (tvResume && pendingIndex == null) {
+          final span = cinemaMkvCuesRange(prefix, stream.file.length);
+          if (span != null && span.start >= n) {
+            pendingIndex = (
+              start: span.start,
+              end: span.end,
+              bytes: readRange(span.start, span.end).then<Uint8List?>(
+                (value) => value, onError: (Object _) => null,
+              ),
+            );
+          }
+        }
         layout ??= cinemaMkvLeadingAttachments(prefix, stream.file.length);
         final leading = layout;
         if (leading != null) {
@@ -717,8 +965,17 @@ class CinemaOriginalEngine {
           while (nextInspection <= used) {
             nextInspection *= 2;
           }
+          // The decoder may be ruled out by the track header long before
+          // the first attachment, remote cluster or throughput sample arrives.
+          final accepts = stream._acceptsHeader;
+          if (accepts != null) {
+            final track = cinemaVideoMetadata(
+              Uint8List.sublistView(head, 0, used),
+            );
+            if (track != null && !accepts(track)) return track;
+          }
           warmIndex();
-          if (!stream._measurePayload && layout == null) {
+          if (layout == null) {
             final prefix = Uint8List.sublistView(head, 0, used);
             final payload = cinemaOriginalPayload(prefix, stream.file.length);
             if (payload != null &&
@@ -738,7 +995,38 @@ class CinemaOriginalEngine {
       final readFailure = await media;
       if (readFailure != null) throw readFailure;
       final leading = layout, first = cluster;
-      final prefix = Uint8List.sublistView(head, 0, used);
+      var prefix = Uint8List.sublistView(head, 0, used);
+      // A small font attachment followed by chapters is not relocatable.
+      // Fetch through the last nearby metadata item once and share these
+      // bytes with the decoder. Do not count the attachment as media.
+      if (stream._measurePayload &&
+          layout == null &&
+          earlyPayload == null &&
+          cinemaOriginalPayload(prefix, stream.file.length)?.offset == -1) {
+        final near = cinemaMatroskaStartupRanges(
+          prefix,
+          stream.file.length,
+          used,
+        ).where((span) => span.start < (4 << 20)).lastOrNull;
+        final until =
+            near?.end ??
+            (stream.archive == null ? used : min(2 << 20, stream.file.length));
+        if (until > used &&
+            until <= 5 << 20 &&
+            remaining - readClock.elapsed > const Duration(seconds: 4)) {
+          try {
+            final bytes = await readRange(used, until);
+            prefix =
+                (BytesBuilder(copy: false)
+                      ..add(prefix)
+                      ..add(bytes))
+                    .takeBytes();
+            used = prefix.length;
+          } on Exception {
+            if(cancel.isCancelled) rethrow;
+          }
+        }
+      }
       var metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
       ({int offset, Uint8List bytes})? index;
       final afterMedia = metadata == null
@@ -765,6 +1053,9 @@ class CinemaOriginalEngine {
           }
         }
       }
+      if (metadata != null && stream._acceptsHeader?.call(metadata) == false) {
+        return metadata;
+      }
       final payload =
           earlyPayload ??
           (stream._measurePayload || index != null
@@ -773,10 +1064,12 @@ class CinemaOriginalEngine {
                   stream.file.length,
                 )
               : null);
+      final hint=stream._duration;
       stream._duration = payload?.duration;
       if (stream._duration == null && index != null) {
         stream._duration = cinemaMp4IndexDuration(index.bytes);
       }
+      stream._duration ??= hint;
       final mkv =
           used >= 4 &&
           head[0] == 0x1a &&
@@ -786,7 +1079,61 @@ class CinemaOriginalEngine {
       final primed =
           leading != null && first != null && cinemaMkvStartsWithMedia(first);
       final mp4 = payload?.mp4 == true && metadata != null;
-      final offset = primed ? leading.end : payload?.offset;
+      final blocks = <int, Uint8List>{
+        if (leading != null && first != null) leading.end: first else 0: prefix,
+        if (metadata != null && index != null) index.offset: index.bytes,
+      };
+      final spans = cinemaMatroskaStartupRanges(
+        leading?.header ?? prefix,
+        stream.file.length,
+        used,
+      );
+      var offset = primed ? leading.end : payload?.offset;
+      var validateCluster = false;
+      if (mkv &&
+          metadata != null &&
+          (leading == null || primed) &&
+          stream._resumeAt > Duration.zero &&
+          !cancel.isCancelled &&
+          !stream._closed) {
+        // Leave the usual media sampling window untouched. Index and Cluster
+        // reads share one optional deadline, even when the peer stalls.
+        final room =
+            remaining - readClock.elapsed - const Duration(milliseconds: 1200);
+        if (room > Duration.zero) {
+          final limit = tvResume
+              ? const Duration(seconds: 4)
+              : const Duration(milliseconds: 900);
+          try {
+            final resume = await _readMkvResume(
+              prefix,
+              stream.file.length,
+              stream._resumeAt,
+              blocks,
+              (start, end) async {
+                final pending = pendingIndex;
+                if (pending != null && start == pending.start && end == pending.end) {
+                  final data = await pending.bytes;
+                  if (data == null) throw const FormatException('索引读取失败');
+                  return data;
+                }
+                return readRange(start, end);
+              },
+              streamCluster: tvResume,
+            ).timeout(room < limit ? room : limit);
+            if (resume != null) {
+              offset = resume.offset;
+              validateCluster = resume.validate;
+              blocks.addAll(resume.blocks);
+              _excludeRetainedRanges(spans, resume.blocks);
+            }
+          } on TimeoutException {
+            client.close(force: true);
+          } on Exception {
+            // Resume is a hint, never a condition for opening the stream.
+          }
+        }
+      }
       final sampleRoom =
           remaining - readClock.elapsed - const Duration(milliseconds: 100);
       final sampleMedia =
@@ -803,31 +1150,35 @@ class CinemaOriginalEngine {
           stream.originalUrl,
           stream.file.length,
           leading,
-          {
-            if (leading != null && first != null)
-              leading.end: first
-            else
-              0: prefix,
-            if (metadata != null && index != null) index.offset: index.bytes,
-          },
+          blocks,
           mp4: mp4,
+          archive: stream.archive,
           deferIndexes: sampleMedia,
-          indexSpans: cinemaMatroskaStartupRanges(
-            leading?.header ?? prefix,
-            stream.file.length,
-            used,
-          ),
+          television: tvStream,
+          indexSpans: spans,
         );
         if (cancel.isCancelled || stream._closed) {
           await view.close();
         } else {
           stream._view = view;
           if (sampleMedia) {
-            const limit = Duration(milliseconds: 800);
+            final limit = stream.archive == null
+                ? const Duration(milliseconds: 1100)
+                : const Duration(seconds: 6);
+            final durationUs = stream._duration?.inMicroseconds ?? 0;
+            final requiredMbps = durationUs > 0
+                ? stream.file.length * 8 / durationUs
+                : null;
+            const recheck = Duration(milliseconds: 3300);
             stream._startupSample = await view.warmPlayback(
               start: offset,
-              length: 768 << 10,
+              validateCluster: validateCluster,
+              length: 3 << 20,
               timeout: sampleRoom < limit ? sampleRoom : limit,
+              requiredMbps: requiredMbps,
+              recheck: !stream._allowSlow && sampleRoom >= limit + recheck
+                  ? recheck
+                  : Duration.zero,
             );
           }
         }
@@ -837,6 +1188,64 @@ class CinemaOriginalEngine {
       timer.cancel();
       client.close(force: true);
     }
+  }
+
+  // Keep adjacent metadata from the coalesced index plan without reading the
+  // cached Cues or Cluster a second time.
+  static void _excludeRetainedRanges(
+    List<({int start, int end})> spans,
+    Map<int, Uint8List> blocks,
+  ) {
+    for (final block in blocks.entries) {
+      final start = block.key, end = start + block.value.length;
+      for (final span in spans.toList()) {
+        if (span.end <= start || span.start >= end) continue;
+        spans.remove(span);
+        if (span.start < start) spans.add((start: span.start, end: start));
+        if (span.end > end) spans.add((start: end, end: span.end));
+      }
+    }
+  }
+
+  /// All offsets remain in the original file's coordinates. This only primes
+  /// the existing view. The decoder still seeks using its own timestamps.
+  static Future<({int offset, Map<int, Uint8List> blocks, bool validate})?> _readMkvResume(
+    Uint8List prefix,
+    int length,
+    Duration resumeAt,
+    Map<int, Uint8List> retained,
+    Future<Uint8List> Function(int, int) read, {
+    required bool streamCluster,
+  }) async {
+    final range = cinemaMkvCuesRange(prefix, length);
+    if (range == null) return null;
+    final blocks = <int, Uint8List>{};
+    final Uint8List cues;
+    if (range.end <= prefix.length) {
+      cues = Uint8List.sublistView(prefix, range.start, range.end);
+    } else {
+      cues = await read(range.start, range.end);
+      blocks[range.start] = cues;
+    }
+    final offset = cinemaMkvResumeOffset(prefix, cues, length, resumeAt);
+    if (offset == null) return null;
+    for (final block in [...retained.entries, ...blocks.entries]) {
+      final at = offset - block.key;
+      if (at < 0 || at + 4 > block.value.length) continue;
+      if (ByteData.sublistView(block.value).getUint32(at) != 0x1f43b675) {
+        return null;
+      }
+      return (offset: offset, blocks: blocks, validate: false);
+    }
+    if (streamCluster) {
+      return (offset: offset, blocks: blocks, validate: true);
+    }
+    final until = offset < range.start ? range.start : length;
+    final end = offset + min<int>(64 << 10, until - offset);
+    final bytes = await read(offset, end);
+    if (ByteData.sublistView(bytes).getUint32(0) != 0x1f43b675) return null;
+    blocks[offset] = bytes;
+    return (offset: offset, blocks: blocks, validate: false);
   }
 
   static Future<({int offset, Uint8List bytes})?> _readMp4Index(

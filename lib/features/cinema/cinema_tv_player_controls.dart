@@ -161,13 +161,18 @@ class CinemaTVTimeline extends StatelessWidget {
     super.key,
     required this.position,
     required this.duration,
+    this.buffered = Duration.zero,
+    this.estimated = false,
+    this.seekLimit,
     required this.preview,
     required this.focusNode,
     required this.onCommit,
     required this.onActivity,
     this.compact = false,
   });
-  final Duration position, duration;
+  final Duration position, duration, buffered;
+  final Duration? seekLimit;
+  final bool estimated;
   final CinemaTVSeekPreview preview;
   final FocusNode focusNode;
   final ValueChanged<Duration> onCommit;
@@ -184,6 +189,15 @@ class CinemaTVTimeline extends StatelessWidget {
     listenable: Listenable.merge([preview, focusNode]),
     builder: (context, _) {
       final target = preview.target ?? position;
+      final known = duration > Duration.zero;
+      final end = buffered < position ? position : buffered;
+      final loaded = known && end > duration ? duration : end;
+      final totalText = known
+          ? '总时长 ${estimated ? "约 " : ""}${time(duration)}'
+          : '总时长 --:--';
+      final bufferText = buffered > Duration.zero ? '已缓冲至 ${time(loaded)}' : '';
+      final playText = preview.active ? '跳至 ${time(target)}' : time(target);
+      const bufferedColor = Color(0xff8cbed7);
       final fraction = duration.inMilliseconds <= 0
           ? 0.0
           : (target.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0);
@@ -202,7 +216,7 @@ class CinemaTVTimeline extends StatelessWidget {
               key == LogicalKeyboardKey.arrowRight) {
             preview.preview(
               position,
-              duration,
+              seekLimit ?? duration,
               (key == LogicalKeyboardKey.arrowLeft ? -1 : 1) *
                   (event is KeyRepeatEvent ? 30 : 10),
             );
@@ -225,7 +239,7 @@ class CinemaTVTimeline extends StatelessWidget {
           return KeyEventResult.ignored;
         },
         child: Semantics(
-          label: '播放进度 ${time(target)}，左右预览，确定跳转，返回取消',
+          label: '播放进度 $playText，$bufferText，$totalText，左右预览，确定跳转，返回取消',
           slider: true,
           child: Container(
             padding: EdgeInsets.symmetric(
@@ -241,32 +255,66 @@ class CinemaTVTimeline extends StatelessWidget {
             ),
             child: Column(
               children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      time(target),
-                      style: TextStyle(fontSize: compact ? 14 : 17),
-                    ),
-                    Text(
-                      '−${time(duration - target)}',
-                      style: TextStyle(
-                        fontSize: compact ? 14 : 17,
-                        color: CinemaTheme.muted,
-                      ),
-                    ),
-                  ],
+                DefaultTextStyle(
+                  style: TextStyle(
+                    fontSize: compact ? 14 : 17,
+                    color: Colors.white,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                  child: Row(
+                    children: [
+                      for (final (text, alignment, color) in [
+                        (playText, Alignment.centerLeft, Colors.white),
+                        (bufferText, Alignment.center, bufferedColor),
+                        (totalText, Alignment.centerRight, Colors.white),
+                      ])
+                        Expanded(
+                          child: Align(
+                            alignment: alignment,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Text(
+                                text,
+                                maxLines: 1,
+                                style: TextStyle(color: color),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
                 SizedBox(height: compact ? 5 : 10),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(4),
-                  child: LinearProgressIndicator(
-                    value: fraction,
-                    minHeight: compact ? 3 : 5,
-                    color: focusNode.hasFocus
-                        ? CinemaTheme.copper
-                        : Colors.white,
-                    backgroundColor: Colors.white24,
+                  child: SizedBox(
+                    height: compact ? 4 : 5,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        const ColoredBox(color: Colors.white24),
+                        if (known && buffered > position)
+                          FractionallySizedBox(
+                            key: const ValueKey('tv-buffered'),
+                            alignment: Alignment.centerLeft,
+                            widthFactor:
+                                (loaded.inMilliseconds /
+                                        duration.inMilliseconds)
+                                    .clamp(0.0, 1.0),
+                            child: const ColoredBox(color: bufferedColor),
+                          ),
+                        FractionallySizedBox(
+                          key: const ValueKey('tv-played'),
+                          alignment: Alignment.centerLeft,
+                          widthFactor: fraction,
+                          child: ColoredBox(
+                            color: focusNode.hasFocus
+                                ? CinemaTheme.copper
+                                : Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
                 if (preview.active)
@@ -284,6 +332,93 @@ class CinemaTVTimeline extends StatelessWidget {
       );
     },
   );
+}
+
+/// Keep every D-pad target on screen, including the native diagnostics action.
+/// Compress the two long captions before sacrificing icons or text size.
+class CinemaTVActionRow extends StatelessWidget {
+  const CinemaTVActionRow({super.key, required this.actions});
+  final List<CinemaTVPlaybackAction> actions;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, box) {
+      final font = MediaQuery.textScalerOf(context).scale(17);
+      final gap = box.maxWidth < 760 ? 6.0 : 8.0;
+      final usable = box.maxWidth - (actions.length - 1) * gap;
+      final units = actions.fold<int>(0, (sum, action) => sum + action.weight);
+      final full = usable * 10 / units >= 54 + 2 * font;
+      final icons = full || usable / actions.length >= 39 + 2 * font;
+      final height = (font * 1.3 + 14).clamp(46.0, 58.0);
+      return Row(
+        spacing: gap,
+        children: [
+          for (final action in actions)
+            Expanded(
+              key: ObjectKey(action.node),
+              flex: full ? action.weight : 10,
+              child: SizedBox(
+                height: height,
+                child: FilledButton(
+                  key: action.key,
+                  focusNode: action.node,
+                  autofocus: action == actions.first,
+                  onPressed: action.onPressed,
+                  style: CinemaTVButtons.style(primary: action == actions.first)
+                      .copyWith(
+                        padding: const WidgetStatePropertyAll(
+                          EdgeInsets.symmetric(horizontal: 4),
+                        ),
+                        minimumSize: const WidgetStatePropertyAll(Size.zero),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const WidgetStatePropertyAll(
+                          TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (icons) ...[
+                          Icon(action.icon, size: 21),
+                          const SizedBox(width: 5),
+                        ],
+                        Text(
+                          full ? action.label : action.compact ?? action.label,
+                          semanticsLabel: action.label,
+                          maxLines: 1,
+                          softWrap: false,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      );
+    },
+  );
+}
+
+class CinemaTVPlaybackAction {
+  const CinemaTVPlaybackAction(
+    this.node,
+    this.icon,
+    this.label,
+    this.onPressed, {
+    this.key,
+    this.compact,
+    this.weight = 10,
+  });
+  final FocusNode node;
+  final IconData icon;
+  final String label;
+  final VoidCallback onPressed;
+  final Key? key;
+  final String? compact;
+  final int weight;
 }
 
 /// A compact, unblurred bottom scrim keeps the picture visible above controls.

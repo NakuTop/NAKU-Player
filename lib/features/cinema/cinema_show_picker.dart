@@ -113,6 +113,8 @@ class CinemaShowPlaylist {
   final List<CinemaShowChoice> _rows;
   final int _index;
   CinemaPlaybackCandidate get current => _rows[_index].candidate;
+  List<CinemaShowChoice> get rows => _rows;
+  int get selectedIndex => _index;
   CinemaShowSection get section => _rows[_index].info.section;
 
   CinemaShowChoice? mainReplacement(List<CinemaShowChoice> guide) {

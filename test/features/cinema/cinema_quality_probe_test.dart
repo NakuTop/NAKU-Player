@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:dio/dio.dart';
@@ -59,6 +60,18 @@ void main() {
       try {
         if (request.headers.value('X-Session') != 'local-fixture') {
           request.response.statusCode = 403;
+          return;
+        }
+        if (path == '/no-ranges.m3u8') {
+          request.response.write(
+            '#EXTM3U\n#EXTINF:4,\nno-ranges.ts\n#EXT-X-ENDLIST\n',
+          );
+          return;
+        }
+        if (path == '/no-ranges.ts') {
+          final bytes = Uint8List.fromList([...metadataMp4(), ...Uint8List(1024 * 1024)]);
+          request.response.contentLength = bytes.length;
+          request.response.add(bytes);
           return;
         }
         if (path == '/resume.m3u8') {
@@ -184,6 +197,19 @@ void main() {
     await server.close(force: true);
   });
   const headers = {'X-Session': 'local-fixture'};
+  test('TV estimates segment bitrate when the CDN ignores Range and returns 200', () async {
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = false);
+    final sample = await CinemaMediaProbe.detail(
+      transport: CinemaMediaTransport(dio: dio),
+      preferFullHD: true,
+    ).measure(url('/no-ranges.m3u8'), headers, hls: true);
+    expect(sample.ok, true);
+    expect(sample.sampleBytes, 262144);
+    expect(sample.confirmedQualityTier, 1080);
+    expect(sample.bitrate, (metadataMp4().length + 1024 * 1024) * 2);
+  });
+
   test(
     'resume rechecks the actual segment despite a warm opening probe',
     () async {

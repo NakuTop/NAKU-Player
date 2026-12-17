@@ -17,9 +17,11 @@ class CinemaToolsSettingsPage extends StatefulWidget {
     super.key,
     required this.store,
     this.initialTab = 0,
+    this.received,
   });
   final CinemaStore store;
   final int initialTab;
+  final String? received;
   @override
   State<CinemaToolsSettingsPage> createState() =>
       _CinemaToolsSettingsPageState();
@@ -88,16 +90,38 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
       await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
-          title: Text('导入 ${parsed.sources.length} 个影视接口'),
+          title: Text('新增 ${_subscriptions.additions(parsed).length} 个片源'),
           content: SizedBox(
             width: 540,
             height: 320,
             child: ListView(
               children: [
-                Text('已有接口会保留名称、启用状态和排序。跳过 ${parsed.skipped} 个不支持或重复的条目。'),
+                Text(
+                  '已有 ${parsed.sources.length - _subscriptions.additions(parsed).length} 个 · 跳过 ${parsed.skipped} 条',
+                ),
+                if (parsed.reasons.isNotEmpty)
+                  Text(
+                    parsed.reasons.entries
+                        .map((e) => '${e.key} ${e.value}')
+                        .join(' · '),
+                  ),
+                if (parsed.failed.isNotEmpty) const Text('部分子清单不可用，保留上次的片源'),
                 for (final source in parsed.sources)
                   ListTile(
                     title: Text(source.name),
+                    trailing: Text(
+                      !source.enabled
+                          ? '停用'
+                          : !source.searchable
+                          ? '仅浏览'
+                          : widget.store.sources.any(
+                              (s) =>
+                                  cinemaSourceUrlKey(s.url) ==
+                                  cinemaSourceUrlKey(source.url),
+                            )
+                          ? '已有'
+                          : '待检测',
+                    ),
                     subtitle: Text(source.url, maxLines: 2),
                   ),
               ],
@@ -116,12 +140,28 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
         ),
       ) ??
       false;
-  Future<String> _import({bool file = false}) async {
+  @override
+  void initState() {
+    super.initState();
+    final raw = widget.received;
+    if (raw == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final url = Uri.tryParse(raw);
+      _run(
+        () => url != null && ['http', 'https'].contains(url.scheme)
+            ? _subscribe(raw)
+            : _import(received: raw),
+      );
+    });
+  }
+
+  Future<String> _import({bool file = false, String? received}) async {
     String? text;
     if (file) {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
-        allowedExtensions: const ['json'],
+        allowedExtensions: const ['json', 'txt', 'jsonc'],
       );
       final path = result?.files.single.path;
       if (path != null) {
@@ -132,16 +172,17 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
         text = await input.readAsString();
       }
     } else {
-      text = await _input('批量导入片源', '粘贴包含 sources 或 sites 的 JSON');
+      text = received ?? await _input('批量导入片源', '粘贴 JSON、TVBox 多仓或清单网址');
     }
     if (text == null || !mounted) return '已取消';
-    final parsed = parseCinemaSourceImport(text);
+    final parsed = await _subscriptions.preview(text);
+    if (!mounted) return '已取消';
     if (!await _preview(parsed)) return '已取消';
     return '已添加 ${await _subscriptions.import(parsed)} 个影视接口';
   }
 
-  Future<String> _subscribe() async {
-    final url = await _input('添加片源订阅', 'https://…/sources.json');
+  Future<String> _subscribe([String? received]) async {
+    final url = received ?? await _input('添加片源订阅', 'https://…/sources.json');
     if (url == null || !mounted) return '已取消';
     // Preview a bounded remote document before saving a subscription.
     final uri = Uri.tryParse(url);
@@ -150,9 +191,7 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
         uri.userInfo.isNotEmpty) {
       throw const FormatException('订阅地址无效');
     }
-    final parsed = parseCinemaSourceImport(
-      await _subscriptions.transport.text(uri, const {}),
-    );
+    final parsed = await _subscriptions.preview(uri.toString());
     if (!mounted || !await _preview(parsed)) return '已取消';
     return '订阅已保存，新增 ${await _subscriptions.subscribe(url, preloaded: parsed)} 个接口；每天自动检查更新';
   }
@@ -298,8 +337,10 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
                           onPressed: _busy
                               ? null
                               : () => _run(() async {
-                                  await _subscriptions.refresh();
-                                  return '订阅已刷新';
+                                  final failed = await _subscriptions.refresh();
+                                  return failed == 0
+                                      ? '订阅已刷新'
+                                      : '$failed 份订阅未完整刷新，保留上次可用内容';
                                 }),
                           child: const Text('刷新订阅'),
                         ),
@@ -310,6 +351,20 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
                       ListTile(
                         title: Text('${sub['name']}'),
                         subtitle: Text('${sub['url']}\n更新：${sub['updatedAt']}'),
+                        leading: sub['previous'] == null
+                            ? null
+                            : IconButton(
+                                tooltip: '恢复上次订阅',
+                                icon: const Icon(Icons.restore_rounded),
+                                onPressed: _busy
+                                    ? null
+                                    : () => _run(() async {
+                                        await _subscriptions.rollback(
+                                          sub['url'].toString(),
+                                        );
+                                        return '已恢复上次订阅';
+                                      }),
+                              ),
                         trailing: IconButton(
                           tooltip: '取消订阅（保留已添加片源）',
                           icon: const Icon(Icons.remove_circle_outline),

@@ -439,11 +439,13 @@ class MainFlutterWindow: NakuFullscreenWindow {
   }
   private var downloadActivity: NSObjectProtocol?
   private let nasMovies = NakuNASMovies()
+  private var miniDiscovery: NakuMiniDiscovery?
   private var desktopControls: NakuDesktopWindowController?
   private var cinemaStartupSound: NakuCinemaStartupSound?
   private var playbackPowerObserver: NSObjectProtocol?
 
   deinit {
+    miniDiscovery?.stop()
     if let token = playbackPowerObserver { NotificationCenter.default.removeObserver(token) }
     cinemaStartupSound?.stop()
     if let activity = downloadActivity { ProcessInfo.processInfo.endActivity(activity) }
@@ -479,17 +481,32 @@ class MainFlutterWindow: NakuFullscreenWindow {
         ["lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled])
     }
     NakuSubtitleTools.register(with: flutterViewController.engine.binaryMessenger)
-    NakuHomePodAudio.register(with: flutterViewController.engine.binaryMessenger)
-    NakuHomePodAudio.shared.onEnabledChange = { [weak self] active in
-      self?.setNativePlaybackSession("homepod-system-audio", active: active)
+    if !NakuMiniBundle.isServer {
+      NakuHomePodAudio.register(with: flutterViewController.engine.binaryMessenger)
+      NakuHomePodAudio.shared.onEnabledChange = { [weak self] active in
+        self?.setNativePlaybackSession("homepod-system-audio", active: active)
+      }
+      DispatchQueue.main.async { NakuHomePodAudio.shared.restoreSavedRoute() }
     }
-    DispatchQueue.main.async { NakuHomePodAudio.shared.restoreSavedRoute() }
     let nasChannel = FlutterMethodChannel(name: "naku/nas-movies", binaryMessenger: flutterViewController.engine.binaryMessenger)
     nasChannel.setMethodCallHandler { [weak self] call, result in
       guard let self else { result(nil); return }
       self.nasMovies.handle(call, result: result)
     }
 
+    let miniChannel = FlutterMethodChannel(name: "naku/mini-discovery",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    let discovery = NakuMiniDiscovery { event, data in
+      miniChannel.invokeMethod(event, arguments: data)
+    }
+    miniDiscovery = discovery
+    miniChannel.setMethodCallHandler { [weak discovery] call, result in
+      switch call.method {
+      case "start": discovery?.start(); result(nil)
+      case "stop": discovery?.stop(); result(nil)
+      default: result(FlutterMethodNotImplemented)
+      }
+    }
 
     let desktopControls = NakuDesktopWindowController(window: self)
     self.desktopControls = desktopControls
@@ -726,6 +743,12 @@ class MainFlutterWindow: NakuFullscreenWindow {
       result(nil)
     }
 
+    // The player appcast must never replace the independent server bundle.
+    if NakuMiniBundle.isServer {
+      super.awakeFromNib()
+      return
+    }
+
     // Keep one native controller alive for the window lifetime. Sparkle owns its
     // persisted preferences, signature validation, scheduler, and installer UI.
     let updater = SPUStandardUpdaterController(
@@ -813,6 +836,132 @@ class MainFlutterWindow: NakuFullscreenWindow {
 
   override public func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
     super.order(place, relativeTo: otherWin)
-    hiddenWindowAtLaunch()
+    // Only the player runs windowManager.show() after Dart initialization.
+    // Mini owns its window in AppKit and must stay visible from its first order.
+    if !NakuMiniBundle.isServer { hiddenWindowAtLaunch() }
+  }
+}
+
+// The Flutter caller starts browsing after login. Bonjour supplies an address
+// only. Pairing still requires the TV's private, expiring NAS document.
+final class NakuMiniDiscovery: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+  private let emit: (String, [String: Any]) -> Void
+  private let makeBrowser: () -> NetServiceBrowser
+  private var browser: NetServiceBrowser?
+  private var services = [String: NetService]()
+  private var endpoints = [String: (host: String, port: Int)]()
+  private var retries = [String: DispatchWorkItem]()
+  private var restart: DispatchWorkItem?
+
+  init(makeBrowser: @escaping () -> NetServiceBrowser = { NetServiceBrowser() },
+       emit: @escaping (String, [String: Any]) -> Void) {
+    self.makeBrowser = makeBrowser
+    self.emit = emit
+  }
+
+  func start() {
+    guard browser == nil, restart == nil else { return }
+    let browser = makeBrowser()
+    self.browser = browser
+    browser.delegate = self
+    browser.searchForServices(ofType: "_nakuplay._tcp.", inDomain: "local.")
+  }
+
+  func stop() {
+    restart?.cancel()
+    restart = nil
+    browser?.delegate = nil
+    browser?.stop()
+    browser = nil
+    for id in Array(services.keys) { remove(id, notify: false) }
+  }
+
+  private func retryBrowse(_ sender: NetServiceBrowser) {
+    guard browser === sender else { return }
+    for id in Array(services.keys) { remove(id, notify: true) }
+    stop()
+    let retry = DispatchWorkItem { [weak self] in
+      self?.restart = nil
+      self?.start()
+    }
+    restart = retry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: retry)
+  }
+
+  func netServiceBrowser(_ sender: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
+    retryBrowse(sender)
+  }
+
+  func netServiceBrowserDidStopSearch(_ sender: NetServiceBrowser) {
+    retryBrowse(sender)
+  }
+
+  private func identifier(_ service: NetService) -> String? {
+    guard service.name.hasPrefix("Naku-") else { return nil }
+    let id = String(service.name.dropFirst(5))
+    return NASMovieSession.validCastID(id) ? id : nil
+  }
+
+  private func remove(_ id: String, notify: Bool) {
+    retries.removeValue(forKey: id)?.cancel()
+    let service = services.removeValue(forKey: id)
+    service?.delegate = nil
+    service?.stop()
+    if endpoints.removeValue(forKey: id) != nil && notify { emit("lost", ["id": id]) }
+  }
+
+  func netServiceBrowser(_ sender: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+    guard browser === sender, let id = identifier(service),
+          services[id] !== service, services.count < 64 || services[id] != nil else { return }
+    remove(id, notify: true)
+    services[id] = service
+    service.delegate = self
+    service.resolve(withTimeout: 6)
+  }
+
+  func netServiceBrowser(_ sender: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+    guard browser === sender, let id = identifier(service) else { return }
+    remove(id, notify: true)
+  }
+
+  // A TV may announce before DHCP completes. Only retry while still advertised.
+  private func retryResolution(_ service: NetService, id: String) {
+    guard retries[id] == nil else { return }
+    let retry = DispatchWorkItem { [weak self, weak service] in
+      guard let self, let service, self.services[id] === service else { return }
+      self.retries[id] = nil
+      service.resolve(withTimeout: 6)
+    }
+    retries[id] = retry
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: retry)
+  }
+
+  func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+    guard let id = identifier(sender), services[id] === sender else { return }
+    retryResolution(sender, id: id)
+  }
+
+  func netServiceDidResolveAddress(_ sender: NetService) {
+    guard let id = identifier(sender), services[id] === sender else { return }
+    guard (1...65535).contains(sender.port),
+          let host = sender.addresses?.lazy.compactMap(Self.privateIPv4).first else {
+      retryResolution(sender, id: id)
+      return
+    }
+    retries.removeValue(forKey: id)?.cancel()
+    if let prior = endpoints[id], prior.host == host, prior.port == sender.port { return }
+    endpoints[id] = (host, sender.port)
+    emit("found", ["id": id, "host": host, "port": sender.port])
+  }
+
+  private static func privateIPv4(_ data: Data) -> String? {
+    var address = sockaddr_in()
+    guard data.count >= MemoryLayout<sockaddr_in>.size else { return nil }
+    _ = withUnsafeMutableBytes(of: &address) { data.copyBytes(to: $0) }
+    guard address.sin_family == AF_INET else { return nil }
+    var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+    guard inet_ntop(AF_INET, &address.sin_addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+    let host = String(cString: buffer)
+    return NASMovieSession.isPrivateIPv4(host) ? host : nil
   }
 }

@@ -24,7 +24,52 @@ class AppDelegate: FlutterAppDelegate {
     var menuChannel: FlutterMethodChannel?
 
     
+    private func showMiniWindow(_ window: NSWindow) {
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func showServerWindow(_ sender: Any?) {
+        if let window = mainFlutterWindow { showMiniWindow(window) }
+    }
+
+    private func installMiniWindowMenu() {
+        guard let menu = NSApp.windowsMenu else { return }
+        let show = NSMenuItem(title: "显示服务器窗口", action: #selector(showServerWindow(_:)),
+                              keyEquivalent: "")
+        show.target = self
+        menu.insertItem(show, at: 0)
+        menu.insertItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)),
+                        keyEquivalent: "w", at: 1)
+        menu.insertItem(.separator(), at: 2)
+    }
+
+    override func applicationShouldHandleReopen(_ sender: NSApplication,
+                                                hasVisibleWindows flag: Bool) -> Bool {
+        guard NakuMiniBundle.isServer, let window = mainFlutterWindow else { return true }
+        showMiniWindow(window)
+        return false
+    }
+
     override func applicationDidFinishLaunching(_ notification: Notification) {
+        if NakuMiniBundle.isServer, let window = mainFlutterWindow {
+            // FlutterAppDelegate implements willFinishLaunching, not the optional
+            // didFinishLaunching selector. Calling super here aborts window setup.
+            NSApp.mainMenu?.items.first { $0.identifier?.rawValue == "PlayerMenu" }?.isHidden = true
+            // The server entry point does not start the player's window manager.
+            window.delegate = self
+            window.styleMask.remove(.fullSizeContentView)
+            window.titlebarAppearsTransparent = false
+            window.titleVisibility = .visible
+            window.title = "NAKU 影音服务器"
+            window.contentMinSize = NSSize(width: 420, height: 430)
+            window.setContentSize(NSSize(width: 580, height: 550))
+            window.center()
+            installMiniWindowMenu()
+            showMiniWindow(window)
+            return
+        }
         // Keep the running Dock icon aligned with the independent system icon
         // preference. The bundled native icon still serves Finder/nonrunning apps.
         dockIconController = NakuDockIconController()
@@ -250,6 +295,14 @@ class AppDelegate: FlutterAppDelegate {
 }
 
 extension AppDelegate: NSWindowDelegate {
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard NakuMiniBundle.isServer, sender === mainFlutterWindow else { return true }
+        // Preserve the engine and the live TV stream. Clicking the Dock icon
+        // unhides the same window, while Cmd-Q still terminates the server.
+        NSApp.hide(nil)
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
         let id = ObjectIdentifier(window)

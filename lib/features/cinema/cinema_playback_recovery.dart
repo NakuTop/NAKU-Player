@@ -54,6 +54,7 @@ CinemaPlaybackFailure cinemaMedia3Failure(int? code, {int? httpStatus}) {
     2008 ||
     4004 ||
     4005 ||
+    >= 5001 && <= 5004 ||
     >= 3000 && < 4000 => CinemaPlaybackFailure.format,
     >= 4001 && <= 4006 => CinemaPlaybackFailure.decoder,
     >= 2000 && <= 2004 => CinemaPlaybackFailure.transientNetwork,

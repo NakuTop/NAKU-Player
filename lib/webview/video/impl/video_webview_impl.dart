@@ -16,10 +16,13 @@ class VideoWebviewImpl
   bool hasRegisteredHandlers = false;
   bool useLegacyParser = false;
   Timer? videoParserTimer;
+  bool _disposed = false;
+  int _page = 0;
 
   @override
   Future<void> init() async {
     await _setupProxy();
+    if (_disposed) return;
     headlessWebView ??= PlatformHeadlessInAppWebView(
       PlatformHeadlessInAppWebViewCreationParams(
         initialSize: const Size(360, 640),
@@ -30,12 +33,13 @@ class VideoWebviewImpl
           mixedContentMode: MixedContentMode.MIXED_CONTENT_COMPATIBILITY_MODE,
         ),
         onWebViewCreated: (controller) {
+          if (_disposed) return;
           print('[WebView] Created (legacy fallback)');
           webviewController = controller;
           initEventController.add(true);
         },
         shouldInterceptRequest: (controller, request) async {
-          if (useLegacyParser || isVideoSourceLoaded) return null;
+          if (_disposed || useLegacyParser || isVideoSourceLoaded) return null;
           final url = request.url.toString();
           final lower = url.toLowerCase();
           if (_isAdUrl(lower)) return null;
@@ -51,22 +55,26 @@ class VideoWebviewImpl
           return null;
         },
         onLoadStart: (controller, url) async {
+          if (_disposed) return;
           logEventController.add('started loading: $url');
           if (url.toString() != 'about:blank') {
             await _onLoadStart();
           }
         },
         onLoadStop: (controller, url) async {
+          if (_disposed) return;
           logEventController.add('loading completed: $url');
           if (url.toString() != 'about:blank') {
             await _onLoadStop();
           }
         },
         onConsoleMessage: (controller, consoleMessage) {
+          if (_disposed) return;
           logEventController.add(
               'Console [${consoleMessage.messageLevel}]: ${consoleMessage.message}');
         },
         onReceivedError: (controller, request, error) {
+          if (_disposed) return;
           logEventController
               .add('Error: ${error.description} - ${request.url}');
         },
@@ -78,7 +86,9 @@ class VideoWebviewImpl
   @override
   Future<void> loadUrl(String url, bool useLegacyParser,
       {int offset = 0}) async {
+    if (_disposed) return;
     await unloadPage();
+    if (_disposed) return;
     if (!hasRegisteredHandlers) {
       _addJavaScriptHandlers(useLegacyParser);
       hasRegisteredHandlers = true;
@@ -98,6 +108,7 @@ class VideoWebviewImpl
     webviewController?.addJavaScriptHandler(
         handlerName: 'LogBridge',
         callback: (args) {
+          if (_disposed || args.isEmpty) return;
           String message = args[0].toString();
           if (message.contains('about:blank')) {
             return;
@@ -110,6 +121,7 @@ class VideoWebviewImpl
       webviewController?.addJavaScriptHandler(
           handlerName: 'JSBridgeDebug',
           callback: (args) {
+            if (_disposed || args.isEmpty) return;
             String message = args[0].toString();
             logEventController.add('Callback received: $message');
             logEventController.add(
@@ -139,6 +151,7 @@ class VideoWebviewImpl
       webviewController?.addJavaScriptHandler(
           handlerName: 'VideoBridgeDebug',
           callback: (args) {
+            if (_disposed || args.isEmpty) return;
             String message = args[0].toString();
             logEventController.add('Callback received: $message');
             if (message.contains('http') && !isVideoSourceLoaded) {
@@ -265,6 +278,7 @@ class VideoWebviewImpl
   }
 
   Future<void> _onLoadStop() async {
+    final page = _page;
     if (!useLegacyParser) {
       logEventController.add('Injecting video tag parser script (onLoadStop)');
       await webviewController?.evaluateJavascript(source: """
@@ -365,6 +379,8 @@ class VideoWebviewImpl
       """);
     }
 
+    // Script evaluation may finish after this route was replaced or closed.
+    if (_disposed || page != _page || isVideoSourceLoaded) return;
     _startVideoParserTimer();
   }
 
@@ -425,6 +441,8 @@ class VideoWebviewImpl
 
   @override
   Future<void> unloadPage() async {
+    if (_disposed) return;
+    _page++;
     videoParserTimer?.cancel();
     videoParserTimer = null;
     await webviewController?.loadUrl(
@@ -433,12 +451,17 @@ class VideoWebviewImpl
 
   @override
   Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
     videoParserTimer?.cancel();
     videoParserTimer = null;
-    await headlessWebView?.dispose();
-    headlessWebView = null;
-    webviewController = null;
-    disposeEventControllers();
+    try {
+      await headlessWebView?.dispose();
+    } finally {
+      headlessWebView = null;
+      webviewController = null;
+      disposeEventControllers();
+    }
   }
 
   bool _isM3U8Url(String lower) {

@@ -511,6 +511,22 @@ void main() {
     await revealCatalogueFinder(tester, find.text(label));
   }
 
+  testWidgets('desktop archive links stay out of catalogue queries', (tester) async {
+    await mount(tester);
+    await tester.enterText(
+      find.byType(TextField),
+      'https://archive.org/details/fixture',
+    );
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.text('选择原文件'), findsOneWidget);
+    expect(repository.searched, isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.text('选择原文件'), findsNothing);
+  }, skip: !Platform.isMacOS);
+
   testWidgets('compact recent-hot cards keep readable resource states', (
     tester,
   ) async {

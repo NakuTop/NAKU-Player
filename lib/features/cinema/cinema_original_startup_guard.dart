@@ -20,6 +20,16 @@ class CinemaOriginalStartupGuard {
 
   int get foregroundSeconds => _foregroundSeconds;
 
+  // A second output is cheap only when the Mini is sharing this exact input.
+  // A queued video packet vetoes promotion, even if counters later reset.
+  bool get canWarmMini => _foregroundSeconds >= 6 && _lastDecoderInput == null;
+
+  bool get canPromoteMini =>
+      canWarmMini &&
+      _foregroundSeconds >= 8 &&
+      (_lastProgress == null || _foregroundSeconds - _lastProgress! >= 3) &&
+      (_trackAt == null || _foregroundSeconds - _trackAt! >= _trackGrace);
+
   bool get hasRecentProgress =>
       _lastProgress != null &&
       _foregroundSeconds - _lastProgress! < _quietLimit;

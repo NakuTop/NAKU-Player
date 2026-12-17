@@ -37,10 +37,12 @@ class _WarmupFixture {
     bool exclusive = false,
     String? alternate,
     bool compare = false,
+    bool Function(String)? miniWaiting,
   }) => OriginalPlaybackRace(
     first: _selection(available.first),
     alternate: alternate != null ? _selection(alternate) : null,
     firstExclusive: exclusive,
+    miniWaiting: miniWaiting,
     hedgeDelay: compare ? Duration.zero : const Duration(seconds: 2),
     comparisonWindow: compare
         ? const Duration(milliseconds: 550)
@@ -82,7 +84,235 @@ class _WarmupFixture {
   }
 }
 
+const _starved = (
+  confirmed4K: true,
+  mediaBytes: 128 << 10,
+  readTime: Duration(milliseconds: 700),
+  readyTime: Duration(milliseconds: 900),
+  mediaMbps: 12.0,
+);
+
+const _sustained = (
+  confirmed4K: true,
+  mediaBytes: 768 << 10,
+  readTime: Duration(milliseconds: 210),
+  readyTime: Duration(milliseconds: 1100),
+  mediaMbps: 12.0,
+);
+
+const _burst = (
+  confirmed4K: true,
+  mediaBytes: 64 << 10,
+  readTime: Duration(milliseconds: 1),
+  readyTime: Duration(milliseconds: 200),
+  mediaMbps: 12.0,
+);
+
 void main() {
+  test(
+    'desktop and TV prefer real 4K headroom to a marginally earlier start',
+    () {
+      const larger = (
+        confirmed4K: true,
+        mediaBytes: 2 << 20,
+        mediaMbps: 16.0,
+        readTime: Duration(milliseconds: 760),
+        readyTime: Duration(seconds: 1),
+      );
+      const compact = (
+        confirmed4K: true,
+        mediaBytes: 2 << 20,
+        mediaMbps: 8.0,
+        readTime: Duration(milliseconds: 800),
+        readyTime: Duration(milliseconds: 1260),
+      );
+      expect(preferOriginalStartup(compact, larger), isTrue);
+      expect(preferOriginalStartup(larger, compact), isFalse);
+      expect(preferOriginalStartup(compact, larger, television: true), isTrue);
+      expect(preferOriginalStartup(larger, compact, television: true), isFalse);
+    },
+  );
+
+  test('a tiny cached burst cannot outrank a sustained 4K sample', () {
+    for (final tv in [false, true]) {
+      expect(preferOriginalStartup(_sustained, _burst, television: tv), isTrue);
+      expect(
+        preferOriginalStartup(_burst, _sustained, television: tv),
+        isFalse,
+      );
+    }
+  });
+
+  testWidgets(
+    'two stalled Mini reads can discover a working third without closing both',
+    (tester) async {
+      final fixture = _WarmupFixture(['a', 'b', 'c', 'd']);
+      final race = fixture.race(compare: true, miniWaiting: (_) => true);
+      final take = race.take();
+      await tester.pump(const Duration(seconds: 6));
+      expect(fixture.started.keys, ['a', 'b']);
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.started.keys, ['a', 'b', 'c']);
+      expect(fixture.started.values.any((t) => t.isCancelled), isFalse);
+      fixture.succeed('c', sample: _sustained);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 551));
+      final selected = (await take)!;
+      expect(selected.selection.edition.hash, 'c');
+      final cancelled = fixture.started.keys.singleWhere(
+        (k) => fixture.started[k]!.isCancelled,
+      );
+      final retained = cancelled == 'a' ? 'b' : 'a';
+      fixture.succeed(cancelled);
+      fixture.succeed(retained);
+      await tester.pump();
+      expect(fixture.closed, [cancelled]);
+      expect(fixture.failed, isEmpty);
+      expect(race.hasPreparedBackup, isTrue);
+      race.close();
+      await selected.stream.close();
+      await tester.pump();
+      expect(fixture.closed, containsAll(['a', 'b', 'c']));
+    },
+  );
+
+  testWidgets(
+    'Mini hedge respects the manual selection, first bytes and disposal',
+    (tester) async {
+      for (final variant in ['manual', 'progress', 'closed']) {
+        final fixture = _WarmupFixture(['first', 'next', 'extra']);
+        final race = fixture.race(
+          compare: true,
+          exclusive: variant == 'manual',
+          miniWaiting: (id) => variant != 'progress' || id == 'first',
+        );
+        final choice = race.take();
+        if (variant == 'closed') race.close();
+        await tester.pump(const Duration(seconds: 20));
+        expect(fixture.started.length, variant == 'manual' ? 1 : 2);
+        race.close();
+        expect(await choice, isNull);
+        for (final key in fixture.started.keys) {
+          fixture.fail(key);
+        }
+        await tester.pump();
+      }
+    },
+  );
+
+  testWidgets('manual failure reopens comparison for both automatic versions', (
+    tester,
+  ) async {
+    final fixture = _WarmupFixture(['manual', 'slow', 'stable']);
+    final race = fixture.race(exclusive: true, compare: true);
+    final choice = race.take();
+    await tester.pump(const Duration(seconds: 4));
+    expect(fixture.started.keys, ['manual']);
+    fixture.fail('manual');
+    await tester.pump();
+    expect(fixture.started.keys, ['manual', 'slow', 'stable']);
+    fixture.succeed('slow', sample: _starved);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    fixture.succeed('stable', sample: _sustained);
+    await tester.pump();
+    final selected = (await choice)!;
+    expect(selected.selection.edition.hash, 'stable');
+    expect(fixture.closed, isEmpty);
+    race.close();
+    await tester.pump();
+    expect(fixture.closed, ['slow']);
+    await selected.stream.close();
+  });
+
+  testWidgets(
+    'manual handoff stays exclusive and a fresh fallback race can compare',
+    (tester) async {
+      final fixture = _WarmupFixture(['manual', 'burst', 'stable']);
+      final race = fixture.race(exclusive: true, compare: true);
+      final first = race.take();
+      fixture.succeed('manual', sample: _starved);
+      await tester.pump();
+      final manual = (await first)!;
+      expect(manual.selection.edition.hash, 'manual');
+      expect(fixture.started.keys, ['manual', 'burst']);
+      await manual.stream.close();
+      final fallback = race.take();
+      expect(fixture.started.keys, ['manual', 'burst', 'stable']);
+      fixture.succeed('burst', sample: _burst);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      fixture.succeed('stable', sample: _sustained);
+      await tester.pump();
+      final selected = (await fallback)!;
+      expect(selected.selection.edition.hash, 'stable');
+      expect(race.hasPreparedBackup, isTrue);
+      expect(race.hasSustainableBackup, isFalse);
+      expect(fixture.closed, ['manual']);
+      race.close();
+      await tester.pump();
+      expect(fixture.closed, ['manual', 'burst']);
+      await selected.stream.close();
+    },
+  );
+
+  testWidgets(
+    'closing during automatic comparison cancels its pending delivery',
+    (tester) async {
+      final fixture = _WarmupFixture(['manual', 'ready', 'pending']);
+      final race = fixture.race(exclusive: true, compare: true);
+      final first = race.take();
+      fixture.fail('manual');
+      await tester.pump();
+      fixture.succeed('ready', sample: _starved);
+      await tester.pump();
+      race.close();
+      expect(await first, isNull);
+      expect(fixture.started['pending']!.isCancelled, isTrue);
+      fixture.succeed('pending', sample: _sustained);
+      await tester.pump(const Duration(seconds: 1));
+      expect(fixture.closed, ['ready', 'pending']);
+      expect(fixture.backups, 0);
+    },
+  );
+
+  testWidgets(
+    'each new pair has one bounded window without delaying a warm handoff',
+    (tester) async {
+      final fixture = _WarmupFixture(['first', 'second', 'third', 'fourth']);
+      final race = fixture.race(compare: true);
+      final first = race.take();
+      fixture.succeed('first');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 550));
+      await (await first)!.stream.close();
+      var delivered = false;
+      final next = race.take().then((choice) {
+        delivered = true;
+        return choice!;
+      });
+      fixture.succeed('second', sample: _starved);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 549));
+      expect(delivered, isFalse);
+      race.refreshCandidates();
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(delivered, isTrue);
+      expect((await next).selection.edition.hash, 'second');
+      fixture.succeed('third', sample: _sustained);
+      await tester.pump();
+      expect(fixture.closed, ['first']);
+      await (await next).stream.close();
+      final warm = (await race.take())!;
+      expect(warm.selection.edition.hash, 'third');
+      expect(fixture.closed, ['first', 'second']);
+      expect(fixture.started['fourth']!.isCancelled, isFalse);
+      race.close();
+      fixture.fail('fourth');
+      await warm.stream.close();
+    },
+  );
+
   testWidgets(
     'a stalled primary can yield its decoder and recover the identical byte lease once',
     (tester) async {

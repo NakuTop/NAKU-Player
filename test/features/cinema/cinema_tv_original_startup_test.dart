@@ -5,6 +5,26 @@ import 'package:kazumi/features/cinema/cinema_tv_diagnostics.dart';
 import 'package:kazumi/features/cinema/cinema_tv_original_startup.dart';
 
 void main() {
+  testWidgets('TV distinguishes a Mini attempt from the local retry', (tester) async {
+    Future<void> show(OriginalStartupPhase phase, bool mini) => tester.pumpWidget(
+      MaterialApp(home: CinemaTVOriginalStartupLabel(phase: phase, mini: mini)),
+    );
+    for (final stage in OriginalStartupPhase.values) {
+      await show(stage, true);
+      expect(find.textContaining('Mac mini · '), findsOneWidget);
+      expect(find.textContaining('本机'), findsNothing);
+    }
+    await show(OriginalStartupPhase.findingNodes, true);
+    await tester.pump(const Duration(seconds: 3));
+    expect(find.textContaining('等待文件清单  ·  3 秒'), findsOneWidget);
+    await show(OriginalStartupPhase.startingEngine, false);
+    expect(find.text('正在启动本机原画引擎'), findsOneWidget);
+    expect(find.textContaining('Mac mini'), findsNothing);
+    await show(OriginalStartupPhase.findingNodes, false);
+    expect(find.text('正在连接节点 · 等待文件清单'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'a stage ages independently, decoding waits for a real codec input',
     (tester) async {

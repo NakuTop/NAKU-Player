@@ -5,7 +5,9 @@ import 'package:dio/dio.dart' show DioException, DioExceptionType;
 import 'package:flutter/foundation.dart';
 import 'package:xml/xml.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_identity.dart';
+import 'cinema_archive_index.dart';
 import 'cinema_models.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
@@ -34,9 +36,12 @@ Future<CinemaTitle?> originalCatalogDetail(
   }
   final hasRoutes = title.routes.any((r) => r.episodes.isNotEmpty);
   if (hasRoutes && title.routes.first.episodes.length > 1) return title;
-  final lookup = (search ?? CinemaOriginalSearch.instance).find(title, episode);
-  await lookup.ready;
-  final matches = lookup.matches;
+  final lookup = (search ?? CinemaOriginalSearch.instance).findForPlayback(
+    title,
+    episode,
+    includeArchive: Platform.isMacOS || NakuDevice.isTV,
+  );
+  final matches = await lookup.nextAvailable((m) => m, playback: true);
   return matches == null
       ? (hasRoutes ? title : null)
       : originalCatalogAnchor(title, matches);
@@ -131,13 +136,14 @@ CinemaTitle originalLibraryTitle(
             premiere: (work.years.toList()..sort()).firstOrNull ?? '',
             season: work.season,
             episode: work.episode,
-            hash:
-                edition?.hash ??
-                (keepEdition &&
-                        previous?.season == work.season &&
-                        previous?.episode == work.episode
-                    ? previous?.hash ?? ''
-                    : ''),
+            hash: edition?.online != null
+                ? ''
+                : edition?.hash ??
+                      (keepEdition &&
+                              previous?.season == work.season &&
+                              previous?.episode == work.episode
+                          ? previous?.hash ?? ''
+                          : ''),
           ),
   );
 }
@@ -200,6 +206,68 @@ class OriginalLookup extends ChangeNotifier {
   DateTime? completedAt;
   OriginalMatches? matches;
   bool done = false;
+  // Archive results are ephemeral playback candidates. Never expose them to
+  // torrent downloads, saved magnets, or the completion barrier for BT.
+  OriginalWork? _work;
+  OriginalWork? get work => _work ?? matches?.work;
+  CinemaArchiveIndex? _index;
+  final _archive = <String, OriginalEdition>{};
+  final uhdRoutes = <String>{};
+  int _revision = 0;
+  bool _searching = false;
+  bool get playbackDone => done && !_searching;
+  OriginalMatches? get playbackMatches {
+    final scope = work;
+    if (_archive.isEmpty || scope == null) return matches;
+    return OriginalMatches(
+      scope,
+      List.unmodifiable([
+        if (matches?.work.key == scope.key) ...matches!.editions,
+        ..._archive.values,
+      ]),
+    );
+  }
+
+  void _setWork(OriginalWork? value) {
+    final changed =
+        value?.key != _work?.key ||
+        value?.imdbId != _work?.imdbId ||
+        value?.names.join('|') != _work?.names.join('|');
+    _work = value;
+    if (!changed) return;
+    final hadMatches = _archive.isNotEmpty;
+    _archive.clear();
+    _searching = false;
+    _revision++;
+    _searchArchive();
+    if (hadMatches) notifyListeners();
+  }
+
+  void _searchArchive() {
+    final index = _index, scope = work;
+    if (index == null || scope == null || _searching) return;
+    final revision = ++_revision;
+    _searching = true;
+    bool current() => revision == _revision && _searching;
+    unawaited(
+      index
+          .search(scope, (edition) {
+            if (!current()) return;
+            _archive[edition.hash] = edition;
+            notifyListeners();
+          }, current: current)
+          .timeout(const Duration(seconds: 15))
+          .catchError((Object _) {
+            // This optional catalogue must not fail independent lookups.
+          })
+          .whenComplete(() {
+            if (!current()) return;
+            _searching = false;
+            notifyListeners();
+          }),
+    );
+  }
+
   bool incomplete = false;
   Future<void> get ready => _ready.future;
   Future<void> waitForChinese({
@@ -227,14 +295,17 @@ class OriginalLookup extends ChangeNotifier {
   Future<T?> nextAvailable<T>(
     T? Function(OriginalMatches?) select, {
     Duration? budget,
+    bool playback = false,
   }) async {
-    final current = select(matches);
-    if (current != null || done) return current;
+    final current = select(playback ? playbackMatches : matches);
+    if (current != null || (playback ? playbackDone : done)) return current;
     if (budget != null && budget <= Duration.zero) return null;
     final result = Completer<T?>();
     void changed() {
-      final next = select(matches);
-      if ((next != null || done) && !result.isCompleted) result.complete(next);
+      final next = select(playback ? playbackMatches : matches);
+      if ((next != null || (playback ? playbackDone : done)) &&
+          !result.isCompleted)
+        result.complete(next);
     }
 
     addListener(changed);
@@ -264,12 +335,29 @@ class CinemaOriginalSearch {
   CinemaOriginalSearch({
     Future<List<CinemaDiscoveryTitle>> Function(String)? identity,
     Future<Object?> Function(Uri)? get,
+    this.archiveIndex,
     this.lookupBudget = const Duration(seconds: 48),
   }) : _lookupIdentity = identity == null
            ? CinemaSearchDiscoveryRepository().originalNames
            : ((name, {CinemaTitle? subject}) => identity(name)),
        _get = get ?? _publicJson;
-  static final instance = CinemaOriginalSearch();
+  static final instance = CinemaOriginalSearch(
+    archiveIndex: CinemaArchiveIndex.instance,
+  );
+  final CinemaArchiveIndex? archiveIndex;
+  OriginalLookup findForPlayback(
+    CinemaTitle title,
+    String episode, {
+    required bool includeArchive,
+  }) {
+    final lookup = find(title, episode);
+    if (includeArchive && archiveIndex != null && lookup._index == null) {
+      lookup._index = archiveIndex;
+      lookup._searchArchive();
+    }
+    return lookup;
+  }
+
   final Future<List<CinemaDiscoveryTitle>> Function(
     String, {
     CinemaTitle? subject,
@@ -681,6 +769,7 @@ class CinemaOriginalSearch {
           );
         }
         resolvedWork = work;
+        lookup._setWork(work);
       }
       Future<void> collect(
         Uri uri,
@@ -1075,6 +1164,7 @@ class CinemaOriginalSearch {
             )) {
           accepting = false;
           rows.clear();
+          lookup._setWork(null);
           lookup._update(null);
           interrupted = true;
           await typedSearch;
@@ -1586,3 +1676,10 @@ OriginalEdition? _originalEdition(
     magnet: magnetUri,
   );
 }
+
+/// The paired TV has already resolved catalogue aliases. Rebuild the magnet
+/// locally with the same trusted tracker policy and episode guards.
+OriginalEdition? originalPairedEdition(OriginalWork work, {
+ required String name, required String infoHash, required int size, required int seeds,
+}) => _originalEdition(work,name:name,infoHash:infoHash,size:size,seeds:seeds,
+  verifiedIdentity:true,tagged4K:true);

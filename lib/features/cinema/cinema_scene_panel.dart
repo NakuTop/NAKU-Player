@@ -9,11 +9,13 @@ class CinemaScenePanel extends StatefulWidget {
     required this.active,
     required this.changes,
     required this.label,
+    this.skipControls,
   });
   final CinemaSceneScope Function() session;
   final Duration Function() position;
   final bool Function() active;
   final Listenable? changes;
+  final Widget? skipControls;
   final String Function(Duration) label;
   @override
   State<CinemaScenePanel> createState() => _CinemaScenePanelState();
@@ -92,6 +94,7 @@ class _CinemaScenePanelState extends State<CinemaScenePanel> {
               }
             },
           ),
+          ?widget.skipControls,
           if (_error != null) ListTile(title: Text(_error!)),
           for (final item in _items)
             ListTile(

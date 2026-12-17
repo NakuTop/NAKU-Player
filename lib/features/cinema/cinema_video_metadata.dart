@@ -47,24 +47,24 @@ CinemaVideoMetadata? cinemaVideoMetadata(
   }
 }
 
-Iterable<({int id, int start, int end})> _ebmlChildren(
+/// A null header means only that this byte window ended mid-header. Keep
+/// invalid VINTs distinct from truncation and unknown sizes (-1).
+({int id, int start, int size})? _ebmlHeader(
   Uint8List bytes,
-  int start,
-  int end, {
-  bool includeClusterHeader = false,
-}) sync* {
-  int cursor = 0;
-  int vint(int end, {required bool id}) {
-    if (cursor >= end || bytes[cursor] == 0) throw const FormatException();
+  int cursor,
+  int end,
+) {
+  int? vint({required bool id}) {
+    if (cursor >= end) return null;
+    if (bytes[cursor] == 0) throw const FormatException();
     final first = bytes[cursor++];
     int marker = 128, width = 1;
     while ((first & marker) == 0) {
       marker >>= 1;
       width++;
     }
-    if (width > (id ? 4 : 8) || cursor + width - 1 > end) {
-      throw const FormatException();
-    }
+    if (width > (id ? 4 : 8)) throw const FormatException();
+    if (cursor + width - 1 > end) return null;
     int value = id ? first : first ^ marker;
     bool unknown = !id && value == marker - 1;
     for (var i = 1; i < width; i++) {
@@ -75,12 +75,27 @@ Iterable<({int id, int start, int end})> _ebmlChildren(
     return unknown ? -1 : value;
   }
 
-  for (var at = start, n = 0; at < end && n++ < 8192;) {
-    cursor = at;
-    final id = vint(end, id: true),
-        size = vint(end, id: false),
-        content = cursor;
-    if (id == 0x18538067 && (size < 0 || size > end - content)) {
+  final id = vint(id: true);
+  if (id == null) return null;
+  final size = vint(id: false);
+  return size == null ? null : (id: id, start: cursor, size: size);
+}
+
+typedef _EbmlElement = ({int id, int start, int end});
+
+Iterable<_EbmlElement> _ebmlChildren(
+  Uint8List bytes,
+  int start,
+  int end, {
+  bool includeClusterHeader = false,
+  bool strict = false,
+}) sync* {
+  var at = start;
+  for (var n = 0; at < end && n++ < 8192;) {
+    final header = _ebmlHeader(bytes, at, end);
+    if (header == null) throw const FormatException();
+    final (id: id, size: size, start: content) = header;
+    if (!strict && id == 0x18538067 && (size < 0 || size > end - content)) {
       yield (id: id, start: content, end: end);
       return;
     }
@@ -88,10 +103,14 @@ Iterable<({int id, int start, int end})> _ebmlChildren(
       yield (id: id, start: content, end: end);
       return;
     }
-    if (size < 0 || size > end - content) return;
+    if (size < 0 || size > end - content) {
+      if (strict) throw const FormatException();
+      return;
+    }
     at = content + size;
     yield (id: id, start: content, end: at);
   }
+  if (strict && at != end) throw const FormatException();
 }
 
 /// Matroska stores chapter, tag and seek tables at offsets relative to the
@@ -169,6 +188,229 @@ List<({int start, int end})> cinemaMatroskaStartupRanges(
     return [];
   }
   return ranges;
+}
+
+const _mkvCueWindow = 512 * 1024;
+const _mkvCuesId = 0x1c53bb6b;
+
+// Read only unsigned fields used by this index. A second occurrence of a
+// singleton field is ambiguous, and unsigned values must fit a native int.
+int _mkvUInt(Uint8List bytes, _EbmlElement field, int? previous) {
+  final width = field.end - field.start;
+  if (previous != null || width < 1 || width > 8) throw const FormatException();
+  var value = 0;
+  for (var i = field.start; i < field.end; i++) {
+    value = (value << 8) | bytes[i];
+  }
+  if (value < 0) throw const FormatException();
+  return value;
+}
+
+typedef _MkvSeekIndex = ({
+  int base,
+  int limit,
+  int mediaFrom,
+  int? video,
+  int? scale,
+  ({int start, int end}) range,
+});
+
+_MkvSeekIndex? _mkvSeekIndex(Uint8List prefix, int fileLength) {
+  if (fileLength < prefix.length) return null;
+  final header = _ebmlHeader(prefix, 0, prefix.length);
+  if (header == null || header.id != 0x1a45dfa3 || header.size < 0) return null;
+  final segment = _ebmlHeader(
+    prefix,
+    header.start + header.size,
+    prefix.length,
+  );
+  if (segment == null || segment.id != 0x18538067) return null;
+  final base = segment.start;
+  if (segment.size > fileLength - base) return null;
+  final limit = segment.size < 0 ? fileLength : base + segment.size;
+  final available = prefix.length.clamp(0, limit);
+  int? cues, cuesEnd, scale, video;
+  final tracks = <int>{};
+  var at = base;
+  for (var n = 0; at < available; n++) {
+    if (n >= 8192) return null;
+    final child = _ebmlHeader(prefix, at, available);
+    if (child == null) break;
+    if (child.size > limit - child.start) return null;
+    if (child.id == 0x1f43b675) break; // Never inspect encoded media as tags.
+    if (child.size < 0) return null;
+    final end = child.start + child.size;
+    if (child.id == _mkvCuesId) {
+      if (cuesEnd != null || cues != null && cues != at) return null;
+      cues = at;
+      cuesEnd = end;
+    }
+    at = end;
+    if (end > available) break;
+    final fields = _ebmlChildren(prefix, child.start, end, strict: true);
+    if (child.id == 0x114d9b74) {
+      for (final seek in fields.where((e) => e.id == 0x4dbb)) {
+        int? id, offset;
+        for (final e in _ebmlChildren(
+          prefix,
+          seek.start,
+          seek.end,
+          strict: true,
+        )) {
+          if (e.id == 0x53ab) id = _mkvUInt(prefix, e, id);
+          if (e.id == 0x53ac) offset = _mkvUInt(prefix, e, offset);
+        }
+        if (id != _mkvCuesId) continue;
+        if (offset == null || offset >= limit - base) return null;
+        if (cues != null && cues != base + offset) return null;
+        cues = base + offset;
+      }
+    } else if (child.id == 0x1549a966) {
+      if (scale != null) return null;
+      for (final e in fields.where((e) => e.id == 0x2ad7b1)) {
+        scale = _mkvUInt(prefix, e, scale);
+      }
+      scale ??= 1000000; // Matroska default, in nanoseconds per segment tick.
+      if (scale == 0) return null;
+    } else if (child.id == 0x1654ae6b) {
+      if (tracks.isNotEmpty) return null;
+      for (final entry in fields.where((e) => e.id == 0xae)) {
+        int? number, type, enabled;
+        for (final e in _ebmlChildren(
+          prefix,
+          entry.start,
+          entry.end,
+          strict: true,
+        )) {
+          if (e.id == 0xd7) number = _mkvUInt(prefix, e, number);
+          if (e.id == 0x83) type = _mkvUInt(prefix, e, type);
+          if (e.id == 0xb9) enabled = _mkvUInt(prefix, e, enabled);
+        }
+        if (number == null ||
+            number == 0 ||
+            type == null ||
+            !tracks.add(number)) {
+          return null;
+        }
+        if (type != 1 || enabled == 0) continue;
+        if (video != null) return null;
+        video = number;
+      }
+    }
+  }
+  if (cues == null || cues > limit - 5) return null;
+  if (cuesEnd == null && cues < at) return null;
+  if (cues <= available - 4 &&
+      ByteData.sublistView(prefix).getUint32(cues) != _mkvCuesId) {
+    return null;
+  }
+  final length = ((cuesEnd ?? limit) - cues).clamp(0, _mkvCueWindow);
+  return (
+    base: base,
+    limit: limit,
+    mediaFrom: at,
+    video: video,
+    scale: scale,
+    range: (start: cues, end: cues + length),
+  );
+}
+
+/// Absolute half-open read window for the Cues element, including its header.
+({int start, int end})? cinemaMkvCuesRange(Uint8List prefix, int fileLength) {
+  try {
+    return _mkvSeekIndex(prefix, fileLength)?.range;
+  } on FormatException {
+    return null;
+  }
+}
+
+/// Offset of the closest indexed video Cluster at or before [target]. Cues
+/// positions count from the Segment payload, never from the start of the file.
+int? cinemaMkvResumeOffset(
+  Uint8List prefix,
+  Uint8List cues,
+  int fileLength,
+  Duration target,
+) {
+  if (target.isNegative || target.inMicroseconds > 0x7fffffffffffffff ~/ 1000) {
+    return null;
+  }
+  try {
+    final index = _mkvSeekIndex(prefix, fileLength);
+    if (index == null || index.video == null || index.scale == null) {
+      return null;
+    }
+    final tick = target.inMicroseconds * 1000 ~/ index.scale!;
+    final start = index.range.start;
+    final available = cues.length.clamp(0, index.range.end - start);
+    final root = _ebmlHeader(cues, 0, available);
+    if (root == null ||
+        root.id != _mkvCuesId ||
+        root.size < 0 ||
+        root.size > index.limit - start - root.start) {
+      return null;
+    }
+    final end = root.start + root.size;
+    final view = ByteData.sublistView(prefix);
+    final readEnd = available.clamp(0, end);
+    int? best, lastTime, lastVideoTime, lastCluster;
+    var at = root.start;
+    while (at < readEnd) {
+      final point = _ebmlHeader(cues, at, readEnd);
+      if (point == null) break;
+      if (point.size < 0 || point.size > end - point.start) return null;
+      at = point.start + point.size;
+      if (at > readEnd) break; // Never consume an incomplete CuePoint.
+      if (point.id != 0xbb) continue;
+      int? time, cluster;
+      var hasPosition = false;
+      for (final field in _ebmlChildren(cues, point.start, at, strict: true)) {
+        if (field.id == 0xb3) time = _mkvUInt(cues, field, time);
+        if (field.id != 0xb7) continue;
+        int? track, position;
+        var referencesEarlierFrame = false;
+        for (final e in _ebmlChildren(
+          cues,
+          field.start,
+          field.end,
+          strict: true,
+        )) {
+          if (e.id == 0xf7) track = _mkvUInt(cues, e, track);
+          if (e.id == 0xf1) position = _mkvUInt(cues, e, position);
+          if (e.id == 0xdb) referencesEarlierFrame = true; // CueReference
+        }
+        if (track == null || track == 0 || position == null) return null;
+        hasPosition = true;
+        if (track != index.video || referencesEarlierFrame) continue;
+        if (position > index.limit - index.base - 5 || cluster != null) {
+          return null;
+        }
+        cluster = index.base + position;
+        if (cluster < index.mediaFrom ||
+            cluster > start - 5 && cluster < start + end) {
+          return null;
+        }
+        if (cluster <= prefix.length - 4 &&
+            view.getUint32(cluster) != 0x1f43b675) {
+          return null;
+        }
+      }
+      if (!hasPosition || time == null || lastTime != null && time < lastTime) {
+        return null;
+      }
+      lastTime = time;
+      if (cluster == null) continue;
+      if (lastVideoTime == time && lastCluster != cluster) return null;
+      lastVideoTime = time;
+      lastCluster = cluster;
+      if (time <= tick) best = cluster;
+    }
+    // A cut-off table cannot establish the nearest cue beyond its coverage.
+    if (end > readEnd ? (lastTime ?? -1) < tick : at != end) return null;
+    return best;
+  } on FormatException {
+    return null;
+  }
 }
 
 /// Reads a top-level ISO BMFF box header without requiring its payload in RAM.

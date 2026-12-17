@@ -74,8 +74,50 @@ class MainActivity: AudioServiceActivity() {
         }
     }
 
+    private var incoming: MethodChannel? = null
+    private var pendingSources: String? = null
+
+    private fun receiveSourceList(intent: Intent?) {
+        if (packageName != "com.nakutop.nakuplayer" || intent?.action != Intent.ACTION_SEND ||
+            intent.type !in setOf("text/plain", "application/json")) return
+        fun accept(text: String) {
+            val value = text.trim()
+            if (value.length !in 1..2097152 || !(value.startsWith("{") || value.startsWith("[") ||
+                    value.startsWith("https://") || value.startsWith("http://"))) return
+            pendingSources = value
+            incoming?.invokeMethod("pending", null)
+        }
+        intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { accept(it.toString()); return }
+        if (intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION == 0) return
+        @Suppress("DEPRECATION")
+        val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: return
+        if (uri.scheme != "content" || uri.authority?.startsWith(packageName) != false) return
+        Thread {
+            val value = runCatching {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val sink = java.io.ByteArrayOutputStream()
+                    val bytes = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(bytes)
+                        if (n <= 0) break
+                        require(sink.size() + n <= 2097152)
+                        sink.write(bytes, 0, n)
+                    }
+                    sink.toString("UTF-8")
+                }
+            }.getOrNull() ?: return@Thread
+            runOnUiThread { if (!isDestroyed && !isFinishing) accept(value) }
+        }.start()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        receiveSourceList(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) receiveSourceList(intent)
         if (packageName == "com.nakutop.nakuplayer.tv") {
             systemBarsHidden = true
             applySystemBarsState()
@@ -84,6 +126,8 @@ class MainActivity: AudioServiceActivity() {
     }
 
     override fun onDestroy() {
+        incoming?.setMethodCallHandler(null)
+        incoming = null
         nakuTVEarth?.dispose()
         nakuTVEarth = null
         nakuTVPlayer?.dispose()
@@ -138,6 +182,16 @@ class MainActivity: AudioServiceActivity() {
             } else if (call.method == "mediaNetwork") {
                 result.success(NakuTVCapabilities.read(this))
             } else result.notImplemented()
+        }
+        if (packageName == "com.nakutop.nakuplayer") {
+            incoming = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "naku/shared-sources")
+            incoming?.setMethodCallHandler { call, result ->
+                if (call.method == "take") {
+                    val value = pendingSources
+                    pendingSources = null
+                    result.success(value)
+                } else result.notImplemented()
+            }
         }
         NakuSubtitleArchive.register(flutterEngine.dartExecutor.binaryMessenger)
         NakuSecureBridge(applicationContext).register(flutterEngine.dartExecutor.binaryMessenger)

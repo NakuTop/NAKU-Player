@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:kazumi/services/platform/naku_device.dart';
+import 'package:kazumi/features/cinema/cinema_tv_poster.dart';
 import 'package:flutter/material.dart';
 import 'package:kazumi/app_module.dart';
 import 'package:kazumi/app_widget.dart';
@@ -36,6 +37,9 @@ void main() async {
     PaintingBinding.instance.imageCache.maximumSizeBytes = 64 * 1024 * 1024;
   }
   await NakuDevice.initialize();
+  if (NakuDevice.isTV) {
+    limitCinemaTVImageCache(PaintingBinding.instance.imageCache);
+  }
   registerEchHttpLicenses();
   registerBangumiDataLicenses();
   registerSubtitleToolsLicenses();

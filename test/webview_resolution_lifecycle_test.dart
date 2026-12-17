@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/services/video_source/services.dart';
 import 'package:kazumi/webview/video/video_webview_controller.dart';
+import 'package:kazumi/webview/video/impl/video_webview_impl.dart';
 
 class _Webview extends VideoWebviewController {
   Completer<void>? initializing, navigating;
@@ -33,7 +34,25 @@ class _Webview extends VideoWebviewController {
   }
 }
 
+class _PendingUnload extends VideoWebviewImpl {
+  final unloaded = Completer<void>();
+
+  @override
+  Future<void> unloadPage() => unloaded.future;
+}
+
 void main() {
+  test('legacy TV parser ignores a navigation that resumes after disposal', () async {
+    final view = _PendingUnload();
+    final pending = view.loadUrl('https://fixture.invalid/deferred', false);
+    await view.dispose();
+    view.unloaded.complete();
+    await pending;
+    expect(view.hasRegisteredHandlers, isFalse);
+    expect(view.videoParserTimer, isNull);
+    expect(view.logEventController.isClosed, isTrue);
+  });
+
   test(
     'cached page result emitted during load is retained, including HLS hint',
     () async {

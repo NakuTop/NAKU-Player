@@ -9,6 +9,7 @@ import 'cinema_store.dart';
 import 'cinema_subtitle_sync_preferences.dart';
 import 'cinema_subtitle_timing.dart';
 import 'cinema_media_identity.dart';
+import 'cinema_tv_native_player.dart' show CinemaTVNativePlayer;
 import 'cinema_saved_subtitle.dart';
 import 'cinema_season_subtitle_prefetch.dart';
 
@@ -30,7 +31,9 @@ class CinemaSeasonSubtitleController {
     required this.seriesIdentity,
     required String mediaIdentity,
     required this.query,
-    this.imdbId = '',
+    String imdbId = '',
+    this.originalNames = const [],
+    this.onMovieRuntime,
     this.year = '',
     this.mediaRelease = '',
     this.canResume,
@@ -41,7 +44,8 @@ class CinemaSeasonSubtitleController {
     this.prefetchClientFactory,
     CinemaOnlineSubtitles? client,
     CinemaSeasonSubtitleApply? apply,
-  }) : automateMissing = automateMissing || originalPlayback,
+  }) : _initialImdbId = imdbId,
+       automateMissing = automateMissing || originalPlayback,
        preferences = CinemaSeasonSubtitlePreferences(store),
        _saved = CinemaSavedSubtitleStore(store, mediaIdentity),
        _client = client,
@@ -71,7 +75,32 @@ class CinemaSeasonSubtitleController {
   final status = ValueNotifier<String>('自动字幕待检查');
   bool automaticEnabled = true;
   final Player player;
-  final String seriesIdentity, imdbId, mediaRelease, year;
+  final String seriesIdentity, _initialImdbId, mediaRelease, year;
+  final List<String> originalNames;
+  final ValueChanged<Duration>? onMovieRuntime;
+  String? _resolvedImdbId;
+  String get imdbId => _resolvedImdbId ?? _initialImdbId;
+  Future<String>? _identity;
+
+  Future<String> _originalIdentity() => _identity ??= () async {
+    final client = _client ??= CinemaOnlineSubtitles();
+    final id = await client.resolveOriginal(
+      type: query.type,
+      year: year,
+      imdbId: _initialImdbId,
+      names: originalNames,
+    );
+    if (!_closed && id.isNotEmpty) _resolvedImdbId = id;
+    return id;
+  }();
+
+  Future<void> _fetchRuntime() async {
+    final id = await _originalIdentity();
+    if (_closed || id.isEmpty || _client == null) return;
+    final runtime = await _client!.originalMovieRuntime(id);
+    if (!_closed && runtime != null) onMovieRuntime?.call(runtime);
+  }
+
   final CinemaSubtitleQuery query;
   final bool Function()? canResume;
   final CinemaSeasonSubtitlePreferences preferences;
@@ -303,6 +332,9 @@ class CinemaSeasonSubtitleController {
   }
 
   Future<void> load({void Function(String message)? onNotice}) async {
+    if (!_closed && onMovieRuntime != null && query.type == 'movie') {
+      unawaited(_fetchRuntime());
+    }
     if (_closed || _manual || _loaded) return;
     final revision = _revision;
     void notice(String message) {
@@ -614,6 +646,11 @@ class CinemaSeasonSubtitleController {
       if (track.uri || track.data || const {'no', 'auto'}.contains(track.id)) {
         return false;
       }
+      final backend = player;
+      if (backend is CinemaTVNativePlayer &&
+          !backend.supportsSubtitleTrack(track)) {
+        return false;
+      }
       return cinemaSubtitleLanguageMatches(track.language ?? '', 'zh') ||
           RegExp(
             r'中文|简体|簡體|繁体|繁體|中字|中英|\b(?:Chinese|Mandarin|CHS|CHT)\b',
@@ -647,93 +684,121 @@ class CinemaSeasonSubtitleController {
     final client = _client ??= CinemaOnlineSubtitles();
     notice(originalPlayback ? '正在匹配中文字幕' : '未检测到字幕，正在搜索中文优先字幕…');
     try {
-      final result = await client.aggregate(
-        query.title,
-        query.type,
-        imdbId: imdbId,
-        year: year,
-        season: query.season,
-        episode: query.episode,
-        language: originalPlayback ? 'zh' : 'zh-eng',
-        mediaRelease: mediaRelease,
-      );
-      if (!_current(revision)) return;
-      final rows = chooseCinemaAutomaticSubtitles(
-        originalPlayback
-            ? result.rows
-                  .where(
-                    (row) =>
-                        cinemaSubtitleLanguageMatches('${row['lang']}', 'zh'),
-                  )
-                  .toList()
-            : result.rows,
-        query: query,
-        mediaRelease: mediaRelease,
-      );
-      for (final row in rows.take(4)) {
+      if (originalPlayback && originalNames.isNotEmpty) {
+        client.useOriginalTitles(originalNames);
+        await _originalIdentity();
         if (!_current(revision)) return;
-        try {
-          final text = await client.download(
-            '${row['url']}',
-            archiveEntry: row['archiveEntry'] as String?,
-          );
+      }
+      final attempted = <(Object?, Object?)>{};
+      Future<void> applyCandidates(
+        List<Map<String, dynamic>> candidates,
+      ) async {
+        if (!_current(revision) || _loaded) return;
+        final rows = chooseCinemaAutomaticSubtitles(
+          originalPlayback
+              ? candidates
+                    .where(
+                      (row) =>
+                          cinemaSubtitleLanguageMatches('${row['lang']}', 'zh'),
+                    )
+                    .toList()
+              : candidates,
+          query: query,
+          mediaRelease: mediaRelease,
+          workNames: originalNames,
+        );
+        for (final row in rows) {
+          if (_loaded || attempted.length >= 4) return;
+          if (!attempted.add((row['url'], row['archiveEntry']))) continue;
           if (!_current(revision)) return;
-          if (originalPlayback && !await _hasChineseDialogue(text)) continue;
-          if (!_current(revision)) return;
-          final session = cinemaExternalSubtitleState(player);
-          if (session.active.value) return;
-          await _apply(
-            player,
-            text,
-            title: '${row['subtitleFileName'] ?? '自动字幕'}',
-            language: '${row['lang']}',
-            isCurrent: () => _current(revision),
-          );
-          if (!_current(revision)) return;
-          session.origin = 'automatic';
-          session.sourceLabel.value = '自动搜索 · ${row['provider'] ?? '在线字幕'}';
-          _loaded = true;
-          final inherit = query.type == 'series';
-          if (inherit) {
-            await preferences.remember(
-              seriesIdentity: seriesIdentity,
-              season: query.season,
-              fromEpisode: query.episode,
-              queryTitle: query.title,
-              imdbId: imdbId,
-              row: row,
-              timing: session.timing.value,
+          try {
+            final text = await client.download(
+              '${row['url']}',
+              archiveEntry: row['archiveEntry'] as String?,
             );
-            final profile = preferences.read(seriesIdentity, query.season);
-            if (profile != null) {
-              await prefetch.rememberSource(seriesIdentity, profile, row);
+            if (!_current(revision)) return;
+            if (originalPlayback && !await _hasChineseDialogue(text)) continue;
+            if (!_current(revision)) return;
+            final session = cinemaExternalSubtitleState(player);
+            if (session.active.value) return;
+            await _apply(
+              player,
+              text,
+              title: '${row['subtitleFileName'] ?? '自动字幕'}',
+              language: '${row['lang']}',
+              isCurrent: () => _current(revision),
+            );
+            if (!_current(revision)) return;
+            session.origin = 'automatic';
+            session.sourceLabel.value = '自动搜索 · ${row['provider'] ?? '在线字幕'}';
+            _loaded = true;
+            final inherit = query.type == 'series';
+            if (inherit) {
+              await preferences.remember(
+                seriesIdentity: seriesIdentity,
+                season: query.season,
+                fromEpisode: query.episode,
+                queryTitle: query.title,
+                imdbId: imdbId,
+                row: row,
+                timing: session.timing.value,
+              );
+              final profile = preferences.read(seriesIdentity, query.season);
+              if (profile != null) {
+                await prefetch.rememberSource(seriesIdentity, profile, row);
+              }
+              _trackedFingerprint = session.fingerprint;
             }
-            _trackedFingerprint = session.fingerprint;
+            await _rememberFile(inheritToSeason: inherit);
+            if (inherit) {
+              await _cacheCurrentSeason();
+              prefetchSeason();
+            }
+            if (!_current(revision)) return;
+            notice(
+              cinemaSubtitleLanguageMatches('${row['lang']}', 'zh')
+                  ? '已自动加载中文字幕 · ${row['provider'] ?? '在线字幕'}'
+                  : '暂无匹配中文，已加载英文字幕 · ${row['provider'] ?? '在线字幕'}',
+            );
+            // Saved/manual timing always wins over a fresh audio estimate.
+            if (session.delay == 0 && session.timing.value.scale == 1) {
+              unawaited(autoSync?.run() ?? Future<void>.value());
+            }
+            return;
+          } catch (_) {
+            /* Try the next verified exact-episode candidate. */
           }
-          await _rememberFile(inheritToSeason: inherit);
-          if (inherit) {
-            await _cacheCurrentSeason();
-            prefetchSeason();
-          }
-          notice(
-            cinemaSubtitleLanguageMatches('${row['lang']}', 'zh')
-                ? '已自动加载中文字幕 · ${row['provider'] ?? '在线字幕'}'
-                : '暂无匹配中文，已加载英文字幕 · ${row['provider'] ?? '在线字幕'}',
-          );
-          // Saved/manual timing always wins over a fresh audio estimate.
-          if (session.delay == 0 && session.timing.value.scale == 1) {
-            unawaited(autoSync?.run() ?? Future<void>.value());
-          }
-          return;
-        } catch (_) {
-          /* Try the next verified exact-episode candidate. */
         }
       }
+
+      var pending = Future<void>.value();
+      void enqueue(List<Map<String, dynamic>> rows) {
+        if (!_current(revision) || _loaded || rows.isEmpty) return;
+        pending = pending.then((_) => applyCandidates(rows));
+      }
+
+      try {
+        final result = await client.aggregate(
+          query.title,
+          query.type,
+          imdbId: imdbId,
+          year: year,
+          season: query.season,
+          episode: query.episode,
+          language: originalPlayback ? 'zh' : 'zh-eng',
+          mediaRelease: mediaRelease,
+          onVerified: originalPlayback ? enqueue : null,
+        );
+        enqueue(result.rows);
+      } finally {
+        await pending;
+      }
+      if (_loaded) return;
       if (_current(revision)) {
         notice(originalPlayback ? '暂无匹配的中文字幕' : '暂无可用的匹配字幕，可手动搜索或导入');
       }
     } catch (_) {
-      if (_current(revision)) notice('自动字幕连接失败，可手动搜索重试');
+      if (_current(revision) && !_loaded) notice('自动字幕连接失败，可手动搜索重试');
     }
   }
 
@@ -861,6 +926,7 @@ List<Map<String, dynamic>> chooseCinemaAutomaticSubtitles(
   List<Map<String, dynamic>> rows, {
   required CinemaSubtitleQuery query,
   String mediaRelease = '',
+  Iterable<String> workNames = const [],
 }) {
   final result = rows.where((row) {
     final language = '${row['lang'] ?? ''}';
@@ -870,7 +936,9 @@ List<Map<String, dynamic>> chooseCinemaAutomaticSubtitles(
             cinemaSubtitleLanguageMatches(language, 'eng'))) {
       return false;
     }
-    if (!cinemaSubtitleCandidateMatches(row, query)) return false;
+    if (!cinemaSubtitleCandidateMatches(row, query, workNames: workNames)) {
+      return false;
+    }
     if (query.type == 'series' &&
         !cinemaSubtitleEpisodeMatches(
           '${row['archiveEntry'] ?? row['subtitleFileName'] ?? ''}',

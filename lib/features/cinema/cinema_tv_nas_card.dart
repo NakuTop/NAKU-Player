@@ -9,6 +9,7 @@ import 'package:http/io_client.dart';
 import 'package:kazumi/services/network/cinema_poster_file_system.dart';
 import 'cinema_models.dart';
 import 'cinema_nas_media.dart';
+import 'cinema_tv_poster.dart';
 
 // NAS artwork URLs carry NAS sessions and must never use public-image proxies,
 // acceleration hosts or fallback CDNs. Keep the existing persistent directory.
@@ -274,12 +275,19 @@ class _CinemaTVNASCardState extends State<CinemaTVNASCard> {
   @override
   Widget build(BuildContext context) {
     final title = _title ?? widget.title;
+    final poster = _file == null && _url == null
+        ? null
+        : cinemaTVSizedPoster(_buildPoster);
+    return widget.builder(title, poster);
+  }
+
+  Widget _buildPoster(int decodeWidth) {
     final layers = <Widget>[
       if (_file != null)
         Image.file(
           _file!,
           fit: BoxFit.cover,
-          cacheWidth: 640,
+          cacheWidth: decodeWidth,
           filterQuality: FilterQuality.low,
           errorBuilder: (_, _, _) => const SizedBox.shrink(),
         ),
@@ -288,7 +296,7 @@ class _CinemaTVNASCardState extends State<CinemaTVNASCard> {
           imageUrl: _url!,
           cacheKey: cinemaTVNASPosterKey(widget.title),
           cacheManager: _nasPosterCache,
-          memCacheWidth: 640,
+          memCacheWidth: decodeWidth,
           fit: BoxFit.cover,
           fadeInDuration: Duration.zero,
           fadeOutDuration: Duration.zero,
@@ -296,9 +304,6 @@ class _CinemaTVNASCardState extends State<CinemaTVNASCard> {
           errorWidget: (_, _, _) => const SizedBox.shrink(),
         ),
     ];
-    final Widget? poster = layers.isEmpty
-        ? null
-        : Stack(fit: StackFit.expand, children: layers);
-    return widget.builder(title, poster);
+    return Stack(fit: StackFit.expand, children: layers);
   }
 }

@@ -38,6 +38,22 @@ class CinemaTVNativePlayer extends PlatformPlayer
   final int id;
   final diagnostics = CinemaTVDiagnostics();
   String? mediaMimeType;
+  bool originalPlayback = false;
+
+  /// Set before open for a server HLS window. Public clocks stay on the
+  /// original film timeline while Media3 sees time since the first segment.
+  Duration? miniOffset;
+  Duration? miniDuration;
+  Duration _windowStart = Duration.zero;
+  Duration? _filmLength;
+  bool _miniWindow = false;
+  Duration _windowEnd = Duration.zero;
+
+  /// A growing playlist can be used for positioning, never for completion.
+  Duration get seekableEnd => _miniWindow && _filmLength == null
+      ? _windowEnd
+      : state.duration;
+
   String? preferredAudioLanguage;
   Uri? httpProxy;
   final MethodChannel _channel;
@@ -139,14 +155,26 @@ class CinemaTVNativePlayer extends PlatformPlayer
     final before = state;
     Duration durationValue(String key, Duration previous) {
       final value = raw[key];
-      if (value is! num || value.toInt() == previous.inMilliseconds) {
-        return previous;
-      }
-      return Duration(milliseconds: value.toInt());
+      if (value is! num) return previous;
+      final ms = value.toInt() + _windowStart.inMilliseconds;
+      return ms == previous.inMilliseconds
+          ? previous
+          : Duration(milliseconds: ms);
     }
 
     final position = durationValue('positionMs', before.position);
-    final duration = durationValue('durationMs', before.duration);
+    if (_miniWindow) {
+      _windowEnd = durationValue('durationMs', _windowEnd);
+      // A finished HLS playlist has an ENDLIST. Until then durationMs
+      // only covers the fragments generated so far, including on pause.
+      if (_filmLength == null && raw['finalWindowMs'] is num &&
+          (raw['finalWindowMs'] as num) > 0) {
+        _filmLength = durationValue('finalWindowMs', Duration.zero);
+      }
+    }
+    final duration = _miniWindow
+        ? _filmLength ?? Duration.zero
+        : durationValue('durationMs', before.duration);
     final buffer = durationValue('bufferMs', before.buffer);
     final playing = raw['playing'] is bool
         ? raw['playing'] as bool
@@ -299,14 +327,25 @@ class CinemaTVNativePlayer extends PlatformPlayer
     _stopped = false;
     final index = queue.index.clamp(0, queue.medias.length - 1);
     final media = queue.medias[index];
+    // Capture the mapping per media epoch, so preparing a retry cannot
+    // reinterpret still-in-flight packets from the previous stream.
+    _windowStart = miniOffset ?? Duration.zero;
+    _miniWindow = miniOffset != null;
+    _windowEnd = _windowStart;
+    _filmLength = _miniWindow && (miniDuration ?? Duration.zero) > _windowStart
+        ? miniDuration
+        : null;
+    final nativeStart = _nativeTime(media.start ?? Duration.zero);
     state = state.copyWith(
       playlist: queue,
       width: 0,
       height: 0,
-      duration: Duration.zero,
-      buffer: Duration.zero,
+      duration: _filmLength ?? Duration.zero,
+      buffer: _windowStart,
       completed: false,
-      position: media.start ?? Duration.zero,
+      position: miniOffset == null
+          ? media.start ?? Duration.zero
+          : _windowStart + Duration(milliseconds: nativeStart),
       buffering: true,
       playing: play,
     );
@@ -314,6 +353,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
     // The first native packet may already equal this requested seek. Publish
     // it now so delta coalescing cannot leave the page's resume clock at zero.
     positionController.add(state.position);
+    if (_miniWindow) durationController.add(state.duration);
+    if (miniOffset != null) bufferController.add(state.buffer);
     completedController.add(false);
     bufferingController.add(true);
     playingController.add(play);
@@ -322,20 +363,28 @@ class CinemaTVNativePlayer extends PlatformPlayer
     final url = media.uri.startsWith('/')
         ? Uri.file(media.uri).toString()
         : media.uri;
+    final uri = Uri.parse(url);
     await _call('open', {
       'mediaEpoch': _mediaEpoch,
+      'originalPlayback': originalPlayback &&
+          uri.scheme == 'http' &&
+          uri.host == '127.0.0.1',
       'url': url,
       'mimeType': mediaMimeType,
       'audioLanguage': preferredAudioLanguage,
-      'proxy': cinemaTVNativeProxyArguments(Uri.parse(url), httpProxy),
+      'proxy': cinemaTVNativeProxyArguments(uri, httpProxy),
       'headers': media.httpHeaders ?? const <String, String>{},
-      'positionMs': media.start?.inMilliseconds ?? 0,
+      'positionMs': miniOffset == null
+          ? media.start?.inMilliseconds ?? 0
+          : nativeStart,
       'play': play,
     });
   }
 
   @override
   Future<void> play() => _call('play');
+  Future<void> deferBlockedIndex() =>
+      _call('deferBlockedIndex', {'mediaEpoch': _mediaEpoch});
   @override
   Future<void> pause() => _call('pause');
   @override
@@ -346,9 +395,13 @@ class CinemaTVNativePlayer extends PlatformPlayer
     _stopped = true;
     return _call('stop');
   }
+
+  int _nativeTime(Duration time) =>
+      (time - _windowStart).inMilliseconds.clamp(0, 1 << 53);
+
   @override
   Future<void> seek(Duration duration) =>
-      _call('seek', {'positionMs': duration.inMilliseconds.clamp(0, 1 << 53)});
+      _call('seek', {'positionMs': _nativeTime(duration)});
   @override
   Future<void> setVolume(double volume) async {
     final value = volume.clamp(0, 100).toDouble();

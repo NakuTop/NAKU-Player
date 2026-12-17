@@ -139,10 +139,12 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
   const CinemaTVPlaybackInfo({
     super.key,
     required this.diagnostics,
+    this.action,
     this.original = false,
     this.offline = false,
   });
   final CinemaTVDiagnostics diagnostics;
+  final String Function()? action;
   final bool original, offline;
   @override
   Widget build(BuildContext context) => Material(
@@ -164,7 +166,19 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
               children: [
                 Text(d.status, style: Theme.of(context).textTheme.titleMedium),
                 if (d.recent.isNotEmpty) Text('刚才 · ${d.recent}'),
-                if (d.status == '片源数据供应不足' || d.recent == '片源数据供应不足')
+                if (action != null)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Text(
+                      '确认键 · ${action!()}',
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xffaddefa),
+                      ),
+                    ),
+                  ),
+                if (action == null &&
+                    (d.status == '片源数据供应不足' || d.recent == '片源数据供应不足'))
                   Text(
                     offline
                         ? '本地文件读取未跟上'
@@ -172,7 +186,8 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
                         ? '可尝试同集其他原画版本'
                         : '可比较同集其他线路',
                   ),
-                if (d.status == '视频输出掉帧' || d.recent == '视频输出掉帧')
+                if (action == null &&
+                    (d.status == '视频输出掉帧' || d.recent == '视频输出掉帧'))
                   const Text('可尝试兼容编码或较低画质'),
                 const SizedBox(height: 8),
                 if (d.aheadMs case final a?)

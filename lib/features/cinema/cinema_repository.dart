@@ -416,7 +416,8 @@ class CinemaRepository {
   }) async {
     source.validate();
     final query = cinemaSourceQuery(keyword);
-    if (source.kind == CinemaSourceKind.direct ||
+    if (!source.searchable ||
+        source.kind == CinemaSourceKind.direct ||
         query.isEmpty ||
         (source.kind == CinemaSourceKind.kazumi && page > 1)) {
       return const CinemaPage(items: []);

@@ -64,6 +64,72 @@ class _Player implements Player {
 
 void main() {
   test(
+    'international original name and year disambiguate releases, not the first hit',
+    () async {
+      final a = _Adapter();
+      final client = CinemaOnlineSubtitles(dio: Dio()..httpClientAdapter = a);
+      addTearDown(client.close);
+      final hits = [
+        {
+          'name': 'Heart of the Beast',
+          'type': 'movie',
+          'releaseInfo': '2017',
+          'id': 'tt7291682',
+        },
+        {
+          'name': 'Heart of the Beast',
+          'type': 'movie',
+          'releaseInfo': '2026',
+          'id': 'tt7526136',
+        },
+        {
+          'name': 'The Heart of the Beast',
+          'type': 'movie',
+          'releaseInfo': '2026',
+          'id': 'tt0852974',
+        },
+      ];
+      a.answer = {'metas': hits};
+      Future<String> resolve() => client.resolveOriginal(
+        type: 'movie',
+        year: '2026',
+        imdbId: '',
+        names: [
+          '野兽之心',
+          'http://127.0.0.1/movie.mp4',
+          'Heart of the Beast',
+          '狂野雄心',
+        ],
+      );
+      expect(await resolve(), 'tt7526136');
+      expect(a.requests.single.uri.host, 'v3-cinemeta.strem.io');
+      expect(a.requests.single.uri.toString(), isNot(contains('127.0.0.1')));
+      hits.add({
+        'name': 'Heart of the Beast',
+        'type': 'movie',
+        'releaseInfo': '2026',
+        'id': 'tt1234567',
+      });
+      expect(await resolve(), '');
+      a.answer = {
+        'meta': {'id': 'tt7526136', 'type': 'movie', 'runtime': '102 min'},
+      };
+      expect(
+        await client.originalMovieRuntime('tt7526136'),
+        const Duration(minutes: 102),
+      );
+      expect(await client.originalMovieRuntime('tt1234567'), isNull);
+      expect(cinemaMovieRuntime('全24集'), isNull);
+      expect(
+        cinemaMovieRuntime('02:45:19'),
+        const Duration(hours: 2, minutes: 45, seconds: 19),
+      );
+      expect(cinemaMovieRuntime('102分钟'), const Duration(minutes: 102));
+      expect(cinemaMovieRuntime('2026'), isNull);
+    },
+  );
+
+  test(
     'metadata selects the matching film rather than the first search hit',
     () async {
       final adapter = _Adapter()

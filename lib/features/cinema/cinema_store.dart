@@ -622,6 +622,72 @@ class CinemaStore extends ChangeNotifier {
     }
   }
 
+  /// Apply only the managed delta; keep unknown fields, favorites and user order.
+  Future<void> applySubscriptionChanges(
+    List<CinemaSource> updates,
+    List<Map<String, dynamic>> subscriptions,
+  ) async {
+    await _ready();
+    for (final source in updates) {
+      source.validate();
+    }
+    final oldSubscriptions = _libraryExtras['subscriptions'];
+    final before = <String, CinemaSource?>{};
+    final oldDocs = <String, Map<String, dynamic>?>{};
+    for (final source in updates) {
+      final index = _sources.indexWhere((s) => s.id == source.id);
+      before[source.id] = index < 0 ? null : _sources[index];
+      oldDocs[source.id] = _sourceDocuments[source.id];
+      final doc = {...?_sourceDocuments[source.id]};
+      for (final key in [
+        'headers',
+        'rule',
+        'searchable',
+        'quickSearch',
+        'changeable',
+      ]) {
+        doc.remove(key);
+      }
+      _sourceDocuments[source.id] = {...doc, ...source.toJson()};
+      if (index < 0) {
+        _sources.add(source);
+      } else {
+        _sources[index] = source;
+      }
+    }
+    final saved = jsonDecode(jsonEncode(subscriptions));
+    _libraryExtras['subscriptions'] = saved;
+    try {
+      await _persist();
+    } catch (_) {
+      if (identical(saved, _libraryExtras['subscriptions'])) {
+        if (oldSubscriptions == null) {
+          _libraryExtras.remove('subscriptions');
+        } else {
+          _libraryExtras['subscriptions'] = oldSubscriptions;
+        }
+      }
+      for (final source in updates) {
+        final i = _sources.indexOf(source);
+        if (i < 0) continue;
+        final old = before[source.id];
+        if (old == null) {
+          _sources.removeAt(i);
+        } else {
+          _sources[i] = old;
+        }
+        final doc = oldDocs[source.id];
+        if (doc == null) {
+          _sourceDocuments.remove(source.id);
+        } else {
+          _sourceDocuments[source.id] = doc;
+        }
+      }
+      rethrow;
+    }
+    _notify();
+  }
+
   Future<void> addSources(List<CinemaSource> sources) async {
     for (final source in sources) {
       source.validate();
@@ -647,6 +713,9 @@ class CinemaStore extends ChangeNotifier {
     await _ready();
     final document = Map<String, dynamic>.of(_sourceDocuments[source.id] ?? {})
       ..remove('headers')
+      ..remove('searchable')
+      ..remove('quickSearch')
+      ..remove('changeable')
       ..remove('rule');
     _sourceDocuments[source.id] = {...document, ...source.toJson()};
     final index = _sources.indexWhere((item) => item.id == source.id);
@@ -711,6 +780,7 @@ class CinemaStore extends ChangeNotifier {
     int durationSeconds = 0,
     CinemaContentAnchor? contentAnchor,
     CinemaPlaybackPreferences? playbackPreferences,
+    bool? playedOriginal,
     Iterable<CinemaTitle> variants = const [],
   }) async {
     await _ready();
@@ -752,6 +822,7 @@ class CinemaStore extends ChangeNotifier {
       positionSeconds: positionSeconds,
       durationSeconds: durationSeconds,
       contentAnchor: contentAnchor,
+      playedOriginal: playedOriginal,
       playbackPreferences: playbackPreferences == null
           ? previousPreferences
           : previousPreferences?.merge(playbackPreferences) ??
@@ -766,6 +837,7 @@ class CinemaStore extends ChangeNotifier {
             .firstOrNull;
     final document = _mergeKnownDocument(sameSource, item.toJson());
     if (contentAnchor == null) document.remove('contentAnchor');
+    if (playedOriginal == null) document.remove('playedOriginal');
     final combined = _mergeRecordDocuments(
       document,
       previous.where((m) => _recordTitle(m, history: true).key != title.key),

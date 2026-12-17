@@ -24,6 +24,9 @@ class CinemaSource {
     required this.kind,
     required this.url,
     this.enabled = true,
+    this.searchable = true,
+    this.quickSearch = true,
+    this.changeable = true,
     this.rule,
     this.description = '',
     this.requestHeaders = const {},
@@ -34,6 +37,7 @@ class CinemaSource {
   final CinemaSourceKind kind;
   final String url;
   final bool enabled;
+  final bool searchable, quickSearch, changeable;
   final Map<String, dynamic>? rule;
   final String description;
   final Map<String, String> requestHeaders;
@@ -61,6 +65,9 @@ class CinemaSource {
     kind: kind ?? this.kind,
     url: url ?? this.url,
     enabled: enabled ?? this.enabled,
+    searchable: searchable,
+    quickSearch: quickSearch,
+    changeable: changeable,
     rule: rule ?? this.rule,
     description: description ?? this.description,
     requestHeaders: requestHeaders ?? this.requestHeaders,
@@ -113,6 +120,9 @@ class CinemaSource {
     'kind': kind.name,
     'url': url,
     'enabled': enabled,
+    if (!searchable) 'searchable': false,
+    if (!quickSearch) 'quickSearch': false,
+    if (!changeable) 'changeable': false,
     'description': description,
     if (rule != null) 'rule': rule,
     if (requestHeaders.isNotEmpty) 'headers': requestHeaders,
@@ -130,6 +140,9 @@ class CinemaSource {
       kind: kind,
       url: textValue(json['url']),
       enabled: json['enabled'] != false,
+      searchable: json['searchable'] != false,
+      quickSearch: json['quickSearch'] != false,
+      changeable: json['changeable'] != false,
       description: textValue(json['description']),
       rule: json['rule'] is Map
           ? Map<String, dynamic>.from(json['rule'])
@@ -604,6 +617,7 @@ class CinemaHistory {
     this.durationSeconds = 0,
     this.contentAnchor,
     this.playbackPreferences,
+    this.playedOriginal,
     this.variants = const [],
     required this.updatedAt,
   });
@@ -614,6 +628,9 @@ class CinemaHistory {
   final int durationSeconds;
   final CinemaContentAnchor? contentAnchor;
   final CinemaPlaybackPreferences? playbackPreferences;
+  // Only the stream which rendered is recorded. A catalogue may have
+  // original metadata even when its ordinary route was the one that played.
+  final bool? playedOriginal;
   final List<CinemaTitle> variants;
   final DateTime updatedAt;
   Map<String, dynamic> toJson() => {
@@ -637,6 +654,7 @@ class CinemaHistory {
     'episodeIndex': episodeIndex,
     'positionSeconds': positionSeconds,
     'durationSeconds': durationSeconds,
+    if (playedOriginal != null) 'playedOriginal': playedOriginal,
     if (contentAnchor != null) 'contentAnchor': contentAnchor!.toJson(),
     if (playbackPreferences != null)
       'playbackPreferences': playbackPreferences!.toJson(),
@@ -671,6 +689,9 @@ class CinemaHistory {
       episodeIndex: intValue(json['episodeIndex']),
       positionSeconds: intValue(json['positionSeconds']),
       durationSeconds: intValue(json['durationSeconds']),
+      playedOriginal: json['playedOriginal'] is bool
+          ? json['playedOriginal'] as bool
+          : null,
       contentAnchor: CinemaContentAnchor.parse(json['contentAnchor']),
       playbackPreferences: CinemaPlaybackPreferences.parse(
         json['playbackPreferences'],

@@ -9,6 +9,7 @@ import 'cinema_models.dart';
 import 'cinema_original_match.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_route_probe.dart';
+import 'cinema_source_priority.dart';
 import 'cinema_video_metadata.dart';
 
 /// TV reads the network's existing proxy; it never creates a proxy service.
@@ -250,6 +251,105 @@ class CinemaTVMediaEnvironment {
   }
 }
 
+/// The initial TV HLS pass reads only 256 KiB. A truncated sample can miss
+/// the video header, or measure mostly connection setup. Recheck those reads
+/// once, after giving other CDNs a chance to take the shared read slots.
+bool cinemaTVNeedsFullSample(
+  CinemaMediaProbeResult sample, {
+  required double playbackRate,
+}) {
+  if (!sample.ok ||
+      sample.sampleBytes != 256 * 1024 ||
+      sample.segmentBytes > 0 && sample.segmentBytes <= sample.sampleBytes) {
+    return false;
+  }
+  return sample.confirmedQualityTier == 0 ||
+      sample.confirmedQualityTier == 1080 &&
+          !cinemaSustainableStartup(sample, playbackRate: playbackRate, television: true);
+}
+
+/// Range refusal is not conclusive: a player may still read a full segment.
+/// Only definitive failures of the manifest or measured video rule out a
+/// direct attempt when the comparison ran out of time.
+bool cinemaTVRejectsOrdinaryRead(CinemaMediaProbeResult result) {
+  if (result.ok) {
+    return result.confirmedQualityTier >= 2160 ||
+        !CinemaTVMediaEnvironment.instance.supports(result);
+  }
+  return result.stage == CinemaMediaStage.playlist &&
+      (RegExp(r'^HTTP (401|403|404|410|444|451)\b').hasMatch(result.reason) ||
+          result.reason == '此清单没有常规画质');
+}
+
+/// The caller passes only still-eligible matches of the current episode.
+/// Prefer an untested regular source to a known failed anchor. If every
+/// probe timed out, give a readable playlist a direct playback attempt.
+CinemaPlaybackCandidate? cinemaTVUnmeasuredRegular(
+  Iterable<CinemaPlaybackCandidate> choices,
+  Map<String, CinemaMediaProbeResult> results,
+) {
+  CinemaPlaybackCandidate? best;
+  var bestRank = -1;
+  for (final candidate in choices) {
+    if (candidate.source.kind != CinemaSourceKind.maccms) continue;
+    final quality = cinemaCandidateQuality(candidate);
+    if (quality < 0 || quality >= 4 && !CinemaRouteProbeBatch.isHls(candidate)) {
+      continue;
+    }
+    final result = results[candidate.key];
+    if (result != null && (result.ok || cinemaTVRejectsOrdinaryRead(result))) {
+      continue;
+    }
+    final rank = result == null ? 2 : result.playlistRead ? 1 : 0;
+    if (rank > bestRank) {
+      best = candidate;
+      bestRank = rank;
+    }
+  }
+  return best;
+}
+
+/// The TV source badge, automatic selection and the player's "best" button
+/// must all refer to the same edition. In particular, never replace a steady
+/// Full HD stream with a 720p stream just because it downloads faster.
+CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
+  Iterable<CinemaPlaybackCandidate> choices,
+  Map<String, CinemaMediaProbeResult> results, {
+  double playbackRate = 1,
+  bool Function(CinemaMediaProbeResult)? supported,
+}) {
+  final options = choices.where((c) => cinemaCandidateQuality(c) >= 0).toList();
+  final accepts = supported ?? CinemaTVMediaEnvironment.instance.supports;
+  bool stable(CinemaMediaProbeResult r) =>
+      accepts(r) && cinemaSustainableStartup(r, playbackRate: playbackRate, television: true);
+  // Varying sample sizes and cached manifests make total response time a
+  // poor proxy for sustained delivery. Compare throughput within the same
+  // verified tier, then use actual response time to break ties.
+  CinemaPlaybackCandidate? bestHD;
+  for (final option in options) {
+    final result = results[option.key];
+    if (result == null || result.confirmedQualityTier != 1080 || !stable(result)) {
+      continue;
+    }
+    final prior = results[bestHD?.key];
+    if (prior == null ||
+        result.startupMbps! > prior.startupMbps! ||
+        result.startupMbps == prior.startupMbps && result.routeMs < prior.routeMs) {
+      bestHD = option;
+    }
+  }
+  return bestHD ??
+      cinemaBestRegularCandidate(
+        options,
+        results: results,
+        supported: (r) => stable(r) && r.confirmedQualityTier > 0,
+      ) ??
+      cinemaFastestFullHD(
+        options, results, supported: accepts, playbackRate: playbackRate,
+      ) ??
+      cinemaBestRegularCandidate(options, results: results, supported: accepts);
+}
+
 /// Prefer confirmed higher resolution only after meeting real bitrate headroom.
 CinemaRouteMeasurement? cinemaBestMeasuredTVRoute(
   Iterable<CinemaRouteMeasurement> measurements, {
@@ -304,6 +404,24 @@ List<CinemaHlsVariant> cinemaTVHlsCandidates(
   return candidates;
 }
 
+/// A bitrate-only climb can replace 720p with another 720p or miss a more
+/// efficient 1080p encode. Use dimensions to shortlist the cheapest HD
+/// rendition and verify its current media bytes before committing.
+CinemaHlsVariant? cinemaTVHlsUpgradeTarget(
+  List<CinemaHlsVariant> variants,
+  String current,
+  Set<String> incompatible,
+) {
+  if (!variants.any((v) => v.uri.toString() == current)) return null;
+  final hd = variants.where((v) =>
+      v.uri.toString() != current &&
+      !incompatible.contains(v.uri.toString()) &&
+      ((v.width ?? 0) == 1920 || (v.height ?? 0) == 1080) &&
+      cinemaPreferredHlsVariant([v], fullHD: true) != null).toList()
+    ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
+  return hd.firstOrNull;
+}
+
 /// Try at most two renditions under one deadline. A verified or single
 /// candidate goes straight to Media3, without downloading a second sample.
 Future<CinemaHlsVariant> cinemaTVResolveHlsVariant(
@@ -312,6 +430,7 @@ Future<CinemaHlsVariant> cinemaTVResolveHlsVariant(
   required bool Function(CinemaMediaProbeResult) supported,
   required double playbackRate,
   String? preferred,
+  bool regularOnly = false,
   List<Uri> verified = const [],
 }) async {
   if (candidates.isEmpty) throw const FormatException('没有这台电视可解码的 HLS 画质');
@@ -329,21 +448,41 @@ Future<CinemaHlsVariant> cinemaTVResolveHlsVariant(
       return null;
     }
   }).toList();
-  CinemaHlsVariant? reachable;
+  CinemaHlsVariant? reachable, stable;
+  var stableTier = -1;
+  CinemaHlsVariant? timedOut;
   for (var i = 0; i < tested.length; ++i) {
     final sample = await samples[i];
-    if (sample == null || !sample.ok || !supported(sample)) continue;
     final v = tested[i];
-    reachable ??= v;
-    if (v.bitrate <= 0 ||
-        (sample.mbps ?? 0) * 1000000 >= v.bitrate * 1.3 * playbackRate) {
-      return v;
+    if (sample == null || !sample.ok && sample.reason == '测速超时或已取消') {
+      timedOut ??= v;
+      continue;
     }
-    if (sample.mbps != null && v.bitrate < reachable.bitrate) reachable = v;
+    if (!sample.ok || !supported(sample)) continue;
+    final tier = sample.confirmedQualityTier;
+    if (regularOnly && tier >= 2160) continue;
+    final observed = cinemaTVStartupBitrate(sample);
+    final bitrate = observed > v.bitrate ? observed : v.bitrate;
+    final enough = (tier != 1080 ||
+            cinemaSustainableStartup(sample, playbackRate: playbackRate, television: true)) &&
+        (bitrate <= 0 ||
+            (sample.startupMbps ?? 0) * 1000000 >= bitrate * 1.3 * playbackRate);
+    // A labelled 1080p rendition can actually contain 720p. Compare its
+    // sibling before settling for this lower stream. An actual HD video can
+    // still be used immediately, without waiting for the lower rendition.
+    if (enough && (tier >= 1080 || tier == 0 && i == 0)) return v;
+    if (enough && tier > stableTier) {
+      stable = v;
+      stableTier = tier;
+    }
+    if (reachable == null ||
+        sample.mbps != null && v.bitrate < reachable.bitrate) {
+      reachable = v;
+    }
   }
-  // Try the first untested rendition if neither sample succeeded. A short
-  // timeout alone must not disqualify the whole master from actual playback.
-  return reachable ?? candidates.elementAtOrNull(2) ?? candidates.first;
+  // A slow probe alone is not evidence that the top rendition is broken.
+  return stable ?? reachable ?? timedOut ??
+      candidates.elementAtOrNull(2) ?? candidates.first;
 }
 
 /// Keep HLS rendition groups and headers while choosing only a video variant.
