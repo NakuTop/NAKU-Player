@@ -31,6 +31,7 @@ import 'cinema_navigation_preferences.dart';
 import 'cinema_tv_focus.dart';
 import 'cinema_tv_comfort.dart';
 import 'cinema_tv_media_policy.dart';
+import 'cinema_tv_startup.dart';
 import 'cinema_tv_web_cast.dart';
 import 'cinema_lan_cast.dart';
 import 'cinema_media_routing.dart';
@@ -353,6 +354,59 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   String? get _error => _catalog.error;
   bool get _loading => _catalog.loading || _catalog.viewCache.isPreparing;
   bool get _searching => _catalog.searching;
+  Timer? _tvFocusDelay;
+  CinemaTVStartup? _tvStartup;
+  String? _tvFocusTitle;
+
+  void _clearTVFocus() {
+    _tvFocusDelay?.cancel();
+    _tvStartup?.cancel();
+    _tvStartup = null;
+    _tvFocusTitle = null;
+  }
+
+  void _focusTVHistory(CinemaTitle title, bool active) {
+    if (!Platform.isAndroid || !NakuDevice.isTV || widget.store != null) return;
+    if (!active) {
+      if (_tvFocusTitle == title.key) _clearTVFocus();
+      return;
+    }
+    _clearTVFocus();
+    _tvFocusTitle = title.key;
+    _tvFocusDelay = Timer(const Duration(milliseconds: 240), () {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+          _tvFocusTitle != title.key ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      final saved = _store.historyFor(title);
+      final source = _findSource(title.sourceId);
+      if (saved == null || saved.title.key != title.key || source == null ||
+          !source.enabled || source.kind != CinemaSourceKind.maccms ||
+          source.id == originalCatalogSource.id) {
+        return;
+      }
+      final scoped = cinemaScopedPlaybackTitle(title);
+      final selection = cinemaResumeSelection(scoped, saved);
+      if (selection == null) return;
+      final road = selection.routeIndex, episode = selection.episodeIndex;
+      if (cinemaResumesOriginal(scoped, saved, road, episode)) return;
+      final position = cinemaResumePosition(scoped, saved, road, episode);
+      if (position <= 0) return;
+      final prefs = CinemaPlayerPreferences.read();
+      if (prefs.privateMode || !prefs.resume) return;
+      final anchor = CinemaPlaybackCandidate(title: scoped, source: source,
+          routeIndex: road, episodeIndex: episode);
+      if (!CinemaTVStartup.eligible(anchor)) return;
+      final startup = _tvStartup = CinemaTVStartup(
+        anchor: anchor, offset: position, sources: _store.sources,
+        variants: saved.variants, repository: _repository,
+      );
+      debugPrint('NAKU-TV startup focus=begin');
+      unawaited(startup.start());
+    });
+  }
+
   Timer? _previewProbeDelay;
   CancelToken? _posterRead;
   String? _previewWork;
@@ -1061,6 +1115,34 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             cinemaResumesOriginal(detail, resumeHistory, road, episode)
         ? CinemaPlaybackQuality.ultraHD
         : CinemaPlaybackQuality.fullHD;
+    CinemaTVStartup? startup;
+    if (Platform.isAndroid && NakuDevice.isTV && widget.store == null &&
+        resumeHistory != null && (initialPositionSeconds ?? 0) > 0 &&
+        (qualityMode ?? defaultQuality) == CinemaPlaybackQuality.fullHD &&
+        offlinePaths == null && !manualRouteSelection &&
+        autoSelectBestRoute != false && initialOriginal == null &&
+        source.id != originalCatalogSource.id && source.kind == CinemaSourceKind.maccms) {
+      final prefs = CinemaPlayerPreferences.read();
+      final anchor = CinemaPlaybackCandidate(title: detail, source: source,
+          routeIndex: road, episodeIndex: episode);
+      if (!prefs.privateMode && prefs.resume && CinemaTVStartup.eligible(anchor)) {
+        final focused = _tvStartup;
+        final position = initialPositionSeconds!;
+        if (focused != null && focused.matches(anchor, position, _store.sources)) {
+          startup = focused;
+          _tvStartup = null;
+        } else {
+          // A quick OK beats the focus debounce. Start I/O before route layout.
+          startup = CinemaTVStartup(
+            anchor: anchor, offset: position, sources: _store.sources,
+            variants: resumeHistory.variants, repository: _repository,
+          );
+          unawaited(startup.start());
+        }
+        debugPrint('NAKU-TV startup press focused=${identical(startup, focused)}');
+      }
+    }
+    _clearTVFocus();
     unawaited(
       Navigator.of(context)
           .push(
@@ -1086,6 +1168,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                             : null),
                     measuredQuality: measuredQuality,
                     probeHandoff: probeHandoff,
+                    tvStartup: startup,
                     initialOriginal: initialOriginal,
                     initialOriginalLookup: initialOriginalLookup,
                     showPlaylist: showPlaylist,
@@ -1348,6 +1431,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   void dispose() {
     _previewProbeDelay?.cancel();
     _posterRead?.cancel('已离开片库');
+    _clearTVFocus();
     if (widget.store == null && Platform.isAndroid && !NakuDevice.isTV) {
       _sharedSources.setMethodCallHandler(null);
     }
@@ -5955,7 +6039,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     return CinemaTVFocus(
       child: _CinemaPosterLink(
         work: title.key,
-        onActive: (selected) => _warmSelection(title, selected),
+        onActive: NakuDevice.isTV && onOpen != null
+            ? (selected) => _focusTVHistory(title, selected)
+            : (selected) => _warmSelection(title, selected),
         linkKey: _searching ? null : ValueKey('title-card:${title.key}'),
         quietHover: desktop,
         onOpen: (origin) {

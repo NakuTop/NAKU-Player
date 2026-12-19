@@ -50,6 +50,7 @@ class CinemaDetailComparison extends ChangeNotifier {
        _probe =
            probe ??
            CinemaMediaProbe.detail(
+             tvStartup: NakuDevice.isTV && preferFullHD && fastStart,
              preferFullHD: preferFullHD,
              routingPolicy:
                  !NakuDevice.isTV &&
@@ -700,7 +701,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     pause();
     if (_ownsProbe) {
       final transfer = _transfer;
-      void close() => _probe.closeWhenIdle();
+      void close() => _probe.closeWhenIdle(graceful: _probe.tvStartup);
       if (transfer == null) {
         close();
       } else {

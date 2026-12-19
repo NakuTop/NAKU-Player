@@ -127,6 +127,7 @@ import 'cinema_tv_diagnostics.dart';
 import 'cinema_tv_original_startup.dart';
 import 'cinema_tv_comfort.dart';
 import 'cinema_tv_media_policy.dart';
+import 'cinema_tv_startup.dart';
 import 'cinema_tv_session.dart';
 import 'cinema_optical_glass.dart';
 
@@ -378,6 +379,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.originalFrameSignal,
     this.measuredQuality,
     this.probeHandoff,
+    this.tvStartup,
     this.posterImage,
     this.backgroundPlaybackClock,
   });
@@ -420,6 +422,7 @@ class CinemaPlayerPage extends StatefulWidget {
   final Future<void> Function(Player)? originalFrameSignal;
   final CinemaMediaProbeResult? measuredQuality;
   final CinemaProbeHandoff? probeHandoff;
+  final CinemaTVStartup? tvStartup;
   @visibleForTesting
   final ImageProvider? posterImage;
   @visibleForTesting
@@ -1658,7 +1661,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   late final CinemaPlaybackCatalogue _catalogue = CinemaPlaybackCatalogue(
     title: widget.title,
     source: widget.source,
-    variants: widget.variants,
+    variants: [
+      ...?widget.tvStartup?.loadedVariants,
+      ...widget.variants,
+    ],
     sources: widget.store.sources,
     repository: widget.repository ?? CinemaRepository(),
   );
@@ -2845,6 +2851,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
       return;
     }
+    final startup = widget.tvStartup;
+    if (startup != null && initial && NakuDevice.isTV && automaticSelection &&
+        original == null && !onlyOriginal && !compareShow && _showPlaylist == null &&
+        _qualityMode == CinemaPlaybackQuality.fullHD && !_preferences.privateMode &&
+        _ordinaryNetworkScoped && startup.matches(anchor, offset, widget.store.sources)) {
+      final matches = _catalogue.matching(anchor);
+      final ready = startup.measurements(matches, offset);
+      final winner = cinemaTVBestRegularCandidate(matches, ready, playbackRate: _rate);
+      final sample = ready[winner?.key];
+      debugPrint('NAKU-TV startup prepared=${ready.length} '
+          'ageMs=${startup.elapsed.inMilliseconds} full=${sample?.exactFullHD == true}');
+      if (winner != null && sample != null && sample.exactFullHD &&
+          _canReuseMeasurement(sample) &&
+          cinemaSustainableStartup(sample, playbackRate: _rate, television: true)) {
+        _probeResults.addAll(ready);
+        debugPrint('NAKU-TV startup selected=1920x1080 decision=prepared');
+        await _playEpisode(
+          winner.routeIndex, winner.episodeIndex, title: winner.title, source: winner.source,
+          resumeAt: offset, initial: true, continuingLoad: true, playWhenReady: playWhenReady,
+        );
+        return;
+      }
+    }
     if (original == null) _discovering ??= _discoverRoutes();
     if (stayOriginal && original == null) _manualRouteSelection = false;
     if (onlyOriginal && original == null) {
@@ -3296,11 +3325,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         unawaited(_persistProgress());
       },
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        unawaited(_startInitialPlayback());
-      }
-    });
+    if (NakuDevice.isTV && widget.tvStartup != null) {
+      // The main surface is created later by _playEpisode. Start the
+      // network check without waiting for a full poster-to-player frame.
+      scheduleMicrotask(() {
+        if (mounted) unawaited(_startInitialPlayback());
+      });
+    } else {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          unawaited(_startInitialPlayback());
+        }
+      });
+    }
   }
 
   bool _isCurrent(int generation) =>
@@ -3396,6 +3433,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     _recoveryProbe?.cancel('播放选择已变化');
+    widget.tvStartup?.cancel();
     widget.probeHandoff?.cancel();
     _standby = null;
     _closeOriginal(keepRace: preparedOriginal != null);
@@ -6992,6 +7030,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     // End an idle discovery tail only after existing media reads have
     // finished. Never cut off a live HD contender for an unverified choice.
     var tvIdleAllowed = false;
+    var comparisonReady = false;
+    final comparisonTimer = tv ? Timer(const Duration(milliseconds: 2000), () {
+      comparisonReady = true;
+      wake();
+    }) : null;
     final tvIdle = tv ? Timer(const Duration(milliseconds: 4500), () {
       tvIdleAllowed = true;
       wake();
@@ -7278,6 +7321,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 }),
           );
         }
+        // Two independent measured alternatives have settled. Don't spend
+        // the rest of seven seconds on a catalogue-only tail. A pending
+        // detail or media read can still supply a full-size contender.
+        if (comparisonReady && !readingCalendar && activeSources.isEmpty &&
+            reading.isEmpty && cinemaTVHasStableAlternatives(
+              targets, samples, playbackRate: _rate, supported: usable,
+            )) {
+          break;
+        }
         if (tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
             reading.isEmpty && samples.values.any((r) =>
                 usable(r) && r.confirmedQualityTier > 0 &&
@@ -7366,6 +7418,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       widget.probeHandoff?.cancel();
       settlement?.cancel();
       tvIdle?.cancel();
+      comparisonTimer?.cancel();
       tvComparisonLimit?.cancel();
       deadline.cancel();
       token.cancel('线路比较结束');
@@ -8763,6 +8816,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     _probeTokens.clear();
     _ordinaryNetworkRetry?.cancel();
+    widget.tvStartup?.cancel();
     _configuredProbe?.closeWhenIdle();
     _directProbe?.closeWhenIdle();
     _tvNASMediaProbe?.transport.dio.close(force: true);

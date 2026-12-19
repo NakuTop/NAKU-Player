@@ -389,6 +389,36 @@ bool cinemaTVMayUpgradeRaster(int width, int height) =>
     width > 0 && height > 0 && width <= 2048 && height <= 1080 &&
     !cinemaIsFullHDRaster(width, height);
 
+/// Only stop waiting for the catalogue after two distinct providers
+/// delivered distinct playable video requests. A mirrored URL does not
+/// count twice, nor does an advertised size or an unsustainable prefix.
+bool cinemaTVHasStableAlternatives(
+  Iterable<CinemaRouteProbeTarget> targets,
+  Map<String, CinemaMediaProbeResult> samples, {
+  required double playbackRate,
+  required bool Function(CinemaMediaProbeResult) supported,
+}) {
+  final sources = <String>{};
+  final addresses = <String>{};
+  for (final target in targets) {
+    if (addresses.contains(target.url)) continue;
+    for (final candidate in target.candidates) {
+      if (sources.contains(candidate.source.id)) continue;
+      final result = samples[candidate.key];
+      if (result == null || !supported(result) ||
+          result.confirmedQualityTier < 720 || result.confirmedQualityTier > 1080 ||
+          !cinemaSustainableStartup(result, playbackRate: playbackRate, television: true)) {
+        continue;
+      }
+      sources.add(candidate.source.id);
+      addresses.add(target.url);
+      if (sources.length == 2) return true;
+      break;
+    }
+  }
+  return false;
+}
+
 /// The TV source badge, automatic selection and the player's "best" button
 /// must all refer to the same edition. In particular, never replace a steady
 /// Full HD stream with a 720p stream just because it downloads faster.

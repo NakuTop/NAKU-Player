@@ -181,6 +181,7 @@ class CinemaMediaTransport {
     return jsonEncode([
       '${router?.networkRevision ?? _network?.revision ?? 0}',
       if (NakuDevice.isTV) CinemaMediaNetwork.instance.revision,
+      if (NakuDevice.isTV) CinemaMediaNetwork.instance.revision,
       uri.toString(),
       {for (final key in keys) key: headers[key]},
     ]);
@@ -475,6 +476,18 @@ class CinemaMediaTransport {
       .decode(await bytes(uri, headers, cancel: cancel, metadata: true))
       .replaceFirst('\uFEFF', '');
 
+  // Probe and foreground player may share a short-lived VOD manifest.
+  // The probe still reads the actual segment at its own resume position.
+  ({String text, Uri uri})? _startupVod(Uri uri, Map<String, String> headers) {
+    final doc = _prepared.documents[_resourceKey(uri, headers)];
+    if (doc == null || !DateTime.now().isBefore(doc.expires) ||
+        !doc.text.contains('#EXT-X-ENDLIST') ||
+        doc.text.contains('#EXT-X-KEY:') || doc.text.contains('#EXT-X-MAP:')) {
+      return null;
+    }
+    return (text: doc.text, uri: doc.base);
+  }
+
   Future<({String text, Uri uri})> document(
     Uri uri,
     Map<String, String> headers, {
@@ -749,6 +762,7 @@ class CinemaMediaProbe {
        _network = network ?? CinemaMediaNetwork.instance,
        _results = cache ?? CinemaMediaProbeCache();
   factory CinemaMediaProbe.detail({
+    bool tvStartup = false,
     CinemaMediaTransport? transport,
     bool preferFullHD = false,
     bool allowHlsVariantFallback = false,
@@ -757,6 +771,7 @@ class CinemaMediaProbe {
     CinemaMediaNetwork? network,
   }) => CinemaMediaProbe(
     transport: transport,
+    tvStartup: tvStartup,
     quick: true,
     mediaReadBudget: CinemaMediaReadBudget(),
     preferFullHD: preferFullHD,
@@ -768,9 +783,11 @@ class CinemaMediaProbe {
   static final sharedResults = CinemaMediaProbeCache();
   int _reads = 0;
   bool _closing = false;
-  void closeWhenIdle() {
+  bool _gracefulClose = false;
+  void closeWhenIdle({bool graceful = false}) {
     _closing = true;
-    if (_reads == 0) transport.dio.close(force: true);
+    _gracefulClose = graceful;
+    if (_reads == 0) transport.dio.close(force: !graceful);
   }
 
   final CinemaMediaTransport transport;
@@ -892,6 +909,7 @@ class CinemaMediaProbe {
               .then((result) {
                 if (identical(_results._jobs[key], owner) &&
                     !owner.token.isCancelled &&
+                    (!tvStartup || result.ok) &&
                     result.reason != '测速超时或已取消' &&
                     (networkRevision == null ||
                         networkRevision == _network.revision)) {
@@ -907,7 +925,9 @@ class CinemaMediaProbe {
                 if (identical(_results._jobs[key], owner)) {
                   _results._jobs.remove(key);
                 }
-                if (--_reads == 0 && _closing) transport.dio.close(force: true);
+                if (--_reads == 0 && _closing) {
+                  transport.dio.close(force: !_gracefulClose);
+                }
               });
       job = owner;
     }
@@ -958,19 +978,27 @@ class CinemaMediaProbe {
       if (hls || target.path.toLowerCase().endsWith('.m3u8')) {
         stage = CinemaMediaStage.playlist;
         for (var depth = selectedVariants.length; depth < 4; depth++) {
-          final document = await transport.read(
-            target,
-            headers,
-            cancel: token,
-            limit: atSeconds > 0 || tvStartup ? 1048576 : 65536,
-            partial: true,
-            metadata: true,
-            prepareManifest: true,
-          );
-          target = document.uri;
-          final manifest = utf8
-              .decode(document.bytes)
-              .replaceFirst('\uFEFF', '');
+          final prepared = tvStartup && !token.isCancelled
+              ? transport._startupVod(target, headers)
+              : null;
+          final String manifest;
+          if (prepared != null) {
+            target = prepared.uri;
+            manifest = prepared.text;
+            debugPrint('NAKU-TV startup probeManifest=reused');
+          } else {
+            final document = await transport.read(
+              target,
+              headers,
+              cancel: token,
+              limit: atSeconds > 0 || tvStartup ? 1048576 : 65536,
+              partial: true,
+              metadata: true,
+              prepareManifest: true,
+            );
+            target = document.uri;
+            manifest = utf8.decode(document.bytes).replaceFirst('\uFEFF', '');
+          }
           if (!manifest.trimLeft().startsWith('#EXTM3U')) {
             throw const FormatException('媒体清单无效');
           }
@@ -1268,7 +1296,10 @@ class CinemaMediaProbe {
           final opening = _TVOpening(prefix, cursor, openingToken, response, size);
           transport._offerOpening(key, opening, ttl);
           transferred = true;
-          if (count < size && cinemaIsFullHDRaster(width, height)) {
+          // Finish a small cropped fallback on this socket as well. Size
+          // alone never gives it a Full HD win, but it avoids a second GET.
+          if (count < size && (cinemaIsFullHDRaster(width, height) ||
+              size <= 768 * 1024 && (width == 1920 || height == 1080))) {
             completedSpeed = opening.verify(sampleWatch.elapsedMicroseconds);
           }
         }

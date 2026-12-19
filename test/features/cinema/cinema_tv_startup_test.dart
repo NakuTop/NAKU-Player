@@ -331,6 +331,7 @@ void main() {
         );
         final root = Uri.parse('http://127.0.0.1:${origin.port}/vod.m3u8');
         final tail = Completer<void>();
+        final rest = Completer<void>();
         final body = Uint8List(status == 206 ? 1519604 : 466256)
           ..setAll(0, hevcTs(width: 1920, height: 1080));
         for (var i = 131072; i < body.length; i++) {
@@ -357,7 +358,16 @@ void main() {
               out.add(body.sublist(0, 149721));
               await out.flush();
               await tail.future;
-              out.add(body.sublist(149721));
+              // Delimit the response at the verification boundary. The
+              // loopback socket can otherwise coalesce the entire tail.
+              if (status == 206) {
+                out.add(body.sublist(149721, 512 * 1024));
+                await out.flush();
+                await rest.future;
+                out.add(body.sublist(512 * 1024));
+              } else {
+                out.add(body.sublist(149721));
+              }
             }
             await out.close();
           } on IOException {
@@ -382,15 +392,15 @@ void main() {
           );
           expect(response.statusCode, status);
           tail.complete();
+          final verified = await result.tvCompletion?.timeout(const Duration(seconds: 2));
+          expect(verified?.sampleBytes, status == 206 ? 512 * 1024 : body.length);
+          rest.complete();
           final bytes = await response.data!.stream
               .expand((chunk) => chunk)
               .toList();
           expect(reads, 1);
           expect(bytes, orderedEquals(body));
-          final verified = await result.tvCompletion;
           expect(verified?.exactFullHD, isTrue);
-          expect(verified?.sampleBytes, status == 206
-              ? inInclusiveRange(512 * 1024, body.length - 1) : body.length);
           expect(verified?.segmentBytes, body.length);
           final second = await transport.playbackStream(
             root.resolve('second.ts'),
@@ -400,6 +410,7 @@ void main() {
           expect(reads, 2);
         } finally {
           if (!tail.isCompleted) tail.complete();
+          if (!rest.isCompleted) rest.complete();
           dio.close(force: true);
           await origin.close(force: true);
         }
