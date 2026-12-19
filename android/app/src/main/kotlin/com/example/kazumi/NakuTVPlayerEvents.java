@@ -56,7 +56,7 @@ public final class NakuTVPlayerEvents {
         }
         // The first short HLS segment may be cached while the next still
         // needs a new CDN connection. Reserve more after a real underrun.
-        long targetUs = rebuffering ? 5_000_000L : 2_500_000L;
+        long targetUs = rebuffering ? 5_000_000L : 4_000_000L;
         return bufferedUs >= targetUs * (speed > 0 && speed <= 4 ? speed : 1f);
     }
 

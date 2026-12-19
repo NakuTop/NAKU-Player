@@ -9,6 +9,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 import 'cinema_media_routing.dart';
 import 'cinema_media_transport.dart';
@@ -218,6 +219,13 @@ class CinemaCacheSession {
     bool manifest = false,
     bool persist = true,
     bool rendition = false,
+  }) => Uri.parse(_localURL(uri, manifest: manifest, persist: persist, rendition: rendition));
+
+  String _localURL(
+    Uri uri, {
+    bool manifest = false,
+    bool persist = true,
+    bool rendition = false,
   }) {
     if (!['http', 'https'].contains(uri.scheme) || uri.userInfo.isNotEmpty) {
       throw const FormatException('媒体地址无效');
@@ -236,9 +244,7 @@ class CinemaCacheSession {
     // never the upstream filename, query string, or an arbitrary extension.
     final suffix = _mediaSuffix.firstMatch(uri.path.toLowerCase())?[0] ?? '';
     final name = manifest ? 'stream.m3u8' : 'segment$suffix';
-    return Uri.parse(
-      'http://127.0.0.1:${cache._server!.port}/${cache._secret}/$id/$index/$name',
-    );
+    return 'http://127.0.0.1:${cache._server!.port}/${cache._secret}/$id/$index/$name';
   }
 
   double playbackRate = 1;
@@ -246,6 +252,9 @@ class CinemaCacheSession {
     playbackRate = CinemaPlaybackBufferPolicy(rate).rate;
     if ((position - at.inMilliseconds / 1000).abs() > 30) {
       _lastPrefetchAt = null;
+      if (NakuDevice.isTV && !cache._promoted.containsKey(_fetchKey)) {
+        _token?.cancel('跳转后优先加载当前位置');
+      }
     }
     position = at.inMilliseconds / 1000;
     if (buffering && !this.buffering && networkMediaUri != null) {
@@ -269,7 +278,14 @@ class CinemaCacheSession {
     }
     cache._sessions.remove(id);
     cache._protectionRevision++;
-    await cache._prune();
+    // Fragment writes already maintain the running budget. Avoid walking
+    // every poster and segment on the critical path of an immediate reopen.
+    if (NakuDevice.isTV && cache.diskFiles != null &&
+        cache.totalCacheBytes < cache.preferences.quotaMB * 1024 * 1024) {
+      cache._queueSweep();
+    } else {
+      await cache._prune();
+    }
   }
 }
 
@@ -283,8 +299,9 @@ class CinemaMediaCache extends ChangeNotifier {
     this.diskFiles,
     CinemaMediaTransport? transport,
     this.preferences = const CinemaCachePreferences(),
-    this.prefetchAdoptionTimeout = const Duration(seconds: 20),
-  }) : _directory = directory,
+    Duration? prefetchAdoptionTimeout,
+  }) : _adoptionTimeout = prefetchAdoptionTimeout,
+       _directory = directory,
        transport = transport ?? CinemaMediaTransport();
   static final instance = CinemaMediaCache(
     diskFiles: Platform.isMacOS || Platform.isAndroid
@@ -320,6 +337,13 @@ class CinemaMediaCache extends ChangeNotifier {
     }
     _scheduledSweep = Timer(const Duration(seconds: 2), () {
       _scheduledSweep = null;
+      if (NakuDevice.isTV && _sessions.values.any((session) =>
+          !session.closed && !session.backgroundPrefetchAllowed) &&
+          totalCacheBytes < preferences.quotaMB * 1024 * 1024) {
+        // The periodic sweep retries later. Hard-limit enforcement remains
+        // independent of idle poster/history maintenance.
+        return;
+      }
       _backgroundSweep = _prune()
           .catchError((Object _) {})
           .whenComplete(() => _backgroundSweep = null);
@@ -332,7 +356,9 @@ class CinemaMediaCache extends ChangeNotifier {
   CinemaMediaTransport get _direct => _directTransport ??=
       CinemaMediaTransport.direct(network: CinemaMediaNetwork.instance);
   CinemaCachePreferences preferences;
-  final Duration prefetchAdoptionTimeout;
+  final Duration? _adoptionTimeout;
+  Duration get prefetchAdoptionTimeout => _adoptionTimeout ??
+      (NakuDevice.isTV ? const Duration(seconds: 3) : const Duration(seconds: 20));
   HttpServer? _server;
   Future<void>? _starting;
   final _secret = List.generate(
@@ -520,13 +546,13 @@ class CinemaMediaCache extends ChangeNotifier {
         .toString();
   }
 
-  Future<File?> _cached(String key, CinemaCacheSession session) async {
+  Future<File?> _cached(String key, CinemaCacheSession session, {bool touch = true}) async {
     final file = File('${_directory!.path}/$key.bin');
     try {
       if (!await file.exists()) return null;
       _rememberOwner(key, session);
       // Touch implements LRU without repeatedly serializing a global index.
-      await file.setLastModified(DateTime.now());
+      if (touch) await file.setLastModified(DateTime.now());
       return file;
     } on FileSystemException {
       return null;
@@ -544,7 +570,7 @@ class CinemaMediaCache extends ChangeNotifier {
     Duration? timeout,
   }) async {
     final key = _key(segment.uri, session.headers, segment.range);
-    final cached = await _cached(key, session);
+    final cached = await _cached(key, session, touch: !NakuDevice.isTV);
     if (cached != null) return cached;
     if (_background > 0 ||
         _foreground > 0 ||
@@ -635,14 +661,17 @@ class CinemaMediaCache extends ChangeNotifier {
     }
     final temp = File('${_directory!.path}/$key.${++_serial}.part');
     try {
-      await temp.writeAsBytes(data, flush: true);
+      await temp.writeAsBytes(data, flush: !NakuDevice.isTV);
       final previous = File('${_directory!.path}/$key.bin');
       final oldBytes = await previous.exists() ? await previous.length() : 0;
       final file = await temp.rename('${_directory!.path}/$key.bin');
       _rememberOwner(key, session);
       bytesUsed += data.length - oldBytes;
       await _saveOwners();
-      if (totalCacheBytes > preferences.quotaMB * 1024 * 1024) {
+      if (NakuDevice.isTV) {
+        _scheduleTVTrim();
+        _notify();
+      } else if (totalCacheBytes > preferences.quotaMB * 1024 * 1024) {
         await _pruneUnlocked(refreshExternal: false);
       } else {
         _notify();
@@ -685,6 +714,8 @@ class CinemaMediaCache extends ChangeNotifier {
             resource.uri,
             session.headers,
             cancel: cancel,
+            rememberVOD: NakuDevice.isTV && preferences.enabled &&
+                session.titleKey != null && !resource.rendition,
           );
         } on DioException catch (error) {
           final status = error.response?.statusCode;
@@ -738,12 +769,13 @@ class CinemaMediaCache extends ChangeNotifier {
       }
       final range = request.headers.value('range');
       final key = _key(resource.uri, session.headers, range);
+      final wholeKey = _key(resource.uri, session.headers, null);
       _retain(_pinned, key);
+      if (range != null) _retain(_pinned, wholeKey);
       try {
         final cacheable =
             preferences.enabled && resource.persist && _cacheable(resource.uri);
         var completeFile = range == null;
-        final wholeKey = _key(resource.uri, session.headers, null);
         final canUseWhole =
             range == null || RegExp(r'^bytes=(\d*)-(\d*)$').hasMatch(range);
         final revision = session._networkRevision;
@@ -840,7 +872,10 @@ class CinemaMediaCache extends ChangeNotifier {
         }
       } finally {
         _release(_pinned, key);
-        if (totalCacheBytes > preferences.quotaMB * 1024 * 1024) {
+        if (range != null) _release(_pinned, wholeKey);
+        if (NakuDevice.isTV) {
+          if (totalCacheBytes > preferences.quotaMB * 1024 * 1024) _scheduleTVTrim();
+        } else if (totalCacheBytes > preferences.quotaMB * 1024 * 1024) {
           await _serialized(() => _pruneUnlocked(refreshExternal: false));
         }
       }
@@ -953,6 +988,9 @@ class CinemaMediaCache extends ChangeNotifier {
       if (length != null) response.contentLength = length;
       var builder = cache ? BytesBuilder(copy: false) : null;
       Future<File?>? writing;
+      // Forward the first bytes immediately. Batch subsequent tiny socket
+      // writes without allowing an unbounded queue on a slow decoder.
+      var unflushed = 64 * 1024;
       await for (final chunk in upstream.data!.stream) {
         if (session.closed) {
           token.cancel();
@@ -979,7 +1017,11 @@ class CinemaMediaCache extends ChangeNotifier {
         }
         if (request.method != 'HEAD') {
           response.add(chunk);
-          await response.flush();
+          unflushed += chunk.length;
+          if (!NakuDevice.isTV || unflushed >= 64 * 1024) {
+            await response.flush();
+            unflushed = 0;
+          }
         } else {
           token.cancel();
           break;
@@ -996,6 +1038,9 @@ class CinemaMediaCache extends ChangeNotifier {
           revision,
         );
       }
+      // End the HTTP body before waiting on the serialized disk queue,
+      // including for chunked CDN responses without Content-Length.
+      if (NakuDevice.isTV && writing != null) await response.close();
       await writing;
     } finally {
       deadline.cancel();
@@ -1011,6 +1056,7 @@ class CinemaMediaCache extends ChangeNotifier {
     bool allowsVideoPreview = false,
   }) {
     final lines = text.split('\n'), out = <String>[], segments = <_Segment>[];
+    final uriAttribute = RegExp(r'URI="([^"]+)"');
     double time = 0, duration = 0;
     String? range;
     int lastRangeEnd = 0;
@@ -1032,7 +1078,7 @@ class CinemaMediaCache extends ChangeNotifier {
       }
       if (line.isNotEmpty && !line.startsWith('#')) {
         final uri = base.resolve(line);
-        out.add(session.register(uri, manifest: master).toString());
+        out.add(session._localURL(uri, manifest: master));
         if (!master && !live && duration > 0) {
           segments.add(_Segment(uri, time, duration, range));
         }
@@ -1041,7 +1087,7 @@ class CinemaMediaCache extends ChangeNotifier {
         range = null;
       } else {
         out.add(
-          raw.replaceAllMapped(RegExp(r'URI="([^"]+)"'), (match) {
+          !raw.contains('URI="') ? raw : raw.replaceAllMapped(uriAttribute, (match) {
             final uri = base.resolve(match[1]!);
             final manifest =
                 line.startsWith('#EXT-X-MEDIA:') ||
@@ -1049,7 +1095,7 @@ class CinemaMediaCache extends ChangeNotifier {
             final key =
                 line.startsWith('#EXT-X-KEY:') ||
                 line.startsWith('#EXT-X-SESSION-KEY:');
-            return 'URI="${session.register(uri, manifest: manifest, persist: !key, rendition: manifest)}"';
+            return 'URI="${session._localURL(uri, manifest: manifest, persist: !key, rendition: manifest)}"';
           }),
         );
       }
@@ -1103,14 +1149,14 @@ class CinemaMediaCache extends ChangeNotifier {
               !preferences.enabled) {
             return;
           }
-          if (segment.start + segment.duration < session.position ||
-              segment.start >
+          if (segment.start + segment.duration < session.position) continue;
+          if (segment.start >
                   session.position +
                       (seconds ??
                           CinemaPlaybackBufferPolicy(
                             session.playbackRate,
                           ).prefetchSeconds(preferences.forwardSeconds))) {
-            continue;
+            break;
           }
           // One background request at a time; no new traffic while playback
           // has a pending request. Pausing remains eligible for prefetch.
@@ -1213,12 +1259,45 @@ class CinemaMediaCache extends ChangeNotifier {
     }
   }
 
+  // Start with two maximum-size segments of headroom. One serialized
+  // sweep frees a batch, leaving reads independent of directory size.
+  Future<void>? _tvTrim;
+  void _scheduleTVTrim() {
+    final quota = preferences.quotaMB * 1024 * 1024;
+    final headroom = min(64 << 20, quota ~/ 16);
+    if (_disposed || _tvTrim != null || totalCacheBytes < quota - headroom) return;
+    _tvTrim = _serialized(() async {
+      if (_disposed || totalCacheBytes < quota - headroom) return;
+      await _pruneUnlocked(
+        refreshExternal: false,
+        targetBytes: quota - 3 * headroom,
+      );
+    }).catchError((Object _) {}).whenComplete(() => _tvTrim = null);
+  }
+
+  Set<String> _tvPlaybackWindow() {
+    final keys = <String>{};
+    for (final session in _sessions.values) {
+      if (session.closed) continue;
+      for (final playlist in session._playlists.values) {
+        for (final segment in playlist) {
+          if (segment.start > session.position + 75) break;
+          if (segment.start + segment.duration < session.position - 30) continue;
+          keys.add(_key(segment.uri, session.headers, segment.range));
+          if (segment.range != null) keys.add(_key(segment.uri, session.headers, null));
+        }
+      }
+    }
+    return keys;
+  }
+
   Future<void> _prune() => _serialized(_pruneUnlocked);
 
   Future<void> _pruneUnlocked({
     Set<String> preserve = const {},
     bool protectActive = false,
     bool refreshExternal = true,
+    int? targetBytes,
   }) async {
     if (_directory == null || !await _directory!.exists()) return;
     final files = <CinemaCacheFile>[];
@@ -1253,11 +1332,23 @@ class CinemaMediaCache extends ChangeNotifier {
     files.addAll(external);
     files.sort((a, b) => lastUsed(a.stat).compareTo(lastUsed(b.stat)));
     final quota = preferences.quotaMB * 1024 * 1024;
+    final target = min(targetBytes ?? quota, quota);
+    // Defer eviction of recently played and immediately upcoming segments.
+    // This preference never overrides the hard limit or a manual clear.
+    final window = NakuDevice.isTV && !protectActive && totalCacheBytes > target
+        ? _tvPlaybackWindow()
+        : const <String>{};
+    bool nearPlayer(CinemaCacheFile f) => videoPaths.contains(f.file.path) &&
+        window.contains(f.file.uri.pathSegments.last.replaceFirst('.bin', ''));
+    final ordered = window.isEmpty ? files : [
+      ...files.where((f) => !nearPlayer(f)),
+      ...files.where(nearPlayer),
+    ];
     var revision = -1;
     var liveProtection = <String>{};
-    for (final item in files) {
+    for (final item in ordered) {
       if (!videoPaths.contains(item.file.path)) {
-        if (totalCacheBytes <= quota) continue;
+        if (totalCacheBytes <= target) continue;
         try {
           if (await FileSystemEntity.type(item.file.path, followLinks: false) !=
               FileSystemEntityType.file) {
@@ -1289,7 +1380,8 @@ class CinemaMediaCache extends ChangeNotifier {
           _historyKeys != null &&
           owners != null &&
           !owners.any(_historyKeys!.contains);
-      if (totalCacheBytes <= quota && !orphan) continue;
+      if (totalCacheBytes <= target && !orphan) continue;
+      if (window.contains(name) && totalCacheBytes <= quota && !orphan) continue;
       if (protectActive && revision != _protectionRevision) {
         liveProtection = _protectedKeys();
         revision = _protectionRevision;
@@ -1422,6 +1514,7 @@ class CinemaMediaCache extends ChangeNotifier {
     }
     await _server?.close(force: true);
     await _backgroundSweep;
+    await _tvTrim;
     _server = null;
     _starting = null;
   }

@@ -77,6 +77,7 @@ void main() {
     expect(cinemaSustainableStartup(prefix, television: true), isFalse);
     expect(cinemaTVNeedsFullSample(prefix, playbackRate: 1), isTrue);
     expect(cinemaSustainableStartup(prefix, television: false), isTrue);
+    expect(cinemaTVNeedsFullSample(sample(2, bytes: 196608), playbackRate: 1), isTrue);
     expect(cinemaTVNeedsFullSample(sample(2.11, bytes: 1572864), playbackRate: 1), isFalse);
   });
 
@@ -182,6 +183,11 @@ void main() {
     results[choices[0].key] = sample(800, 4, 80);
     results[choices[1].key] = sample(1080, 5, 90);
     expect(selected(), 2);
+    results.remove(choices[2].key);
+    // Faster HTTP completion must not win against greater playout reserve.
+    expect(selected(), 1);
+    results[choices[0].key] = sample(800, 6, 175);
+    expect(selected(), 0);
   });
 
   test('unresolved PAC is not silently bypassed', () async {

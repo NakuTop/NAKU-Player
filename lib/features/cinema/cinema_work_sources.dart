@@ -22,6 +22,7 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   Duration? maxDuration,
   bool fillAvailableSlots = false,
   bool parallelSources = false,
+  int? maxParallelSources,
 }) async* {
   if (anchor.isDirectMedia) return;
   CinemaTitle classify(CinemaTitle item) {
@@ -148,6 +149,7 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
                   ? remaining
                   : const Duration(seconds: 6),
             );
+            if (!active()) return result;
             pages[query] = found.pageCount;
             result.addAll(
               found.items.where((t) => t.sourceId == source.id).map(classify),
@@ -164,6 +166,7 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
             listening = false;
           }
         }
+        if (!active()) return result;
         final matched = matches();
         if (matched.any((t) => cinemaVariantQuality(t) > 0) ||
             parallelSources && matched.any((t) => t.routes.isNotEmpty)) {
@@ -193,7 +196,9 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
   }
 
   var next = 0;
-  final parallelism = parallelSources ? choices.length : 3;
+  final parallelism = parallelSources
+      ? (maxParallelSources ?? choices.length).clamp(1, choices.length + 1)
+      : 3;
   try {
     while (active()) {
       updated = Completer<void>();
@@ -214,6 +219,11 @@ Stream<List<CinemaTitle>> discoverCinemaWorkSources({
             changed = true;
             wake();
           }).then<void>((items) {
+            if (!active()) {
+              pending.remove(index);
+              wake();
+              return;
+            }
             results[index] = items;
             pending.remove(index);
             changed = true;

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:kazumi/services/platform/naku_device.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:isolate';
@@ -16,6 +17,7 @@ import 'package:kazumi/request/core/network_config.dart';
 
 // Probe results live only long enough to hand a VOD to its foreground player.
 class _PreparedPlayback {
+  final openings = <String, _TVOpening>{};
   final documents = <String, ({DateTime expires, Uri base, String text})>{};
   final segments =
       <
@@ -30,7 +32,7 @@ class _PreparedPlayback {
       >{};
   static final instances = Expando<_PreparedPlayback>();
 
-  static Duration? lifetime(Headers headers) {
+  static Duration? lifetime(Headers headers, {int ceiling = 12}) {
     final policy = (headers['cache-control'] ?? const <String>[])
         .join(',')
         .toLowerCase();
@@ -44,8 +46,92 @@ class _PreparedPlayback {
       RegExp(r'max-age\s*=\s*(\d+)').firstMatch(policy)?[1] ?? '',
     );
     final age = int.tryParse(headers.value('age') ?? '') ?? 0;
-    final seconds = maxAge == null ? 12 : (maxAge - age).clamp(0, 12);
+    final seconds = maxAge == null ? 12 : (maxAge - age).clamp(0, ceiling);
     return seconds > 0 ? Duration(seconds: seconds) : null;
+  }
+}
+
+/// A single-use transfer of an in-progress response. Keep the HTTP body
+/// paused after inspection so losing sources cannot fill the TV's heap.
+class _TVOpening {
+  _TVOpening(this.prefix, this.tail, this.token, this.response, this.total);
+  final Uint8List prefix;
+  final StreamIterator<Uint8List> tail;
+  final CancelToken token;
+  final Response<ResponseBody> response;
+  final int total;
+  late final Timer expiry;
+
+  // For small segments finish the same read while comparing other CDNs.
+  // Only the timing result escapes the short-lived response lease.
+  Future<Uint8List?>? _remainder;
+  Future<double?> verify(int prefixMicros) async {
+    final watch = Stopwatch()..start();
+    final bytes = await (_remainder ??= _finish());
+    if (bytes == null) return null;
+    return total * 8 / (prefixMicros + watch.elapsedMicroseconds).clamp(1, 100000000);
+  }
+
+  Future<Uint8List?> _finish() async {
+    final rest = BytesBuilder(copy: false);
+    final remaining = total - prefix.length;
+    try {
+      while (rest.length < remaining && await tail.moveNext()) {
+        if (rest.length + tail.current.length > remaining) return null;
+        rest.add(tail.current);
+      }
+      return rest.length == remaining ? rest.takeBytes() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void discard() {
+    expiry.cancel();
+    token.cancel();
+    unawaited(tail.cancel());
+  }
+
+  Response<ResponseBody> take(bool ranged, CancelToken? cancel) {
+    expiry.cancel();
+    if (cancel != null) {
+      unawaited(cancel.whenCancel.then((_) => token.cancel()));
+    }
+    Stream<Uint8List> forward() async* {
+      var sent = prefix.length;
+      try {
+        yield prefix;
+        final pending = _remainder;
+        if (pending != null) {
+          final rest = await pending;
+          if (rest == null) throw const FormatException('视频片段传输中断');
+          if (rest.isNotEmpty) yield rest;
+          return;
+        }
+        while (sent < total && await tail.moveNext()) {
+          sent += tail.current.length;
+          if (sent > total) throw const FormatException('视频片段长度异常');
+          yield tail.current;
+        }
+        if (sent != total) throw const FormatException('视频片段传输中断');
+      } finally {
+        discard();
+      }
+    }
+
+    final status = ranged ? 206 : 200;
+    return Response(
+      requestOptions: response.requestOptions,
+      statusCode: status,
+      extra: response.extra,
+      headers: Headers.fromMap({
+        'content-type': [response.headers.value('content-type') ?? 'application/octet-stream'],
+        'content-length': ['$total'],
+        'accept-ranges': ['bytes'],
+        if (ranged) 'content-range': ['bytes 0-${total - 1}/$total'],
+      }),
+      data: ResponseBody(forward(), status),
+    );
   }
 }
 
@@ -88,9 +174,24 @@ class CinemaMediaTransport {
     final keys = headers.keys.toList()..sort();
     return jsonEncode([
       '${router?.networkRevision ?? _network?.revision ?? 0}',
+      if (NakuDevice.isTV) CinemaMediaNetwork.instance.revision,
       uri.toString(),
       {for (final key in keys) key: headers[key]},
     ]);
+  }
+
+  void _offerOpening(String key, _TVOpening opening, Duration ttl) {
+    final pending = _prepared.openings;
+    pending.remove(key)?.discard();
+    while (pending.length >= 3) {
+      pending.remove(pending.keys.first)?.discard();
+    }
+    pending[key] = opening;
+    final limit = Duration(seconds: opening.total <= 768 * 1024 ? 8 : 4);
+    opening.expiry = Timer(ttl < limit ? ttl : limit, () {
+      if (identical(pending[key], opening)) pending.remove(key);
+      opening.discard();
+    });
   }
 
   void keepSample(
@@ -142,7 +243,16 @@ class CinemaMediaTransport {
     bool metadata = false,
   }) async {
     if (!metadata && (range == null || range == 'bytes=0-')) {
-      final sample = _prepared.segments.remove(_resourceKey(uri, headers));
+      final key = _resourceKey(uri, headers);
+      final opening = _prepared.openings.remove(key);
+      if (opening != null) {
+        if (!opening.token.isCancelled && cancel?.isCancelled != true) {
+          debugPrint('NAKU-TV startup takeoverBytes=${opening.prefix.length} total=${opening.total}');
+          return opening.take(range != null, cancel);
+        }
+        opening.discard();
+      }
+      final sample = _prepared.segments.remove(key);
       if (sample != null && DateTime.now().isBefore(sample.expires)) {
         final status = range == null ? 200 : 206;
         final responseHeaders = Headers.fromMap({
@@ -278,6 +388,7 @@ class CinemaMediaTransport {
     String? range,
     bool metadata = false,
     bool prepareManifest = false,
+    bool rememberVOD = false,
     Duration timeout = const Duration(seconds: 20),
   }) async {
     final owned = CancelToken();
@@ -316,17 +427,21 @@ class CinemaMediaTransport {
         resolved = resolved.resolveUri(redirect.location);
       }
       final body = builder.takeBytes();
-      if (prepareManifest &&
+      if ((prepareManifest || rememberVOD) &&
           body.length < limit &&
           response.statusCode == 200) {
-        final ttl = _PreparedPlayback.lifetime(response.headers);
+        final ttl = _PreparedPlayback.lifetime(
+          response.headers, ceiling: rememberVOD ? 120 : 12,
+        );
         final text = utf8
             .decode(body, allowMalformed: true)
             .replaceFirst('\uFEFF', '');
         if (ttl != null &&
             text.trimLeft().startsWith('#EXTM3U') &&
-            (text.contains('#EXT-X-STREAM-INF:') ||
-                text.contains('#EXT-X-ENDLIST'))) {
+            (prepareManifest && text.contains('#EXT-X-STREAM-INF:') ||
+                text.contains('#EXT-X-ENDLIST') &&
+                    (!rememberVOD || !text.contains('#EXT-X-KEY:') &&
+                        !text.contains('#EXT-X-MAP:') && body.length <= 512 * 1024))) {
           final docs = _prepared.documents, key = _resourceKey(uri, headers);
           docs.remove(key);
           while (docs.length >= 24) {
@@ -358,14 +473,19 @@ class CinemaMediaTransport {
     Uri uri,
     Map<String, String> headers, {
     CancelToken? cancel,
+    bool rememberVOD = false,
   }) async {
     final prepared = _prepared.documents.remove(_resourceKey(uri, headers));
     if (prepared != null &&
         DateTime.now().isBefore(prepared.expires) &&
         cancel?.isCancelled != true) {
+      if (NakuDevice.isTV) debugPrint('NAKU-TV startup manifest=reused');
       return (text: prepared.text, uri: prepared.base);
     }
-    final result = await read(uri, headers, cancel: cancel, metadata: true);
+    // One extra handoff for a static TV VOD when the provider permits
+    // caching. Keep the original playlist, never another session's loopback URLs.
+    final result = await read(uri, headers, cancel: cancel, metadata: true,
+        rememberVOD: rememberVOD && NakuDevice.isTV);
     return (
       text: utf8.decode(result.bytes).replaceFirst('\uFEFF', ''),
       uri: result.uri,
@@ -392,6 +512,7 @@ class CinemaMediaProbeResult {
     required this.ok,
     required this.elapsedMs,
     this.mediaQueueMs = 0,
+    this.tvCompletion,
     this.sampleBytes = 0,
     this.segmentBytes = 0,
     this.segmentHost,
@@ -423,6 +544,7 @@ class CinemaMediaProbeResult {
   final CinemaQualityEvidence qualityEvidence;
   final bool ok;
   final int elapsedMs;
+  final Future<CinemaMediaProbeResult?>? tvCompletion;
   final int mediaQueueMs, sampleBytes, segmentBytes;
 
   /// Keep the measured rate for display. A TV reads a small HLS range when
@@ -591,6 +713,7 @@ class CinemaMediaProbe {
   CinemaMediaProbe({
     CinemaMediaTransport? transport,
     this.quick = false,
+    this.tvStartup = false,
     this.mediaReadBudget,
     this.preferFullHD = false,
     this.allowHlsVariantFallback = false,
@@ -635,7 +758,7 @@ class CinemaMediaProbe {
   final CinemaMediaReadBudget? mediaReadBudget;
   final CinemaMediaRoutingPolicy routingPolicy;
   final CinemaMediaNetwork _network;
-  final bool quick, preferFullHD, allowHlsVariantFallback;
+  final bool quick, preferFullHD, allowHlsVariantFallback, tvStartup;
   bool get _isDirectOnly =>
       routingPolicy == CinemaMediaRoutingPolicy.directOnly;
   final CinemaMediaProbeCache _results;
@@ -788,6 +911,9 @@ class CinemaMediaProbe {
       unawaited(cancel.whenCancel.then((_) => token.cancel()));
     }
     final deadline = Timer(timeout, () => token.cancel('测速超时'));
+    CancelToken? openingToken;
+    StreamIterator<Uint8List>? openingTail;
+    var transferred = false;
     final rendition = retry?.variant;
     int? width = rendition?.width,
         height = rendition?.height,
@@ -817,7 +943,7 @@ class CinemaMediaProbe {
             target,
             headers,
             cancel: token,
-            limit: atSeconds > 0 ? 1048576 : 65536,
+            limit: atSeconds > 0 || tvStartup ? 1048576 : 65536,
             partial: true,
             metadata: true,
             prepareManifest: true,
@@ -950,17 +1076,27 @@ class CinemaMediaProbe {
           evidence = CinemaQualityEvidence.videoHeader;
         }
       }
-      final sampleLimit =
-          sampleResource?.sampleLength(
-            quick ? 262144 : 1572864 - initializationBytes,
-          ) ??
-          (quick ? 262144 : 1572864 - initializationBytes);
+      // Only the foreground TV race may donate a socket. Exclude live,
+      // encrypted, byte-range and initialization-map resources.
+      final donate = tvStartup && quick && reusableVod &&
+          sampleResource != null && sampleResource.start == 0 &&
+          sampleResource.length == null && sampleResource.encryption == null &&
+          initialization == null;
+      final limit = donate ? 131072 : quick ? 262144 : 1572864 - initializationBytes;
+      final sampleLimit = sampleResource?.sampleLength(limit) ?? limit;
+      final key = donate ? transport._resourceKey(target, headers) : null;
+      if (donate) {
+        final owned = openingToken = CancelToken();
+        unawaited(token.whenCancel.then((_) {
+          if (!transferred) owned.cancel();
+        }));
+      }
       final sampleWatch = Stopwatch()..start();
       final response = await transport.stream(
         target,
         headers,
-        cancel: token,
-        range:
+        cancel: openingToken ?? token,
+        range: donate ? 'bytes=0-' :
             sampleResource?.range(sampleLimit) ?? 'bytes=0-${sampleLimit - 1}',
       );
       if (sampleResource != null &&
@@ -981,12 +1117,24 @@ class CinemaMediaProbe {
       int count = 0;
       final sample = BytesBuilder(copy: false);
       int? firstByte;
-      await for (final chunk in response.data!.stream) {
+      final cursor = openingTail = StreamIterator(response.data!.stream);
+      Uint8List? remainder;
+      while (await cursor.moveNext()) {
+        final chunk = cursor.current;
         firstByte ??= sampleWatch.elapsedMilliseconds;
         final length = chunk.length.clamp(0, sampleLimit - count);
         sample.add(Uint8List.sublistView(chunk, 0, length));
         count += length;
-        if (count >= sampleLimit) break;
+        if (count >= sampleLimit) {
+          if (donate && length < chunk.length) {
+            remainder = Uint8List.sublistView(chunk, length);
+          }
+          break;
+        }
+      }
+      if (!donate) {
+        await cursor.cancel();
+        openingTail = null;
       }
       sampleWatch.stop();
       if (count < 1024) throw const FormatException('视频数据不足');
@@ -998,7 +1146,7 @@ class CinemaMediaProbe {
       if (prefix.startsWith('<!doctype html') || prefix.startsWith('<html')) {
         throw const FormatException('视频地址返回了网页或接口数据');
       }
-      if (reusableVod &&
+      if (!donate && reusableVod &&
           sampleResource?.encryption == null &&
           sampleResource?.start == 0) {
         transport.keepSample(target, headers, response, bytes);
@@ -1010,7 +1158,7 @@ class CinemaMediaProbe {
       final total = int.tryParse(contentRange.split('/').last) ?? 0;
       final duration = sampleResource?.durationSeconds;
       final fullSegment =
-          (NakuDevice.isTV || !preferFullHD && !quick) &&
+          (tvStartup || NakuDevice.isTV || !preferFullHD && !quick) &&
           sampleResource != null &&
           response.statusCode == 200 &&
           sampleResource.start == 0 &&
@@ -1087,15 +1235,37 @@ class CinemaMediaProbe {
         evidence = CinemaQualityEvidence.videoHeader;
       }
       if (token.isCancelled) throw const FormatException('检测已取消');
-      return CinemaMediaProbeResult(
+      Future<double?>? completedSpeed;
+      if (key != null && openingToken != null && metadata != null &&
+          key == transport._resourceKey(target, headers)) {
+        final ttl = _PreparedPlayback.lifetime(response.headers);
+        final size = int.tryParse(response.headers.value('content-length') ?? '') ?? 0;
+        final whole = response.statusCode == 200 && contentRange.isEmpty ||
+            response.statusCode == 206 && contentRange == 'bytes 0-${size - 1}/$size';
+        if (ttl != null && whole && size >= count + (remainder?.length ?? 0) &&
+            size <= 4 * 1024 * 1024 && response.headers.value('content-encoding') == null) {
+          final prefix = remainder == null ? bytes :
+              (BytesBuilder(copy: false)..add(bytes)..add(remainder)).takeBytes();
+          final opening = _TVOpening(prefix, cursor, openingToken, response, size);
+          transport._offerOpening(key, opening, ttl);
+          transferred = true;
+          if (size <= 768 * 1024 && count < size && (height == 1080 || width == 1920)) {
+            completedSpeed = opening.verify(sampleWatch.elapsedMicroseconds);
+          }
+        }
+      }
+      CinemaMediaProbeResult measured([double? fullSpeed]) => CinemaMediaProbeResult(
         stage: stage,
         playlistRead: playlistRead,
         ok: true,
         elapsedMs: timer.elapsedMilliseconds,
         mediaQueueMs: mediaQueueMs,
-        sampleBytes: count,
+        tvCompletion: fullSpeed == null
+            ? completedSpeed?.then((speed) => speed == null ? null : measured(speed))
+            : null,
+        sampleBytes: fullSpeed == null ? count : segmentBytes,
         segmentBytes:
-            (NakuDevice.isTV || !preferFullHD && !quick) &&
+            (tvStartup || NakuDevice.isTV || !preferFullHD && !quick) &&
                 duration != null &&
                 duration >= 1 &&
                 duration.isFinite &&
@@ -1116,7 +1286,7 @@ class CinemaMediaProbe {
             : null,
         firstByteMs: firstByte,
         hasUhdVariant: hasUhdVariant,
-        mbps: count * 8 / sampleWatch.elapsedMicroseconds.clamp(1, 100000000),
+        mbps: fullSpeed ?? count * 8 / sampleWatch.elapsedMicroseconds.clamp(1, 100000000),
         width: width,
         height: height,
         bitrate: bitrate,
@@ -1134,6 +1304,12 @@ class CinemaMediaProbe {
             ? const {}
             : Map.unmodifiable(selectedVariants),
       );
+      if (tvStartup) {
+        debugPrint('NAKU-TV startup sampleMs=${timer.elapsedMilliseconds} '
+            'readMs=${sampleWatch.elapsedMilliseconds} size=${width}x$height '
+            'firstByteMs=$firstByte transferable=$transferred');
+      }
+      return measured();
     } catch (error) {
       final remaining = timeout - timer.elapsed;
       // A readable master can point at a video CDN that rejects one rendition.
@@ -1194,6 +1370,10 @@ class CinemaMediaProbe {
         qualityEvidence: evidence,
       );
     } finally {
+      if (!transferred) {
+        openingToken?.cancel();
+        unawaited(openingTail?.cancel());
+      }
       if (hasMediaSlot) mediaReadBudget!.release();
       deadline.cancel();
       token.cancel();

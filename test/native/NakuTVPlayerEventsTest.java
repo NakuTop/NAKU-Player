@@ -59,7 +59,8 @@ public final class NakuTVPlayerEventsTest {
         check(!NakuTVPlayerEvents.canDeferIndex(false, true, false, false, true, 0), "not an original");
         check(!NakuTVPlayerEvents.canDeferIndex(true, true, false, false, false, 0), "paused by user");
         check(!NakuTVPlayerEvents.regularBufferReady(1_000_000, 1f, false, 0, 0), "one cached HLS burst");
-        check(NakuTVPlayerEvents.regularBufferReady(2_500_000, 1f, false, 0, 0), "ordinary start");
+        check(!NakuTVPlayerEvents.regularBufferReady(2_500_000, 1f, false, 0, 0), "do not drain a short opening segment");
+        check(NakuTVPlayerEvents.regularBufferReady(4_000_000, 1f, false, 0, 0), "ordinary start");
         check(!NakuTVPlayerEvents.regularBufferReady(3_067_000, 1f, true, 444, 0), "avoid a second short rebuffer");
         check(NakuTVPlayerEvents.regularBufferReady(5_000_000, 1f, true, 1500, 0), "ordinary recovery");
         check(NakuTVPlayerEvents.regularBufferReady(2_655_000, 1f, true, 4000, 0), "bounded recovery");

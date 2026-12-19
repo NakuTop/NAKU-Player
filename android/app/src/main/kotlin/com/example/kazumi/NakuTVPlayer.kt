@@ -269,6 +269,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         var captionRightFraction = 0f
         var firstFrame = false
         private var openedAtMs = 0L
+        @Volatile private var seekStartedMs = 0L
         private var rebufferAtMs = 0L
         private var rebufferTotalMs = 0L
         var closed = false
@@ -375,11 +376,12 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         @Volatile private var peerPlayback = false
         @Volatile private var networkHls = false
         // Keep Media3 in charge of loading, memory pressure and player
-        // lifecycle. The paired values are the original streaming/local
-        // minimum, maximum, startup and rebuffer thresholds respectively.
+        // lifecycle. HLS goes through loopback (local), so keep both pairs
+        // aligned. Refill before the 30s speculative-prefetch gate closes.
+        // The allocator target still limits how much high-bitrate video fits.
         private val loadControl = object : DefaultLoadControl(
             DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
-            15_000, 15_000, 50_000, 50_000, 1_000, 1_000, 2_500, 2_500,
+            36_000, 36_000, 75_000, 75_000, 1_000, 1_000, 2_500, 2_500,
             NakuTVPlayerEvents.TARGET_BUFFER_BYTES, false, false, 0, false
         ) {
             override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
@@ -387,6 +389,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 if ((!peerPlayback && !networkHls) || !parameters.playWhenReady) return true
                 val last = parameters.lastRebufferRealtimeMs
                 val recoveringMs = if (last < 0) 0L else SystemClock.elapsedRealtime() - last
+                if (!peerPlayback && seekStartedMs != 0L && !parameters.rebuffering) return true
                 if (!peerPlayback) return NakuTVPlayerEvents.regularBufferReady(
                     parameters.bufferedDurationUs, parameters.playbackSpeed,
                     parameters.rebuffering, recoveringMs,
@@ -470,7 +473,12 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 resumeWithCues = null
                 indexed(positionMs)
             } else {
+                if (networkHls && firstFrame) {
+                    seekStartedMs = SystemClock.elapsedRealtime()
+                    rebufferAtMs = 0L
+                }
                 player.seekTo(positionMs)
+                if (player.playbackState == Player.STATE_READY) reportSeekReady()
             }
         }
 
@@ -513,6 +521,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             mediaEpoch = call.argument<Number>("mediaEpoch")?.toInt() ?: (mediaEpoch + 1)
             firstFrame = false
             openedAtMs = SystemClock.elapsedRealtime()
+            seekStartedMs = 0L
             rebufferAtMs = 0L
             rebufferTotalMs = 0L
             droppedFrames = 0
@@ -685,13 +694,22 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             player.seekTo(target)
         }
 
+        private fun reportSeekReady() {
+            val start = seekStartedMs
+            if (start == 0L) return
+            seekStartedMs = 0L
+            Log.i("NAKU-TV", "session=$mediaEpoch seekReadyMs=${SystemClock.elapsedRealtime() - start} aheadMs=${player.totalBufferedDuration}")
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_READY) reportSeekReady()
+            if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) seekStartedMs = 0L
             val now = SystemClock.elapsedRealtime()
             if (peerPlayback && playbackState == Player.STATE_READY) {
                 recoverOriginalStart()
                 Log.i("NAKU-TV", "session=$mediaEpoch peerReadyMs=${now - openedAtMs} aheadMs=${player.totalBufferedDuration} dropped=$droppedFrames")
             }
-            if (playbackState == Player.STATE_BUFFERING && firstFrame && rebufferAtMs == 0L && player.playWhenReady) {
+            if (playbackState == Player.STATE_BUFFERING && firstFrame && seekStartedMs == 0L && rebufferAtMs == 0L && player.playWhenReady) {
                 rebufferAtMs = now
             } else if (playbackState != Player.STATE_BUFFERING && rebufferAtMs != 0L) {
                 rebufferTotalMs += now - rebufferAtMs

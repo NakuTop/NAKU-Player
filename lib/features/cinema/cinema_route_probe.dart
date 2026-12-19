@@ -53,15 +53,24 @@ bool cinemaSustainableStartup(
   final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
   final speed = result.startupMbps;
   final tv = television ?? NakuDevice.isTV;
-  // A slow prefix is a fallback, not enough evidence to stop the race.
-  // Let a larger sample prove that a genuinely light encode is sustainable.
+  final bitrate = tv ? cinemaTVStartupBitrate(result) : result.bitrate;
+  // A small VOD sample can prove real headroom even below 4 Mbps. Require
+  // two seconds of media, twice its bitrate including connection setup,
+  // and a real segment length. A manifest label alone never qualifies.
   if (tv && result.confirmedQualityTier == 1080 &&
       result.sampleBytes > 0 && result.sampleBytes <= 256 * 1024 &&
       (result.segmentBytes <= 0 || result.segmentBytes > result.sampleBytes) &&
       (result.mbps ?? 0) < 4 * rate) {
-    return false;
+    if (bitrate == null || bitrate < 100000 ||
+        result.sampleBytes < 128 * 1024 ||
+        result.segmentBytes <= result.sampleBytes ||
+        result.sampledRange == null ||
+        result.sampledRange!.end - result.sampledRange!.start < 1 ||
+        result.sampleBytes * 8 < 2 * bitrate ||
+        (result.mbps ?? 0) * 1000000 < 2 * bitrate * rate) {
+      return false;
+    }
   }
-  final bitrate = tv ? cinemaTVStartupBitrate(result) : result.bitrate;
   // Progressive files do not always expose bitrate in their initial bytes.
   final minimumMbps = bitrate != null && bitrate > 0
       ? bitrate * 1.3 / 1000000

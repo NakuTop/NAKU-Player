@@ -12,6 +12,48 @@ import 'cinema_route_probe.dart';
 import 'cinema_source_priority.dart';
 import 'cinema_video_metadata.dart';
 
+/// A short-lived hint about media that actually rendered. Never used as a
+/// bandwidth sample or to select another episode, network or credential.
+class CinemaTVResumeWindow {
+  CinemaTVResumeWindow({
+    required CinemaPlaybackCandidate candidate,
+    required this.revision,
+    required this.at,
+    required this.position,
+    required this.bufferedUntil,
+    required this.rate,
+    this.measured,
+  }) : key = candidate.key, request = _request(candidate);
+
+  static String _request(CinemaPlaybackCandidate c) => CinemaRouteProbeTarget(
+    c.episode.url, c.source.headers, CinemaRouteProbeBatch.isHls(c),
+  ).identity;
+
+  static const lifetime = Duration(minutes: 2);
+  final String key, request;
+  final int revision, position, bufferedUntil;
+  final double rate;
+  final DateTime at;
+  final CinemaMediaProbeResult? measured;
+
+  bool covers(
+    CinemaPlaybackCandidate candidate, {
+    required int network,
+    required int offset,
+    required double speed,
+    required DateTime now,
+  }) {
+    final age = now.difference(at);
+    return network > 0 && revision == network &&
+        !age.isNegative && age < lifetime &&
+        speed > 0 && speed <= rate &&
+        offset > 0 && offset >= position - 4 &&
+        offset <= bufferedUntil - (4 * speed).ceil() &&
+        candidate.key == key && _request(candidate) == request &&
+        !cinemaSavedAddressExpired(candidate.episode.url, now);
+  }
+}
+
 /// TV reads the network's existing proxy; it never creates a proxy service.
 class CinemaTVMediaEnvironment {
   CinemaTVMediaEnvironment({this.reader, this.supported, this.now});
@@ -251,7 +293,39 @@ class CinemaTVMediaEnvironment {
   }
 }
 
-/// The initial TV HLS pass reads only 256 KiB. A truncated sample can miss
+/// Stop immediately once all candidates have finished. While competitors
+/// are active, allow a little longer for a marginal or estimated short read.
+Duration cinemaTVComparisonGrace(
+  CinemaMediaProbeResult result, {
+  required double playbackRate,
+}) {
+  final bitrate = cinemaTVStartupBitrate(result);
+  final raw = result.mbps ?? 0;
+  if (bitrate > 0 && raw * 1000000 >= 3 * bitrate * playbackRate &&
+      raw >= 4 * playbackRate && result.sampleBytes >= 128 * 1024) {
+    return const Duration(milliseconds: 80);
+  }
+  return const Duration(milliseconds: 280);
+}
+
+/// Allow a weak first read to be overtaken or verified without spending the
+/// entire discovery deadline on it. This is not a sustainable-speed verdict.
+Duration? cinemaTVProvisionalGrace(
+  CinemaMediaProbeResult sample, {
+  required double playbackRate,
+}) {
+  if (sample.confirmedQualityTier != 1080 || sample.sampleBytes < 128 * 1024 ||
+      sample.sampledRange == null || (sample.mbps ?? 0) <= 0) {
+    return null;
+  }
+  final bitrate = cinemaTVStartupBitrate(sample);
+  final headroom = bitrate > 0
+      ? (sample.startupMbps ?? 0) * 1000000 / (bitrate * playbackRate)
+      : 0.0;
+  return Duration(milliseconds: headroom >= 1 ? 850 : 1450);
+}
+
+/// The initial TV HLS pass reads at most 256 KiB. A truncated sample can miss
 /// the video header, or measure mostly connection setup. Recheck those reads
 /// once, after giving other CDNs a chance to take the shared read slots.
 bool cinemaTVNeedsFullSample(
@@ -259,7 +333,7 @@ bool cinemaTVNeedsFullSample(
   required double playbackRate,
 }) {
   if (!sample.ok ||
-      sample.sampleBytes != 256 * 1024 ||
+      sample.sampleBytes <= 0 || sample.sampleBytes > 256 * 1024 ||
       sample.segmentBytes > 0 && sample.segmentBytes <= sample.sampleBytes) {
     return false;
   }
@@ -325,10 +399,27 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
   // Varying sample sizes and cached manifests make total response time a
   // poor proxy for sustained delivery. Compare throughput within the same
   // verified tier, then use actual response time to break ties.
-  CinemaPlaybackCandidate? bestHD;
+  CinemaPlaybackCandidate? bestHD, backupHD;
+  double bestReserve = -1;
   for (final option in options) {
     final result = results[option.key];
-    if (result == null || result.confirmedQualityTier != 1080 || !stable(result)) {
+    if (result == null || !result.ok ||
+        result.confirmedQualityTier != 1080 || !accepts(result)) {
+      continue;
+    }
+    if (!stable(result)) {
+      // A short, fast HTTP response can still starve the decoder. When
+      // every route is marginal, maximize delivered seconds per second.
+      final speed = result.startupMbps ?? 0;
+      final bitrate = cinemaTVStartupBitrate(result);
+      final reserve = speed.isFinite && speed > 0
+          ? speed / (bitrate > 0 ? bitrate / 1000000 : 6.0)
+          : 0.0;
+      if (reserve > bestReserve ||
+          reserve == bestReserve && result.routeMs < results[backupHD?.key]!.routeMs) {
+        bestReserve = reserve;
+        backupHD = option;
+      }
       continue;
     }
     final prior = results[bestHD?.key];
@@ -344,9 +435,7 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
         results: results,
         supported: (r) => stable(r) && r.confirmedQualityTier > 0,
       ) ??
-      cinemaFastestFullHD(
-        options, results, supported: accepts, playbackRate: playbackRate,
-      ) ??
+      backupHD ??
       cinemaBestRegularCandidate(options, results: results, supported: accepts);
 }
 
