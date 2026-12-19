@@ -314,7 +314,7 @@ Duration? cinemaTVProvisionalGrace(
   CinemaMediaProbeResult sample, {
   required double playbackRate,
 }) {
-  if (sample.confirmedQualityTier != 1080 || sample.sampleBytes < 128 * 1024 ||
+  if (!sample.exactFullHD || sample.sampleBytes < 128 * 1024 ||
       sample.sampledRange == null || (sample.mbps ?? 0) <= 0) {
     return null;
   }
@@ -383,6 +383,12 @@ CinemaPlaybackCandidate? cinemaTVUnmeasuredRegular(
   return best;
 }
 
+/// A cropped or anamorphic stream can still be upgraded once buffered.
+/// Never replace a larger UHD stream or react to an uninitialized decoder.
+bool cinemaTVMayUpgradeRaster(int width, int height) =>
+    width > 0 && height > 0 && width <= 2048 && height <= 1080 &&
+    !cinemaIsFullHDRaster(width, height);
+
 /// The TV source badge, automatic selection and the player's "best" button
 /// must all refer to the same edition. In particular, never replace a steady
 /// Full HD stream with a 720p stream just because it downloads faster.
@@ -422,6 +428,7 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
       }
       continue;
     }
+    if (!result.exactFullHD) continue;
     final prior = results[bestHD?.key];
     if (prior == null ||
         result.startupMbps! > prior.startupMbps! ||
@@ -486,6 +493,11 @@ List<CinemaHlsVariant> cinemaTVHlsCandidates(
       !regularOnly || measuredHD.contains(v.uri) ||
       cinemaPreferredHlsVariant([v], fullHD: true) != null).toList();
   candidates.sort((a, b) {
+    if (regularOnly) {
+      final fullA = cinemaIsFullHDRaster(a.width, a.height);
+      final fullB = cinemaIsFullHDRaster(b.width, b.height);
+      if (fullA != fullB) return fullA ? -1 : 1;
+    }
     final pa = (a.width ?? 0) * (a.height ?? 0);
     final pb = (b.width ?? 0) * (b.height ?? 0);
     return pa == pb ? b.bitrate.compareTo(a.bitrate) : pb.compareTo(pa);
@@ -505,7 +517,7 @@ CinemaHlsVariant? cinemaTVHlsUpgradeTarget(
   final hd = variants.where((v) =>
       v.uri.toString() != current &&
       !incompatible.contains(v.uri.toString()) &&
-      ((v.width ?? 0) == 1920 || (v.height ?? 0) == 1080) &&
+      cinemaIsFullHDRaster(v.width, v.height) &&
       cinemaPreferredHlsVariant([v], fullHD: true) != null).toList()
     ..sort((a, b) => a.bitrate.compareTo(b.bitrate));
   return hd.firstOrNull;
@@ -559,7 +571,7 @@ Future<CinemaHlsVariant> cinemaTVResolveHlsVariant(
     // A labelled 1080p rendition can actually contain 720p. Compare its
     // sibling before settling for this lower stream. An actual HD video can
     // still be used immediately, without waiting for the lower rendition.
-    if (enough && (tier >= 1080 || tier == 0 && i == 0)) return v;
+    if (enough && (sample.exactFullHD || !regularOnly && tier >= 2160)) return v;
     if (enough && tier > stableTier) {
       stable = v;
       stableTier = tier;
@@ -605,7 +617,7 @@ String cinemaPinMeasuredFullHDHls(
 ) {
   final variants = cinemaHlsVariants(text, base);
   if (variants.isEmpty) return text;
-  if (measured != null && measured.confirmedQualityTier == 1080) {
+  if (measured != null && measured.matchesFullHD) {
     for (final uri in measured.hlsVariants) {
       if (variants.any((variant) => variant.uri == uri)) {
         return cinemaTVSelectHlsVariant(text, base, uri);

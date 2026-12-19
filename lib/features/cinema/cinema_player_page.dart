@@ -1330,8 +1330,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     final state = playback.player.state;
-    final hd = playback.width > 0 && (playback.height == 1080 ||
-        playback.width == 1920 && playback.height >= 768 && playback.height < 1080);
+    final hd = cinemaIsFullHDRaster(playback.width, playback.height);
     final revision = _mediaNetwork.revision;
     final valid = hd && !playback.completed && _error == null &&
         !state.buffering && revision == _ordinaryNetworkRevision && revision > 0;
@@ -1366,7 +1365,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _tvRecentHD = CinemaTVResumeWindow(
       candidate: c, revision: revision, at: DateTime.now(),
       position: position, bufferedUntil: state.buffer.inSeconds, rate: _rate,
-      measured: _canReuseMeasurement(sample) && sample!.confirmedQualityTier == 1080
+      measured: _canReuseMeasurement(sample) && sample!.exactFullHD
           ? sample : null,
     );
     _tvRecentExpiry?.cancel();
@@ -1439,8 +1438,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         !_probingRoutes &&
         !_attempts.exhausted &&
         playback.firstFrameRendered &&
-        playback.height > 0 && playback.height < 1080 &&
-        playback.width > 0 && playback.width < 1920 &&
+        cinemaTVMayUpgradeRaster(playback.width, playback.height) &&
         (playback.duration <= Duration.zero ||
             playback.duration - playback.position > const Duration(seconds: 30)) &&
         _tvBackgroundAllowed(playback);
@@ -1451,6 +1449,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final current = _selection;
     if (current == null || current.source.kind != CinemaSourceKind.maccms) return;
     playback.hdCheckAfter = _tvBackgroundNow + const Duration(seconds: 12);
+    // The decoder can disagree with the opening sample. Recover any
+    // discovery stopped by the early win only once the buffer is healthy.
+    _discovering ??= _discoverRoutes();
     final alternatives = _catalogue.matching(current).where((c) =>
         c.source.kind == CinemaSourceKind.maccms &&
         c.source.id != originalCatalogSource.id &&
@@ -1463,7 +1464,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final ranked = CinemaRouteProbeBatch.independentFirst(
       alternatives, _probeResults, avoid: current,
     );
-    final target = CinemaRouteProbeBatch.plan(ranked, limit: 1).firstOrNull;
+    final target = CinemaRouteProbeBatch.plan([
+      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD == true),
+      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD != true),
+    ], limit: 1).firstOrNull;
     if (target == null) return;
     final candidate = target.candidates.first;
     final token = CancelToken();
@@ -1482,7 +1486,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (token.isCancelled || !eligible()) return;
       playback.hdChecked.add(candidate.episode.url);
       if (!_canReuseMeasurement(sample) ||
-          sample.confirmedQualityTier != 1080 ||
+          !sample.exactFullHD ||
           !CinemaTVMediaEnvironment.instance.supports(sample) ||
           !cinemaSustainableStartup(sample, playbackRate: _rate) ||
           target.hls && !sample.covers(playback.position.inSeconds) ||
@@ -2662,7 +2666,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 !CinemaRouteProbeBatch.isHls(anchor)) &&
             _canReuseMeasurement(offered) &&
             (!_raceFullHD ||
-                offered!.confirmedQualityTier == 1080 &&
+                offered!.matchesFullHD &&
                     cinemaSustainableStartup(offered, playbackRate: _rate) &&
                     (!NakuDevice.isTV ||
                         CinemaTVMediaEnvironment.instance.supports(offered)))
@@ -3937,7 +3941,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   _autoBestRoute &&
                   mode != CinemaPlaybackQuality.ultraHD &&
                   !_manualRouteSelection &&
-                  confirmedVariant?.confirmedQualityTier == 1080
+                  confirmedVariant?.matchesFullHD == true
               ? confirmedVariant!.hlsVariants
               : const <Uri>[];
           final preferredVariants =
@@ -4382,7 +4386,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _tvHDPromoted ||
         !_regularTVHls || !_autoBestRoute ||
         _together.session.connected ||
-        playback.height >= 1080 || playback.width >= 1920 ||
+        !cinemaTVMayUpgradeRaster(playback.width, playback.height) ||
         _tvHlsLastVariant == null ||
         _tvNASHealthySince == null ||
         DateTime.now().difference(_tvNASHealthySince!).inSeconds <
@@ -4429,7 +4433,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           !playback.player.state.playing ||
           !_regularTVHls || !_autoBestRoute || _tvHDPromoted ||
           _tvHlsLastVariant != previous ||
-          sample.confirmedQualityTier != 1080 ||
+          !sample.exactFullHD ||
           !sample.covers(playback.position.inSeconds) ||
           !_canReuseMeasurement(sample) ||
           !CinemaTVMediaEnvironment.instance.supports(sample) ||
@@ -6984,6 +6988,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     late final fullTV = tvProbe(quick: false);
     final verified = <String>{};
     var verifying = false;
+    var checkedFallback = false;
     // End an idle discovery tail only after existing media reads have
     // finished. Never cut off a live HD contender for an unverified choice.
     var tvIdleAllowed = false;
@@ -7146,8 +7151,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 !target.candidates.any((c) => (activeSources[c.source.id] ?? 0) >= 2) &&
                 usable(result) &&
                 cinemaTVNeedsFullSample(result, playbackRate: _rate)) {
-              verify ??= target;
-              if (result.confirmedQualityTier != 1080) continue;
+              // Leave at least one verification slot for a late Full HD
+              // source, even when unlabelled streams answer first.
+              if (!result.exactFullHD) {
+                if (!checkedFallback) verify ??= target;
+                continue;
+              }
               verify = target;
               break;
             }
@@ -7175,6 +7184,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
           if (verifySample) {
             verifying = true;
+            final previousResult = previous ?? target.candidates
+                .map((c) => samples[c.key]).whereType<CinemaMediaProbeResult>().firstOrNull;
+            if (previousResult?.exactFullHD != true) checkedFallback = true;
             verified.add(identity);
           }
           for (final source in sourceKeys) {
@@ -7267,6 +7279,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           );
         }
         if (tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
+            reading.isEmpty && samples.values.any((r) =>
+                usable(r) && r.confirmedQualityTier > 0 &&
+                r.confirmedQualityTier < 2160 && sustained(r))) {
+          // Only catalogue lookups remain. Keep discovery alive so a
+          // late Full HD route can be verified once playback is buffered.
+          break;
+        }
+        if (tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
             tested.isNotEmpty && !samples.values.any(usable) &&
             _autoBestRoute && !_manualRouteSelection &&
             cinemaTVUnmeasuredRegular(candidates, samples) != null) {
@@ -7291,8 +7311,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : null;
         final selected = samples[winner?.key];
         debugPrint('NAKU-TV ordinary samples=${samples.length} '
-            'hd=${samples.values.where((r) => r.confirmedQualityTier == 1080).length} '
-            'selected=${selected?.confirmedQualityTier ?? 0} '
+            'hd=${samples.values.where((r) => r.exactFullHD).length} '
+            'selected=${selected?.width ?? 0}x${selected?.height ?? 0} '
             'decision=${winner != null ? "measured" : fallback != null ? "unverified" : "none"} '
             'sustainable=${selected != null && sustained(selected)} '
             'variants=${_catalogue.variants.length} same=${candidates.length} '
@@ -7305,7 +7325,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             'effective=${selected == null ? 0 : cinemaTVStartupBitrate(selected)} '
             'rawMbps=${selected?.mbps?.toStringAsFixed(2) ?? "-"} '
             'segmentBytes=${selected?.segmentBytes ?? 0}');
-        if (selected?.confirmedQualityTier == 1080 &&
+        if (selected?.exactFullHD == true && sustained(selected!) &&
             !cinemaVarietyCategory(anchor.title.category) &&
             _showPlaylist == null && _discovering != null) {
           // Stop grouping late search pages while the TV parses its first
@@ -8042,7 +8062,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   ) {
     if (_qualityMode == CinemaPlaybackQuality.fullHD) {
       if (NakuDevice.isTV) {
-        return best.result.confirmedQualityTier == 1080 &&
+        return best.result.exactFullHD &&
             cinemaSustainableStartup(best.result, playbackRate: _rate) &&
             cinemaTVBestRegularCandidate(
               [current, best.candidate], _probeResults, playbackRate: _rate,

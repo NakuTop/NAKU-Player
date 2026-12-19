@@ -7853,7 +7853,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       (_, final original?, _) when original.selection != null => '原画线路',
       (_, _?, _) when tier <= 0 => '超高清线路',
       (final route?, _, _) => [
-        if (tier > 0) '实测 ${_qualityLabel(tier)}',
+        if (tier > 0) '实测 ${_qualityLabel(tier, result)}',
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
       ].join(' · '),
       (_, _, true) => '正在查找常规线路…',
@@ -7911,7 +7911,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
-  String _qualityLabel(int tier) => switch (tier) {
+  String _qualityLabel(int tier, CinemaMediaProbeResult? sample) => switch (tier) {
+    1080 when NakuDevice.isTV && sample != null && !sample.exactFullHD =>
+      '${sample.width}×${sample.height}',
     0 => '待检测',
     2160 => '4K',
     4320 => '8K',
@@ -8117,14 +8119,14 @@ class _TitleDetailsState extends State<_TitleDetails> {
       children: [
         _qualityChip(
           (sample?.confirmedQualityTier ?? 0) > 0
-              ? _qualityLabel(sample!.confirmedQualityTier)
+              ? _qualityLabel(sample!.confirmedQualityTier, sample)
               : '常规',
           key: const ValueKey('detail-quality-regular'),
           highlighted: regular != null,
           hint: regular == null
               ? (hdReady ? '暂无常规线路' : '正在查找常规线路')
               : (sample?.confirmedQualityTier ?? 0) > 0
-              ? '优先 1080p · 线路实测 ${_qualityLabel(sample!.confirmedQualityTier)}'
+              ? '优先 1080p · 线路实测 ${_qualityLabel(sample!.confirmedQualityTier, sample)}'
               : '优先播放 1080p',
           onPlay: regular == null ? null : () => _playQuality(regular),
         ),
@@ -8192,7 +8194,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final width = measured?.width ?? 0, height = measured?.height ?? 0;
     final quality = switch (measured?.confirmedQualityTier ?? 0) {
       0 => _comparison.pending.contains(choice?.key) ? '检测中' : '待检测',
-      final tier => _qualityLabel(tier),
+      final tier => _qualityLabel(tier, measured),
     };
     final rate = measured?.mbps;
     final speed =

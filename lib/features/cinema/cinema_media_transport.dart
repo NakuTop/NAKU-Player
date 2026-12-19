@@ -62,25 +62,31 @@ class _TVOpening {
   final int total;
   late final Timer expiry;
 
-  // For small segments finish the same read while comparing other CDNs.
-  // Only the timing result escapes the short-lived response lease.
+  // Verify on the existing socket. Keep small segments in full, but read
+  // only another bounded prefix for large ones. Media3 takes over the same
+  // iterator after consuming these exact bytes.
   Future<Uint8List?>? _remainder;
-  Future<double?> verify(int prefixMicros) async {
+  Future<({int bytes, double mbps})?> verify(int prefixMicros) async {
     final watch = Stopwatch()..start();
-    final bytes = await (_remainder ??= _finish());
+    final bytes = await (_remainder ??= _readAhead());
     if (bytes == null) return null;
-    return total * 8 / (prefixMicros + watch.elapsedMicroseconds).clamp(1, 100000000);
+    final count = prefix.length + bytes.length;
+    final micros = (prefixMicros + watch.elapsedMicroseconds).clamp(1, 100000000);
+    return (bytes: count, mbps: count * 8 / micros);
   }
 
-  Future<Uint8List?> _finish() async {
+  Future<Uint8List?> _readAhead() async {
     final rest = BytesBuilder(copy: false);
-    final remaining = total - prefix.length;
+    final goal = total <= 768 * 1024 ? total : 512 * 1024;
     try {
-      while (rest.length < remaining && await tail.moveNext()) {
-        if (rest.length + tail.current.length > remaining) return null;
+      while (prefix.length + rest.length < goal) {
+        if (!await tail.moveNext() ||
+            prefix.length + rest.length + tail.current.length > total) {
+          return null;
+        }
         rest.add(tail.current);
       }
-      return rest.length == remaining ? rest.takeBytes() : null;
+      return rest.takeBytes();
     } catch (_) {
       return null;
     }
@@ -105,8 +111,8 @@ class _TVOpening {
         if (pending != null) {
           final rest = await pending;
           if (rest == null) throw const FormatException('视频片段传输中断');
+          sent += rest.length;
           if (rest.isNotEmpty) yield rest;
-          return;
         }
         while (sent < total && await tail.moveNext()) {
           sent += tail.current.length;
@@ -507,6 +513,9 @@ enum CinemaMediaStage {
   final String label;
 }
 
+bool cinemaIsFullHDRaster(int? width, int? height) =>
+    width == 1920 && height == 1080;
+
 class CinemaMediaProbeResult {
   const CinemaMediaProbeResult({
     required this.ok,
@@ -585,6 +594,16 @@ class CinemaMediaProbeResult {
   /// Local network revision of a direct-only probe. Configured paths omit it.
   final int? networkRevision;
   final String reason;
+
+  /// The shared bandwidth tier includes cropped movies. Only a measured
+  /// 1920x1080 stream may finish the TV's Full HD race.
+  bool get exactFullHD =>
+      ok && qualityEvidence == CinemaQualityEvidence.videoHeader &&
+      cinemaIsFullHDRaster(width, height);
+
+  bool get matchesFullHD =>
+      NakuDevice.isTV ? exactFullHD : confirmedQualityTier == 1080;
+
   int get confirmedQualityTier {
     final w = width ?? 0, h = height ?? 0;
     if (!ok ||
@@ -1235,7 +1254,7 @@ class CinemaMediaProbe {
         evidence = CinemaQualityEvidence.videoHeader;
       }
       if (token.isCancelled) throw const FormatException('检测已取消');
-      Future<double?>? completedSpeed;
+      Future<({int bytes, double mbps})?>? completedSpeed;
       if (key != null && openingToken != null && metadata != null &&
           key == transport._resourceKey(target, headers)) {
         final ttl = _PreparedPlayback.lifetime(response.headers);
@@ -1249,21 +1268,21 @@ class CinemaMediaProbe {
           final opening = _TVOpening(prefix, cursor, openingToken, response, size);
           transport._offerOpening(key, opening, ttl);
           transferred = true;
-          if (size <= 768 * 1024 && count < size && (height == 1080 || width == 1920)) {
+          if (count < size && cinemaIsFullHDRaster(width, height)) {
             completedSpeed = opening.verify(sampleWatch.elapsedMicroseconds);
           }
         }
       }
-      CinemaMediaProbeResult measured([double? fullSpeed]) => CinemaMediaProbeResult(
+      CinemaMediaProbeResult measured([({int bytes, double mbps})? verified]) => CinemaMediaProbeResult(
         stage: stage,
         playlistRead: playlistRead,
         ok: true,
         elapsedMs: timer.elapsedMilliseconds,
         mediaQueueMs: mediaQueueMs,
-        tvCompletion: fullSpeed == null
+        tvCompletion: verified == null
             ? completedSpeed?.then((speed) => speed == null ? null : measured(speed))
             : null,
-        sampleBytes: fullSpeed == null ? count : segmentBytes,
+        sampleBytes: verified?.bytes ?? count,
         segmentBytes:
             (tvStartup || NakuDevice.isTV || !preferFullHD && !quick) &&
                 duration != null &&
@@ -1286,7 +1305,7 @@ class CinemaMediaProbe {
             : null,
         firstByteMs: firstByte,
         hasUhdVariant: hasUhdVariant,
-        mbps: fullSpeed ?? count * 8 / sampleWatch.elapsedMicroseconds.clamp(1, 100000000),
+        mbps: verified?.mbps ?? count * 8 / sampleWatch.elapsedMicroseconds.clamp(1, 100000000),
         width: width,
         height: height,
         bitrate: bitrate,
@@ -1454,6 +1473,16 @@ CinemaHlsVariant? cinemaPreferredHlsVariant(
                   r'^(?:mp4a|ac-3|ec-3|opus)(?:[.,]|$)',
                   caseSensitive: false,
                 ).hasMatch(variant.codecs))) {
+      continue;
+    }
+    // Use the advertised size to order probes only. A video header still
+    // has to confirm the result before it can win automatic selection.
+    if (fullHD && NakuDevice.isTV && best != null &&
+        cinemaIsFullHDRaster(best.width, best.height) != cinemaIsFullHDRaster(w, h)) {
+      if (cinemaIsFullHDRaster(w, h)) {
+        best = variant;
+        pixels = w * h;
+      }
       continue;
     }
     final area = w * h;

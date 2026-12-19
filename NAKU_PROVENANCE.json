@@ -1,7 +1,7 @@
 {
   "name": "NAKU播放器",
-  "version": "4.3.2",
-  "build": 217,
+  "version": "4.3.3",
+  "build": 218,
   "mini_server_version": "1.0.6",
   "upstream": "https://github.com/Predidit/Kazumi",
   "upstream_tag": "2.3.8",

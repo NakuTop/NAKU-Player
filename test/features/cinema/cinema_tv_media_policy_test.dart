@@ -8,7 +8,9 @@ import 'package:kazumi/features/cinema/cinema_nas_playback.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_route_probe.dart';
 import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
+import 'package:kazumi/features/cinema/cinema_source_priority.dart';
 import 'package:kazumi/request/core/network_config.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -143,7 +145,7 @@ void main() {
     await handoff.drained;
   });
 
-  test('TV regular picks stable scope or full-height HD by sustained speed', () {
+  test('TV selects stable 1920x1080 before faster cropped streams', () {
     const source = CinemaSource(
       id: 'same', name: 'fixture', kind: CinemaSourceKind.maccms,
       url: 'https://example.invalid/api',
@@ -161,10 +163,10 @@ void main() {
       for (var i = 0; i < 3; i++)
         CinemaPlaybackCandidate(title: title, source: source, routeIndex: i, episodeIndex: 0),
     ];
-    CinemaMediaProbeResult sample(int height, double mbps, int ms) =>
+    CinemaMediaProbeResult sample(int height, double mbps, int ms, {int width = 1920}) =>
         CinemaMediaProbeResult(
           ok: true, elapsedMs: ms, mbps: mbps, bitrate: 6000000,
-          width: height == 720 ? 1280 : 1920, height: height,
+          width: height == 720 ? 1280 : width, height: height,
           qualityEvidence: CinemaQualityEvidence.videoHeader,
           sampleBytes: 262144, segmentBytes: 2097152,
         );
@@ -178,7 +180,23 @@ void main() {
     expect(cinemaTVNeedsFullSample(results[choices[0].key]!, playbackRate: 1), isTrue);
     expect(cinemaTVNeedsFullSample(results[choices[1].key]!, playbackRate: 1), isFalse);
     expect(cinemaTVNeedsFullSample(results[choices[1].key]!, playbackRate: 2), isTrue);
-    results[choices[0].key] = sample(800, 21, 250);
+    final previous = NakuDevice.isTV;
+    addTearDown(() => NakuDevice.isTV = previous);
+    NakuDevice.isTV = true;
+    for (final cropped in [
+      sample(800, 21, 30), sample(1080, 25, 20, width: 1800),
+      sample(1080, 23, 10, width: 1440),
+    ]) {
+      results[choices[0].key] = cropped;
+      expect(selected(), 1);
+      expect(cinemaFullHDComparisonWindow(cropped), isNull);
+      expect(cinemaFastestFullHD(choices, results, supported: (_) => true), choices[1]);
+      final full = results.remove(choices[1].key)!;
+      expect(cinemaFastestFullHD(choices, results, supported: (_) => true), isNull);
+      expect(selected(), 0);
+      results[choices[1].key] = full;
+    }
+    results[choices[0].key] = sample(1080, 21, 250);
     expect(selected(), 0);
     results[choices[0].key] = sample(800, 4, 80);
     results[choices[1].key] = sample(1080, 5, 90);
@@ -188,6 +206,27 @@ void main() {
     expect(selected(), 1);
     results[choices[0].key] = sample(800, 6, 175);
     expect(selected(), 0);
+  });
+
+  test('only actual Full HD gets the TV resume shortcut', () {
+    expect(cinemaIsFullHDRaster(1920, 1080), isTrue);
+    for (final size in [(1920, 800), (1800, 1080), (1440, 1080), (1280, 720)]) {
+      expect(cinemaIsFullHDRaster(size.$1, size.$2), isFalse);
+      expect(cinemaTVMayUpgradeRaster(size.$1, size.$2), isTrue);
+    }
+    for (final size in [(0, 0), (1920, 1080), (3840, 2160)]) {
+      expect(cinemaTVMayUpgradeRaster(size.$1, size.$2), isFalse);
+    }
+    final full = CinemaHlsVariant(Uri.parse('https://test.invalid/hd'), 5000000, 1920, 1080);
+    final wide = CinemaHlsVariant(Uri.parse('https://test.invalid/wide'), 8000000, 2048, 1080);
+    final previous = NakuDevice.isTV;
+    addTearDown(() => NakuDevice.isTV = previous);
+    NakuDevice.isTV = true;
+    for (final variants in [[full, wide], [wide, full]]) {
+      expect(cinemaTVHlsCandidates(variants, regularOnly: true).first, full);
+      expect(cinemaPreferredHlsVariant(variants, fullHD: true), full);
+      expect(cinemaPreferredHlsVariant(variants), wide);
+    }
   });
 
   test('unresolved PAC is not silently bypassed', () async {
@@ -440,7 +479,7 @@ void main() {
     });
 
     final uhd = CinemaHlsVariant(Uri.parse('https://test.invalid/4k'), 20000000, 3840, 2160);
-    final hd = CinemaHlsVariant(Uri.parse('https://test.invalid/hd'), 5000000, 1920, 800);
+    final hd = CinemaHlsVariant(Uri.parse('https://test.invalid/hd'), 5000000, 1920, 1080);
     final low = CinemaHlsVariant(Uri.parse('https://test.invalid/low'), 2000000, 1280, 720);
     final unknown = CinemaHlsVariant(Uri.parse('https://test.invalid/unknown'), 0, null, null);
     test('ordinary HLS cannot drift back to UHD after a master URL changes', () {
@@ -467,7 +506,8 @@ void main() {
     test('TV can upgrade an expensive 720p to efficient HD without selecting UHD', () {
       final lower = CinemaHlsVariant(Uri.parse('https://test.invalid/720'), 7000000, 1280, 720);
       final other = CinemaHlsVariant(Uri.parse('https://test.invalid/alt'), 5500000, 1920, 1080);
-      final variants = [uhd, lower, other, hd, low];
+      final scope = CinemaHlsVariant(Uri.parse('https://test.invalid/scope'), 2000000, 1920, 800);
+      final variants = [uhd, lower, scope, other, hd, low];
       expect(cinemaTVHlsUpgradeTarget(variants, lower.uri.toString(), {}), hd);
       expect(cinemaTVHlsUpgradeTarget(variants, lower.uri.toString(), {hd.uri.toString()}), other);
       expect(cinemaTVHlsUpgradeTarget(variants, 'expired', {}), isNull);
@@ -483,6 +523,20 @@ void main() {
       expect(cinemaSustainableStartup(probe(30, 262144)), false);
       expect(cinemaSustainableStartup(probe(40, 32768)), false);
       expect(probe(410, 262144).mbps, 4);
+    });
+    test('TV checks a sibling when the advertised HD variant is cropped or unverified', () async {
+      for (final size in [(1920, 800), (1800, 1080), (1920, 1080)]) {
+        final selected = await cinemaTVResolveHlsVariant(
+          [hd, low], regularOnly: true, playbackRate: 1, supported: (_) => true,
+          measure: (v) async => CinemaMediaProbeResult(
+            ok: true, elapsedMs: v == low ? 180 : 30, mbps: 20,
+            width: v == low ? 1920 : size.$1, height: v == low ? 1080 : size.$2,
+            qualityEvidence: v == hd && size == (1920, 1080)
+                ? CinemaQualityEvidence.manifest : CinemaQualityEvidence.videoHeader,
+          ),
+        );
+        expect(selected, low);
+      }
     });
     test('TV picks the actual HD stream over inverted master labels', () async {
       final selected = await cinemaTVResolveHlsVariant(
@@ -513,7 +567,10 @@ void main() {
         [hd, low], playbackRate: 1, supported: (_) => true,
         measure: (v) async {
           if (v == low) return pending.future;
-          return const CinemaMediaProbeResult(ok: true, elapsedMs: 20, mbps: 12);
+          return const CinemaMediaProbeResult(
+            ok: true, elapsedMs: 20, mbps: 12, width: 1920, height: 1080,
+            qualityEvidence: CinemaQualityEvidence.videoHeader,
+          );
         },
       );
       unawaited(picked.then((v) => result = v));
@@ -531,7 +588,10 @@ void main() {
         measure: (v) async {
           attempts.add(v);
           if (v == hd) return pending.future;
-          return const CinemaMediaProbeResult(ok: true, elapsedMs: 20, mbps: 12);
+          return const CinemaMediaProbeResult(
+            ok: true, elapsedMs: 20, mbps: 12, width: 1920, height: 1080,
+            qualityEvidence: CinemaQualityEvidence.videoHeader,
+          );
         },
       );
       expect(attempts, [hd, low]);

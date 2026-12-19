@@ -271,10 +271,26 @@ void main() {
         sampledRange: (start: 24, end: 26),
         mbps: 0.80,
         bitrate: 1917600,
-        width: 1800,
+        width: 1920,
         height: 1080,
         qualityEvidence: CinemaQualityEvidence.videoHeader,
       );
+      for (final size in [(1800, 1080), (1920, 800)]) {
+        expect(
+          cinemaTVProvisionalGrace(
+            CinemaMediaProbeResult(
+              ok: true, elapsedMs: 1800, firstByteMs: 1100,
+              sampleBytes: 131072, segmentBytes: 479400,
+              sampledRange: (start: 24, end: 26),
+              mbps: 0.80, bitrate: 1917600,
+              width: size.$1, height: size.$2,
+              qualityEvidence: CinemaQualityEvidence.videoHeader,
+            ),
+            playbackRate: 1,
+          ),
+          isNull,
+        );
+      }
       expect(cinemaSustainableStartup(short, television: true), isFalse);
       expect(
         cinemaTVProvisionalGrace(short, playbackRate: 1),
@@ -315,7 +331,7 @@ void main() {
         );
         final root = Uri.parse('http://127.0.0.1:${origin.port}/vod.m3u8');
         final tail = Completer<void>();
-        final body = Uint8List(466256)
+        final body = Uint8List(status == 206 ? 1519604 : 466256)
           ..setAll(0, hevcTs(width: 1920, height: 1080));
         for (var i = 131072; i < body.length; i++) {
           body[i] = i % 251;
@@ -371,7 +387,11 @@ void main() {
               .toList();
           expect(reads, 1);
           expect(bytes, orderedEquals(body));
-          expect((await result.tvCompletion)?.sampleBytes, body.length);
+          final verified = await result.tvCompletion;
+          expect(verified?.exactFullHD, isTrue);
+          expect(verified?.sampleBytes, status == 206
+              ? inInclusiveRange(512 * 1024, body.length - 1) : body.length);
+          expect(verified?.segmentBytes, body.length);
           final second = await transport.playbackStream(
             root.resolve('second.ts'),
             {},

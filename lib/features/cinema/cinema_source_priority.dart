@@ -85,7 +85,7 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
     final r = results[c.key];
     if (r == null ||
         !r.ok ||
-        r.confirmedQualityTier != 1080 ||
+        !r.matchesFullHD ||
         !supported(r) ||
         cinemaCandidateQuality(c) < 0) {
       continue;

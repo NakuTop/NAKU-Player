@@ -98,6 +98,30 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  test('TV keeps probing after a fast cropped stream in the same source', () async {
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = false);
+    final probe = Probe()
+      ..respond = (url) {
+        final full = url.endsWith('/4K.m3u8');
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: full ? 280 : 20, mbps: full ? 16 : 60,
+          width: 1920, height: full ? 1080 : 800,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+      };
+    final comparison = CinemaDetailComparison(
+      title: movie(first), source: first, variants: [],
+      sources: [first], repository: Repository(), probe: probe,
+      preferFullHD: true, fastStart: true,
+    );
+    addTearDown(comparison.dispose);
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await comparison.start();
+    expect(probe.calls, contains(endsWith('/HD.m3u8')));
+    expect(comparison.measuredRecommendation?.episode.name, '4K');
+    expect(comparison.measuredForSource(first.id)?.key, comparison.measuredRecommendation?.key);
+  });
   test('TV probes regular HLS hidden behind a 4K label if ordinary versions are SD', () async {
     NakuDevice.isTV = true;
     addTearDown(() => NakuDevice.isTV = false);

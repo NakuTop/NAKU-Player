@@ -534,7 +534,7 @@ class CinemaDetailComparison extends ChangeNotifier {
                   }
                   if (race &&
                       _fastWinner == null &&
-                      result.confirmedQualityTier == 1080 &&
+                      result.matchesFullHD &&
                       candidates.any(
                         (c) => target.candidates.any((t) => t.key == c.key),
                       ) &&

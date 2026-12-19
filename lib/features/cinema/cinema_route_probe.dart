@@ -88,7 +88,7 @@ Duration? cinemaFullHDComparisonWindow(
   CinemaMediaProbeResult result, {
   double playbackRate = 1,
 }) {
-  if (result.confirmedQualityTier != 1080 ||
+  if (!result.matchesFullHD ||
       !cinemaSustainableStartup(result, playbackRate: playbackRate)) {
     return null;
   }
