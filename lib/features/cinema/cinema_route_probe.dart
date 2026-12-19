@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
-import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_source.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_playback_buffer.dart';
@@ -52,16 +51,15 @@ bool cinemaSustainableStartup(
 }) {
   final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
   final speed = result.startupMbps;
-  final tv = television ?? NakuDevice.isTV;
-  final bitrate = tv ? cinemaTVStartupBitrate(result) : result.bitrate;
+  final bitrate = cinemaTVStartupBitrate(result);
   // A small VOD sample can prove real headroom even below 4 Mbps. Require
   // two seconds of media, twice its bitrate including connection setup,
   // and a real segment length. A manifest label alone never qualifies.
-  if (tv && result.confirmedQualityTier == 1080 &&
+  if (result.confirmedQualityTier == 1080 &&
       result.sampleBytes > 0 && result.sampleBytes <= 256 * 1024 &&
       (result.segmentBytes <= 0 || result.segmentBytes > result.sampleBytes) &&
       (result.mbps ?? 0) < 4 * rate) {
-    if (bitrate == null || bitrate < 100000 ||
+    if (bitrate < 100000 ||
         result.sampleBytes < 128 * 1024 ||
         result.segmentBytes <= result.sampleBytes ||
         result.sampledRange == null ||
@@ -72,7 +70,7 @@ bool cinemaSustainableStartup(
     }
   }
   // Progressive files do not always expose bitrate in their initial bytes.
-  final minimumMbps = bitrate != null && bitrate > 0
+  final minimumMbps = bitrate > 0
       ? bitrate * 1.3 / 1000000
       : result.confirmedQualityTier >= 1080 ? 8.0 : 4.0;
   return result.ok &&
@@ -93,9 +91,7 @@ Duration? cinemaFullHDComparisonWindow(
     return null;
   }
   final rate = CinemaPlaybackBufferPolicy(playbackRate).rate;
-  final bitrate = NakuDevice.isTV
-      ? cinemaTVStartupBitrate(result)
-      : result.bitrate ?? 0;
+  final bitrate = cinemaTVStartupBitrate(result);
   final strongMbps = bitrate > 0 ? bitrate * 2 / 1000000 : 12.0;
   if (result.sampleBytes >= 192 * 1024 && result.mbps! >= strongMbps * rate) {
     return Duration.zero;
@@ -143,7 +139,8 @@ class CinemaRouteProbeTarget {
 /// One navigation only. The player must match both concrete episode and
 /// request (URL, headers, HLS) before it can adopt a running detail read.
 class CinemaProbeHandoff {
-  CinemaProbeHandoff(Map<CinemaRouteProbeTarget, CancelToken> active)
+  final int positionSeconds;
+  CinemaProbeHandoff(Map<CinemaRouteProbeTarget, CancelToken> active, {this.positionSeconds = 0})
     : _jobs = {
         for (final entry in active.entries)
           if (!entry.value.isCancelled)
@@ -169,7 +166,9 @@ class CinemaProbeHandoff {
   Future<CinemaMediaProbeResult?>? take(
     CinemaRouteProbeTarget target, {
     Duration? maxWait,
+    int position = 0,
   }) {
+    if (target.hls && position != positionSeconds) return null;
     for (final entry in _jobs.entries) {
       final key = entry.key;
       if (key.identity == target.identity &&
@@ -298,6 +297,7 @@ class CinemaRouteProbeBatch {
     Duration budget = const Duration(seconds: 10),
     Duration probeTimeout = const Duration(seconds: 6),
     int concurrency = 2,
+    int positionSeconds = 0,
     void Function(CinemaRouteProbeTarget target, CinemaMediaProbeResult result)?
     onResult,
   }) async {
@@ -315,7 +315,10 @@ class CinemaRouteProbeBatch {
         CinemaMediaProbeResult? result;
         try {
           result = await Future.any<CinemaMediaProbeResult?>([
-            probe.measure(
+            target.hls && positionSeconds > 0
+                ? probe.measureAt(target.url, target.headers, hls: true,
+                    positionSeconds: positionSeconds, cancel: owned, timeout: probeTimeout)
+                : probe.measure(
               target.url,
               target.headers,
               hls: target.hls,

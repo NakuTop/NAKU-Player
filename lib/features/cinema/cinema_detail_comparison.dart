@@ -32,6 +32,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     this.onMeasured,
     this.preferFullHD = false,
     this.fastStart = false,
+    this.positionFor,
     this.initialRoute = 0,
     this.initialEpisode = 0,
     CinemaPlaybackCandidate? historyEpisode,
@@ -50,7 +51,7 @@ class CinemaDetailComparison extends ChangeNotifier {
        _probe =
            probe ??
            CinemaMediaProbe.detail(
-             tvStartup: NakuDevice.isTV && preferFullHD && fastStart,
+             tvStartup: preferFullHD && fastStart && (Platform.isMacOS || Platform.isAndroid),
              preferFullHD: preferFullHD,
              routingPolicy:
                  !NakuDevice.isTV &&
@@ -73,6 +74,8 @@ class CinemaDetailComparison extends ChangeNotifier {
   // separate requests. Give the sample time to confirm the advertised size.
   static const _quickTimeout = Duration(milliseconds: 3200);
   final _quickResults = <String, CinemaMediaProbeResult>{};
+  final int Function(CinemaPlaybackCandidate)? positionFor;
+  int get _probePosition => _anchor == null ? 0 : positionFor?.call(_anchor!) ?? 0;
   final CinemaTitle _initialTitle;
   final int initialRoute, initialEpisode;
   final results = <String, CinemaMediaProbeResult>{};
@@ -379,7 +382,7 @@ class CinemaDetailComparison extends ChangeNotifier {
       for (final candidate in candidates) {
         // "4K" in a catalogue is often the name of a multivariant HLS
         // master. The full-HD probe reads only its ordinary renditions.
-        final inspectMaster = NakuDevice.isTV &&
+        final inspectMaster = fastStart &&
             CinemaRouteProbeBatch.isHls(candidate) &&
             !results.containsKey(candidate.key);
         if (preferFullHD &&
@@ -511,6 +514,7 @@ class CinemaDetailComparison extends ChangeNotifier {
               await CinemaRouteProbeBatch(_probe).run(
                 [target],
                 cancel: attempt,
+                positionSeconds: _probePosition,
                 budget: preferFullHD
                     ? _quickTimeout
                     : const Duration(seconds: 10),
@@ -690,7 +694,7 @@ class CinemaDetailComparison extends ChangeNotifier {
       pause();
       return null;
     }
-    final transfer = _transfer = CinemaProbeHandoff(_activeReads);
+    final transfer = _transfer = CinemaProbeHandoff(_activeReads, positionSeconds: _probePosition);
     pause();
     return transfer;
   }

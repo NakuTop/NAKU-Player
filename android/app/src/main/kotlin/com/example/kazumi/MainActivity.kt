@@ -176,6 +176,12 @@ class MainActivity: AudioServiceActivity() {
                 val television = (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) == Configuration.UI_MODE_TYPE_TELEVISION || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                 result.success(mapOf("television" to television,
                     "originalHost" to java.io.File(applicationInfo.nativeLibraryDir, "libnaku_original_host.so").absolutePath))
+            } else if (call.method == "canPreloadMedia") {
+                // Speculative work only. A tap always uses the normal player.
+                val cm = getSystemService(ConnectivityManager::class.java)
+                val power = getSystemService(android.os.PowerManager::class.java)
+                result.success(cm?.activeNetwork != null && !cm.isActiveNetworkMetered &&
+                    power?.isPowerSaveMode == false)
             } else if (call.method == "mediaNetworkIdentity") {
                 val connectivity = getSystemService(ConnectivityManager::class.java)
                 result.success(connectivity?.let { NakuTVCapabilities.networkIdentity(it) } ?: "offline")

@@ -2182,12 +2182,12 @@ void main() {
     }
     probe.immediate = (_) => const CinemaMediaProbeResult(
       ok: true, elapsedMs: 200, mbps: 22, bitrate: 6000000,
-      width: 1920, height: 800, sampleBytes: 1572864,
+      width: 1920, height: 1080, sampleBytes: 1572864,
       qualityEvidence: CinemaQualityEvidence.videoHeader,
     );
     probe.requests[target]!.complete(const CinemaMediaProbeResult(
       ok: true, elapsedMs: 950, mbps: 2.11, bitrate: 800000,
-      width: 1920, height: 800, sampleBytes: 262144,
+      width: 1920, height: 1080, sampleBytes: 262144,
       qualityEvidence: CinemaQualityEvidence.videoHeader,
     ));
     for (var i = 0; i < 25 && (backends.isEmpty || backends.last.opened == null); i++) {
@@ -5595,7 +5595,7 @@ void main() {
     await unmount(tester);
   });
   const tvMeasuredHD = CinemaMediaProbeResult(
-    ok: true, elapsedMs: 100, mbps: 16, width: 1920, height: 800,
+    ok: true, elapsedMs: 100, mbps: 16, width: 1920, height: 1080,
     qualityEvidence: CinemaQualityEvidence.videoHeader,
   );
   for (final tv in [true, false]) {

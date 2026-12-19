@@ -9,6 +9,7 @@ import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_route_probe.dart';
+import 'package:kazumi/features/cinema/cinema_source_priority.dart';
 import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
 import 'package:kazumi/features/cinema/cinema_tv_startup.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
@@ -94,6 +95,46 @@ void main() {
     NakuDevice.isTV = true;
     addTearDown(() => NakuDevice.isTV = tv);
   });
+
+  for (final tv in [true, false]) {
+    test('exact stable Full HD beats a fast crop and a false bitrate (tv=$tv)', () {
+      NakuDevice.isTV = tv;
+      final bank = ['crop','narrow','slow','good','faster'].map((s) => episode(source(s))).toList();
+      CinemaMediaProbeResult sample(int width, int height, double speed, int ms) =>
+          CinemaMediaProbeResult(ok: true, elapsedMs: ms, mbps: speed,
+            width: width, height: height, bitrate: 500000, segmentBytes: 3000000,
+            sampleBytes: 262144, sampledRange: (start: 0, end: 4),
+            qualityEvidence: CinemaQualityEvidence.videoHeader);
+      final results = {
+        bank[0].key: sample(1920, 800, 80, 30),
+        bank[1].key: sample(1800, 1080, 90, 20),
+        bank[2].key: sample(1920, 1080, 6, 10),
+        bank[3].key: sample(1920, 1080, 12, 300),
+        bank[4].key: sample(1920, 1080, 20, 190),
+      };
+      expect(cinemaFastestFullHD(bank, results, supported: (r) => cinemaSustainableStartup(r)), bank.last);
+      expect(cinemaFullHDComparisonWindow(results[bank.first.key]!), isNull);
+      expect(cinemaFullHDComparisonWindow(results[bank[2].key]!), isNull);
+      expect(cinemaSustainableStartup(results[bank[3].key]!, playbackRate: 2), isFalse);
+      expect(cinemaFastestFullHD(bank.take(2), results, supported: (_) => true), isNull);
+    });
+    test('resume probes hand off only the requested HLS position (tv=$tv)', () async {
+      NakuDevice.isTV = tv;
+      final network = CinemaMediaNetwork(readAndroidNetwork: () async => 'wifi');
+      final probe = _Probe(network);
+      final target = CinemaRouteProbeBatch.plan([episode(source('two'))]).single;
+      final transfer = CinemaProbeHandoff({target: CancelToken()}, positionSeconds: 74);
+      addTearDown(transfer.cancel);
+      addTearDown(() => probe.closeWhenIdle());
+      expect(transfer.take(target, position: 0), isNull);
+      final pending = transfer.take(target, position: 74);
+      await CinemaRouteProbeBatch(probe).run([target], positionSeconds: 74,
+        onResult: transfer.complete);
+      expect(probe.calls.single, endsWith('@74'));
+      expect((await pending)?.matchesFullHD, isTrue);
+      expect(transfer.take(target, position: 74), isNull);
+    });
+  }
 
   test(
     'focused history samples only the resumed episode, bounds work and invalidates on network or identity change',

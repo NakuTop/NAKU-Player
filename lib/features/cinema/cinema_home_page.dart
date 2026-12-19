@@ -366,14 +366,15 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   void _focusTVHistory(CinemaTitle title, bool active) {
-    if (!Platform.isAndroid || !NakuDevice.isTV || widget.store != null) return;
+    if (!(Platform.isAndroid || Platform.isMacOS) || widget.store != null) return;
     if (!active) {
       if (_tvFocusTitle == title.key) _clearTVFocus();
       return;
     }
     _clearTVFocus();
     _tvFocusTitle = title.key;
-    _tvFocusDelay = Timer(const Duration(milliseconds: 240), () {
+    _tvFocusDelay = Timer(Duration(milliseconds: _touchPreview ? 35 : 240), () async {
+      if (!await _canPreview()) return;
       if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
           _tvFocusTitle != title.key ||
           WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
@@ -407,20 +408,41 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     });
   }
 
+  bool get _touchPreview => Platform.isAndroid && !NakuDevice.isTV;
+  Future<bool> _canPreview() async {
+    if (CinemaPlayerPreferences.read().privateMode) return false;
+    if (!_touchPreview) return true;
+    try {
+      return await const MethodChannel('naku/device')
+          .invokeMethod<bool>('canPreloadMedia')
+          .timeout(const Duration(milliseconds: 150)) == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Timer? _previewProbeDelay;
   CancelToken? _posterRead;
   String? _previewWork;
+  bool _previewCommitted = false;
   void _warmSelection(CinemaTitle title, bool selected, {bool open = false}) {
     if (widget.store != null ||
         !_isCatalog ||
-        (!_searching && !open) ||
+        (!_searching && !open && NakuDevice.isTV) ||
         !(Platform.isMacOS || Platform.isAndroid)) {
       return;
     }
     if (!selected) {
-      if (_previewWork == title.key) _previewProbeDelay?.cancel();
+      if (_previewWork == title.key) {
+        _previewProbeDelay?.cancel();
+        if (!_previewCommitted) {
+          _previewWork = null;
+          _posterRead?.cancel('离开海报');
+        }
+      }
       return;
     }
+    if (_previewWork == title.key && open) _previewCommitted = true;
     if (_previewWork == title.key &&
         _posterRead != null &&
         !_posterRead!.isCancelled) {
@@ -430,6 +452,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     _posterRead?.cancel('已选择另一张海报');
     _posterRead = null;
     _previewWork = title.key;
+    _previewCommitted = open;
     final source = _findSource(title.sourceId);
     if (source == null ||
         !source.enabled ||
@@ -467,13 +490,15 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     final target = CinemaRouteProbeBatch.plan([c]).firstOrNull;
     if (target == null || cinemaCandidateQuality(c) >= 4) return;
     Future<void> inspect() async {
-      if (!mounted ||
+      if (!open && !await _canPreview()) return;
+      if (!mounted || CinemaPlayerPreferences.read().privateMode ||
           _previewWork != title.key ||
           ModalRoute.of(context)?.isCurrent != true) {
         return;
       }
       final token = _posterRead = CancelToken();
       final probe = CinemaMediaProbe.detail(
+        tvStartup: true,
         preferFullHD: true,
         allowHlsVariantFallback: true,
         routingPolicy: NakuDevice.isTV
@@ -481,25 +506,27 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             : CinemaMediaRoutingPolicy.directOnly,
       );
       try {
-        await probe.measure(
+        await probe.measureAt(
           target.url,
           target.headers,
           cancel: token,
           hls: target.hls,
+          positionSeconds: valid && CinemaPlayerPreferences.read().resume
+              ? cinemaResumePosition(title, resume, route, index) : 0,
           timeout: const Duration(milliseconds: 3200),
         );
       } catch (_) {
         // Opening the card remains independent of speculative work.
       } finally {
-        probe.closeWhenIdle();
+        probe.closeWhenIdle(graceful: true);
         if (identical(token, _posterRead)) _posterRead = null;
       }
     }
 
     if (open) {
       unawaited(inspect());
-    } else if (Platform.isMacOS || NakuDevice.isTV) {
-      _previewProbeDelay = Timer(const Duration(milliseconds: 550), inspect);
+    } else {
+      _previewProbeDelay = Timer(Duration(milliseconds: _touchPreview ? 35 : 280), inspect);
     }
   }
 
@@ -1116,7 +1143,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         ? CinemaPlaybackQuality.ultraHD
         : CinemaPlaybackQuality.fullHD;
     CinemaTVStartup? startup;
-    if (Platform.isAndroid && NakuDevice.isTV && widget.store == null &&
+    if ((Platform.isAndroid || Platform.isMacOS) && widget.store == null &&
         resumeHistory != null && (initialPositionSeconds ?? 0) > 0 &&
         (qualityMode ?? defaultQuality) == CinemaPlaybackQuality.fullHD &&
         offlinePaths == null && !manualRouteSelection &&
@@ -6039,7 +6066,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     return CinemaTVFocus(
       child: _CinemaPosterLink(
         work: title.key,
-        onActive: NakuDevice.isTV && onOpen != null
+        onActive: onOpen != null
             ? (selected) => _focusTVHistory(title, selected)
             : (selected) => _warmSelection(title, selected),
         linkKey: _searching ? null : ValueKey('title-card:${title.key}'),
@@ -6735,6 +6762,10 @@ class _CinemaPosterLinkState extends State<_CinemaPosterLink> {
     key: widget.linkKey,
     focusNode: _focus,
     onHover: Platform.isMacOS ? widget.onActive : null,
+    onTapDown: Platform.isAndroid && !NakuDevice.isTV
+        ? (_) => widget.onActive?.call(true) : null,
+    onTapCancel: Platform.isAndroid && !NakuDevice.isTV
+        ? () => widget.onActive?.call(false) : null,
     onFocusChange: NakuDevice.isTV ? widget.onActive : null,
     hoverColor: widget.quietHover ? Colors.transparent : null,
     onTap: () {
@@ -6848,6 +6879,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
     initialRoute: _initialResume?.routeIndex ?? 0,
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
+    positionFor: (candidate) {
+      if (!CinemaPlayerPreferences.read().resume) return 0;
+      final saved = widget.resume ?? widget.store.historyFor(candidate.title);
+      return cinemaResumePosition(candidate.title, saved,
+          candidate.routeIndex, candidate.episodeIndex);
+    },
   );
   Timer? _programmeRetry;
   Future<void> _readProgramme(int retries) async {

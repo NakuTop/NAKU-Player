@@ -62,7 +62,7 @@ void main() {
       );
     },
   );
-  test('TV checks actual VOD payload and rechecks a slow 256 KiB HD prefix', () {
+  test('All clients check actual VOD payload and rechecks a slow 256 KiB HD prefix', () {
     CinemaMediaProbeResult sample(double speed, {bool vod = true, int bytes = 262144}) =>
         CinemaMediaProbeResult(
           ok: true, elapsedMs: 5034, mbps: speed, bitrate: 800000,
@@ -72,13 +72,13 @@ void main() {
         );
     expect(cinemaTVStartupBitrate(sample(6)), 6000000);
     expect(cinemaSustainableStartup(sample(6), television: true), isFalse);
-    expect(cinemaSustainableStartup(sample(6), television: false), isTrue);
+    expect(cinemaSustainableStartup(sample(6), television: false), isFalse);
     expect(cinemaSustainableStartup(sample(8), television: true), isTrue);
     expect(cinemaSustainableStartup(sample(8), television: true, playbackRate: 2), isFalse);
     final prefix = sample(2.11, vod: false);
     expect(cinemaSustainableStartup(prefix, television: true), isFalse);
     expect(cinemaTVNeedsFullSample(prefix, playbackRate: 1), isTrue);
-    expect(cinemaSustainableStartup(prefix, television: false), isTrue);
+    expect(cinemaSustainableStartup(prefix, television: false), isFalse);
     expect(cinemaTVNeedsFullSample(sample(2, bytes: 196608), playbackRate: 1), isTrue);
     expect(cinemaTVNeedsFullSample(sample(2.11, bytes: 1572864), playbackRate: 1), isFalse);
   });

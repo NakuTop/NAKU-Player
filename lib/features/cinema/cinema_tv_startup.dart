@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart' show CancelToken;
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_media_routing.dart';
 import 'cinema_media_transport.dart';
@@ -29,6 +30,9 @@ class CinemaTVStartup {
            probe ??
            CinemaMediaProbe(
              tvStartup: true,
+             routingPolicy: NakuDevice.isTV
+                 ? CinemaMediaRoutingPolicy.configured
+                 : CinemaMediaRoutingPolicy.directOnly,
              quick: true,
              preferFullHD: true,
              allowHlsVariantFallback: true,
@@ -101,9 +105,9 @@ class CinemaTVStartup {
     try {
       await Future.wait([
         _network.refresh(),
-        CinemaTVMediaEnvironment.instance.refresh(),
+        if (NakuDevice.isTV) CinemaTVMediaEnvironment.instance.refresh(),
       ]);
-      if (!_active || _network.revision <= 0) return;
+      if (!_active || (_network.tracksAndroid && _network.revision <= 0)) return;
       _revision = _network.revision;
       final reads = <Future<void>>[];
       void schedule() {

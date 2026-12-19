@@ -181,7 +181,6 @@ class CinemaMediaTransport {
     return jsonEncode([
       '${router?.networkRevision ?? _network?.revision ?? 0}',
       if (NakuDevice.isTV) CinemaMediaNetwork.instance.revision,
-      if (NakuDevice.isTV) CinemaMediaNetwork.instance.revision,
       uri.toString(),
       {for (final key in keys) key: headers[key]},
     ]);
@@ -609,13 +608,12 @@ class CinemaMediaProbeResult {
   final String reason;
 
   /// The shared bandwidth tier includes cropped movies. Only a measured
-  /// 1920x1080 stream may finish the TV's Full HD race.
+  /// 1920x1080 stream may finish a Full HD race.
   bool get exactFullHD =>
       ok && qualityEvidence == CinemaQualityEvidence.videoHeader &&
       cinemaIsFullHDRaster(width, height);
 
-  bool get matchesFullHD =>
-      NakuDevice.isTV ? exactFullHD : confirmedQualityTier == 1080;
+  bool get matchesFullHD => exactFullHD;
 
   int get confirmedQualityTier {
     final w = width ?? 0, h = height ?? 0;
@@ -878,7 +876,7 @@ class CinemaMediaProbe {
       if (done != null &&
           DateTime.now().difference(done.at) < const Duration(seconds: 12)) {
         final r = done.result;
-        if (r.confirmedQualityTier == 1080 &&
+        if (r.exactFullHD &&
             r.sampleBytes >= 192 * 1024 &&
             (r.mbps ?? 0) >=
                 ((r.bitrate ?? 0) > 0 ? r.bitrate! * 2 / 1000000 : 12)) {
@@ -1123,7 +1121,7 @@ class CinemaMediaProbe {
           evidence = CinemaQualityEvidence.videoHeader;
         }
       }
-      // Only the foreground TV race may donate a socket. Exclude live,
+      // Share a bounded opening read with the matching playback request. Exclude live,
       // encrypted, byte-range and initialization-map resources.
       final donate = tvStartup && quick && reusableVod &&
           sampleResource != null && sampleResource.start == 0 &&
@@ -1508,7 +1506,7 @@ CinemaHlsVariant? cinemaPreferredHlsVariant(
     }
     // Use the advertised size to order probes only. A video header still
     // has to confirm the result before it can win automatic selection.
-    if (fullHD && NakuDevice.isTV && best != null &&
+    if (fullHD && best != null &&
         cinemaIsFullHDRaster(best.width, best.height) != cinemaIsFullHDRaster(w, h)) {
       if (cinemaIsFullHDRaster(w, h)) {
         best = variant;

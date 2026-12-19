@@ -2653,7 +2653,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         widget.offlinePaths == null &&
         !resumeSavedRoute;
     final compareShow = cinemaVarietyCategory(anchor.title.category);
-    if (!initial || offset > 0 || !automaticSelection) {
+    if (!initial || !automaticSelection ||
+        (widget.probeHandoff != null && widget.probeHandoff!.positionSeconds != offset)) {
       widget.probeHandoff?.cancel();
     }
     final raceOrdinary =
@@ -2668,7 +2669,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final measured =
         initial &&
             (offset <= 0 ||
-                !raceOrdinary ||
+                !raceOrdinary || offered?.covers(offset) == true ||
                 !CinemaRouteProbeBatch.isHls(anchor)) &&
             _canReuseMeasurement(offered) &&
             (!_raceFullHD ||
@@ -2852,13 +2853,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     final startup = widget.tvStartup;
-    if (startup != null && initial && NakuDevice.isTV && automaticSelection &&
+    if (startup != null && initial && _raceFullHD && automaticSelection &&
         original == null && !onlyOriginal && !compareShow && _showPlaylist == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD && !_preferences.privateMode &&
         _ordinaryNetworkScoped && startup.matches(anchor, offset, widget.store.sources)) {
       final matches = _catalogue.matching(anchor);
       final ready = startup.measurements(matches, offset);
-      final winner = cinemaTVBestRegularCandidate(matches, ready, playbackRate: _rate);
+      final winner = NakuDevice.isTV
+          ? cinemaTVBestRegularCandidate(matches, ready, playbackRate: _rate)
+          : cinemaFastestFullHD(matches, ready, playbackRate: _rate,
+              supported: (r) => _canReuseMeasurement(r) &&
+                  cinemaSustainableStartup(r, playbackRate: _rate));
       final sample = ready[winner?.key];
       debugPrint('NAKU-TV startup prepared=${ready.length} '
           'ageMs=${startup.elapsed.inMilliseconds} full=${sample?.exactFullHD == true}');
@@ -6332,7 +6337,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           width: playback.width,
           height: playback.height,
           qualityEvidence: CinemaQualityEvidence.videoHeader,
-        ).confirmedQualityTier != 1080) {
+        ).exactFullHD == false) {
       _fail(
         generation,
         '实际画质与实测 1080p 不符，正在查找同集线路。',
@@ -7031,10 +7036,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     // finished. Never cut off a live HD contender for an unverified choice.
     var tvIdleAllowed = false;
     var comparisonReady = false;
-    final comparisonTimer = tv ? Timer(const Duration(milliseconds: 2000), () {
+    final comparisonTimer = Timer(const Duration(milliseconds: 2000), () {
       comparisonReady = true;
       wake();
-    }) : null;
+    });
     final tvIdle = tv ? Timer(const Duration(milliseconds: 4500), () {
       tvIdleAllowed = true;
       wake();
@@ -7051,7 +7056,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               c.source.id != originalCatalogSource.id &&
               cinemaCandidateQuality(c) >= 0 &&
               (cinemaCandidateQuality(c) < 4 ||
-                  NakuDevice.isTV && CinemaRouteProbeBatch.isHls(c) ||
+                  CinemaRouteProbeBatch.isHls(c) ||
                   !cinemaHasMovieVersions(c.title, c.routeIndex)) &&
               !_attempts.contains(c) &&
               !_refusedRoutes.contains(_mediaRouteKey(c)),
@@ -7183,7 +7188,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         // A single hanging provider must not prevent confirmation of another
         // provider's fast prefix. Share the existing read permits and deadline.
         CinemaRouteProbeTarget? verify;
-        if (tv && best == null && !verifying && verified.length < 2) {
+        if (best == null && !verifying && verified.length < 2) {
           for (final target in targets) {
             final result = tested[target.identity] ??
                 target.candidates.map((c) => samples[c.key])
@@ -7248,18 +7253,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             }
             final inherited = verifySample ? null : widget.probeHandoff?.take(
               target,
-              maxWait: tv ? const Duration(milliseconds: 1500) : null,
+              maxWait: const Duration(milliseconds: 1500),
+              position: position,
             );
             if (inherited != null) {
               final result = await inherited;
               if (!current()) throw const FormatException('播放选择已变化');
               if (result != null &&
                   result.confirmedQualityTier > 0 &&
+                  (position == 0 || !target.hls || result.covers(position)) &&
                   _canReuseMeasurement(result)) {
                 return result;
               }
             }
-            final probe = tv && widget.mediaProbe == null
+            final probe = widget.mediaProbe == null && (tv || target.hls)
                 ? (target.hls && !verifySample ? quickTV : fullTV)
                 : _mediaProbe;
             final timeout = verifySample
@@ -7396,7 +7403,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (best != null) return best;
       bool eligible(CinemaMediaProbeResult result) =>
           usable(result) &&
-          (!_requireMeasuredFullHD || result.confirmedQualityTier == 1080);
+          (!_requireMeasuredFullHD || result.exactFullHD);
       return cinemaBestRegularCandidate(
             candidates,
             results: samples,
@@ -7418,7 +7425,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       widget.probeHandoff?.cancel();
       settlement?.cancel();
       tvIdle?.cancel();
-      comparisonTimer?.cancel();
+      comparisonTimer.cancel();
       tvComparisonLimit?.cancel();
       deadline.cancel();
       token.cancel('线路比较结束');
@@ -7456,7 +7463,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       results: measured,
       supported: (result) =>
           _canReuseMeasurement(result) &&
-          (!_requireMeasuredFullHD || result.confirmedQualityTier == 1080) &&
+          (!_requireMeasuredFullHD || result.exactFullHD) &&
           (!NakuDevice.isTV ||
               CinemaTVMediaEnvironment.instance.supports(result)),
     );
