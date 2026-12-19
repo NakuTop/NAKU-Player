@@ -280,6 +280,32 @@ void main() {
     },
   );
 
+  test('simultaneous timeline previews share the first segment transfer', () async {
+    final opened = (await cache.open(
+      url('vod.m3u8'),
+      const {},
+      backgroundPrefetchAllowed: false,
+    ))!;
+    await read(opened.url);
+    gate = Completer<void>();
+    started = Completer<void>();
+    opened.session.backgroundPrefetchAllowed = true;
+    final previews = Future.wait([
+      for (final second in [1, 3, 8])
+        opened.session.previewSegment(Duration(seconds: second), allowFetch: true),
+    ]);
+    try {
+      await started!.future.timeout(const Duration(seconds: 2));
+    } finally {
+      gate!.complete();
+    }
+    final values = await previews;
+    expect(values.map((v) => v?.offset.inSeconds), [1, 3, 8]);
+    expect(values.map((v) => v?.url).toSet(), hasLength(1));
+    expect(hits['/seg.ts'], 1);
+    await opened.session.close();
+  });
+
   test(
     'TV initial prefetch suspension leaves manifest and requested segments available',
     () async {

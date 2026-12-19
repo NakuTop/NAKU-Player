@@ -9,12 +9,12 @@ void main() {
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   tearDown(() => messenger.setMockMethodCallHandler(channel, null));
-  Future<void> send(bool value) async {
+  Future<void> send(bool value, {bool hot = false}) async {
     final complete = Completer<void>();
     messenger.handlePlatformMessage(
       channel.name,
       const StandardMethodCodec().encodeMethodCall(
-        MethodCall('changed', {'lowPowerMode': value}),
+        MethodCall('changed', {'lowPowerMode': value, 'thermalPressure': hot}),
       ),
       (_) => complete.complete(),
     );
@@ -34,6 +34,27 @@ void main() {
       expect(power.lowPowerMode, true);
       await send(false);
       expect(power.lowPowerMode, false);
+    },
+  );
+  test(
+    'thermal pressure is independent and recovers without polling',
+    () async {
+      messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => {'lowPowerMode': false},
+      );
+      final power = MacOSPlaybackPower(channel: channel, supported: true);
+      addTearDown(power.dispose);
+      await power.initialize();
+      var count = 0;
+      power.addListener(() => count++);
+      await send(false, hot: true);
+      await send(false, hot: true);
+      expect(power.thermalPressure, true);
+      expect(power.lowPowerMode, false);
+      await send(false);
+      expect(power.thermalPressure, false);
+      expect(count, 2);
     },
   );
   test('new event cannot be overwritten by delayed startup state', () async {

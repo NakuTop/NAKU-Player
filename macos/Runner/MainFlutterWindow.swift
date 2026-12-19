@@ -442,11 +442,11 @@ class MainFlutterWindow: NakuFullscreenWindow {
   private var miniDiscovery: NakuMiniDiscovery?
   private var desktopControls: NakuDesktopWindowController?
   private var cinemaStartupSound: NakuCinemaStartupSound?
-  private var playbackPowerObserver: NSObjectProtocol?
+  private var playbackPowerObservers: [NSObjectProtocol] = []
 
   deinit {
     miniDiscovery?.stop()
-    if let token = playbackPowerObserver { NotificationCenter.default.removeObserver(token) }
+    for token in playbackPowerObservers { NotificationCenter.default.removeObserver(token) }
     cinemaStartupSound?.stop()
     if let activity = downloadActivity { ProcessInfo.processInfo.endActivity(activity) }
   }
@@ -469,16 +469,24 @@ class MainFlutterWindow: NakuFullscreenWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     let playbackPowerChannel = FlutterMethodChannel(name: "naku/playback-power",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
+    let readPower: () -> [String: Bool] = {
+      let info = ProcessInfo.processInfo
+      let thermal = info.thermalState
+      return ["lowPowerMode": info.isLowPowerModeEnabled,
+              "thermalPressure": thermal == .serious || thermal == .critical]
+    }
     playbackPowerChannel.setMethodCallHandler { call, result in
       if call.method == "state" {
-        result(["lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled])
+        result(readPower())
       } else { result(FlutterMethodNotImplemented) }
     }
-    playbackPowerObserver = NotificationCenter.default.addObserver(
-      forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
-    ) { _ in
-      playbackPowerChannel.invokeMethod("changed", arguments:
-        ["lowPowerMode": ProcessInfo.processInfo.isLowPowerModeEnabled])
+    let powerEvents: [Notification.Name] = [
+      .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification
+    ]
+    playbackPowerObservers = powerEvents.map { name in
+      NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+        playbackPowerChannel.invokeMethod("changed", arguments: readPower())
+      }
     }
     NakuSubtitleTools.register(with: flutterViewController.engine.binaryMessenger)
     if !NakuMiniBundle.isServer {

@@ -89,6 +89,7 @@ import 'package:kazumi/services/video_source/video_source_service.dart';
 import 'package:kazumi/services/video_source/webview_video_source_service.dart';
 
 import 'cinema_models.dart';
+import 'cinema_catalog_work.dart';
 import 'cinema_programme.dart';
 import 'cinema_show_calendar.dart';
 import 'cinema_playback_preferences.dart';
@@ -1526,6 +1527,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       interacting:
           _probingRoutes ||
           playback.pressure.holdPrefetch ||
+          (Platform.isMacOS && MacOSPlaybackPower.instance.thermalPressure) ||
           playback.pauseCache?.conserving == true,
       completed: playback.completed,
       rate: _rate,
@@ -3246,6 +3248,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     super.initState();
     _fullscreen = NakuDevice.isTV;
     if (Platform.isMacOS) {
+      CinemaCatalogWork.instance.enter(this);
       MacOSSystemProxy.changes.addListener(_retryOriginalOnNetworkChange);
     }
     if (Platform.isAndroid) {
@@ -6248,7 +6251,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   void _pauseCachePreferencesChanged() {
     final playback = _playback;
-    if (playback != null) _syncPauseCache(playback);
+    if (playback == null || _closing) return;
+    _syncPauseCache(playback);
+    _syncDesktopAndMobilePrefetch(playback);
   }
 
   void _finishOriginalStartup(_CinemaPlayback playback) {
@@ -8765,6 +8770,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   @override
   void dispose() {
+    if (Platform.isMacOS) CinemaCatalogWork.instance.leave(this);
     _recoveryProbe?.cancel('退出播放');
     widget.probeHandoff?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);

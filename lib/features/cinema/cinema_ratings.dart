@@ -9,6 +9,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 
 import 'cinema_models.dart';
+import 'cinema_catalog_work.dart';
+import 'cinema_imdb_reader.dart';
+import 'cinema_ratings_storage.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_rating_identity_search.dart';
 import 'cinema_rating_lookup.dart';
@@ -247,11 +250,14 @@ class CinemaRatingsRepository {
     Directory? directory,
     RatingsFetch? fetch,
     RatingsCacheWriter? cacheWriter,
-  }) : _directory = directory,
+    bool? useSqlite,
+  }) : _sqlite = cacheWriter == null && (useSqlite ?? (directory == null && Platform.isMacOS)),
+       _directory = directory,
        _rawFetch = fetch ?? fetchOfficial,
        _cacheWriter = cacheWriter;
   static final instance = CinemaRatingsRepository();
   Directory? _directory;
+  final bool _sqlite;
   final RatingsFetch _rawFetch;
   final RatingsCacheWriter? _cacheWriter;
   final _networkWork = _RatingsWorkPool(3);
@@ -259,6 +265,10 @@ class CinemaRatingsRepository {
   final _primaryWork = _RatingsWorkPool(3);
   final _identityWork = _RatingsWorkPool(2);
   final _imdbWork = _RatingsWorkPool(1);
+  final _imdbReader = CinemaImdbReader();
+  Future<ImdbScore?> _lookupImdb(String path, String id) => _imdbWork.run(
+    () => _sqlite ? _imdbReader.read(path, id) : _readImdbInBackground(path, id),
+  );
   final _changes = _RatingsChanges();
   Listenable get changes => _changes;
   int get bindingRevision => _bindingRevision;
@@ -352,10 +362,10 @@ class CinemaRatingsRepository {
   Future<void> restore() => _ready();
   Future<void> _read() async {
     final file = File('${(await _dir).path}/ratings-v1.json');
-    if (!await file.exists()) return;
+    if (!_sqlite && !await file.exists()) return;
     try {
       final path = file.path;
-      final data = await Isolate.run(
+      final data = _sqlite ? await CinemaRatingsStorage.read(path) : await Isolate.run(
         () => jsonDecode(File(path).readAsStringSync()) as Map,
       );
       if (data['version'] != 1 ||
@@ -506,6 +516,7 @@ class CinemaRatingsRepository {
       } else {
         final changed = <String, dynamic>{};
         final retained = <String, List<String>>{};
+        final removed = <String, List<String>>{};
         for (final section in snapshot.keys.where((key) => key != 'version')) {
           final values = snapshot[section] as Map<String, dynamic>;
           final previous = _savedSnapshot[section] as Map? ?? const {};
@@ -514,9 +525,17 @@ class CinemaRatingsRepository {
               if (!identical(previous[entry.key], entry.value))
                 entry.key: entry.value,
           };
-          retained[section] = values.keys.toList();
+          if (_sqlite) {
+            removed[section] = [for (final key in previous.keys) if (!values.containsKey(key)) key as String];
+          } else {
+            retained[section] = values.keys.toList();
+          }
         }
-        if (!await _writeRatingsCachePatchInBackground(
+        if (_sqlite) {
+          if (changed.values.any((v) => (v as Map).isNotEmpty) || removed.values.any((keys) => keys.isNotEmpty)) {
+            await CinemaRatingsStorage.patch(path,changed,removed);
+          }
+        } else if (!await _writeRatingsCachePatchInBackground(
           path,
           changed,
           retained,
@@ -960,6 +979,7 @@ class CinemaRatingsRepository {
       bool current() => _cardConsumers[key]?.any((check) => check()) ?? false;
       Future<CinemaRatings> run() async {
         while (true) {
+          if (CinemaCatalogWork.instance.paused) await CinemaCatalogWork.instance.whenIdle();
           final revision = _bindingRevision;
           if (!current()) throw StateError('Card no longer displayed');
           await _ready();
@@ -1027,8 +1047,10 @@ class CinemaRatingsRepository {
               // Source detail failure must not prevent local/source scores.
             }
           }
+          if (CinemaCatalogWork.instance.paused) await CinemaCatalogWork.instance.whenIdle();
           if (!current()) throw StateError('Card no longer displayed');
           final quick = _primaryWork.run(() async {
+            if (CinemaCatalogWork.instance.paused) await CinemaCatalogWork.instance.whenIdle();
             if (!current()) throw StateError('Card no longer displayed');
             final result = await _loadCard(effective);
             if (revision == _bindingRevision) {
@@ -1227,6 +1249,7 @@ class CinemaRatingsRepository {
               }
             },
           ),
+          pauseDuringPlayback: cardOnly,
         );
         if (identity.wikidataId.isNotEmpty) {
           message = '跨站条目已核对 · 片名、年份及电影／剧集类型一致';
@@ -1784,7 +1807,7 @@ class CinemaRatingsRepository {
     _mappings[_mappingKey(original)] = {
       'at': DateTime.now().toIso8601String(),
       'qid': match.$1.wikidataId,
-      'entity': match.$2,
+      'entity': _sqlite ? CinemaRatingsStorage.identityEntity(match.$2) : match.$2,
     };
     _cacheChanged();
     return match.$1;
@@ -1974,7 +1997,7 @@ class CinemaRatingsRepository {
       _mappings[id] = {
         'at': DateTime.now().toIso8601String(),
         'qid': qid,
-        'entity': entity,
+        'entity': _sqlite ? CinemaRatingsStorage.identityEntity(entity) : entity,
       };
       _cacheChanged();
     }
@@ -2757,7 +2780,7 @@ class CinemaRatingsRepository {
           }
           (double, int)? values;
           try {
-            values = await _imdbWork.run(() => _readImdbInBackground(path, id));
+            values = await _lookupImdb(path, id);
           } catch (_) {
             // One bounded repair for a corrupt/truncated local dataset.
             await (_dataset ??=
@@ -2766,7 +2789,7 @@ class CinemaRatingsRepository {
                     _dataset = null;
                   },
                 ));
-            values = await _imdbWork.run(() => _readImdbInBackground(path, id));
+            values = await _lookupImdb(path, id);
           }
           if (values == null) throw const FormatException('IMDb 数据集暂未收录评分');
           result = CinemaRating(
@@ -2885,26 +2908,12 @@ class CinemaRatingsRepository {
     final temp = File('${file.path}.tmp');
     await temp.writeAsBytes(bytes, flush: true);
     await temp.rename(file.path);
+    _imdbReader.invalidate();
   }
 
   static (double, int)? readImdbRating(String path, String id) {
     final data = utf8.decode(gzip.decode(File(path).readAsBytesSync()));
-    final start = data.indexOf('\n$id\t');
-    if (start < 0) return null;
-    final end = data.indexOf('\n', start + 1);
-    final row = data
-        .substring(start + 1, end < 0 ? data.length : end)
-        .split('\t');
-    final score = double.tryParse(row[1]), count = int.tryParse(row[2]);
-    if (score == null ||
-        !score.isFinite ||
-        score < 0 ||
-        score > 10 ||
-        count == null ||
-        count < 0) {
-      return null;
-    }
-    return (score, count);
+    return CinemaImdbReader.lookup(data, id);
   }
 
   static CinemaRating parseRatingPage(
@@ -3177,21 +3186,31 @@ class _RatingsWorkPool {
   final int limit;
   int _active = 0;
   final _waiting = <Completer<void>>[];
-  Future<T> run<T>(Future<T> Function() operation) async {
-    if (_active >= limit) {
-      final ready = Completer<void>();
-      _waiting.add(ready);
-      await ready.future;
-    } else {
-      _active++;
-    }
-    try {
-      return await operation();
-    } finally {
-      if (_waiting.isNotEmpty) {
-        _waiting.removeAt(0).complete();
+  Future<T> run<T>(
+    Future<T> Function() operation, {
+    bool pauseDuringPlayback = false,
+  }) async {
+    final gate = CinemaCatalogWork.instance;
+    while (true) {
+      if (pauseDuringPlayback && gate.paused) await gate.whenIdle();
+      if (_active >= limit) {
+        final ready = Completer<void>();
+        _waiting.add(ready);
+        await ready.future;
       } else {
-        _active--;
+        _active++;
+      }
+      try {
+        // Playback may have started while queued. Release the slot before
+        // waiting so foreground requests can still acquire the shared pool.
+        if (pauseDuringPlayback && gate.paused) continue;
+        return await operation();
+      } finally {
+        if (_waiting.isNotEmpty) {
+          _waiting.removeAt(0).complete();
+        } else {
+          _active--;
+        }
       }
     }
   }

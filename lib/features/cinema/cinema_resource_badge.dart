@@ -55,6 +55,7 @@ class _CinemaResourceBadgeState extends State<CinemaResourceBadge> {
         known: widget.variants,
         isCurrent: () =>
             mounted &&
+            !(_scroll?.covered ?? false) &&
             identical(
               entry,
               widget.service.entry(widget.title, widget.sources),

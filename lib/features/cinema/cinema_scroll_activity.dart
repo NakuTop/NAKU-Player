@@ -1,19 +1,26 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'cinema_catalog_work.dart';
 
 /// Keeps catalogue enrichment out of drag, momentum and trackpad scroll frames.
 /// This notifier deliberately does not rebuild the scroll view or its children.
 class CinemaScrollActivity extends ValueNotifier<bool> {
-  CinemaScrollActivity() : super(false);
+  CinemaScrollActivity({this.catalog}) : super(catalog?.paused ?? false) {
+    if (value) _idle = Completer<void>();
+    catalog?.addListener(_update);
+  }
+  final CinemaCatalogWork? catalog;
+  bool _scrolling = false;
+  bool get covered => catalog?.paused ?? false;
 
   Timer? _settle;
   Completer<void>? _idle;
 
   void begin() {
     _settle?.cancel();
-    _idle ??= Completer<void>();
-    value = true;
+    _scrolling = true;
+    _update();
   }
 
   void end() {
@@ -24,6 +31,16 @@ class CinemaScrollActivity extends ValueNotifier<bool> {
 
   void reset() {
     _settle?.cancel();
+    _scrolling = false;
+    _update();
+  }
+
+  void _update() {
+    if (_scrolling || covered) {
+      _idle ??= Completer<void>();
+      value = true;
+      return;
+    }
     value = false;
     _idle?.complete();
     _idle = null;
@@ -33,6 +50,7 @@ class CinemaScrollActivity extends ValueNotifier<bool> {
 
   @override
   void dispose() {
+    catalog?.removeListener(_update);
     _settle?.cancel();
     _idle?.complete();
     _idle = null;

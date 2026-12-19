@@ -12,6 +12,7 @@ class MacOSPlaybackPower extends ChangeNotifier {
   final MethodChannel _channel;
   final bool supported;
   bool lowPowerMode = false, _disposed = false;
+  bool thermalPressure = false;
   int _revision = 0;
   Future<void>? _initializing;
 
@@ -38,7 +39,9 @@ class MacOSPlaybackPower extends ChangeNotifier {
   void _apply(Object? value) {
     if (_disposed || value is! Map || value['lowPowerMode'] is! bool) return;
     final next = value['lowPowerMode'] as bool;
-    if (next == lowPowerMode) return;
+    final hot = value['thermalPressure'] == true;
+    if (next == lowPowerMode && hot == thermalPressure) return;
+    thermalPressure = hot;
     lowPowerMode = next;
     notifyListeners();
   }

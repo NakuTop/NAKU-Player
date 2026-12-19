@@ -10,6 +10,7 @@ import 'package:kazumi/services/storage/history_storage_coordinator.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'cinema_models.dart';
+import 'cinema_ratings_storage.dart';
 import 'cinema_download_backup.dart';
 import 'cinema_store.dart';
 import 'cinema_website_store.dart';
@@ -177,7 +178,10 @@ class CinemaLibraryBackup {
     for (final path in auxiliaryPaths) {
       if (path == 'cinema/watch-together-v1.json' && !credentials) continue;
       final file = File('${root.path}/$path');
-      if (await file.exists()) {
+      if (path == 'cinema/ratings/ratings-v1.json' && Platform.isMacOS &&
+          await File(CinemaRatingsStorage.pathFor(file.path)).exists()) {
+        auxiliary[path] = await CinemaRatingsStorage.read(file.path);
+      } else if (await file.exists()) {
         auxiliary[path] = jsonDecode(await file.readAsString());
       }
     }
@@ -336,7 +340,23 @@ class CinemaLibraryBackup {
       await file.parent.create(recursive: true);
       // On a fresh device include all auxiliary preferences. Local user settings
       // win on merge; avoid overwriting a live in-memory theme/catalogue.
-      if (!merge || !await file.exists()) await _atomic(file, entry.value);
+      if (entry.key == 'cinema/ratings/ratings-v1.json' && Platform.isMacOS &&
+          await File(CinemaRatingsStorage.pathFor(file.path)).exists()) {
+        final data = Map<String,dynamic>.from(entry.value as Map);
+        if (merge) {
+          final local = await CinemaRatingsStorage.read(file.path);
+          final incoming = data['bindings'] as Map;
+          // A new installation may already have prefetched automatic scores.
+          // Local corrections win, even if some bindings are imported.
+          data['bindings'] = {...incoming, ...local['bindings'] as Map};
+          for (final key in ['cache','mappings','doubanDetails','doubanSubjects','cards']) {
+            data[key] = {...?data[key] as Map?, ...local[key] as Map};
+          }
+        }
+        await CinemaRatingsStorage.replace(file.path,data);
+      } else if (!merge || !await file.exists()) {
+        await _atomic(file, entry.value);
+      }
     }
     if (merge && data['downloads'] != null) {
       final custom = GStorage.getSetting(SettingsKeys.downloadDirectory).trim();

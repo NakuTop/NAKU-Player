@@ -113,6 +113,20 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
     }
   }
 
+  final _scrollPaint = ValueNotifier<int>(0);
+  final _specialPaint = ValueNotifier<int>(0);
+  bool _hadScroll = false, _hadSpecial = false;
+
+  void _invalidateLayers({bool force = false}) {
+    // Repaint once on transition to empty, then leave that layer cached.
+    final scroll = _scrollDanmakuItems.isNotEmpty;
+    final special = _specialDanmakuItems.isNotEmpty;
+    if (force || scroll || _hadScroll) _scrollPaint.value++;
+    if (force || special || _hadSpecial) _specialPaint.value++;
+    _hadScroll = scroll;
+    _hadSpecial = special;
+  }
+
   int _time = 0;
   void _tick(Duration elapsed) {
     _tickNotifier.value = elapsed.inMicroseconds / 1000 + _lastTick;
@@ -120,6 +134,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
       _time = 0;
       _lazyTick(_tickNotifier.value);
     }
+    _invalidateLayers();
   }
 
   TextPainter get _textPainter => TextPainter(
@@ -140,6 +155,8 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
     _ticker.dispose();
     _clearDanmakus();
     _tickNotifier.dispose();
+    _scrollPaint.dispose();
+    _specialPaint.dispose();
     _optionNotifier.dispose();
     _staticDanmakuItems.dispose();
     super.dispose();
@@ -307,12 +324,10 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
     if (!mounted) return;
     _clearDanmakus();
     if (_ticker.isActive) {
-      // SchedulerBinding.instance.addPostFrameCallback(
-      //   (_) => _ticker.stop(),
-      // );
-    } else {
-      _tickNotifier.refresh();
+      _lastTick = _tickNotifier.value;
+      _ticker.stop();
     }
+    _invalidateLayers(force: true);
   }
 
   /// 更新弹幕设置
@@ -414,7 +429,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
     if (needRestart) {
       _ticker.start();
     } else if (nonOpacityOptionChanged) {
-      _tickNotifier.refresh();
+      _invalidateLayers(force: true);
       _staticDanmakuItems.refresh();
     }
   }
@@ -553,7 +568,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
                           running: _running,
                           tick: _tickNotifier.value,
                           tickReader: () => _tickNotifier.value,
-                          repaint: _tickNotifier,
+                          repaint: _scrollPaint,
                         ),
                       ),
                     ),
@@ -590,7 +605,7 @@ class _DanmakuScreenState<T> extends State<DanmakuScreen<T>>
                           running: _running,
                           tick: _tickNotifier.value,
                           tickReader: () => _tickNotifier.value,
-                          repaint: _tickNotifier,
+                          repaint: _specialPaint,
                         ),
                       ),
                     ),

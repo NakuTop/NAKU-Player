@@ -22,6 +22,9 @@ void main() {
         .widgetList<CustomPaint>(find.byType(CustomPaint))
         .map((widget) => widget.painter)
         .toList();
+    var scrollUpdates = 0, specialUpdates = 0;
+    painters.first!.addListener(() => scrollUpdates++);
+    painters.last!.addListener(() => specialUpdates++);
     final item = controller.scrollDanmaku.single;
     final initialX = item.xPosition;
     await tester.pump(const Duration(microseconds: 8333));
@@ -36,6 +39,8 @@ void main() {
           .map((widget) => widget.painter),
       orderedEquals(painters),
     );
+    expect(scrollUpdates, greaterThan(0));
+    expect(specialUpdates, 0);
     controller.pause();
     final pausedX = item.xPosition;
     await tester.pump(const Duration(milliseconds: 250));

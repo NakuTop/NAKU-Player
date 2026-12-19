@@ -149,23 +149,13 @@ class CinemaCacheSession {
       uncached ??= segment;
     }
     if (uncached == null || !allowFetch || buffering) return null;
-    final key = _pendingKey(
-      cache._key(uncached.uri, headers, uncached.range),
-      _networkRevision,
+    final file = await cache._fetch(
+      this,
+      uncached,
+      byteLimit: 6 * 1024 * 1024,
+      timeout: const Duration(milliseconds: 1250),
     );
-    final pending = cache._pending[key];
-    final file = pending != null
-        ? await pending.timeout(
-            const Duration(milliseconds: 250),
-            onTimeout: () => null,
-          )
-        : await cache._fetch(
-            this,
-            uncached,
-            byteLimit: 6 * 1024 * 1024,
-            timeout: const Duration(milliseconds: 1250),
-          );
-    return closed || file == null
+    return closed || buffering || file == null
         ? null
         : _previewInput(uncached, file, seconds);
   }
@@ -572,13 +562,22 @@ class CinemaMediaCache extends ChangeNotifier {
     final key = _key(segment.uri, session.headers, segment.range);
     final cached = await _cached(key, session, touch: !NakuDevice.isTV);
     if (cached != null) return cached;
+    if (session.closed || session.buffering) return null;
+    final pendingKey = session._pendingKey(key, session._networkRevision);
+    // A read can start while the file lookup is suspended. Join the exact
+    // segment here, before rejecting a preview on the busy transfer count.
+    final pending = _pending[pendingKey];
+    if (timeout != null && pending != null) {
+      return pending.timeout(
+        const Duration(milliseconds: 250),
+        onTimeout: () => null,
+      );
+    }
     if (_background > 0 ||
         _foreground > 0 ||
-        session.closed ||
         !session.backgroundPrefetchAllowed) {
       return null;
     }
-    final pendingKey = session._pendingKey(key, session._networkRevision);
     return _pending.putIfAbsent(pendingKey, () async {
       _background++;
       final token = session._token = CancelToken();

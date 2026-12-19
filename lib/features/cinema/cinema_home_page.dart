@@ -87,6 +87,7 @@ import 'package:kazumi/services/network/proxy_aware_image_cache_manager.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_show_picker.dart';
 import 'cinema_models.dart';
+import 'cinema_catalog_work.dart';
 import 'cinema_follow_resolver.dart';
 import 'cinema_sync_session.dart';
 import 'cinema_sync_sheet.dart';
@@ -306,7 +307,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   Timer? _ratingRefresh;
   int _ratingRevision = 0;
   String? _displayedRatingFingerprint;
-  final _scrollActivity = CinemaScrollActivity();
+  final _scrollActivity = CinemaScrollActivity(catalog: Platform.isMacOS ? CinemaCatalogWork.instance : null);
   bool _ratingsChangedWhileScrolling = false;
   late final _together = widget.watchTogether ?? CinemaWatchTogether.instance;
   StreamSubscription<String>? _togetherNotices;
