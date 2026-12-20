@@ -198,6 +198,36 @@ int? cinemaMatchPlaybackEpisode({
       });
       if (explicit != null) return explicit;
     }
+    if (show.section == CinemaShowSection.main &&
+        (show.issue.isNotEmpty || show.day.isNotEmpty) &&
+        (show.plainBroadcast || show.caption.isEmpty)) {
+      // A route may spell 下 as （下） or include the episode title. Never
+      // match by provider position, relax half boundaries or guess a duplicate.
+      return unique((e) {
+        final other = CinemaShowEpisode.forRoute(target, route, e);
+        return show.compatibleSlot(other) &&
+            show.part == other.part &&
+            (other.plainBroadcast || other.caption.isEmpty) &&
+            (show.issue.isNotEmpty && show.issue == other.issue ||
+                show.day.isNotEmpty && show.day == other.day);
+      });
+    }
+    if (show.section == CinemaShowSection.extra) {
+      // Editions can share a date but have different issue numbers. Also
+      // require the cut name when two clips belong to one bonus episode.
+      return unique((e) {
+        final other = CinemaShowEpisode.forRoute(target, route, e);
+        if (!show.compatibleSlot(other) ||
+            show.part != other.part ||
+            show.caption != other.caption) {
+          return false;
+        }
+        return show.issue.isNotEmpty && show.issue == other.issue ||
+            show.day.isNotEmpty && show.day == other.day ||
+            show.matchingLabel.isNotEmpty &&
+                show.matchingLabel == other.matchingLabel;
+      });
+    }
     if (show.section == CinemaShowSection.pure) {
       return _matchingCuts(current, target, route).firstOrNull;
     }
@@ -453,7 +483,11 @@ class CinemaPlaybackCatalogue {
   final Map<String, String> errors = {};
 
   CinemaSource sourceFor(CinemaTitle title) => _sources[title.sourceId]!;
+  int _episodeRevision = 0;
+  int get episodeRevision => _episodeRevision;
+
   void _updateEpisodeWindow() {
+    _episodeRevision++;
     if (cinemaVarietyCategory(_anchor.category))
       CinemaShowEpisode.classifyUnclearUploads(_loaded.values);
     final next = cinemaEpisodeWindow(_anchor, [

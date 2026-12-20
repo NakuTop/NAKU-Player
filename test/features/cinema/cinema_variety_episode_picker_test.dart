@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_show_picker.dart';
+import 'package:kazumi/features/cinema/cinema_show_calendar.dart';
 import 'package:kazumi/features/cinema/cinema_variety_episode.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
@@ -60,6 +62,265 @@ final catalogue = CinemaPlaybackCatalogue(
   repository: CinemaRepository(),
 );
 void main() {
+  test(
+    'additional bonus, anonymous pure cuts and dated previews retain distinct names',
+    () {
+      final travel = guide('travel', [
+        '260905回顾特辑',
+        '第10期下纯享',
+        '第10期下纯享',
+        '第1期上纯享',
+        '加更第1期',
+        '第1期还有加更',
+        '第1期花絮特辑',
+      ], title: '现在就出发第四季');
+      final clips = CinemaShowGuide().build([travel], source);
+      expect(clips.map((row) => row.displayLabel), [
+        '第1期上 · 纯享',
+        '第10期下 · 纯享 · 片段 1',
+        '第10期下 · 纯享 · 片段 2',
+        '第1期 · 加更版',
+        '第1期 · 还有加更',
+        '第1期 · 花絮特辑',
+        '2026-09-05 · 回顾特辑',
+      ]);
+      expect(cinemaPlayingShowRow(clips, clips[2].candidate), same(clips[2]));
+      final bonusOnly = guide('extraOnly', ['第1期加更版'], title: travel.title);
+      expect(
+        cinemaMatchPlaybackEpisode(
+          current: clips[4].candidate,
+          target: bonusOnly,
+          routeIndex: 0,
+        ),
+        isNull,
+      );
+      expect(
+        cinemaMatchPlaybackEpisode(
+          current: clips[3].candidate,
+          target: bonusOnly,
+          routeIndex: 0,
+        ),
+        0,
+      );
+    },
+  );
+
+  test(
+    'a later side series restarting at issue one cannot displace numbered main broadcasts',
+    () {
+      final one = guide('one', ['第 1 集 第1期：重逢', '真心话第1期'], title: '周末朋友');
+      final two = guide('two', ['第1期'], title: one.title);
+      final three = guide('three', ['20261022第1期'], title: one.title);
+      CinemaShowCalendar.register(one, {
+        'rows': [
+          for (final date in ['20261022', '20261215'])
+            {'issue': 1, 'date': date, 'half': '', 'edition': '正片'},
+        ],
+      });
+      final rows = CinemaShowGuide().build([one, two, three], source);
+      expect(rows.map((r) => r.displayLabel), ['第1期 · 重逢', '第1期 · 真心话']);
+      expect(rows.first.info.section, CinemaShowSection.main);
+      expect(rows.last.info.section, CinemaShowSection.special);
+      expect(rows.first.day, '20261022');
+    },
+  );
+
+  test(
+    'equivalent main halves match without a calendar but conflicting days do not',
+    () {
+      final one = guide('mainA', ['第 12 集 第六期（下）：归来'], title: '远方有你');
+      final two = guide('mainB', ['第6期上', '第6期下', '第6期加更版'], title: one.title);
+      final current = CinemaPlaybackCandidate(
+        title: one,
+        source: source(one),
+        routeIndex: 0,
+        episodeIndex: 0,
+      );
+      expect(
+        cinemaMatchPlaybackEpisode(
+          current: current,
+          target: two,
+          routeIndex: 0,
+        ),
+        1,
+      );
+      final ambiguous = guide('mainC', ['第6期下', '第6期下'], title: one.title);
+      expect(
+        cinemaMatchPlaybackEpisode(
+          current: current,
+          target: ambiguous,
+          routeIndex: 0,
+        ),
+        isNull,
+      );
+      final dated = guide('mainD', ['20260318第6期下'], title: one.title);
+      final next = guide('mainE', ['20260319第6期下'], title: one.title);
+      expect(
+        cinemaMatchPlaybackEpisode(
+          current: CinemaPlaybackCandidate(
+            title: dated,
+            source: source(dated),
+            routeIndex: 0,
+            episodeIndex: 0,
+          ),
+          target: next,
+          routeIndex: 0,
+        ),
+        isNull,
+      );
+    },
+  );
+
+  test('same day and different edition numbers never alias', () {
+    const title = '后会友期';
+    final a = guide('long', [
+      '第 4 集 第3期下：这一刻我等了好久',
+      '第 16 集 第九期（下）',
+      '第 20 集 20261218加更版',
+      '第 21 集 20261218沉浸版上',
+      '261218抢鲜版',
+      '真心话第1期',
+    ], title: title);
+    final b = guide('short', [
+      '第20261210期下',
+      '沉浸版第10期上',
+      '加更版第九期',
+      '抢鲜版第9期',
+    ], title: title);
+    CinemaShowCalendar.register(a, {
+      'rows': [
+        {'issue': 9, 'date': '20261210', 'half': '下', 'edition': '正片'},
+        {'issue': 9, 'date': '20261218', 'half': '', 'edition': '加更'},
+        {'issue': 10, 'date': '20261218', 'half': '上', 'edition': '沉浸'},
+        {'issue': 9, 'date': '20261218', 'half': '', 'edition': '抢鲜'},
+      ],
+    });
+    final items = CinemaShowGuide().build([a, b], source);
+    expect(
+      items.map((e) => e.displayLabel),
+      unorderedEquals([
+        '第3期下 · 这一刻我等了好久',
+        '第9期下',
+        '第9期 · 加更版',
+        '第10期上 · 沉浸版',
+        '第9期 · 抢鲜版',
+        '第1期 · 真心话',
+      ]),
+    );
+    for (final (i, index) in [1, 3, 2, 4].indexed) {
+      final current = CinemaPlaybackCandidate(
+        title: b,
+        source: source(b),
+        routeIndex: 0,
+        episodeIndex: i,
+      );
+      expect(
+        cinemaPlayingShowRow(items, current)!.candidate.episodeIndex,
+        index,
+      );
+      expect(
+        cinemaMatchPlaybackEpisode(current: current, target: a, routeIndex: 0),
+        index,
+      );
+    }
+    expect(items.last.info.section, CinemaShowSection.special);
+    expect(items[1].search, contains('20261210'));
+    expect(items[1].search, contains('第 16 集'));
+  });
+
+  test(
+    'provider sequence numbers, dates, part names and real subtitles stay distinct',
+    () {
+      final a = guide('names', [
+        'EP04 第三期下：初见',
+        '第 26 集 20261112第5期第5期下',
+        '第6期（上）：真心话大冒险',
+        '第7期正片（下）',
+        '第9期加更版：第一次相遇',
+        '第九期加更版：第二次见面',
+        '第8期上纯享·猜谜',
+      ]);
+      final items = CinemaShowGuide().build([a], source);
+      expect(
+        items.map((r) => r.displayLabel),
+        unorderedEquals([
+          '第3期下 · 初见',
+          '第5期下',
+          '第6期上 · 真心话大冒险',
+          '第7期下',
+          '第9期 · 加更版 · 第一次相遇',
+          '第9期 · 加更版 · 第二次见面',
+          '第8期上 · 纯享 · 猜谜',
+        ]),
+      );
+      expect(
+        items.where((r) => r.info.section == CinemaShowSection.main).length,
+        4,
+      );
+      expect(
+        cinemaEpisodeDisplayName(
+          const CinemaEpisode(name: 'EP03 - 新的一天', url: 'x'),
+        ),
+        '第3集 · 新的一天',
+      );
+      expect(
+        cinemaEpisodeDisplayName(
+          const CinemaEpisode(name: '第 27 集', seasonEpisode: 1, url: 'x'),
+        ),
+        '第1集',
+      );
+      expect(
+        cinemaEpisodeDisplayName(const CinemaEpisode(name: '4K 国语', url: 'x')),
+        '4K 国语',
+      );
+    },
+  );
+
+  testWidgets(
+    'Mac picker locates the exact edition after sorting, search and merge',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const title = '一起去旅行第二季';
+      final a = guide('sourceA', [
+        for (var i = 1; i <= 26; i++) '第$i期加更版',
+        '第12期沉浸版',
+      ], title: title);
+      final b = guide('sourceB', ['加更版第十二期'], title: title);
+      final items = CinemaShowGuide().build([a, b], source);
+      final current = CinemaPlaybackCandidate(
+        title: b,
+        source: source(b),
+        routeIndex: 0,
+        episodeIndex: 0,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CinemaShowPicker(
+              current: current,
+              choices: items,
+              reverse: true,
+              select: (_) {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final active = find.widgetWithText(ListTile, '第12期 · 加更版');
+      expect(tester.widget<ListTile>(active).selected, isTrue);
+      expect(active.hitTestable(), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '第十二期 沉浸');
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(ListTile, '第12期 · 沉浸版'), findsOneWidget);
+      expect(active, findsNothing);
+      await tester.tap(find.byTooltip('定位当前集'));
+      await tester.pumpAndSettle();
+      expect(active.hitTestable(), findsOneWidget);
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
   test(
     'a missing main episode cannot match a bonus route or reuse its URL',
     () {

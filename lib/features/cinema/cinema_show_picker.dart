@@ -7,6 +7,19 @@ import 'cinema_playback_candidates.dart';
 import 'cinema_seasons.dart';
 import 'cinema_variety_episode.dart';
 
+final _seriesLabel = RegExp(
+  r'^(?:第\s*(\d{1,4})\s*[集话話]|(?:ep(?:isode)?)[ ._-]*(\d{1,4})(?!\d))(?=$|[\s:：·_-])(?:[\s:：·_-]+(.+))?$',
+  caseSensitive: false,
+);
+
+String cinemaEpisodeDisplayName(CinemaEpisode episode) {
+  final name = episode.name.trim();
+  final match = _seriesLabel.firstMatch(name);
+  if (match == null) return name;
+  final number = episode.seasonEpisode ?? int.parse(match[1] ?? match[2]!);
+  return ['第$number集', ?match[3]].join(' · ');
+}
+
 class CinemaShowChoice {
   CinemaShowChoice(this.candidate) : info = candidate.showEpisode;
   final CinemaPlaybackCandidate candidate;
@@ -14,6 +27,115 @@ class CinemaShowChoice {
   String label = '';
   String broadcastDay = '';
   String broadcastIssue = '';
+  String broadcastPart = '';
+  String _alternateCaption = '';
+  int? _segment;
+  final _alternatives = <String>{};
+  final _aliases = <String>{};
+
+  // Keep every provider's concrete identity when choosing a representative.
+  // A route's array index is never a programme number.
+  void include(CinemaShowChoice other) {
+    if (identical(this, other)) return;
+    _alternatives.add(other.candidate.key);
+    _alternatives.addAll(other._alternatives);
+    _aliases.add(other.info.text);
+    _aliases.addAll(other._aliases);
+    final title = other.caption;
+    if (title.isNotEmpty && _alternateCaption.isEmpty) {
+      _alternateCaption = title;
+    }
+  }
+
+  bool contains(CinemaPlaybackCandidate value) =>
+      candidate.key == value.key || _alternatives.contains(value.key);
+
+  String get issue => broadcastIssue.isEmpty ? info.issue : broadcastIssue;
+  String get day => broadcastDay.isEmpty ? info.day : broadcastDay;
+  String get part => broadcastPart.isEmpty ? info.part : broadcastPart;
+  String get caption => info.caption.isEmpty ? _alternateCaption : info.caption;
+  String get group => info.section == CinemaShowSection.extra
+      ? info.edition
+      : info.section.label;
+  String get dateLabel => day.length == 8
+      ? '${day.substring(0, 4)}-${day.substring(4, 6)}-${day.substring(6)}'
+      : day;
+
+  /// The picker and the player use the same human-readable episode name.
+  /// The source text stays available for matching, searching and downloading.
+  String get displayLabel {
+    final slot = issue.isNotEmpty
+        ? '第$issue期$part'
+        : day.isNotEmpty
+        ? '$dateLabel$part'
+        : '';
+    final edition = switch (info.section) {
+      CinemaShowSection.extra when caption.contains(info.edition) => '',
+      CinemaShowSection.extra =>
+        info.edition == '未标版本' || info.edition.endsWith('版')
+            ? info.edition
+            : '${info.edition}版',
+      CinemaShowSection.special when caption.isEmpty => info.edition,
+      CinemaShowSection.other => '其他版本',
+      CinemaShowSection.pure => '纯享',
+      _ => '',
+    };
+    final text = <String>{
+      if (slot.isNotEmpty) slot,
+      if (edition.isNotEmpty) edition,
+      if (caption.isNotEmpty) caption,
+    };
+    if (text.isEmpty) {
+      text.add(info.normalizedLabel.isEmpty ? '未命名片段' : info.normalizedLabel);
+    }
+    if (_segment != null) text.add('片段 $_segment');
+    return text.join(' · ');
+  }
+
+  late final search = CinemaShowEpisode.searchText(
+    [displayLabel, label, info.text, group, day, ..._aliases].join(' '),
+  ).toLowerCase();
+}
+
+/// Prefer the exact media, then a unique confirmed equivalent. In particular,
+/// two anonymous cuts of the same issue cannot select the first row by name.
+CinemaShowChoice? cinemaPlayingShowRow(
+  List<CinemaShowChoice> choices,
+  CinemaPlaybackCandidate current,
+) {
+  final exact = choices.where((row) => row.contains(current)).firstOrNull;
+  if (exact != null) return exact;
+  final info = current.showEpisode;
+  final compatible = choices.where((row) => row.info.compatibleSlot(info));
+  final url = current.episode.url;
+  if (url.isNotEmpty) {
+    final known = compatible
+        .where((row) => row.candidate.episode.url == url)
+        .singleOrNull;
+    if (known != null) return known;
+  }
+  if (info.section == CinemaShowSection.other || info.edition == '未标版本') {
+    return null;
+  }
+  return compatible.where((row) {
+    if (row.part != info.part) return false;
+    if (info.section == CinemaShowSection.pure) return row.info.sameClip(info);
+    if (info.section == CinemaShowSection.special ||
+        info.section == CinemaShowSection.extra &&
+            row.caption != info.caption) {
+      return info.matchingLabel == row.info.matchingLabel;
+    }
+    if (row.day.isNotEmpty && info.day.isNotEmpty && row.day != info.day) {
+      return false;
+    }
+    if (row.issue.isNotEmpty &&
+        info.issue.isNotEmpty &&
+        row.issue != info.issue) {
+      return false;
+    }
+    return row.issue.isNotEmpty && row.issue == info.issue ||
+        row.day.isNotEmpty && row.day == info.day;
+  }).singleOrNull;
 }
 
 String? cinemaLatestSourceMain(List<CinemaShowChoice> rows) {
@@ -56,7 +178,12 @@ class CinemaShowPlaylist {
     CinemaShowChoice selected,
   ) {
     final section = List<CinemaShowChoice>.unmodifiable(
-      choices.where((row) => row.info.section == selected.info.section),
+      choices.where(
+        (row) =>
+            row.info.section == selected.info.section &&
+            (defaultTargetPlatform != TargetPlatform.macOS ||
+                row.group == selected.group),
+      ),
     );
     return CinemaShowPlaylist._(section, section.indexOf(selected));
   }
@@ -68,13 +195,7 @@ class CinemaShowPlaylist {
     final selected = CinemaShowChoice(current);
     final matches = <(String, int), int?>{};
     final row =
-        guide
-            .where(
-              (row) =>
-                  row.candidate.key == current.key &&
-                  row.info.compatibleSlot(selected.info),
-            )
-            .firstOrNull ??
+        cinemaPlayingShowRow(guide, current) ??
         guide.where((row) {
           if (row.info.section != selected.info.section) return false;
           final c = row.candidate;
@@ -112,7 +233,8 @@ class CinemaShowPlaylist {
 
   final List<CinemaShowChoice> _rows;
   final int _index;
-  CinemaPlaybackCandidate get current => _rows[_index].candidate;
+  CinemaShowChoice get selected => _rows[_index];
+  CinemaPlaybackCandidate get current => selected.candidate;
   List<CinemaShowChoice> get rows => _rows;
   int get selectedIndex => _index;
   CinemaShowSection get section => _rows[_index].info.section;
@@ -216,10 +338,15 @@ class CinemaShowGuide {
       row.broadcastIssue = issue;
       row.broadcastDay = day;
       final unnamed = day.isEmpty && issue.isEmpty;
-      final label = x.section == CinemaShowSection.other || x.edition == '未标版本'
+      final label =
+          x.section == CinemaShowSection.other ||
+              x.edition == '未标版本' ||
+              unnamed && x.section == CinemaShowSection.extra
           ? row.candidate.episode.url
           : unnamed || x.section == CinemaShowSection.special
           ? x.matchingLabel
+          : x.section == CinemaShowSection.extra
+          ? x.caption
           : '';
       final key = (
         x.edition,
@@ -236,7 +363,10 @@ class CinemaShowGuide {
           (old.info.day.isEmpty && x.day.isNotEmpty && x.issue.isNotEmpty)) {
         if (x.section == CinemaShowSection.main && issue.isNotEmpty)
           row.label = '第$issue期${x.part}';
+        if (old != null) row.include(old);
         unique[key] = row;
+      } else {
+        old.include(row);
       }
     }
     int half(String part) => const ['', '上', '中', '下'].indexOf(part);
@@ -337,13 +467,16 @@ class CinemaShowGuide {
           final old = named[k];
           if (old == null ||
               cinemaIsSeasonProjection(old.candidate.title) &&
-                  !cinemaIsSeasonProjection(e.candidate.title))
+                  !cinemaIsSeasonProjection(e.candidate.title)) {
+            if (old != null) e.include(old);
             named[k] = e;
+          } else {
+            old.include(e);
+          }
         }
       }
-      final ordered = named.entries.toList()
-        ..sort((a, b) => a.value.info.day.compareTo(b.value.info.day));
-      for (final entry in ordered) {
+      final pure = <CinemaShowChoice>[];
+      for (final entry in named.entries) {
         final e = entry.value, x = e.info, ns = issues[entry.key];
         final n = ns?.length == 1 ? ns!.single : x.issue;
         final p = parts[x.pureKey];
@@ -352,12 +485,15 @@ class CinemaShowGuide {
             : p?.length == 1
             ? p!.single
             : '';
+        e.broadcastPart = half;
+        e.broadcastIssue = n;
+        e.broadcastDay = x.day;
         e.label = [
           if (n.isNotEmpty) '第$n期$half',
           if (x.day.isNotEmpty) n.isEmpty ? '${x.day}$half' : x.day,
           x.clip,
         ].join(' · ');
-        result.add(e);
+        pure.add(e);
       }
       final anonymous = <String, List<CinemaShowChoice>>{};
       for (final g in lists) {
@@ -379,20 +515,35 @@ class CinemaShowGuide {
         }
       }
       for (final options in anonymous.values) {
-        result.addAll(options);
+        pure.addAll(options);
       }
+      // Preserve provider order within each cut, including anonymous clips.
+      final ordered = pure.indexed.toList()
+        ..sort((a, b) {
+          final x = a.$2, y = b.$2;
+          final issue = (int.tryParse(x.issue) ?? 10000).compareTo(
+            int.tryParse(y.issue) ?? 10000,
+          );
+          if (issue != 0) return issue;
+          if (x.issue.isEmpty && x.day != y.day) return x.day.compareTo(y.day);
+          const parts = ['', '上', '中', '下'];
+          final part = parts.indexOf(x.part).compareTo(parts.indexOf(y.part));
+          return part != 0 ? part : a.$1.compareTo(b.$1);
+        });
+      result.addAll(ordered.map((e) => e.$2));
     }
     final counts = <String, int>{}, seen = <String, int>{};
     for (final row in result) {
       if (row.label.isEmpty) row.label = row.info.text;
-      final key = '${row.info.section}/${row.label}';
+      final key = '${row.info.section}/${row.displayLabel}';
       counts[key] = (counts[key] ?? 0) + 1;
     }
     for (final row in result) {
-      final key = '${row.info.section}/${row.label}';
+      final key = '${row.info.section}/${row.displayLabel}';
       if (counts[key]! > 1) {
         final i = (seen[key] ?? 0) + 1;
         seen[key] = i;
+        row._segment = i;
         row.label += ' · 片段 $i';
       }
     }
@@ -407,6 +558,8 @@ class CinemaShowPicker extends StatefulWidget {
     required this.select,
     this.reverse = false,
     this.current,
+    this.playingLabel,
+    this.headerBuilder,
     this.initialSection = CinemaShowSection.main,
     this.onSectionChanged,
   });
@@ -414,6 +567,8 @@ class CinemaShowPicker extends StatefulWidget {
   final ValueChanged<CinemaShowPlaylist> select;
   final bool reverse;
   final CinemaPlaybackCandidate? current;
+  final String? playingLabel;
+  final Widget Function(int visibleCount)? headerBuilder;
   final CinemaShowSection initialSection;
   final ValueChanged<CinemaShowSection?>? onSectionChanged;
   @override
@@ -421,18 +576,70 @@ class CinemaShowPicker extends StatefulWidget {
 }
 
 class _CinemaShowPickerState extends State<CinemaShowPicker> {
-  late CinemaShowSection? _section = widget.initialSection;
+  bool get _mac => defaultTargetPlatform == TargetPlatform.macOS;
+  late CinemaShowSection? _section;
+  String? _group;
+  bool _locateOnOpen = false;
+
+  CinemaShowChoice? get _playing => widget.current == null
+      ? null
+      : cinemaPlayingShowRow(widget.choices, widget.current!);
+
+  @override
+  void initState() {
+    super.initState();
+    _followPlayback();
+  }
+
+  @override
+  void didUpdateWidget(CinemaShowPicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_mac || widget.current == null || _query.isNotEmpty) return;
+    if (widget.current!.key != oldWidget.current?.key) {
+      _followPlayback();
+    } else if (!identical(widget.choices, oldWidget.choices)) {
+      // A late calendar can classify a provisional entry while the panel
+      // stays open. Don't move someone browsing a different tab.
+      final old = cinemaPlayingShowRow(oldWidget.choices, widget.current!);
+      final next = _playing;
+      if (next != null &&
+          (_locateOnOpen ||
+              old?.info.section == _section &&
+                  old?.group == _group &&
+                  old?.group != next.group)) {
+        _followPlayback();
+      }
+    }
+  }
+
+  void _followPlayback() {
+    final current = _mac ? _playing : null;
+    _section = current?.info.section ?? widget.initialSection;
+    _group = current?.group;
+    _locateOnOpen = _mac && widget.current != null;
+  }
+
+  String? get _filterGroup {
+    if (!_mac || _section != CinemaShowSection.extra) return null;
+    final editions = widget.choices.where(
+      (row) => row.info.section == _section,
+    );
+    return editions.any((row) => row.group == _group)
+        ? _group
+        : editions.firstOrNull?.group;
+  }
+
   String _query = '';
   final _input = TextEditingController();
   final _scroll = ScrollController();
   List<Key> _visibleKeys = const [];
-  (CinemaShowSection?, String, bool, double)? _visibleFilter;
+  (CinemaShowSection?, String?, String, bool, double)? _visibleFilter;
   double _rowHeight = 48;
 
   // Sources arrive independently. Anchor to a broadcast, not a route URL or
   // a list index, so an earlier issue appearing does not move the TV cursor.
   void _preserveViewport(List<Key> keys, Map<Key, int> positions, String q) {
-    final filter = (_section, q, widget.reverse, _rowHeight);
+    final filter = (_section, _filterGroup, q, widget.reverse, _rowHeight);
     final previous = _visibleKeys;
     final unchanged = filter == _visibleFilter;
     _visibleFilter = filter;
@@ -464,18 +671,10 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
     super.dispose();
   }
 
-  bool _isCurrent(CinemaShowChoice row) {
-    final c = widget.current;
-    if (c == null) return false;
-    final selected = c.showEpisode;
-    return row.info.compatibleSlot(selected) &&
-        (row.candidate.key == c.key ||
-            row.candidate.episode.url == c.episode.url ||
-            row.info.sameClip(selected));
-  }
-
-  void _setSection(CinemaShowSection? section) {
+  void _setSection(CinemaShowSection? section, [String? group]) {
     _section = section;
+    _group = group;
+    _locateOnOpen = false;
     widget.onSectionChanged?.call(section);
   }
 
@@ -483,28 +682,42 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
     _input.clear();
     setState(() {
       _query = '';
-      _setSection(row.info.section);
+      _setSection(row.info.section, row.group);
+      _locateOnOpen = true;
     });
+  }
+
+  void _showSelected(int index) {
+    if (index < 0 || !_locateOnOpen) return;
+    _locateOnOpen = false;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_scroll.hasClients) return;
-      final group = widget.choices
-          .where((c) => c.info.section == row.info.section)
-          .toList();
-      final i = group.indexOf(row);
-      if (i < 0) return;
-      _scroll.jumpTo(
-        ((widget.reverse ? group.length - 1 - i : i) * _rowHeight).clamp(
-          0.0,
-          _scroll.position.maxScrollExtent,
-        ),
-      );
-      Scrollable.ensureVisible(context);
+      final pos = _scroll.position;
+      final center = (index + .5) * _rowHeight - pos.viewportDimension / 2;
+      _scroll.jumpTo(center.clamp(0.0, pos.maxScrollExtent));
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final type = _section;
+    final group = _filterGroup;
+    final current = _playing;
+    final editions = <String>{
+      for (final row in widget.choices)
+        if (row.info.section == CinemaShowSection.extra) row.group,
+    };
+    final ordered = <String>{
+      for (final key in ['加更', '沉浸', '抢鲜'])
+        if (editions.contains(key)) key,
+      ...editions.where((key) => key != '未标版本'),
+      if (editions.contains('未标版本')) '未标版本',
+    };
+    String label(CinemaShowChoice row) => !_mac
+        ? row.label
+        : identical(row, current) && widget.playingLabel != null
+        ? widget.playingLabel!
+        : row.displayLabel;
     final available = {
       widget.initialSection,
       ?type,
@@ -515,10 +728,15 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
     // Typing searches every section, including clips outside the current tab.
     final matches = widget.choices.where((c) {
       if (type != null && c.info.section != type) return false;
+      if (group != null && c.group != group) return false;
       if (q.isEmpty) return true;
-      final haystack = CinemaShowEpisode.searchText(
-        '${c.label} ${c.info.text} ${c.info.section.label}',
-      ).toLowerCase();
+      final haystack = _mac
+          ? identical(c, current) && widget.playingLabel != null
+                ? '${c.search} ${CinemaShowEpisode.searchText(widget.playingLabel!).toLowerCase()}'
+                : c.search
+          : CinemaShowEpisode.searchText(
+              '${c.label} ${c.info.text} ${c.info.section.label}',
+            ).toLowerCase();
       return terms.every(haystack.contains);
     });
     final rows = (widget.reverse ? matches.toList().reversed : matches)
@@ -533,19 +751,23 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
           row.info.section,
           row.info.edition,
           row.info.part,
-          row.label,
+          _mac ? row.displayLabel : row.label,
         )),
     ];
     final positions = {for (final (i, key) in keys.indexed) key: i};
     _preserveViewport(keys, positions, q);
-    final current = widget.current == null
-        ? null
-        : widget.choices.where(_isCurrent).firstOrNull;
+    if (current != null && _locateOnOpen) {
+      _showSelected(rows.indexOf(current));
+    }
     return SizedBox(
       width: double.infinity,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (widget.headerBuilder case final header?) ...[
+            header(rows.length),
+            const SizedBox(height: 20),
+          ],
           TextField(
             controller: _input,
             decoration: InputDecoration(
@@ -573,7 +795,15 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
                 onSelected: (_) => setState(() => _setSection(null)),
               ),
               for (final s in CinemaShowSection.values)
-                if (available.contains(s))
+                if (_mac && s == CinemaShowSection.extra && ordered.isNotEmpty)
+                  for (final edition in ordered)
+                    ChoiceChip(
+                      label: Text(edition),
+                      selected: type == s && group == edition,
+                      onSelected: (_) =>
+                          setState(() => _setSection(s, edition)),
+                    )
+                else if (available.contains(s))
                   ChoiceChip(
                     label: Text(s.label),
                     selected: type == s,
@@ -594,7 +824,7 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
               child: Material(
                 type: MaterialType.transparency,
                 child: ListView.builder(
-                  key: ValueKey((type, q)),
+                  key: ValueKey((type, group, q)),
                   controller: _scroll,
                   primary: false,
                   itemExtent: _rowHeight,
@@ -603,11 +833,42 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
                   itemBuilder: (_, i) => ListTile(
                     key: keys[i],
                     selected: identical(rows[i], current),
-                    title: Text(
-                      rows[i].label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    selectedTileColor: _mac
+                        ? Theme.of(
+                            context,
+                          ).colorScheme.primary.withValues(alpha: .12)
+                        : null,
+                    shape: _mac
+                        ? RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                          )
+                        : null,
+                    title: _mac
+                        ? Tooltip(
+                            message: [
+                              label(rows[i]),
+                              if (rows[i].issue.isNotEmpty &&
+                                  rows[i].day.isNotEmpty)
+                                rows[i].dateLabel,
+                            ].join(' · '),
+                            child: Text(
+                              label(rows[i]),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          )
+                        : Text(
+                            rows[i].label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                    trailing: _mac && identical(rows[i], current)
+                        ? const Icon(
+                            Icons.graphic_eq_rounded,
+                            size: 18,
+                            semanticLabel: '正在播放',
+                          )
+                        : null,
                     onTap: () => widget.select(
                       CinemaShowPlaylist.select(widget.choices, rows[i]),
                     ),

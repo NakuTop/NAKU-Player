@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show listEquals, setEquals;
 
 import 'cinema_media_identity.dart';
@@ -52,6 +54,8 @@ class CinemaShowCalendar {
 
   int revision = 0;
   static int _generation = 0;
+  static final _updates = StreamController<CinemaShowCalendar>.broadcast();
+  static Stream<CinemaShowCalendar> get updates => _updates.stream;
   static final _calendars = <(String, String), CinemaShowCalendar>{};
   static final _durations = <String, double>{};
   static (String, String) key(CinemaTitle title) => (
@@ -132,6 +136,7 @@ class CinemaShowCalendar {
       partial,
       completeDays,
     )..revision = ++_generation;
+    _updates.add(_calendars[k]!);
   }
 
   void recordDuration(String url, double seconds) {
@@ -139,6 +144,31 @@ class CinemaShowCalendar {
     if (_durations.length >= 2048) _durations.remove(_durations.keys.first);
     _durations[url] = seconds;
     revision = ++_generation;
+    _updates.add(this);
+  }
+
+  /// Editions have independent issue numbers. On the same day the main
+  /// programme, its extended version and a bonus can all refer to different
+  /// issues. Only an unambiguous match in the requested edition supplies data.
+  CinemaBroadcastMatch? resolveEdition(
+    String edition,
+    String day,
+    String issue,
+    String part,
+  ) {
+    if (day.isEmpty && issue.isEmpty) return null;
+    final slot = slots
+        .where(
+          (s) =>
+              (s.edition == edition || s.edition == '$edition版') &&
+              s.part == part &&
+              (day.isEmpty || s.day == day) &&
+              (issue.isEmpty || s.issue == issue),
+        )
+        .singleOrNull;
+    return slot == null
+        ? null
+        : (slot: slot, section: edition, needsDuration: false);
   }
 
   CinemaBroadcastMatch? resolve(
@@ -186,6 +216,19 @@ class CinemaShowCalendar {
       section: section,
       needsDuration: possible.any((s) => s.seconds > 0),
     );
+    // A side programme may restart numbering on a later date. Independently
+    // corroborated whole episodes can retain their number, never a guessed
+    // date. Split episodes and duplicates still need disambiguation.
+    if (!duplicate &&
+        corroborated &&
+        day.isEmpty &&
+        issue.isNotEmpty &&
+        part.isEmpty &&
+        main.length > 1 &&
+        main.every((s) => s.part.isEmpty)) {
+      final hit = timed();
+      return hit == null ? null : verified(hit);
+    }
     if (duplicate ||
         main.isNotEmpty &&
             part.isNotEmpty &&

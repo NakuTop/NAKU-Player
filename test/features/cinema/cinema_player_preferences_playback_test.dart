@@ -42,6 +42,7 @@ import 'package:kazumi/features/cinema/cinema_ratings.dart';
 import 'package:kazumi/features/cinema/cinema_ratings_panel.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_show_picker.dart';
+import 'package:kazumi/features/cinema/cinema_show_calendar.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/cinema_watch_together.dart';
 import 'package:kazumi/features/cinema/cinema_video_gestures.dart';
@@ -4368,6 +4369,329 @@ void main() {
     await tester.pumpAndSettle();
     expect(backends.last, same(secondPart));
     expect(find.byType(CloseButton), findsNothing);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets(
+    'Mac live episode name, selected row, visible count and raw date search agree',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final show = CinemaTitle(
+        id: _title.id,
+        sourceId: _source.id,
+        title: '后会友期',
+        category: '大陆综艺',
+        year: '2026',
+        routes: [
+          const CinemaRoute(
+            name: 'date',
+            episodes: [
+              CinemaEpisode(
+                name: '第20261217期下',
+                url: 'https://fixture.invalid/actual.mp4',
+              ),
+              CinemaEpisode(
+                name: '20261218沉浸版下',
+                url: 'https://fixture.invalid/extra.mp4',
+              ),
+            ],
+          ),
+          CinemaRoute(
+            name: 'numbers',
+            episodes: [
+              for (var n = 1; n <= 10; n++)
+                for (final part in n < 3 ? [''] : ['上', '下'])
+                  CinemaEpisode(
+                    name: '第$n期$part',
+                    url:
+                        'https://fixture.invalid/$n-${part == '上' ? 'up' : 'other'}.mp4',
+                  ),
+            ],
+          ),
+        ],
+      );
+      CinemaShowCalendar.register(show, {
+        'rows': [
+          for (final part in ['上', '下'])
+            {'issue': 10, 'date': '20261217', 'half': part, 'edition': '正片'},
+          {'issue': 10, 'date': '20261218', 'half': '下', 'edition': '沉浸'},
+        ],
+      });
+      await mount(tester, {}, selectedTitle: show, renderToolbar: true);
+      String? text(String key) =>
+          tester.widget<Text>(find.byKey(ValueKey(key))).data;
+      expect(backends.single.opened!.uri, endsWith('actual.mp4'));
+      expect(text('mac-now-playing'), '后会友期 · 第10期下');
+      await tester.tap(find.byTooltip('选集'));
+      await tester.pumpAndSettle();
+      expect(text('playlist-visible-count'), '18 项');
+      final selected = find.widgetWithText(ListTile, '第10期下');
+      expect(selected.hitTestable(), findsOneWidget);
+      expect(tester.widget<ListTile>(selected).selected, isTrue);
+      await tester.tap(find.widgetWithText(ChoiceChip, '沉浸'));
+      await tester.pumpAndSettle();
+      expect(text('playlist-visible-count'), '1 项');
+      expect(find.widgetWithText(ListTile, '第10期下 · 沉浸版'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '第20261217期下');
+      await tester.pumpAndSettle();
+      expect(text('playlist-visible-count'), '1 项');
+      expect(tester.widget<ListTile>(selected).selected, isTrue);
+      await tester.tap(find.byType(CloseButton).last);
+      await tester.pumpAndSettle();
+      expect(backends.length, 1);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
+  testWidgets(
+    'Mac late calendar updates a narrow title, the open picker and navigation',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final show = CinemaTitle(
+        id: _title.id,
+        sourceId: _source.id,
+        title: '名字很长的周末户外旅行节目第十一季',
+        category: '综艺',
+        routes: const [
+          CinemaRoute(
+            name: 'A',
+            episodes: [
+              CinemaEpisode(
+                name: '第20261218期',
+                url: 'https://fixture.invalid/dated.mp4',
+              ),
+              CinemaEpisode(
+                name: '第10期加更版',
+                url: 'https://fixture.invalid/nextbonus.mp4',
+              ),
+              CinemaEpisode(
+                name: '第11期下',
+                url: 'https://fixture.invalid/nextmain.mp4',
+              ),
+            ],
+          ),
+        ],
+      );
+      await mount(
+        tester,
+        {},
+        viewport: const Size(440, 820),
+        selectedTitle: show,
+        renderToolbar: true,
+      );
+      await tester.tap(find.byTooltip('选集'));
+      await tester.pumpAndSettle();
+      CinemaShowCalendar.register(show, {
+        'rows': [
+          {
+            'issue': 9,
+            'date': '20261218',
+            'half': '',
+            'edition': '加更',
+            'seconds': 2400,
+          },
+          {
+            'issue': 10,
+            'date': '20261225',
+            'half': '',
+            'edition': '加更',
+            'seconds': 2340,
+          },
+          {
+            'issue': 11,
+            'date': '20261224',
+            'half': '下',
+            'edition': '正片',
+            'seconds': 4000,
+          },
+        ],
+      });
+      CinemaShowCalendar.of(show)!
+          .recordDuration(show.routes.first.episodes.first.url, 2400);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '加更'))
+            .selected,
+        isTrue,
+      );
+      expect(
+        tester
+            .widget<ListTile>(find.widgetWithText(ListTile, '第9期 · 加更版'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.byType(CloseButton).last);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('mac-now-playing'))).data,
+        '第9期 · 加更版',
+      );
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, endsWith('nextbonus.mp4'));
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
+  testWidgets(
+    'Mac heading and selection follow actual broadcast through route switches and autoplay',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final show = CinemaTitle(
+        id: _title.id,
+        sourceId: _source.id,
+        title: '旅行节目第六季',
+        category: '大陆综艺',
+        routes: const [
+          CinemaRoute(
+            name: 'A',
+            episodes: [
+              CinemaEpisode(
+                name: '第 15 集 第9期上：重逢',
+                url: 'https://fixture.invalid/a-up.mp4',
+              ),
+              CinemaEpisode(
+                name: '第 16 集 第九期（下）：回到海边',
+                url: 'https://fixture.invalid/a-down.mp4',
+              ),
+              CinemaEpisode(
+                name: '第 17 集 第10期上',
+                url: 'https://fixture.invalid/a-next.mp4',
+              ),
+            ],
+          ),
+          CinemaRoute(
+            name: 'B',
+            episodes: [
+              CinemaEpisode(
+                name: '第20261210期下',
+                url: 'https://fixture.invalid/b-down.mp4',
+              ),
+              CinemaEpisode(
+                name: '第9期加更',
+                url: 'https://fixture.invalid/b-extra.mp4',
+              ),
+              CinemaEpisode(
+                name: '第20261210期上',
+                url: 'https://fixture.invalid/b-up.mp4',
+              ),
+              CinemaEpisode(
+                name: '第10期上',
+                url: 'https://fixture.invalid/b-next.mp4',
+              ),
+            ],
+          ),
+        ],
+      );
+      CinemaShowCalendar.register(show, {
+        'rows': [
+          for (final part in ['上', '下'])
+            {'issue': 9, 'date': '20261210', 'half': part, 'edition': '正片'},
+          {'issue': 10, 'date': '20261217', 'half': '上', 'edition': '正片'},
+        ],
+      });
+      await mount(
+        tester,
+        {'autoPlayNext': true},
+        selectedTitle: show,
+        renderToolbar: true,
+      );
+      String? heading() => tester
+          .widget<Text>(find.byKey(const ValueKey('mac-now-playing')))
+          .data;
+      expect(heading(), '旅行节目第六季 · 第9期上 · 重逢');
+      await tester.tap(find.byTooltip('下一集'));
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, endsWith('/a-down.mp4'));
+      expect(heading(), '旅行节目第六季 · 第9期下 · 回到海边');
+      await tester.tap(find.byTooltip('片源'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('playback-route:${show.key}:1')));
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, endsWith('/b-down.mp4'));
+      expect(heading(), '旅行节目第六季 · 第9期下 · 回到海边');
+      await tester.tap(find.byTooltip('选集'));
+      await tester.pumpAndSettle();
+      final selected = find.widgetWithText(ListTile, '第9期下 · 回到海边');
+      expect(tester.widget<ListTile>(selected).selected, isTrue);
+      final count = backends.length;
+      await tester.tap(selected);
+      await tester.pumpAndSettle();
+      expect(backends.length, count);
+      backends.last.complete();
+      await tester.pumpAndSettle();
+      expect(backends.last.opened!.uri, endsWith('/b-next.mp4'));
+      expect(heading(), '旅行节目第六季 · 第10期上');
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
+  testWidgets('Mac bonus autoplay stays within the playing edition', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final show = CinemaTitle(
+      id: _title.id,
+      sourceId: _source.id,
+      title: '郊游实录',
+      category: '综艺',
+      routes: const [
+        CinemaRoute(
+          name: 'mp4',
+          episodes: [
+            CinemaEpisode(name: '第1期', url: 'https://fixture.invalid/main.mp4'),
+            CinemaEpisode(
+              name: '加更版第1期',
+              url: 'https://fixture.invalid/plus.mp4',
+            ),
+            CinemaEpisode(
+              name: '沉浸版第1期',
+              url: 'https://fixture.invalid/long.mp4',
+            ),
+            CinemaEpisode(
+              name: '抢鲜版第1期',
+              url: 'https://fixture.invalid/short.mp4',
+            ),
+            CinemaEpisode(
+              name: '沉浸版第2期',
+              url: 'https://fixture.invalid/next.mp4',
+            ),
+          ],
+        ),
+      ],
+    );
+    await mount(
+      tester,
+      {'autoPlayNext': true},
+      selectedTitle: show,
+      renderToolbar: true,
+      initialEpisode: 2,
+    );
+    await tester.tap(find.byTooltip('选集'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<ChoiceChip>(find.widgetWithText(ChoiceChip, '沉浸')).selected,
+      isTrue,
+    );
+    expect(find.widgetWithText(ListTile, '第1期 · 抢鲜版'), findsNothing);
+    await tester.tap(find.byType(CloseButton).last);
+    await tester.pumpAndSettle();
+    backends.last.complete();
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/next.mp4'));
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('mac-now-playing'))).data,
+      '郊游实录 · 第2期 · 沉浸版',
+    );
     await unmount(tester);
     debugDefaultTargetPlatformOverride = null;
   });

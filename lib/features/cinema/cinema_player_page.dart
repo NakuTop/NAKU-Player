@@ -113,6 +113,7 @@ import 'cinema_catalog_categories.dart';
 import 'cinema_aggregate_catalog.dart'
     show CinemaAggregateKind, cinemaMatchesAggregateKind;
 import 'cinema_show_picker.dart';
+import 'cinema_seasons.dart' show cinemaVarietyEdition;
 import 'cinema_variety_episode.dart';
 import 'cinema_repository.dart';
 import 'cinema_store.dart';
@@ -779,7 +780,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             (tv?.supportsSubtitleTrack(t) ?? true),
       ),
     ];
-    final playlist = _showPlaylist;
+    final playlist = _playOrder;
     final episodes = playlist == null
         ? [for (final e in _route!.episodes) e.name]
         : [
@@ -3190,7 +3191,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   CinemaPlaybackCandidate? _adjacentEpisode(int step) {
     final current = _selection;
     if (_requiresEpisodeSelection || current == null) return null;
-    final playlist = _showPlaylist;
+    final playlist = _playOrder;
     if (playlist != null) return playlist.step(step)?.current;
     if (cinemaHasMovieVersions(_title, _routeIndex)) return null;
     CinemaPlaybackCandidate at(CinemaPlaybackCandidate source, int index) =>
@@ -3288,6 +3289,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _superResolution = _preferences.superResolution;
     _reverseEpisodes = widget.store.extras['reverseEpisodes'] == true;
     _manualRouteSelection = widget.manualRouteSelection;
+    // Resume and downloaded media can bypass the online route race.
+    if (_usesMacDesktopPlayer && cinemaVarietyCategory(widget.title.category)) {
+      CinemaProgramme.instance.restore(widget.title);
+      _programmeRevision = CinemaShowCalendar.of(widget.title)?.revision ?? 0;
+      _programmeUpdates = CinemaShowCalendar.updates.listen((calendar) {
+        if (!mounted || _closing || _programmeRevision == calendar.revision ||
+            !identical(calendar, CinemaShowCalendar.of(_title)) &&
+                !identical(calendar, CinemaShowCalendar.of(widget.title))) {
+          return;
+        }
+        // A calendar or a duration may arrive after the first frame. Refresh
+        // the header and any open picker together, without reopening media.
+        setState(() => _programmeRevision = calendar.revision);
+      });
+    }
     _autoBestRoute =
         _source.id != cinemaNASSource.id &&
         !_manualRouteSelection &&
@@ -7969,7 +7985,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         ).mayWarmNext(playback.position, playback.player.state.buffer)) {
       return;
     }
-    final playlist = _showPlaylist;
+    final playlist = _playOrder;
     final CinemaEpisode episode;
     if (playlist == null) {
       if (_episodeIndex + 1 >= _route!.episodes.length) return;
@@ -8377,7 +8393,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         source: _source,
         routeIndex: _routeIndex,
         episodeIndex: _episodeIndex,
-        section: _showPlaylist?.section,
+        section: _playOrder?.section,
         positionSeconds: _playback?.position.inSeconds,
         durationSeconds: _playback?.duration.inSeconds,
         preferOriginal: _original != null,
@@ -8466,7 +8482,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _requiresEpisodeSelection) {
       return;
     }
-    final playlist = _showPlaylist?.step(delta);
+    final playlist = _playOrder?.step(delta);
     final target = playlist == null
         ? _adjacentEpisode(delta)
         : (_manualRouteSelection
@@ -8770,6 +8786,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   @override
   void dispose() {
+    unawaited(_programmeUpdates?.cancel());
     if (Platform.isMacOS) CinemaCatalogWork.instance.leave(this);
     _recoveryProbe?.cancel('退出播放');
     widget.probeHandoff?.cancel();
@@ -9014,7 +9031,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               const SizedBox(width: 16),
               Expanded(
                 child: Text(
-                  widget.title.title,
+                  _usesMacDesktopPlayer ? _macNowPlaying : widget.title.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 15, color: _muted),
@@ -9176,7 +9193,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${_source.name}  /  ${_episode?.name ?? '暂无集数'}',
+                  '${_source.name}  /  ${_usesMacDesktopPlayer ? _macEpisodeName : _episode?.name ?? '暂无集数'}',
                   style: const TextStyle(color: _muted, fontSize: 13),
                 ),
               ],
@@ -9746,12 +9763,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
                 Expanded(
-                  child: Text(
-                    '${_title.title} · ${_episode?.name ?? ''}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 14, color: Colors.white),
-                  ),
+                  child: macDesktop
+                      ? _macPlaybackHeading()
+                      : Text(
+                          '${_title.title} · ${_episode?.name ?? ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 14, color: Colors.white),
+                        ),
                 ),
                 if (macDesktop) ...[
                   if (_canChooseEpisode)
@@ -11141,23 +11160,148 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool _isSelectedEpisode(int index) =>
       !_requiresEpisodeSelection && index == _episodeIndex;
 
+  StreamSubscription<CinemaShowCalendar>? _programmeUpdates;
+  int _programmeRevision = 0;
   final _playerShowGuide = CinemaShowGuide();
+  final _playingRouteGuide = CinemaShowGuide();
 
-  List<CinemaShowChoice> _showChoices(CinemaPlaybackCandidate current) =>
-      _playerShowGuide.build(
-        [
-          current.title,
-          if (!_manualRouteSelection && widget.offlinePaths == null)
-            for (final v in _catalogue.variants)
-              if (v.key != current.title.key &&
-                  v.sourceId != 'douban-discovery')
-                ?_catalogue.loaded(v),
-        ],
+  // The header is rebuilt as playback progresses. Recompute its identity only
+  // when the media, an available route or the programme changes.
+  (CinemaTitle, int, int, CinemaShowPlaylist?, int, int, bool)? _headingKey;
+  ({String label, CinemaShowPlaylist? order}) _macPresentation = (
+    label: '',
+    order: null,
+  );
+
+  bool get _showPlaying =>
+      _showPlaylist != null ||
+      cinemaVarietyCategory(_title.category) ||
+      cinemaVarietyCategory(widget.title.category);
+
+  CinemaShowPlaylist? get _playOrder =>
+      !_usesMacDesktopPlayer || _showPlaylist == null
+      ? _showPlaylist
+      : _macPlaying.order;
+
+  String get _macEpisodeName => _macPlaying.label;
+
+  ({String label, CinemaShowPlaylist? order}) get _macPlaying {
+    final current = _selection;
+    if (current == null || _requiresEpisodeSelection) {
+      return (label: '', order: null);
+    }
+    if (!_showPlaying) {
+      return (label: cinemaEpisodeDisplayName(current.episode), order: null);
+    }
+    final key = (
+      current.title,
+      current.routeIndex,
+      current.episodeIndex,
+      _showPlaylist,
+      _catalogue.episodeRevision,
+      _programmeRevision,
+      _manualRouteSelection,
+    );
+    if (_headingKey == key) return _macPresentation;
+    final rows = _showChoices(current);
+    final row = cinemaPlayingShowRow(rows, current);
+    final active = row ?? CinemaShowChoice(current);
+    final saved = _showPlaylist?.selected;
+    // A manual source can have just a date. Only carry a subtitle across if
+    // the selected broadcast is demonstrably the same as the playing media.
+    final useSaved =
+        saved != null &&
+        !identical(active, saved) &&
+        (active.issue.isEmpty && saved.issue.isNotEmpty ||
+            active.caption.isEmpty &&
+                saved.caption.isNotEmpty &&
+                (active.issue.isEmpty || saved.issue.isNotEmpty)) &&
+        saved.part == active.part &&
+        saved.info.compatibleSlot(active.info) &&
+        cinemaPlayingShowRow([saved], current) != null;
+    // Keep the selected order when a manual route is shorter. Only re-anchor
+    // it when new programme evidence changes the active section or slot.
+    final regroup =
+        row != null &&
+        saved != null &&
+        (saved.group != active.group ||
+            saved.info.section != active.info.section ||
+            saved.issue.isEmpty && active.issue.isNotEmpty);
+    _headingKey = key;
+    return _macPresentation = (
+      label: (useSaved ? saved : active).displayLabel,
+      order: regroup ? CinemaShowPlaylist.select(rows, row) : _showPlaylist,
+    );
+  }
+
+  String get _macNowPlaying {
+    final title = _showPlaying
+        ? widget.title.title.replaceFirst(cinemaVarietyEdition, '').trim()
+        : _title.title;
+    final episode = _macEpisodeName;
+    return [
+      if (title.isNotEmpty) title,
+      if (episode.isNotEmpty && episode != title) episode,
+    ].join(' · ');
+  }
+
+  Widget _macPlaybackHeading() {
+    final title = _macNowPlaying;
+    return Tooltip(
+      message: title,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final compact =
+              constraints.maxWidth <
+              MediaQuery.textScalerOf(context).scale(14) * 19;
+          final episode = _macEpisodeName;
+          return Text(
+            compact && _showPlaying && episode.isNotEmpty ? episode : title,
+            key: const ValueKey('mac-now-playing'),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 14, color: Colors.white),
+          );
+        },
+      ),
+    );
+  }
+
+  List<CinemaShowChoice> _showChoices(CinemaPlaybackCandidate current) {
+    final rows = _playerShowGuide.build(
+      [
+        current.title,
+        if (!_manualRouteSelection && widget.offlinePaths == null)
+          for (final v in _catalogue.variants)
+            if (v.key != current.title.key && v.sourceId != 'douban-discovery')
+              ?_catalogue.loaded(v),
+      ],
+      _catalogue.sourceFor,
+      // The catalogue has already classified all sources together. A
+      // filtered manual route cannot invalidate that shared evidence.
+      classify:
+          !_usesMacDesktopPlayer ||
+          !cinemaVarietyCategory(widget.title.category),
+      road: _manualRouteSelection || widget.offlinePaths != null
+          ? current.routeIndex
+          : null,
+    );
+    if (_usesMacDesktopPlayer &&
+        !_manualRouteSelection &&
+        widget.offlinePaths == null &&
+        !rows.any((r) => r.contains(current)) &&
+        current.showEpisode.section == CinemaShowSection.pure &&
+        cinemaPlayingShowRow(rows, current) == null) {
+      // Anonymous clips cannot be mapped to another source by index.
+      return _playingRouteGuide.build(
+        [current.title],
         _catalogue.sourceFor,
-        road: _manualRouteSelection || widget.offlinePaths != null
-            ? current.routeIndex
-            : null,
+        road: current.routeIndex,
+        classify: false,
       );
+    }
+    return rows;
+  }
 
   Widget _episodePanel({
     bool embedded = false,
@@ -11165,20 +11309,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     VoidCallback? onChosen,
   }) {
     final current = _selection;
-    final playlist = _showPlaylist;
+    final playlist = _playOrder;
     final choices =
-        widget.offlinePaths == null &&
+        (_usesMacDesktopPlayer || widget.offlinePaths == null) &&
             current != null &&
-            (playlist != null || cinemaVarietyCategory(_title.category))
+            _showPlaying
         ? _showChoices(current)
         : const <CinemaShowChoice>[];
     final route = _route;
     final currentEpisodeKey = GlobalKey();
-    final content = Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Row(
+    Widget header(int count) => Row(
           children: [
             const Text(
               '播放列表',
@@ -11215,24 +11355,38 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             Text(
               choices.isEmpty
                   ? '${route?.episodes.length ?? 0} 集'
-                  : '${choices.length} 项',
+                  : '$count 项',
+              key: const ValueKey('playlist-visible-count'),
               style: const TextStyle(color: _muted, fontSize: 12),
             ),
           ],
-        ),
-        const SizedBox(height: 20),
+        );
+    final filteredHeader = _usesMacDesktopPlayer && choices.isNotEmpty;
+    final content = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (!filteredHeader) ...[
+          header(choices.length),
+          const SizedBox(height: 20),
+        ],
         if (choices.isNotEmpty)
           CinemaShowPicker(
             choices: choices,
+            headerBuilder: filteredHeader ? header : null,
             reverse: _reverseEpisodes,
-            current: playlist?.current ?? current,
+            current: _usesMacDesktopPlayer
+                ? (_requiresEpisodeSelection ? null : current)
+                : playlist?.current ?? current,
+            playingLabel: _usesMacDesktopPlayer ? _macEpisodeName : null,
             initialSection: playlist?.section ?? CinemaShowSection.main,
             select: (playlist) {
               onChosen?.call();
               if (onChosen != null &&
                   current != null &&
                   _playback?.ready == true &&
-                  _showEpisodeOnCurrentRoute(playlist)?.key == current.key) {
+                  (playlist.selected.contains(current) ||
+                      _showEpisodeOnCurrentRoute(playlist)?.key == current.key)) {
                 return;
               }
               unawaited(
@@ -11260,7 +11414,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 (i) => _reverseEpisodes ? route.episodes.length - 1 - i : i,
               ))
                 SizedBox(
-                  width: embedded ? 130 : 118,
+                  width: _usesMacDesktopPlayer &&
+                          cinemaEpisodeDisplayName(route.episodes[index]).length > 7
+                      ? 216
+                      : embedded ? 130 : 118,
                   child: OutlinedButton(
                     key: _isSelectedEpisode(index) ? currentEpisodeKey : null,
                     onPressed: () {
@@ -11290,8 +11447,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       ),
                     ),
                     child: Text(
-                      route.episodes[index].name,
-                      maxLines: 1,
+                      _usesMacDesktopPlayer
+                          ? cinemaEpisodeDisplayName(route.episodes[index])
+                          : route.episodes[index].name,
+                      maxLines: _usesMacDesktopPlayer ? 2 : 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 12),
                     ),
