@@ -2,6 +2,7 @@
 // ignore: depend_on_referenced_packages
 import 'package:sqflite/sqflite.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:kazumi/features/cinema/cinema_show_picker.dart';
 import 'package:kazumi/features/cinema/cinema_card_ratings.dart';
 import 'package:kazumi/features/cinema/cinema_tv_nas_card.dart';
 import 'dart:io';
@@ -648,8 +649,13 @@ void main() {
     await tester.ensureVisible(episodes);
     await tester.tap(episodes);
     await tester.pumpAndSettle();
-    expect(find.text('20261120 上'), findsOneWidget);
-    expect(find.text('20261120 下'), findsOneWidget);
+    for (final (index, half) in ['上', '下'].indexed) {
+      final label = '2026-11-20$half';
+      expect(find.widgetWithText(ListTile, label), findsOneWidget);
+      final row = tester.widget<CinemaShowPicker>(find.byType(CinemaShowPicker))
+          .choices.singleWhere((item) => item.displayLabel == label);
+      expect(row.candidate.episode, same(_variety.routes.first.episodes[index]));
+    }
     await clean(tester);
   });
   testWidgets(

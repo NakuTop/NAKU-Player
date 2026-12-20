@@ -276,6 +276,34 @@ void main() {
     },
   );
 
+  test('Android extras navigate by edition after a source or date change', () {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final a = guide('first', [
+      '第1期上',
+      '第1期加更版',
+      '第1期沉浸版',
+      '第2期加更版',
+      '第2期抢鲜版',
+      '第2期沉浸版',
+      '第2期下',
+    ], title: '现在就出发 第四季');
+    final b = guide('backup', ['加更版第一期'], title: a.title);
+    final rows = CinemaShowGuide().build([a, b], source);
+    final other = CinemaPlaybackCandidate(
+      title: b, source: source(b), routeIndex: 0, episodeIndex: 0,
+    );
+    final playlist = CinemaShowPlaylist.forPlayback(other, rows);
+    expect(playlist.rows.map((r) => r.displayLabel),
+        ['第1期 · 加更版', '第2期 · 加更版']);
+    expect(playlist.step(1)!.current.episodeIndex, 3);
+    expect(playlist.step(1)!.step(1), isNull);
+    expect(playlist.selected.contains(other), isTrue);
+    final immersive = CinemaShowPlaylist.select(
+        rows, rows.firstWhere((r) => r.group == '沉浸'));
+    expect(immersive.step(1)!.current.episodeIndex, 5);
+  });
+
   testWidgets(
     'Mac picker locates the exact edition after sorting, search and merge',
     (tester) async {

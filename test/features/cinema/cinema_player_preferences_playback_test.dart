@@ -4373,6 +4373,147 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final tv in [false, true]) {
+    testWidgets(
+      'Android programme follows playback and keeps editions separate, TV=$tv',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        NakuDevice.isTV = tv;
+        addTearDown(() {
+          NakuDevice.isTV = false;
+          debugDefaultTargetPlatformOverride = null;
+        });
+        final show = CinemaTitle(
+          id: _title.id,
+          sourceId: _source.id,
+          title: '后会友期',
+          category: '大陆综艺',
+          year: '2026',
+          routes: [
+            const CinemaRoute(
+              name: 'date',
+              episodes: [
+                CinemaEpisode(
+                  name: '第20261217期下',
+                  url: 'https://fixture.invalid/current.mp4',
+                ),
+                CinemaEpisode(
+                  name: '20261218沉浸版下',
+                  url: 'https://fixture.invalid/immersive.mp4',
+                ),
+                CinemaEpisode(
+                  name: '第10期下加更版',
+                  url: 'https://fixture.invalid/bonus.mp4',
+                ),
+                CinemaEpisode(
+                  name: '第10期下抢鲜版',
+                  url: 'https://fixture.invalid/advance.mp4',
+                ),
+              ],
+            ),
+            CinemaRoute(
+              name: 'numbers',
+              episodes: [
+                for (var i = 1; i <= 10; i++)
+                  for (final part in ['上', '下'])
+                    CinemaEpisode(
+                      name: '第$i期$part',
+                      url: 'https://fixture.invalid/$i-$part.mp4',
+                    ),
+              ],
+            ),
+          ],
+        );
+        await mount(
+          tester,
+          {},
+          selectedTitle: show,
+          viewport: tv ? const Size(960, 540) : const Size(390, 844),
+          mobileControls: !tv,
+          renderToolbar: !tv,
+        );
+        String? heading() => tester
+            .widget<Text>(
+              find.byKey(
+                ValueKey(tv ? 'tv-now-playing' : 'mobile-now-playing'),
+              ),
+            )
+            .data;
+        if (tv) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pump();
+          expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV episodes');
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        } else {
+          await tester.tap(find.byIcon(Icons.swap_horiz).first);
+          await tester.pump(const Duration(milliseconds: 380));
+        }
+        await tester.pumpAndSettle();
+        CinemaShowCalendar.register(show, {
+          'rows': [
+            for (final part in ['上', '下'])
+              {'issue': 10, 'date': '20261217', 'half': part, 'edition': '正片'},
+            {'issue': 10, 'date': '20261218', 'half': '下', 'edition': '沉浸'},
+          ],
+        });
+        await tester.pumpAndSettle();
+        if (tv) {
+          final picker = tester.widget<CinemaTVEpisodePicker>(
+            find.byType(CinemaTVEpisodePicker),
+          );
+          expect(picker.labels, hasLength(20));
+          expect(picker.labels[picker.current], '第10期下');
+          expect(find.text('第10期下').hitTestable(), findsOneWidget);
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+          await tester.pumpAndSettle();
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'TV programme 正片',
+          );
+          for (var i = 0; i < 2; i++) {
+            await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+            await tester.pumpAndSettle();
+          }
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'TV programme 沉浸',
+          );
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+          await tester.pumpAndSettle();
+          expect(
+            tester
+                .widget<CinemaTVEpisodePicker>(
+                  find.byType(CinemaTVEpisodePicker),
+                )
+                .labels,
+            ['第10期下 · 沉浸版'],
+          );
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+          await tester.pumpAndSettle();
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        } else {
+          final active = find.widgetWithText(ListTile, '第10期下').hitTestable();
+          expect(tester.widget<ListTile>(active).selected, isTrue);
+          expect(find.text('20 项').hitTestable(), findsOneWidget);
+          await tester.tap(find.widgetWithText(ChoiceChip, '沉浸').hitTestable());
+          await tester.pumpAndSettle();
+          expect(find.text('1 项').hitTestable(), findsOneWidget);
+          await tester.tap(
+            find.widgetWithText(ListTile, '第10期下 · 沉浸版').hitTestable(),
+          );
+          await tester.pump(const Duration(milliseconds: 380));
+        }
+        await tester.pumpAndSettle();
+        expect(backends.last.opened!.uri, endsWith('immersive.mp4'));
+        expect(heading(), contains('第10期下 · 沉浸版'));
+        expect(backends.length, 2);
+        await unmount(tester);
+        NakuDevice.isTV = false;
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+
   testWidgets(
     'Mac live episode name, selected row, visible count and raw date search agree',
     (tester) async {

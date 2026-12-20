@@ -460,7 +460,11 @@ class CinemaTVEpisodePicker extends StatefulWidget {
     required this.labels,
     required this.current,
     required this.onSelected,
+    this.focusOnOpen = true,
+    this.onFilters,
   });
+  final bool focusOnOpen;
+  final VoidCallback? onFilters;
   final List<String> labels;
   final int current;
   final ValueChanged<int> onSelected;
@@ -491,8 +495,37 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) reveal(selected);
+      if (mounted && widget.focusOnOpen) reveal(selected);
     });
+  }
+
+  @override
+  void didUpdateWidget(CinemaTVEpisodePicker oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // A late programme or route may insert rows above the remote cursor.
+    final wasFocused = nodes.any((n) => n.hasFocus);
+    final oldLabel = oldWidget.labels[selected];
+    while (nodes.length > widget.labels.length) {
+      nodes.removeLast().dispose();
+    }
+    while (nodes.length < widget.labels.length) {
+      nodes.add(FocusNode(debugLabel: 'TV episode ${nodes.length + 1}'));
+    }
+    final follow =
+        widget.current >= 0 &&
+        (widget.focusOnOpen || selected == oldWidget.current && wasFocused);
+    final previous = widget.labels.indexOf(oldLabel);
+    final target = follow
+        ? widget.current
+        : previous < 0
+        ? selected.clamp(0, nodes.length - 1)
+        : previous;
+    if (widget.focusOnOpen || wasFocused && target != selected) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) reveal(target);
+      });
+    }
+    selected = target;
   }
 
   @override
@@ -510,6 +543,13 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
     onKeyEvent: (_, event) {
       if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
         return KeyEventResult.ignored;
+      }
+      if (widget.onFilters != null &&
+          (event.logicalKey == LogicalKeyboardKey.arrowLeft ||
+              selected == 0 &&
+                  event.logicalKey == LogicalKeyboardKey.arrowUp)) {
+        widget.onFilters!();
+        return KeyEventResult.handled;
       }
       if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
         reveal(selected + 1);
@@ -531,7 +571,7 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
           padding: const EdgeInsets.fromLTRB(5, 4, 5, 4),
           child: OutlinedButton(
             focusNode: nodes[i],
-            autofocus: i == selected,
+            autofocus: widget.focusOnOpen && i == selected,
             onFocusChange: (focus) {
               if (focus) selected = i;
             },
@@ -550,11 +590,23 @@ class _CinemaTVEpisodePickerState extends State<CinemaTVEpisodePicker> {
             ),
             child: Align(
               alignment: Alignment.centerLeft,
-              child: Text(
-                widget.labels[i],
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 19),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.labels[i],
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 18, height: 1.15),
+                    ),
+                  ),
+                  if (i == widget.current && widget.onFilters != null)
+                    const Icon(
+                      Icons.graphic_eq_rounded,
+                      size: 20,
+                      semanticLabel: '正在播放',
+                    ),
+                ],
               ),
             ),
           ),
