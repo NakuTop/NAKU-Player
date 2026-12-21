@@ -7,6 +7,7 @@ import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_search.dart';
 import 'cinema_archive_media.dart';
+import 'cinema_cloud_panel.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch;
@@ -264,7 +265,12 @@ class CinemaHomePage extends StatefulWidget {
 }
 
 class _CinemaHomePageState extends State<CinemaHomePage>
-    with KazumiDialogOwner {
+    with KazumiDialogOwner, WidgetsBindingObserver {
+  @override
+  void didHaveMemoryPressure() {
+    CinemaOriginalSearch.instance.releaseIdleLookups();
+  }
+
   bool get _usesMobileLayout =>
       !NakuDevice.isTV && (widget.mobileLayout ?? Platform.isAndroid);
   CinemaAnimeLibrary? _animeLibrary;
@@ -335,6 +341,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   final _doubanSession = DoubanBrowseSession();
   final _knownCategories = <String, List<CinemaCategory>>{};
   final _aggregateControllers = <_Section, CinemaAggregateCatalogController>{};
+  List<CinemaSource> _sourceSnapshot = const [];
   String _sourceConfiguration = '';
   final Map<_Section, CinemaCatalogSort> _catalogSort = {
     _Section.movies: CinemaCatalogSort.popular,
@@ -587,6 +594,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   @override
   void initState() {
     super.initState();
+    if (Platform.isMacOS) WidgetsBinding.instance.addObserver(this);
     if (Platform.isAndroid) {
       final cast = CinemaLanCast.instance;
       if (NakuDevice.isTV) {
@@ -1137,7 +1145,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     OriginalLookup? initialOriginalLookup,
     CinemaShowPlaylist? showPlaylist,
   }) {
-    final defaultQuality = NakuDevice.isTV &&
+    final defaultQuality = (NakuDevice.isTV ||
+                (widget.originalSearch ?? CinemaOriginalSearch.instance).quarkPlaybackOnly) &&
             offlinePaths == null &&
             (initialPositionSeconds ?? 0) > 0 &&
             cinemaResumesOriginal(detail, resumeHistory, road, episode)
@@ -1338,9 +1347,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   void _onStoreChanged() {
     if (!mounted) return;
-    final configuration = jsonEncode(
-      _store.sources.map((s) => s.toJson()).toList(),
-    );
+    // A progress save does not change source objects. Avoid serialising
+    // every request rule and header on the UI thread for each notification.
+    final sources = _store.sources;
+    final configuration = listEquals(sources, _sourceSnapshot)
+        ? _sourceConfiguration
+        : jsonEncode(sources.map((s) => s.toJson()).toList());
+    _sourceSnapshot = sources;
     final sourcesChanged = configuration != _sourceConfiguration;
     if (sourcesChanged) {
       _sourceConfiguration = configuration;
@@ -1433,8 +1446,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         }
       }
 
+      _sourceSnapshot = _store.sources;
       _sourceConfiguration = jsonEncode(
-        _store.sources.map((s) => s.toJson()).toList(),
+        _sourceSnapshot.map((s) => s.toJson()).toList(),
       );
       if (!mounted) return;
       setState(() {});
@@ -1457,6 +1471,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   @override
   void dispose() {
+    if (Platform.isMacOS) WidgetsBinding.instance.removeObserver(this);
     _previewProbeDelay?.cancel();
     _posterRead?.cancel('已离开片库');
     _clearTVFocus();
@@ -2657,7 +2672,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         if (url != null) {
           final records = downloads.records.where((r) => r.isCinema).toList();
           // When the same episode is saved twice, continue the original copy first.
-          if (resume.title.originalReference?.hash.isNotEmpty == true) {
+          if (resume.playedOriginal ??
+              (resume.title.originalReference?.hash.isNotEmpty == true)) {
             records.sort(
               (a, b) => (b.sourceLabel == '原画' ? 1 : 0).compareTo(
                 a.sourceLabel == '原画' ? 1 : 0,
@@ -6997,7 +7013,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   void _matchOriginal() {
-    if (widget.source.id == cinemaNASSource.id || !_originalEngine.available) {
+    if (widget.source.id == cinemaNASSource.id ||
+        !_originalEngine.available && !Platform.isMacOS) {
       return;
     }
     final detail = _detail;
@@ -7041,6 +7058,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       );
       if (!identical(lookup, _originalLookup)) {
         _originalLookup?.removeListener(_originalChanged);
+        _originalLookup?.stopUnusedCloudWork();
         _originalLookup = lookup..addListener(_originalChanged);
       }
       _originalChanged();
@@ -7117,7 +7135,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     if (!_variantChosen && !_routeChosen) {
       _recommended = best;
       final scoped = _comparison.catalogue.loaded(_selectedTitle);
-      if (_originalEngine.available &&
+      if ((_originalSearch.quarkPlaybackOnly || _originalEngine.available) &&
           scoped != null &&
           !identical(scoped, _originalScopeInput)) {
         _matchOriginal();
@@ -7159,7 +7177,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             recommendation?.episodeIndex == episode
         ? _comparison.results[recommendation!.key]
         : null;
-    final matches = _originalLookup?.playbackMatches;
+    final matches = original?.matches ?? _originalLookup?.playbackMatches;
     final label = cinemaEpisodeLookupLabel(
       title.routes[route].episodes[episode],
       title: title,
@@ -7528,6 +7546,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     _programmeRetry?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
+    _originalLookup?.stopUnusedCloudWork();
     _comparison.removeListener(_comparisonChanged);
     _comparison.dispose();
     _artworkRatings.changes.removeListener(_onArtworkIdentityChanged);
@@ -7674,7 +7693,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             ).section ==
             CinemaShowSection.main;
     final selection = originalMatchesSection ? _supportedOriginal : null;
-    final catalogue4K = _compactQuality || NakuDevice.isTV
+    final catalogue4K = !_originalSearch.quarkPlaybackOnly && (_compactQuality || NakuDevice.isTV)
         ? _streaming4K
         : null;
     final streaming = catalogue4K == null
@@ -8066,6 +8085,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     required String hint,
     required bool highlighted,
     required VoidCallback? onPlay,
+    VoidCallback? onPick,
   }) {
     final tint = _posterPalette.firstOrNull ?? const Color(0xFFB5C9D0);
     return CinemaSourceGlow(
@@ -8082,45 +8102,57 @@ class _TitleDetailsState extends State<_TitleDetails> {
       child: CinemaGlass(
         radius: 22,
         interactive: onPlay != null,
-        child: Tooltip(
-          message: hint,
-          child: Semantics(
-            selected: highlighted,
-            child: TextButton(
-              onPressed: onPlay,
-              style: TextButton.styleFrom(
-                minimumSize: const Size(92, 40),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                tapTargetSize: Platform.isAndroid
-                    ? MaterialTapTargetSize.padded
-                    : MaterialTapTargetSize.shrinkWrap,
-                foregroundColor: highlighted ? Colors.white : CinemaTheme.text,
-                disabledForegroundColor: CinemaTheme.muted.withValues(
-                  alpha: .62,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Tooltip(
+              message: hint,
+              child: Semantics(
+                selected: highlighted,
+                child: TextButton(
+                  onPressed: onPlay,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(92, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    tapTargetSize: Platform.isAndroid
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: highlighted ? Colors.white : CinemaTheme.text,
+                    disabledForegroundColor: CinemaTheme.muted.withValues(
+                      alpha: .62,
+                    ),
+                    shape: const StadiumBorder(),
+                    side: highlighted
+                        ? BorderSide(
+                            color: Color.lerp(
+                              Colors.white,
+                              tint,
+                              .38,
+                            )!.withValues(alpha: .5),
+                          )
+                        : null,
+                    textStyle: CinemaTheme.of(
+                      context,
+                    ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  // Keep the optical material and its silhouette out of the
+                  // sampling pass. Only the label decodes with the source row.
+                  child: CinemaNeonRegion(
+                    ready: false,
+                    intensity: .25,
+                    child: Text(label),
+                  ),
                 ),
-                shape: const StadiumBorder(),
-                side: highlighted
-                    ? BorderSide(
-                        color: Color.lerp(
-                          Colors.white,
-                          tint,
-                          .38,
-                        )!.withValues(alpha: .5),
-                      )
-                    : null,
-                textStyle: CinemaTheme.of(
-                  context,
-                ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              // Keep the optical material and its silhouette out of the
-              // sampling pass. Only the label decodes with the source row.
-              child: CinemaNeonRegion(
-                ready: false,
-                intensity: .25,
-                child: Text(label),
               ),
             ),
-          ),
+            if (onPick != null)
+              IconButton(
+                key: const ValueKey('detail-cloud-files'),
+                tooltip: '选择夸克原画版本',
+                onPressed: onPick,
+                icon: const Icon(Icons.expand_more_rounded, size: 19),
+              ),
+          ],
         ),
       ),
     );
@@ -8223,6 +8255,58 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
+  Future<void> _openQuark(
+    CinemaTitle title,
+    AsyncSnapshot<CinemaTitle> snapshot, {
+    required bool pick,
+  }) async {
+    final lookup = _originalLookup;
+    if (lookup == null) return;
+    if (!pick) {
+      final config = await _originalSearch.cloudIndex?.configuration;
+      if (!mounted || _disposing || lookup != _originalLookup) return;
+      final current = _qualityOptions(title, snapshot, originalRequested: true);
+      final anchor = current.regular ?? current.ultraHD?.route;
+      if (config?.quark == true && anchor != null) {
+        // Enter the player immediately. Let it subscribe to the matching
+        // episode and retain an ordinary route if the grant fails.
+        _playCompared(
+          anchor.title, anchor.source, anchor.routeIndex, anchor.episodeIndex,
+          _variants, false, qualityMode: CinemaPlaybackQuality.ultraHD,
+        );
+        return;
+      }
+    }
+    final file = await showCloudMovies(context, lookup);
+    if (!mounted || _disposing || file == null) return;
+    final selection = lookup.selectCloudEdition(file);
+    if (lookup != _originalLookup || selection == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('选集或片源已更新，请重新选择')),
+      );
+      return;
+    }
+    final current = _qualityOptions(title, snapshot, originalRequested: true);
+    final route = current.regular ?? current.ultraHD?.route;
+    if (route != null && selection.matches.acceptsEpisode(
+      cinemaEpisodeLookupLabel(route.episode, title: route.title),
+    )) {
+      _playCompared(
+        route.title, route.source, route.routeIndex, route.episodeIndex,
+        _variants, true, original: selection,
+        qualityMode: CinemaPlaybackQuality.ultraHD,
+      );
+      return;
+    }
+    // A grant can arrive before the catalogue. Never substitute another episode.
+    final target = originalPlaybackTarget(_originalSubject ?? title, selection);
+    _playCompared(
+      target.title, target.source, target.road, target.episode,
+      _variants, true, original: selection,
+      qualityMode: CinemaPlaybackQuality.ultraHD,
+    );
+  }
+
   Widget _qualityControls(
     CinemaTitle title,
     AsyncSnapshot<CinemaTitle> snapshot,
@@ -8254,29 +8338,39 @@ class _TitleDetailsState extends State<_TitleDetails> {
               : '优先播放 1080p',
           onPlay: regular == null ? null : () => _playQuality(regular),
         ),
-        _qualityChip(
-          '4K',
-          key: const ValueKey('source-original'),
-          highlighted: regular == null && original != null,
-          hint: original == null
-              ? (_originalLookup?.incomplete == true
-                    ? '部分原画索引待重试'
-                    : uhdReady
-                    ? '暂无匹配的 4K 资源'
-                    : '正在查找 4K 资源')
-              : original.selection?.edition.chineseSubtitles == true
-              ? '播放 4K · 中文字幕'
-              : '播放 4K',
-          onPlay: original == null
-              ? (_originalLookup?.incomplete == true
-                    ? _retryQualityOptions
-                    : null)
-              : () => _playQuality(
-                  original.route,
-                  original: original.selection,
-                  qualityMode: CinemaPlaybackQuality.ultraHD,
-                ),
-        ),
+        if (_originalSearch.quarkPlaybackOnly && _originalLookup != null)
+          _qualityChip(
+            '4K 原画',
+            key: const ValueKey('source-original'),
+            highlighted: regular == null && original != null,
+            hint: '用夸克免转存播放原画',
+            onPlay: () => _openQuark(title, snapshot, pick: false),
+            onPick: () => _openQuark(title, snapshot, pick: true),
+          )
+        else
+          _qualityChip(
+            '4K',
+            key: const ValueKey('source-original'),
+            highlighted: regular == null && original != null,
+            hint: original == null
+                ? (_originalLookup?.incomplete == true
+                      ? '部分原画索引待重试'
+                      : uhdReady
+                      ? '暂无匹配的 4K 资源'
+                      : '正在查找 4K 资源')
+                : original.selection?.edition.chineseSubtitles == true
+                ? '播放 4K · 中文字幕'
+                : '播放 4K',
+            onPlay: original == null
+                ? (_originalLookup?.incomplete == true
+                      ? _retryQualityOptions
+                      : null)
+                : () => _playQuality(
+                    original.route,
+                    original: original.selection,
+                    qualityMode: CinemaPlaybackQuality.ultraHD,
+                  ),
+          ),
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),

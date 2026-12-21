@@ -318,3 +318,68 @@ class CinemaOriginalStallMonitor {
     return now.difference(dropSince) >= _sustainedDecoderPressure;
   }
 }
+
+/// A bitrate alone cannot distinguish backpressure from a drying buffer.
+/// Use the change in *playable time* (position + buffered duration) instead.
+/// This works for HTTP, HLS, swarm and cloud even without a declared bitrate.
+class CinemaSupplyForecast {
+  final _samples = ListQueue<({Duration t, Duration pos, Duration ahead})>();
+  Duration? _emptySince;
+  double? secondsToEmpty;
+  bool get atRisk => secondsToEmpty != null && secondsToEmpty! <= 10;
+  void reset() {
+    _samples.clear();
+    _emptySince = null;
+    secondsToEmpty = null;
+  }
+
+  bool sample({
+    required Duration elapsed,
+    required Duration position,
+    required Duration ahead,
+    required bool playing,
+    required bool buffering,
+    required double rate,
+  }) {
+    if (!playing ||
+        rate <= 0 ||
+        !rate.isFinite ||
+        ahead.isNegative ||
+        ahead > const Duration(seconds: 30)) {
+      reset();
+      return false;
+    }
+    if (_samples.isNotEmpty) {
+      final last = _samples.last;
+      final dt = (elapsed - last.t).inMilliseconds;
+      final delta = (position - last.pos).inMilliseconds;
+      if (dt < 0 || dt > 3000 || delta < -300 || delta > rate * dt + 1200) {
+        reset();
+      } else if (dt < 240) {
+        return false;
+      }
+    }
+    _samples.add((t: elapsed, pos: position, ahead: ahead));
+    while (elapsed - _samples.first.t > const Duration(seconds: 8)) {
+      _samples.removeFirst();
+    }
+    final base = _samples.first;
+    final ms = (elapsed - base.t).inMilliseconds;
+    final gained = (position + ahead - base.pos - base.ahead).inMilliseconds;
+    secondsToEmpty = null;
+    if (ms >= 4500 &&
+        ahead < const Duration(seconds: 9) &&
+        base.ahead - ahead > const Duration(milliseconds: 1600)) {
+      final drain = rate - (gained / ms).clamp(0, rate);
+      if (drain > 0.25) secondsToEmpty = ahead.inMilliseconds / (1000 * drain);
+    }
+    if (!buffering || ahead > const Duration(milliseconds: 600)) {
+      _emptySince = null;
+      return false;
+    }
+    _emptySince ??= elapsed;
+    // Never interrupt healthy video based on a projection alone.
+    return atRisk &&
+        elapsed - _emptySince! >= const Duration(milliseconds: 1300);
+  }
+}

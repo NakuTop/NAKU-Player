@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_playback_race.dart';
@@ -34,14 +35,18 @@ class _WarmupFixture {
   }
 
   OriginalPlaybackRace race({
+    Duration? fallbackWindow,
     bool exclusive = false,
     String? alternate,
     bool compare = false,
+    bool deferStandby = false,
     bool Function(String)? miniWaiting,
   }) => OriginalPlaybackRace(
     first: _selection(available.first),
     alternate: alternate != null ? _selection(alternate) : null,
     firstExclusive: exclusive,
+    deferStandby: deferStandby,
+    fallbackWindow: fallbackWindow,
     miniWaiting: miniWaiting,
     hedgeDelay: compare ? Duration.zero : const Duration(seconds: 2),
     comparisonWindow: compare
@@ -109,6 +114,181 @@ const _burst = (
 );
 
 void main() {
+  test('a real cloud stall can have a nonempty decoder buffer', () {
+    for (final presented in [true, false]) {
+      final monitor = CloudPlaybackWatch();
+      bool sample(int s, {int? position, bool waiting = true, int? bytes}) =>
+          monitor.stalled(
+            now: Duration(seconds: s),
+            position: Duration(seconds: position ?? 50),
+            waiting: waiting,
+            read: (
+              bytes: bytes ?? s * 60000,
+              idle: Duration.zero,
+              requests: 1,
+              pending: 1,
+            ),
+            requiredMbps: 26.69,
+            firstFrame: presented,
+          );
+      final wait = presented ? 8 : 12;
+      for (var s = 0; s < wait; s += 2) {
+        expect(sample(s), isFalse);
+      }
+      expect(sample(wait), presented);
+      if (!presented) expect(sample(wait + 1), isTrue);
+      for (var s = 0; s < wait; s += 2) {
+        expect(sample(s), isFalse);
+      }
+      // A burst just before timeout lets the decoder keep this candidate.
+      expect(sample(wait, bytes: 6 << 20), isFalse);
+      expect(sample(wait + 2, bytes: 6 << 20), isFalse);
+      for (var s = 20; s < 50; s += 2) {
+        expect(sample(s, position: s), isFalse);
+      }
+      for (var s = 50; s < 80; s += 2) {
+        expect(sample(s, bytes: s * (4 << 20)), isFalse);
+      }
+      for (var s = 80; s < 100; s += 2) {
+        expect(sample(s, waiting: s % 6 != 0), isFalse);
+      }
+      expect(sample(150), isFalse);
+      expect(sample(160), isFalse);
+      expect(sample(162, position: 20), isFalse);
+    }
+  });
+
+  test(
+    'only slow duplicates in the current cloud selection are bypassed',
+    () async {
+      final client = cloudClient();
+      addTearDown(() => client.close(force: true));
+      Future<OriginalEdition> file(
+        String name,
+        String tag, {
+        bool fast = false,
+      }) async {
+        final service = Uri.https('example.org', '/');
+        final id = Uri.parse('naku-cloud:$name');
+        final grant = (url: service, length: 14000, version: name);
+        final media = CloudMedia(
+          id,
+          service,
+          grant.length,
+          (_) async => grant,
+          head: CloudHead.capture(grant, tag, [1, 2]),
+          slowAt: fast ? null : DateTime.now(),
+        );
+        await CloudOrigin(media).takeHead(client, 2);
+        return OriginalEdition.fromOnline(
+          name,
+          OriginalOnline(OriginalTransport.cloud, id, cloud: media),
+          size: grant.length,
+        );
+      }
+
+      final main = await file('main', '"a"');
+      final twin = await file('mirror', '"a"');
+      final different = await file('other', '"b"');
+      final fast = await file('fast', '"a"', fast: true);
+      final candidates = OriginalMatches(
+        OriginalWork(names: ['Film'], years: {'2022'}),
+        [twin, different, fast],
+      );
+      final known = CloudPlaybackMirrors();
+      expect(known.skipped(candidates), isEmpty);
+      known.remember(main);
+      expect(known.skipped(candidates), [twin.hash]);
+      known.clear();
+      expect(known.skipped(candidates), isEmpty);
+    },
+  );
+
+  testWidgets(
+    'cloud fallback time starts after the manual attempt, never during decode',
+    (tester) async {
+      final fixture = _WarmupFixture(['manual', 'replacement', 'later']);
+      final race = fixture.race(
+        exclusive: true,
+        fallbackWindow: const Duration(seconds: 10),
+      );
+      final first = race.take();
+      await tester.pump(const Duration(seconds: 20));
+      expect(race.closed, isFalse);
+      fixture.succeed('manual', sample: _starved);
+      await tester.pump();
+      final selected = (await first)!;
+      await tester.pump(const Duration(seconds: 30));
+      expect(fixture.closed, isEmpty);
+      expect(race.closed, isFalse);
+      await selected.stream.close();
+      final backup = race.take();
+      await tester.pump(const Duration(seconds: 9));
+      expect(race.closed, isFalse);
+      await tester.pump(const Duration(seconds: 1));
+      expect(race.closed, isTrue);
+      expect(await backup, isNull);
+      expect(fixture.started['replacement']?.isCancelled, isTrue);
+      expect(fixture.started['later']?.isCancelled, isTrue);
+      fixture.succeed('later');
+      await tester.pump();
+      expect(fixture.closed, ['manual', 'later']);
+    },
+  );
+
+  testWidgets('never throw away a warm file near the fallback boundary', (
+    tester,
+  ) async {
+    final fixture = _WarmupFixture(['manual', 'replacement', 'later']);
+    final race = fixture.race(
+      exclusive: true,
+      compare: true,
+      fallbackWindow: const Duration(seconds: 10),
+    );
+    final first = race.take();
+    fixture.fail('manual');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 9900));
+    fixture.succeed('replacement', sample: _sustained);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final selected = (await first)!;
+    expect(selected.selection.edition.hash, 'replacement');
+    await tester.pump(const Duration(seconds: 25));
+    expect(race.closed, isFalse);
+    race.close();
+    await selected.stream.close();
+    expect(fixture.closed, ['replacement']);
+  });
+
+  test('predictive standby prepares a single lease without taking it', () async {
+    final f = _WarmupFixture(['a', 'b', 'c']);
+    final race = f.race();
+    race.prepareStandby();
+    race.prepareStandby();
+    expect(f.started.keys,['a']);
+    f.succeed('a',sample:_sustained);
+    await Future<void>.delayed(Duration.zero);
+    expect(race.hasSustainableBackup,isTrue);
+    expect(f.started.keys,['a']);
+    final selected = await race.take();
+    expect(selected?.selection.edition.hash,'a');
+    race.close();
+    expect(f.closed,isEmpty);
+    await selected!.stream.close();
+    expect(f.closed,['a']);
+  });
+
+  test('a recovered network closes unused prediction without probing every source', () async {
+    final f = _WarmupFixture(['a', 'b', 'c']);
+    final race = f.race()..prepareStandby();
+    f.fail('a');
+    await Future<void>.delayed(Duration.zero);
+    expect(f.started.keys,['a']);
+    race.close();
+    expect(await race.take(),isNull);
+  });
+
   test(
     'desktop and TV prefer real 4K headroom to a marginally earlier start',
     () {
@@ -410,6 +590,29 @@ void main() {
       await selected.stream.close();
     },
   );
+
+  testWidgets('same-account playback keeps mirrors cold and fails over on demand', (tester) async {
+    final fixture = _WarmupFixture(['first', 'second', 'third']);
+    final race = fixture.race(compare: true, deferStandby: true);
+    final take = race.take();
+    fixture.succeed('first');
+    await tester.pump();
+    final primary = await take;
+    race.refreshCandidates();
+    await tester.pump(const Duration(seconds: 5));
+    expect(fixture.started.keys, ['first']);
+    await primary!.stream.close();
+    final next = race.take();
+    expect(fixture.started.keys, ['first', 'second']);
+    fixture.fail('second');
+    await tester.pump();
+    fixture.succeed('third');
+    await tester.pump();
+    final replacement = await next;
+    expect(replacement!.selection.edition.hash, 'third');
+    await replacement.stream.close();
+    race.close();
+  });
 
   testWidgets('keeps a ready backup until the caller confirms first frame', (
     tester,

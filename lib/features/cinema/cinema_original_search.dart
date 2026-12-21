@@ -8,6 +8,7 @@ import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_archive_index.dart';
+import 'cinema_cloud_index.dart';
 import 'cinema_models.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
@@ -161,6 +162,13 @@ originalCastTarget(
   if (selection == null) {
     return (title: title, source: source, road: road, episode: episode);
   }
+  return originalPlaybackTarget(title, selection);
+}
+
+/// A local cloud edition may be ready before the ordinary catalogue.
+/// Never use its private download address as a durable episode reference.
+({CinemaTitle title, CinemaSource source, int road, int episode})
+originalPlaybackTarget(CinemaTitle title, OriginalSelection selection) {
   final work = selection.matches.work;
   final chosen = originalLibraryTitle(
     title,
@@ -186,7 +194,7 @@ originalCastTarget(
         name: '原画',
         episodes: [
           CinemaEpisode(
-            name: work.series ? '第${work.episode}集' : '正片',
+            name: work.show?.text ?? (work.series ? '第${work.episode}集' : '正片'),
             url: originalCatalogSource.url,
           ),
         ],
@@ -215,15 +223,162 @@ class OriginalLookup extends ChangeNotifier {
   final uhdRoutes = <String>{};
   int _revision = 0;
   bool _searching = false;
-  bool get playbackDone => done && !_searching;
+  CinemaCloudIndex? _cloudIndex;
+  int _cloudGeneration = 0;
+  int _configuration = -1;
+  bool _cloudBusy = false, _cloudStarting = false;
+  bool _explicitCloud = false;
+  bool get _currentConfig => _cloudIndex?.revision == _configuration;
+  bool get publicSearchRequested => _explicitCloud && _currentConfig;
+  final _cloud = <String, OriginalEdition>{};
+  final _shares = <CloudShare>[];
+  final _unavailable = <String>{};
+  List<CloudShare> get cloudShares => List.unmodifiable(_currentConfig ? _shares : const <CloudShare>[]);
+  List<OriginalEdition> get cloudFiles => List.unmodifiable(_currentConfig ? _cloud.values : const <OriginalEdition>[]);
+  Set<String> get cloudErrors => Set.unmodifiable(_unavailable);
+  bool get cloudBusy => _cloudBusy || _cloudStarting;
+  bool get playbackDone => done && !_searching && !cloudBusy;
+
+  DateTime? _cloudCompleted;
+  Timer? _cloudProgress;
+  void _queueCloudProgress() {
+    if (!hasListeners) return;
+    _cloudProgress ??= Timer(const Duration(milliseconds: 100), () {
+      _cloudProgress = null;
+      if (_cloudBusy && _currentConfig && hasListeners) notifyListeners();
+    });
+  }
+  void _cancelCloudProgress() {
+    _cloudProgress?.cancel();
+    _cloudProgress = null;
+  }
+  // Clicking into a running lookup subscribes to it. A disabled background
+  // search still starts on demand and an explicit retry always starts fresh.
+  void ensureCloudSearch() {
+    final service = _cloudIndex;
+    if (service == null) return;
+    if (_work == null) {
+      _explicitCloud = true;
+      return;
+    }
+    if (!_currentConfig) {
+      refreshCloud(explicit: true);
+      return;
+    }
+    if (_cloudStarting || (_explicitCloud && _cloudBusy)) return;
+    // A player waiting immediately after a tap must not see a finished,
+    // empty lookup while the on-demand preference is being read.
+    _cloudStarting = true;
+    final generation = _cloudGeneration;
+    unawaited(service.configuration.then((config) {
+      if (generation != _cloudGeneration) return;
+      _cloudStarting = false;
+      if (!_currentConfig) {
+        refreshCloud(explicit: true);
+        return;
+      }
+      final previous = _cloudCompleted;
+      final fresh = previous != null && DateTime.now().difference(previous) <
+          (_cloud.values.any((e) => e.online?.cloud?.manualOnly != true)
+              ? const Duration(minutes: 2) : const Duration(seconds: 6));
+      if ((_explicitCloud || config.bundled) && (_cloudBusy || fresh)) {
+        _explicitCloud = true;
+        notifyListeners();
+        return;
+      }
+      refreshCloud(explicit: true);
+    }, onError: (Object _) {
+      if (generation != _cloudGeneration) return;
+      _cloudStarting = false;
+      _unavailable.add('夸克');
+      notifyListeners();
+    }));
+  }
+
+  void refreshCloud({bool explicit = false}) =>
+      _startCloud(explicit: explicit);
+
+  void _startCloud({bool explicit = false, bool keepMatches = false}) {
+    _explicitCloud = explicit || _explicitCloud;
+    final service = _cloudIndex, scope = _work;
+    _cancelCloudProgress();
+    final generation = ++_cloudGeneration;
+    _cloudStarting = false;
+    if (!keepMatches) _cloud.clear();
+    _cloudCompleted = null;
+    _shares.clear();
+    _unavailable.clear();
+    _cloudBusy = false;
+    if (service == null || scope == null) return;
+    _configuration = service.revision;
+    _cloudBusy = true;
+    if (explicit) notifyListeners();
+    bool current() => generation == _cloudGeneration && _cloudBusy && _currentConfig;
+    unawaited(service.search(scope, (edition) {
+      if (!current() || _configuration != service.revision) return;
+      _cloud[edition.hash] = edition;
+      _cancelCloudProgress();
+      notifyListeners();
+    }, current: current, explicit: _explicitCloud, updated: () {
+      if (current()) _queueCloudProgress();
+    }, share: (share) {
+      if (current() && _configuration == service.revision) _shares.add(share);
+    }, unavailable: (name) {
+      if (current()) _unavailable.add(name);
+    }).catchError((Object _) {
+      if (current()) _unavailable.add('网盘');
+    }).whenComplete(() {
+      if (generation != _cloudGeneration) return;
+      _cancelCloudProgress();
+      _cloudBusy = false;
+      _cloudCompleted = DateTime.now();
+      notifyListeners();
+    }));
+  }
+  bool get _dormant => playbackDone && !hasListeners;
+
+  void stopUnusedCloudWork() {
+    if (hasListeners || !cloudBusy) return;
+    _cancelCloudProgress();
+    _cloudGeneration++;
+    _cloudStarting = false;
+    _cloudCompleted = null;
+    _cloudBusy = false;
+    // A handoff can briefly have no listeners between closing the detail
+    // sheet and mounting the player. Keep the service, invalidate its grants.
+    _configuration = -1;
+    _explicitCloud = false;
+  }
+
   OriginalMatches? get playbackMatches {
     final scope = work;
-    if (_archive.isEmpty || scope == null) return matches;
+    if ((_archive.isEmpty && (!_currentConfig || _cloud.isEmpty)) || scope == null) return matches;
+    final playable = _currentConfig
+        ? _cloud.values.where((e) => e.online?.cloud?.manualOnly != true)
+        : const <OriginalEdition>[];
+    if (_archive.isEmpty && playable.isEmpty) return matches;
     return OriginalMatches(
       scope,
       List.unmodifiable([
         if (matches?.work.key == scope.key) ...matches!.editions,
+        ...playable,
         ..._archive.values,
+      ]),
+    );
+  }
+
+  /// Only a manual click may add an ambiguous directory member. Recheck
+  /// the current generation before using a result from an open dialog.
+  OriginalSelection? selectCloudEdition(OriginalEdition requested) {
+    final scope = work;
+    final chosen = _cloud[requested.hash];
+    if (!_currentConfig || scope == null || chosen == null) return null;
+    return (
+      edition: chosen,
+      matches: OriginalMatches(scope, [
+        chosen,
+        for (final other in playbackMatches?.editions ?? const <OriginalEdition>[])
+          if (other.hash != chosen.hash) other,
       ]),
     );
   }
@@ -233,9 +388,35 @@ class OriginalLookup extends ChangeNotifier {
         value?.key != _work?.key ||
         value?.imdbId != _work?.imdbId ||
         value?.names.join('|') != _work?.names.join('|');
+    final previous = _work;
     _work = value;
     if (!changed) return;
-    final hadMatches = _archive.isNotEmpty;
+    final hadMatches = _archive.isNotEmpty || _cloud.isNotEmpty || _shares.isNotEmpty;
+    // Enrichment may supply a new translation after the first playable
+    // edition arrives. Never lose that edition while the wider lookup runs.
+    final compatible = _currentConfig &&
+        previous != null && value != null &&
+        previous.show == null && value.show == null &&
+        previous.season == value.season && previous.episode == value.episode &&
+        previous.years.isNotEmpty &&
+        (setEquals(previous.years, value.years) ||
+            // Later seasons can gain the series' premiere year after their
+            // own release year was already matched. Keep the same verified
+            // files only for an additive, same-episode enrichment.
+            previous.series && previous.episode != null &&
+                value.years.containsAll(previous.years)) &&
+        (value.episodeCount <= 0 || (value.episode ?? 0) <= value.episodeCount) &&
+        value.keys.containsAll(previous.keys) &&
+        (previous.doubanId.isEmpty || previous.doubanId == value.doubanId) &&
+        (previous.imdbId.isEmpty || previous.imdbId == value.imdbId);
+    // If a verified season directory already covers the requested
+    // episode, enriching the same work must not relaunch a helper, clear
+    // the directory or re-request a second grant for the same file.
+    final covered = compatible && _cloudIndex?.quarkOnly == true &&
+        _shares.any((h) => h.seasonEpisodes.length > 1 &&
+            h.seasonEpisodes.contains(value.episode) &&
+            h.files.any((f) => f.resolve != null && !f.manualOnly && f.verifiedSize.isNotEmpty));
+    if (!covered) _startCloud(keepMatches: compatible);
     _archive.clear();
     _searching = false;
     _revision++;
@@ -283,6 +464,28 @@ class OriginalLookup extends ChangeNotifier {
           .firstOrNull,
       budget: budget,
     );
+  }
+
+  // An early disc image can be several times heavier than another 4K
+  // encode. Only those candidates get a short window to find a lighter
+  // verified version. Small, responsive tracks proceed immediately.
+  Future<OriginalSelection?> firstQuark(
+    OriginalSelection? Function(OriginalMatches?) choose, {
+    Duration grace = const Duration(milliseconds: 650),
+  }) async {
+    final initial = await nextAvailable(choose, playback: true);
+    if (initial == null || playbackDone || !cloudBusy) return initial;
+    bool ready(OriginalSelection choice) {
+      final media = choice.edition.online?.cloud;
+      return media != null && !media.limitedAt(DateTime.now()) &&
+          originalQuarkQuickStart(choice.edition);
+    }
+    if (ready(initial)) return initial;
+    await nextAvailable((m) {
+      final other = choose(m);
+      return other != null && ready(other) ? other : null;
+    }, playback: true, budget: grace);
+    return choose(playbackMatches);
   }
 
   Future<void> waitForEdition(String hash) async {
@@ -336,6 +539,8 @@ class CinemaOriginalSearch {
     Future<List<CinemaDiscoveryTitle>> Function(String)? identity,
     Future<Object?> Function(Uri)? get,
     this.archiveIndex,
+    this.cloudIndex,
+    this.quarkPlaybackOnly = false,
     this.lookupBudget = const Duration(seconds: 48),
   }) : _lookupIdentity = identity == null
            ? CinemaSearchDiscoveryRepository().originalNames
@@ -343,15 +548,28 @@ class CinemaOriginalSearch {
        _get = get ?? _publicJson;
   static final instance = CinemaOriginalSearch(
     archiveIndex: CinemaArchiveIndex.instance,
+    cloudIndex: Platform.isMacOS ? CinemaCloudIndex.instance : null,
+    quarkPlaybackOnly: Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI'),
   );
   final CinemaArchiveIndex? archiveIndex;
+  final CinemaCloudIndex? cloudIndex;
+  final bool quarkPlaybackOnly;
   OriginalLookup findForPlayback(
     CinemaTitle title,
     String episode, {
     required bool includeArchive,
   }) {
-    final lookup = find(title, episode);
-    if (includeArchive && archiveIndex != null && lookup._index == null) {
+    final lookup = quarkPlaybackOnly
+        ? _find(title, episode, cloudOnly: true)
+        : find(title, episode);
+    final service = cloudIndex;
+    if ((includeArchive || quarkPlaybackOnly) && service != null &&
+        (!quarkPlaybackOnly || service.quarkOnly) &&
+        (lookup._cloudIndex != service || lookup._configuration != service.revision)) {
+      lookup._cloudIndex = service;
+      lookup.refreshCloud();
+    }
+    if (!quarkPlaybackOnly && includeArchive && archiveIndex != null && lookup._index == null) {
       lookup._index = archiveIndex;
       lookup._searchArchive();
     }
@@ -366,6 +584,14 @@ class CinemaOriginalSearch {
   final Future<Object?> Function(Uri) _get;
   final Duration lookupBudget;
   final _queries = <String, OriginalLookup>{};
+
+  /// Only release our cache references. A visible picker, live player or
+  /// in-flight request still owns its lookup, and keeps its read grant.
+  void releaseIdleLookups() {
+    _queries.removeWhere((_, entry) => entry._dormant);
+    _indexCache.clear();
+    _indexBytes = 0;
+  }
 
   String _key(CinemaTitle title, String episode) {
     final series = _seriesHint(title);
@@ -455,35 +681,54 @@ class CinemaOriginalSearch {
     });
   }
 
-  void invalidate(CinemaTitle title, String episode) =>
-      _queries.remove(_key(title, episode));
-
-  OriginalLookup find(CinemaTitle title, String episode) {
+  void invalidate(CinemaTitle title, String episode) {
     final key = _key(title, episode);
+    _queries.remove(key)?.stopUnusedCloudWork();
+    _queries.remove('quark|$key')?.stopUnusedCloudWork();
+  }
+
+  // Explicit torrent downloads retain their own cache. Opening details,
+  // resuming or switching episodes must never start a swarm search on Mac.
+  OriginalLookup find(CinemaTitle title, String episode) =>
+      _find(title, episode, cloudOnly: false);
+
+  OriginalLookup _find(CinemaTitle title, String episode, {required bool cloudOnly}) {
+    final base = _key(title, episode);
+    final key = cloudOnly ? 'quark|$base' : base;
     final previous = _queries[key];
     if (previous != null &&
-        (!previous.done ||
+        (!previous.done || previous.cloudBusy ||
             !previous._pendingFiles.any(
                   (hash) =>
                       CinemaOriginalEngine.instance.cachedManifest(hash) !=
                       null,
                 ) &&
                 DateTime.now().difference(previous.completedAt!) <
-                    (previous.incomplete
+                    (cloudOnly && previous.work == null
+                        ? const Duration(seconds: 6)
+                        : previous.incomplete
                         ? const Duration(seconds: 15)
+                        : cloudOnly
+                        ? const Duration(minutes: 2)
                         : previous.matches?.editions.isNotEmpty == true
                         ? const Duration(minutes: 12)
                         : const Duration(seconds: 30)))) {
       return previous;
     }
+    if (cloudOnly && _queries.length >= 12) {
+      _queries.removeWhere((id, entry) =>
+          id.startsWith('quark|') && entry._dormant &&
+          entry.completedAt != null &&
+          DateTime.now().difference(entry.completedAt!) >= const Duration(minutes: 2));
+    }
     if (_queries.length >= 48) {
       final finished = _queries.keys
-          .where((k) => _queries[k]!.done)
+          .where((k) => _queries[k]!._dormant)
           .firstOrNull;
-      _queries.remove(finished ?? _queries.keys.first);
+      _queries.remove(finished ?? _queries.keys.first)?.stopUnusedCloudWork();
     }
     final lookup = _queries[key] = OriginalLookup();
-    unawaited(_search(lookup, title, episode));
+    unawaited(_search(lookup, title, episode, cloudOnly: cloudOnly));
     return lookup;
   }
 
@@ -733,8 +978,9 @@ class CinemaOriginalSearch {
   Future<void> _search(
     OriginalLookup lookup,
     CinemaTitle t,
-    String label,
-  ) async {
+    String label, {
+    required bool cloudOnly,
+  }) async {
     final requests = <Uri, Future<Object?>>{};
     final rows = <String, OriginalEdition>{};
     bool interrupted = false, accepting = true;
@@ -771,6 +1017,9 @@ class CinemaOriginalSearch {
         resolvedWork = work;
         lookup._setWork(work);
       }
+      // Keep title/season enrichment shared, but never launch the old
+      // torrent or public film lookups for this playback request.
+      if (cloudOnly) return;
       Future<void> collect(
         Uri uri,
         String field,
@@ -1189,7 +1438,8 @@ class CinemaOriginalSearch {
       await Future.wait([
         if (local != null) searchWork(local),
         enrich(),
-      ]).timeout(lookupBudget);
+      ]).timeout(cloudOnly && lookupBudget > const Duration(seconds: 8)
+          ? const Duration(seconds: 8) : lookupBudget);
     } on Exception {
       interrupted = true;
     } finally {

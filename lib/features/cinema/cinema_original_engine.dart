@@ -1,3 +1,6 @@
+import 'cinema_cloud_origin.dart';
+import 'cinema_cloud_quark.dart' show CinemaQuarkDrive;
+import 'cinema_cloud_prefetch.dart';
 import 'cinema_archive_media.dart';
 import 'dart:async';
 import 'package:kazumi/services/platform/naku_device.dart';
@@ -60,6 +63,132 @@ bool originalMeasuredStarvation(OriginalStartupEvidence evidence) =>
     evidence.mediaBytes * 8 <
         evidence.mediaMbps! * evidence.readTime.inMicroseconds;
 
+/// Allow an early decoder handoff for ordinary-size, verified encodes.
+/// A full-disc sized release needs a sustained sample for auto selection.
+/// A manual choice is always allowed to build a reserve.
+bool originalQuarkQuickStart(OriginalEdition edition) {
+  final file = edition.online?.cloud;
+  return file != null && file.verifiedSize.isNotEmpty &&
+      !file.manualOnly && edition.size > 0 && edition.size <= 32 * 1000000000;
+}
+
+/// Reserve is measured in seconds of actual video, not wall-clock time.
+/// A 256 KiB handoff is enough to start decoding but can be shorter than
+/// the normal starvation test. Only use it with independent slow-link evidence.
+int originalCloudReserveSeconds(
+  OriginalStartupEvidence? evidence, {
+  required bool manual,
+  required bool segmented,
+  required int bufferBytes,
+  bool limited = false,
+}) {
+  if (!manual ||
+      !segmented ||
+      evidence == null ||
+      !evidence.confirmed4K ||
+      evidence.mediaBytes < 64 << 10) {
+    return 0;
+  }
+  final rate = evidence.mediaMbps ?? 0;
+  if (!rate.isFinite || rate <= 0 || bufferBytes < rate * 125000 * 15) {
+    return 0;
+  }
+  final shortSlowRead = limited &&
+      evidence.readTime >= const Duration(milliseconds: 350) &&
+      evidence.mediaBytes * 8 < rate * evidence.readTime.inMicroseconds;
+  if (!shortSlowRead && !originalMeasuredStarvation(evidence)) return 0;
+  if (rate < 25) return limited ? (rate < 16 ? 4 : 7) : 0;
+  return 12;
+}
+
+/// A long user seek only needs a short runway to resume. Once the playback
+/// clock advances at the destination, restore the normal underrun threshold.
+class OriginalCloudSeekBuffer {
+  OriginalCloudSeekBuffer(this.reserve, this._set);
+  final int reserve;
+  final Future<void> Function(int seconds) _set;
+  int _revision = 0;
+  Duration? _target;
+
+  // The first frame and a seek should not pay the full underrun reserve.
+  // mpv still refills to the larger watermark if playback actually stalls.
+  static int runway(int reserve) => reserve >= 7 ? 2 : 1;
+
+  Future<void> prime([Duration start = Duration.zero]) async {
+    if (_closed || reserve <= runway(reserve)) return;
+    final revision = ++_revision;
+    await _apply(runway(reserve));
+    if (!_closed && revision == _revision) _arm(start);
+  }
+
+  void _arm(Duration target) {
+    _target = target;
+    _fallback?.cancel();
+    _fallback = Timer(const Duration(seconds: 45), _restore);
+  }
+  bool _closed = false;
+
+  Timer? _fallback;
+  Future<void> _writes = Future.value();
+
+  Future<void> _apply(int value) {
+    final revision = _revision;
+    return _writes = _writes.then((_) async {
+      if (_closed || revision != _revision) return;
+      try {
+        await _set(value).timeout(const Duration(milliseconds: 500));
+      } catch (_) {
+        // An older backend can reject this optional property.
+        return;
+      }
+    });
+  }
+
+  void _restore() {
+    _fallback?.cancel();
+    _target = null;
+    unawaited(_apply(reserve));
+  }
+
+  Future<void> seek(Duration target, Future<void> Function(Duration) jump) async {
+    if (_closed) return;
+    if (reserve <= runway(reserve)) {
+      await jump(target);
+      return;
+    }
+    final revision = ++_revision;
+    _fallback?.cancel();
+    _target = null;
+    await _apply(runway(reserve));
+    if (_closed || revision != _revision) return;
+    try {
+      await jump(target);
+      if (_closed || revision != _revision) return;
+      _arm(target);
+    } catch (_) {
+      if (!_closed && revision == _revision) {
+        _target = null;
+        await _apply(reserve);
+      }
+      rethrow;
+    }
+  }
+
+  void progressed(Duration position) {
+    final target = _target;
+    if (target == null || _closed) return;
+    final ahead = (position - target).inMilliseconds;
+    if (ahead < 350 || ahead > 5000) return;
+    _restore();
+  }
+
+  void close() {
+    _fallback?.cancel();
+    _closed = true;
+    _target = null;
+  }
+}
+
 typedef OriginalPeerSnapshot = ({
   int active,
   int seeders,
@@ -100,7 +229,7 @@ class OriginalStream {
     this.miniSharedInput = false,
     Duration? containerDuration,
   }) : _startup = startup, _duration = containerDuration;
-  final CinemaArchiveOrigin? archive;
+  final CinemaRangeOrigin? archive;
   final Duration? miniOffset;
   final OriginalReadActivity Function()? miniRead;
   final bool Function()? miniSlowIndex;
@@ -233,8 +362,28 @@ class CinemaOriginalEngine {
   }) {
     if (matches == null) return null;
     OriginalEdition? best;
+    final now = DateTime.now();
+    // Several shares may lead to the same slow object. Prefer a genuinely
+    // different file after a supply failure. Keep every mirror selectable.
+    final dryClouds = <CloudMedia>[
+      if (excluding.isNotEmpty)
+        for (final e in matches.editions)
+          if (excluding.contains(e.hash) &&
+              _recentlyStarved((matches: matches, edition: e), now))
+            ?e.online?.cloud,
+    ];
     for (final edition in matches.editions) {
       if (excluding.contains(edition.hash)) continue;
+      final media = edition.online?.cloud;
+      if (media != null &&
+          media.service == CinemaQuarkDrive.service &&
+          (media.length != edition.size || !CinemaQuarkDrive.acceptsMedia(media))) {
+        continue;
+      }
+      if (edition.online?.cloud?.manualOnly == true &&
+          preferredHash != edition.hash) {
+        continue;
+      }
       final video = measured(matches, edition);
       if (video != null && video.width < 3840 && video.height < 2160) continue;
       if (preferredHash.isNotEmpty && edition.hash == preferredHash) {
@@ -252,9 +401,12 @@ class CinemaOriginalEngine {
       final bestRank = compatibility?.call(best) ?? 0;
       // A recent dry read demotes just this file on this network. It
       // never removes the last candidate or overrides an explicit choice.
-      final now = DateTime.now();
-      int penalty(OriginalEdition e) =>
-          _recentlyStarved((matches: matches, edition: e), now) ? 1 : 0;
+      int penalty(OriginalEdition e) {
+        if (_recentlyStarved((matches: matches, edition: e), now)) return 3;
+        final file = e.online?.cloud;
+        if (file == null || !file.limitedAt(now)) return 0;
+        return dryClouds.any(file.likelySamePayload) ? 2 : 1;
+      }
       var comparison = penalty(edition).compareTo(penalty(best));
       if (comparison == 0) comparison = rank.compareTo(bestRank);
       if (comparison == 0 && historyRank != null) {
@@ -281,6 +433,30 @@ class CinemaOriginalEngine {
               : previousReady == null
               ? -1
               : measuredReady.compareTo(previousReady);
+        }
+      }
+      // Try a matched cloud file before an unmeasured swarm. A pinned
+      // version, measured results and recent failures all take priority.
+      if (comparison == 0) {
+        int cloudRank(OriginalEdition item) => item.transport == OriginalTransport.cloud ? 0 : 1;
+        comparison = cloudRank(edition).compareTo(cloudRank(best));
+      }
+      // A verified cloud member is one episode, never the season total.
+      // Comparing pack sizes (including torrents) would favour incomplete packs.
+      bool singleEpisode(OriginalEdition e) {
+        final file = e.online?.cloud;
+        return file != null && file.segmented && !file.manualOnly &&
+            file.verifiedSize.isNotEmpty && !e.pack && e.size > 0;
+      }
+      if (comparison == 0 &&
+          edition.online?.cloud != null && best.online?.cloud != null) {
+        final verified = edition.online!.cloud!.verifiedSize.isNotEmpty;
+        final previous = best.online!.cloud!.verifiedSize.isNotEmpty;
+        if (verified != previous) comparison = verified ? -1 : 1;
+        if (comparison == 0 && matches.work.show == null &&
+            (!matches.work.series ||
+             matches.work.episode != null && singleEpisode(edition) && singleEpisode(best))) {
+          comparison = edition.size.compareTo(best.size);
         }
       }
       if (comparison == 0) comparison = edition.compareAvailability(best);
@@ -527,6 +703,19 @@ class CinemaOriginalEngine {
     void Function()? onMetadataRequested,
   }) async {
     if (edition.online case final web?) {
+      if (web.kind == OriginalTransport.cloud) {
+        final media = web.cloud;
+        if (media == null || cancel.isCancelled || media.id != web.uri ||
+            media.length != edition.size || media.length <= 0 ||
+            (media.service == CinemaQuarkDrive.service &&
+                !CinemaQuarkDrive.acceptsMedia(media))) {
+          throw const FormatException('网盘原文件不可用');
+        }
+        return OriginalStream(
+          media.id, const {}, OriginalFile(0, edition.name, media.length),
+          () async {}, archive: CloudOrigin(media),
+        );
+      }
       if (web.kind != OriginalTransport.archive ||
           cancel.isCancelled ||
           web.seconds <= 0) {
@@ -594,13 +783,14 @@ class CinemaOriginalEngine {
       final cached = _manifests[hash];
       if (cached != null) {
         final file = originalMainFile(matches.work, edition, cached);
-        if (file != null)
+        if (file != null) {
           return OriginalStream(
-            _base!.resolve('/play/$hash/' + file.id.toString()),
+            _base!.resolve('/play/$hash/${file.id}'),
             const {},
             file,
             release,
           );
+        }
       }
       final watch = Stopwatch()..start();
       while (watch.elapsed < budget) {
@@ -618,8 +808,9 @@ class CinemaOriginalEngine {
                   OriginalFile(r['id'], r['path'], r['length']),
             ];
             if (files.isNotEmpty && files.length <= 400) {
-              if (_manifests.length >= 32)
+              if (_manifests.length >= 32) {
                 _manifests.remove(_manifests.keys.first);
+              }
               _manifests[hash] = List.unmodifiable(files);
             }
             final file = originalMainFile(matches.work, edition, files);
@@ -878,9 +1069,60 @@ class CinemaOriginalEngine {
       // media data. A Matroska tracks header alone does not feed the decoder.
       final n = min(384 * 1024, stream.file.length);
       if (n < 1) throw const FormatException('原画文件为空');
-      Future<HttpClientResponse> range(int start, int end) async {
-        if (stream.archive case final archive?)
-          return archive.range(client, start, end);
+      final origin = stream.archive;
+      final fastHeader = stream._allowSlow &&
+          origin is CloudOrigin &&
+          origin.file.segmented &&
+          origin.file.verifiedSize.isNotEmpty &&
+          origin.file.slowAt != null;
+      if (fastHeader) client.maxConnectionsPerHost = 12;
+      Stream<List<int>> range(int start, int end) async* {
+        if (stream.archive case final archive?) {
+          if (archive is! CloudOrigin) {
+            yield* await archive.range(client, start, end);
+            return;
+          }
+          // A grant can be valid and the body can still end early. Share one
+          // retry between connect and read, retaining only contiguous bytes.
+          // Every request goes through the same version and Content-Range checks.
+          var offset = start;
+          for (var attempt = 0; offset < end; attempt++) {
+            try {
+              final response = await archive.range(client, offset, end);
+              await for (final chunk in response.timeout(
+                const Duration(seconds: 3),
+              )) {
+                if (chunk.length > end - offset) {
+                  throw const FormatException('原画首段范围有误');
+                }
+                offset += chunk.length;
+                yield chunk;
+              }
+              if (offset == end) return;
+              throw const HttpException('网盘首段读取不完整');
+            } on Exception catch (error) {
+              if ((error is! IOException && error is! TimeoutException) ||
+                  attempt != 0 ||
+                  offset >= end ||
+                  archive.retryAfter > Duration.zero ||
+                  cancel.isCancelled ||
+                  stream._closed ||
+                  remaining - readClock.elapsed < const Duration(seconds: 2)) {
+                rethrow;
+              }
+              if (offset == start) {
+                await Future<void>.delayed(const Duration(milliseconds: 250));
+              }
+              if (cancel.isCancelled ||
+                  stream._closed ||
+                  archive.retryAfter > Duration.zero ||
+                  readClock.elapsed >= remaining) {
+                rethrow;
+              }
+            }
+          }
+          return;
+        }
         final request = await client.getUrl(stream.originalUrl);
         request.followRedirects = false;
         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-${end - 1}');
@@ -890,13 +1132,54 @@ class CinemaOriginalEngine {
                 'bytes $start-${end - 1}/${stream.file.length}') {
           throw const FormatException('原画分段不可读');
         }
-        return response;
+        yield* response;
+      }
+
+      // A verified MKV/MP4 can already have its first media boundary
+      // inside the discovery bytes. Only fetch a missing suffix, in bounded
+      // contiguous ranges, and keep the same validated grant throughout.
+      Stream<List<int>> header() async* {
+        var start = 0;
+        if (origin is CloudOrigin && origin.file.head != null) {
+          final warm = await origin.takeHead(client, n);
+          if (cancel.isCancelled || stream._closed) return;
+          if (warm != null) {
+            start = warm.length;
+            yield warm;
+          }
+        }
+        if (start == n || cancel.isCancelled || stream._closed) return;
+        if (!fastHeader || n - start <= 32 << 10) {
+          yield* range(start, n);
+          return;
+        }
+        yield* CinemaCloudPrefetch(
+          fetch: range,
+          horizon: () => n,
+          cancelled: () => cancel.isCancelled || stream._closed,
+          playing: () => true,
+          warmCapacity: 12,
+          fastStart: true,
+        ).read(start, n);
       }
 
       Future<Uint8List> readRange(int start, int end) async {
-        final response = await range(start, end);
         final bytes = BytesBuilder(copy: false);
-        await for (final chunk in response) {
+        // Overlap the first cluster with remote demuxer indexes. The head
+        // may already be available from discovery, so consume it only once.
+        final source = stream.archive;
+        final pieces = source is CloudOrigin &&
+                source.file.segmented &&
+                start > 0 &&
+                end - start > 64 << 10
+            ? CinemaCloudPrefetch(
+                fetch: range,
+                horizon: () => end,
+                cancelled: () => cancel.isCancelled || stream._closed,
+                playing: () => false,
+              ).read(start, end)
+            : range(start, end);
+        await for (final chunk in pieces) {
           if (bytes.length + chunk.length > end - start) {
             throw const FormatException('原画首段范围有误');
           }
@@ -910,7 +1193,7 @@ class CinemaOriginalEngine {
 
       final head = Uint8List(n);
       int used = 0;
-      int nextInspection = 16 << 10;
+      int nextInspection = fastHeader ? 1024 : 16 << 10;
       CinemaVideoMetadata? earlyVideo;
       CinemaOriginalPayload? earlyPayload;
       CinemaMkvLayout? layout;
@@ -918,7 +1201,9 @@ class CinemaOriginalEngine {
       Future<Object?>? media;
       final tvStream =
           NakuDevice.isTV || const bool.fromEnvironment('NAKU_MINI');
-      final tvResume = tvStream && stream._measurePayload &&
+      final cloud = stream.archive is CloudOrigin;
+      final streamResume = (tvStream || cloud) &&
+          stream._measurePayload &&
           stream._resumeAt > Duration.zero;
       ({int start, int end, Future<Uint8List?> bytes})? pendingIndex;
 
@@ -926,7 +1211,7 @@ class CinemaOriginalEngine {
         final prefix = Uint8List.sublistView(head, 0, used);
         // Overlap just the declared, bounded Cues range with the header.
         // Never estimate a byte position from a time ratio in a VBR movie.
-        if (tvResume && pendingIndex == null) {
+        if (streamResume && pendingIndex == null) {
           final span = cinemaMkvCuesRange(prefix, stream.file.length);
           if (span != null && span.start >= n) {
             pendingIndex = (
@@ -953,7 +1238,7 @@ class CinemaOriginalEngine {
         }
       }
 
-      await for (final bytes in await range(0, n)) {
+      await for (final bytes in header()) {
         if (used + bytes.length > n) throw const FormatException('原画首段范围有误');
         if (used == 0 && bytes.isNotEmpty) {
           stream._firstBytes?.call();
@@ -980,7 +1265,7 @@ class CinemaOriginalEngine {
             final payload = cinemaOriginalPayload(prefix, stream.file.length);
             if (payload != null &&
                 payload.offset >= 0 &&
-                used - payload.offset >= 64 << 10) {
+                used - payload.offset >= (fastHeader ? 0 : 64 << 10)) {
               earlyVideo = cinemaVideoMetadata(prefix);
               if (earlyVideo != null) earlyPayload = payload;
             }
@@ -1027,6 +1312,26 @@ class CinemaOriginalEngine {
           }
         }
       }
+      // Fast-start MP4/MOV may have a moov larger than the initial prefix.
+      // Inspect only declared top-level boxes. Do not expand reads for mdat.
+      if (stream.archive is CloudOrigin && earlyVideo == null &&
+          prefix.length >= 8 &&
+          ByteData.sublistView(prefix).getUint32(4) == 0x66747970) {
+        var at = 0;
+        for (var i = 0; i < 16 && at + 8 <= prefix.length; i++) {
+          final box = cinemaMp4Box(prefix, at, stream.file.length - at);
+          if (box == null || box.type == 0x6d646174) break;
+          at += box.size;
+          if (box.type == 0x6d6f6f76 && at + 16 > prefix.length &&
+              at <= 8 << 20 && !cancel.isCancelled) {
+            final end = min(at + (64 << 10), stream.file.length);
+            final more = await readRange(prefix.length, end);
+            prefix = (BytesBuilder(copy: false)..add(prefix)..add(more)).takeBytes();
+            used = prefix.length;
+            break;
+          }
+        }
+      }
       var metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
       ({int offset, Uint8List bytes})? index;
       final afterMedia = metadata == null
@@ -1037,15 +1342,16 @@ class CinemaOriginalEngine {
             remaining - readClock.elapsed - const Duration(milliseconds: 100);
         if (room > Duration.zero) {
           try {
+            final indexBudget = stream.archive is CloudOrigin
+                ? const Duration(seconds:5) : const Duration(milliseconds:900);
             index =
                 await _readMp4Index(
                   afterMedia,
                   stream.file.length,
                   readRange,
+                  cloud: stream.archive is CloudOrigin,
                 ).timeout(
-                  room < const Duration(milliseconds: 900)
-                      ? room
-                      : const Duration(milliseconds: 900),
+                  room < indexBudget ? room : indexBudget,
                 );
             if (index != null) metadata = cinemaVideoMetadata(index.bytes);
           } on Exception {
@@ -1089,6 +1395,7 @@ class CinemaOriginalEngine {
         used,
       );
       var offset = primed ? leading.end : payload?.offset;
+      final firstOffset = offset;
       var validateCluster = false;
       if (mkv &&
           metadata != null &&
@@ -1101,7 +1408,7 @@ class CinemaOriginalEngine {
         final room =
             remaining - readClock.elapsed - const Duration(milliseconds: 1200);
         if (room > Duration.zero) {
-          final limit = tvResume
+          final limit = streamResume
               ? const Duration(seconds: 4)
               : const Duration(milliseconds: 900);
           try {
@@ -1119,7 +1426,7 @@ class CinemaOriginalEngine {
                 }
                 return readRange(start, end);
               },
-              streamCluster: tvResume,
+              streamCluster: streamResume,
             ).timeout(room < limit ? room : limit);
             if (resume != null) {
               offset = resume.offset;
@@ -1154,6 +1461,7 @@ class CinemaOriginalEngine {
           mp4: mp4,
           archive: stream.archive,
           deferIndexes: sampleMedia,
+          prioritizeCloudIndexes: fastHeader,
           television: tvStream,
           indexSpans: spans,
         );
@@ -1169,9 +1477,17 @@ class CinemaOriginalEngine {
             final requiredMbps = durationUs > 0
                 ? stream.file.length * 8 / durationUs
                 : null;
+            // The manual cloud route already has a real track and a speed
+            // sample from discovery. Preserve the full test for auto races.
+            final origin = stream.archive;
+            final handoff = stream._allowSlow &&
+                origin is CloudOrigin &&
+                origin.file.verifiedSize.isNotEmpty &&
+                origin.file.segmented && origin.file.slowAt != null;
             const recheck = Duration(milliseconds: 3300);
             stream._startupSample = await view.warmPlayback(
               start: offset,
+              earlyHandoff: handoff,
               validateCluster: validateCluster,
               length: 3 << 20,
               timeout: sampleRoom < limit ? sampleRoom : limit,
@@ -1180,6 +1496,28 @@ class CinemaOriginalEngine {
                   ? recheck
                   : Duration.zero,
             );
+            // A broken Cue must not hide a readable movie. Only use the
+            // unspent startup window and the verified first media offset.
+            if (cloud &&
+                validateCluster &&
+                stream._startupSample == null &&
+                firstOffset != null &&
+                firstOffset >= 0 &&
+                firstOffset != offset &&
+                !cancel.isCancelled &&
+                !stream._closed) {
+              final left =
+                  remaining - readClock.elapsed - const Duration(milliseconds: 100);
+              if (left >= const Duration(milliseconds: 120)) {
+                stream._startupSample = await view.warmPlayback(
+                  start: firstOffset,
+                  earlyHandoff: handoff,
+                  length: 3 << 20,
+                  timeout: left < limit ? left : limit,
+                  requiredMbps: requiredMbps,
+                );
+              }
+            }
           }
         }
       }
@@ -1251,14 +1589,20 @@ class CinemaOriginalEngine {
   static Future<({int offset, Uint8List bytes})?> _readMp4Index(
     int start,
     int length,
-    Future<Uint8List> Function(int, int) read,
-  ) async {
+    Future<Uint8List> Function(int, int) read, {
+    required bool cloud,
+  }) async {
+    // Large remuxes can have multi-MiB sample tables. At the declared
+    // end of mdat fetch a small tail in one go, bound any larger moov.
+    final maxSize = cloud ? 8 << 20 : 256 << 10;
     for (var i = 0; i < 4 && start + 8 <= length; i++) {
-      final header = await read(start, min(start + 16, length));
+      final probe = cloud && length - start <= 1 << 20 ? length - start : 16;
+      final header = await read(start, min(start + probe, length));
       final box = cinemaMp4Box(header, 0, length - start);
       if (box == null) break;
       if (box.type == 0x6d6f6f76) {
-        if (box.size > 256 << 10) break;
+        if (box.size > maxSize) break;
+        if (header.length == box.size) return (offset: start, bytes: header);
         final bytes = Uint8List(box.size);
         final startBytes = min(header.length, bytes.length);
         bytes.setRange(0, startBytes, header);

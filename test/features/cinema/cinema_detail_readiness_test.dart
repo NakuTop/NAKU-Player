@@ -13,6 +13,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite/sqflite.dart'
     show databaseFactory, databaseFactorySqflitePlugin;
 import 'package:kazumi/features/cinema/cinema_home_page.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_player_page.dart';
 import 'package:kazumi/features/cinema/cinema_source_glow.dart';
 import 'package:kazumi/features/cinema/cinema_appearance.dart';
@@ -526,6 +527,45 @@ void main() {
       },
     ],
   };
+
+  testWidgets(
+    'Mac Quark primary opens the player without waiting for a torrent result',
+    (tester) async {
+      final probe = _DetailProbe(fasterSecond: true);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      CinemaPlayerPage? opened;
+      var torrentRequests = 0;
+      await mount(
+        tester,
+        detailProbe: probe,
+        originalSearch: CinemaOriginalSearch(
+          identity: (_) async => [],
+          get: (_) async { torrentRequests++; return null; },
+          cloudIndex: CinemaCloudIndex.quark(const CinemaCloudConfig(quark: true)),
+          quarkPlaybackOnly: true,
+        ),
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      ratings.complete('ready-a');
+      posters['ready-a']!.complete(frame);
+      await frames(tester);
+      final chip = find.descendant(of: originalChip, matching: find.text('4K 原画'));
+      expect(chip, findsOneWidget);
+      expect(find.byKey(const ValueKey('detail-cloud-files')), findsOneWidget);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+      expect(torrentRequests, 0);
+      expect(opened?.qualityMode, CinemaPlaybackQuality.ultraHD);
+      expect(opened?.manualRouteSelection, isFalse);
+      expect(opened?.initialOriginalLookup, isNotNull);
+      expect(opened?.initialOriginal, isNull);
+    },
+    skip: !Platform.isMacOS,
+  );
 
   for (final mode in ['开始观看', '常规画质', '原画']) {
     testWidgets(
@@ -1146,6 +1186,12 @@ void main() {
         await mount(
           tester,
           detailProbe: probe,
+          // Exercise the native catalogue UHD path explicitly. The Mac
+          // Quark-only entry and its handoff have their own test above.
+          originalSearch: CinemaOriginalSearch(
+            identity: (_) async => [],
+            get: (_) async => null,
+          ),
           playerPageBuilder: (page) {
             player = page;
             return const SizedBox();

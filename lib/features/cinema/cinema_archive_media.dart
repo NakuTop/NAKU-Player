@@ -1,3 +1,4 @@
+import 'cinema_cloud_origin.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -253,7 +254,7 @@ class _CinemaArchivePickerState extends State<CinemaArchivePicker> {
 
 /// A paired device can only name an Archive identifier. Redirects to file
 /// servers are resolved here, with no cookies or application credentials.
-class CinemaArchiveOrigin {
+class CinemaArchiveOrigin implements CinemaRangeOrigin {
   CinemaArchiveOrigin(this.uri, this.length) {
     if (uri.host != 'archive.org' ||
         cinemaArchiveItem(uri.toString())?.file == null ||
@@ -265,7 +266,9 @@ class CinemaArchiveOrigin {
       throw const FormatException('公开文件地址无效');
     }
   }
+  @override
   final Uri uri;
+  @override
   final int length;
   Uri? _resolved;
   static bool allows(Uri u) =>
@@ -283,11 +286,13 @@ class CinemaArchiveOrigin {
             !part.contains('\\'),
       );
 
+  @override
   HttpClient client() => HttpClient()
     ..autoUncompress = false
     ..connectionTimeout = const Duration(seconds: 5)
     ..findProxy = MacOSSystemProxy.findProxy;
 
+  @override
   Future<HttpClientResponse> range(
     HttpClient client,
     int start,

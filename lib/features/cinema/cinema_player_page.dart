@@ -14,6 +14,7 @@ import 'cinema_original_stall_monitor.dart';
 import 'cinema_playback_pressure.dart';
 import 'cinema_original_startup_guard.dart';
 import 'cinema_original_search.dart';
+import 'cinema_cloud_panel.dart' show showCloudMovies;
 import 'cinema_downloads.dart' show cinemaSavedOriginalTitle;
 import 'cinema_video_metadata.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
@@ -511,6 +512,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool _manualRouteSelection = false;
   late final _originalEngine =
       widget.originalEngine ?? CinemaOriginalEngine.instance;
+  CinemaOriginalSearch get _originalSearch =>
+      widget.originalSearch ?? CinemaOriginalSearch.instance;
+  bool get _quarkPlaybackOnly => _originalSearch.quarkPlaybackOnly;
+  bool get _canLookupOriginal => _quarkPlaybackOnly || _originalEngine.available;
   OriginalSelection? _original;
   OriginalMatches? _selectionOriginals;
   CinemaPlaybackCandidate? _uhdAnchor;
@@ -563,6 +568,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   OriginalMatches? get _playableOriginals {
     final lookup = _originalLookup;
     final base = lookup?.playbackMatches ?? _selectionOriginals;
+    // Never add catalogue UHD streams to the Mac's Quark-only race.
+    if (_quarkPlaybackOnly) return base;
     final anchor = _uhdAnchor;
     if (anchor == null) return base;
     final hints = lookup?.uhdRoutes ?? const <String>{};
@@ -587,6 +594,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     return OriginalMatches(scope, [
       ...?base?.editions.where(
         (e) =>
+            e.transport == OriginalTransport.cloud ||
             e.transport == OriginalTransport.archive ||
             e.transport == OriginalTransport.torrent,
       ),
@@ -596,9 +604,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   String _resumeOriginalHash = '';
   bool _pinnedOriginalVersion = false;
+  bool get _resumeQuark =>
+      _quarkPlaybackOnly &&
+      widget.offlinePaths == null &&
+      (widget.source.kind == CinemaSourceKind.maccms ||
+          widget.source.id == originalCatalogSource.id) &&
+      !widget.manualRouteSelection &&
+      cinemaResumesOriginal(
+        widget.title,
+        widget.resumeHistory,
+        widget.routeIndex,
+        widget.episodeIndex,
+      );
   late CinemaPlaybackQuality? _qualityMode =
       widget.qualityMode ??
-      (NakuDevice.isTV &&
+      (_resumeQuark
+          ? CinemaPlaybackQuality.ultraHD
+          : NakuDevice.isTV &&
               widget.initialOriginal == null &&
               !widget.manualRouteSelection &&
               widget.offlinePaths == null &&
@@ -616,6 +638,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool _requireMeasuredFullHD = false;
   String? _castOriginalFallbackKey;
   final _triedOriginals = <String>{};
+  final _slowCloudMirrors = CloudPlaybackMirrors();
+  bool _cloudSelection = false;
+
+  bool _macCloud(OriginalEdition? edition) =>
+      Platform.isMacOS && !NakuDevice.isTV &&
+      edition?.transport == OriginalTransport.cloud;
+
   final _originalAttempts = <String, int>{};
   int _nextOriginalAttempt = 0;
   final _originalWarmPhases =
@@ -646,6 +675,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _originalLookup != null &&
         _originalRace == null &&
         _originalLookup!.playbackMatches == null) {
+      if (_quarkPlaybackOnly && _originalLookup!.publicSearchRequested) {
+        // Keep the pending episode waiter attached to the same lookup.
+        _originalLookup!.refreshCloud(explicit: true);
+        return;
+      }
       setState(() => _lookupOriginal(current));
     }
   }
@@ -669,13 +703,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _originalLookup = null;
     _closeOriginalRace();
     _triedOriginals.clear();
+    _slowCloudMirrors.clear();
+    _cloudSelection = false;
     _originalAttempts.clear();
     _miniExperience.beginEpisode();
     _miniUndo = null;
     if (widget.offlinePaths != null ||
         anchor.title.isDirectMedia ||
         anchor.source.id == cinemaNASSource.id ||
-        !_originalEngine.available) {
+        !_canLookupOriginal) {
       return;
     }
     if (defer && existing == null) {
@@ -683,18 +719,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     _primeUhdHistory();
-    _originalLookup =
-        (existing ??
-              (widget.originalSearch ?? CinemaOriginalSearch.instance)
-                  .findForPlayback(
-                    originalLibraryTitle(anchor.title, null, identity: _title),
-                    cinemaEpisodeLookupLabel(
-                      anchor.episode,
-                      title: anchor.title,
-                    ),
-                    includeArchive: _mixedUhd,
-                  ))
-          ..addListener(_originalChanged);
+    _originalLookup = existing ??
+        _originalSearch.findForPlayback(
+          originalLibraryTitle(anchor.title, null, identity: _title),
+          cinemaEpisodeLookupLabel(anchor.episode, title: anchor.title),
+          includeArchive: _mixedUhd,
+        );
+    _originalLookup!.addListener(_originalChanged);
   }
 
   bool get _miniEnabled =>
@@ -712,7 +743,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     Set<String> attempted = const {},
   }) => _originalEngine.preferred(
     matches,
-    excluding: {..._triedOriginals, ...attempted},
+    excluding: {
+      ..._triedOriginals,
+      ...attempted,
+      ..._slowCloudMirrors.skipped(matches),
+      if (_quarkPlaybackOnly && matches != null)
+        for (final e in matches.editions)
+          if (e.transport != OriginalTransport.cloud ||
+              e.online?.cloud?.manualOnly == true)
+            e.hash,
+    },
     historyRank: _mixedUhd
         ? (e) {
             final rank = CinemaUhdHistory.instance.rank(_currentUhdNetwork, e);
@@ -893,7 +933,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
 
     return {
-      'title': short('${_title.title} · ${_episode!.name}'),
+      'title': short(_nowPlayingTitle),
       'ready': true,
       'playing': player.state.playing,
       'position': current.position.inMilliseconds,
@@ -1021,13 +1061,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           ? null
           : _originalEngine.alternate(
               first,
-              excluding: _triedOriginals,
+              excluding: {
+                ..._triedOriginals,
+                ..._slowCloudMirrors.skipped(first.matches),
+              },
               compatibility: television == null ? null : _originalRank,
               acceptsMeasured: _miniEnabled
                   ? null
                   : television?.supportsOriginalVideo,
             ),
       firstExclusive: pinned,
+      deferStandby: _quarkPlaybackOnly && _macCloud(first.edition),
+      // Give the explicit file its own full startup opportunity. Once it
+      // fails, an unresponsive chain of mirrors must not hide a regular route.
+      fallbackWindow: _cloudSelection &&
+              _failoverAnchor?.source.id != originalCatalogSource.id
+          ? const Duration(seconds: 10)
+          : null,
       miniWaiting: !_miniEnabled || pinned ? null : (hash) {
         final phase = _originalWarmPhases[_originalAttempts[hash]];
         return phase != null && phase.mini &&
@@ -1054,6 +1104,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         attempted: attempted,
       ),
       prepare: (selection, cancel) async {
+        // A stale selection from an older details page must never launch
+        // a torrent helper, even when carried as a pinned or backup version.
+        if (_quarkPlaybackOnly &&
+            (selection.edition.transport != OriginalTransport.cloud ||
+                selection.edition.online?.cloud?.manualOnly == true &&
+                    !(pinned && first.edition.hash == selection.edition.hash))) {
+          throw const FormatException('请重新选择夸克原画');
+        }
         final attempt = ++_nextOriginalAttempt;
         final hash = selection.edition.hash;
         _originalAttempts[hash] = attempt;
@@ -1069,7 +1127,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         };
         final kind=selection.edition.transport;
         final catalogue=kind==OriginalTransport.hls || kind==OriginalTransport.file;
-        var usingMini = !catalogue && television != null && _miniEnabled;
+        var usingMini = !catalogue && kind != OriginalTransport.cloud && television != null && _miniEnabled;
         void logStep(String stage, String details) => _logOriginal(
           attempt, stage, '$details server=${usingMini ? 'mini' : 'local'}',
         );
@@ -1186,7 +1244,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             minimumReadBudget: const Duration(seconds: 14),
             progressGrace: const Duration(seconds: 8),
             measurePayload: true,
-            allowSlow: pinned && first.edition.hash == hash,
+            // Quark already inspected the file. Let the segmented reader
+            // build a reserve on a slow start, without pinning auto choices.
+            allowSlow: pinned && first.edition.hash == hash ||
+                _quarkPlaybackOnly && _macCloud(selection.edition) &&
+                    originalQuarkQuickStart(selection.edition),
             cancel: cancel,
             acceptsVideo: pinned && first.edition.hash == hash
                 ? null
@@ -1197,6 +1259,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           );
           final sample = ready.stream.startup;
           if (sample != null) {
+            if (_macCloud(selection.edition) && !cancel.isCancelled &&
+                identical(_originalRace, race) &&
+                originalMeasuredStarvation(sample)) {
+              // Hand the requested lease to its decoder. Avoid racing another
+              // copy of this same slow file against it while it fills.
+              _slowCloudMirrors.remember(selection.edition);
+            }
             final throughput = originalStartupMbps(sample)?.toStringAsFixed(1);
             final headroom = originalStartupHeadroom(
               sample,
@@ -1242,7 +1311,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
         }
       },
-      onFailure: (selection, _) => _triedOriginals.add(selection.edition.hash),
+      onFailure: (selection, error) {
+        _triedOriginals.add(selection.edition.hash);
+        if (error is OriginalSupplyTooSlow && _macCloud(selection.edition)) {
+          _slowCloudMirrors.remember(selection.edition);
+        }
+      },
     );
     return _originalRace = race;
   }
@@ -1257,6 +1331,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final lookup = _originalLookup;
       if (!_isCurrent(generation) ||
           !identical(_originalRace, race) ||
+          race.closed ||
           lookup == null ||
           lookup.playbackDone) {
         return null;
@@ -1264,6 +1339,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final next = await lookup.nextAvailable(
         (_) => _chooseOriginal(_playableOriginals, attempted: race.attempted),
         playback: true,
+        budget: race.fallbackWindow == null ? null : const Duration(seconds: 2),
       );
       if (next == null) return null;
     }
@@ -1910,7 +1986,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   LogicalKeyboardKey? _tvWaking;
   List<FocusNode> get _tvActions => [
     _tvPlayFocus,
-    if ((_route?.episodes.length ?? 0) > 1) _tvEpisodeFocus,
+    if (_hasTVEpisodes) _tvEpisodeFocus,
     if (_canChooseSource) _tvSourceFocus,
     _tvAudioFocus,
     _tvSubtitleFocus,
@@ -2388,6 +2464,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
+  bool get _hasTVEpisodes =>
+      (_route?.episodes.length ?? 0) > 1 ||
+      (_showPlaying && _selection != null);
+
+  void _chooseProgramme(CinemaShowPlaylist playlist, VoidCallback? close) {
+    final current = _selection;
+    close?.call();
+    if (current != null &&
+        !_requiresEpisodeSelection &&
+        _playback?.ready == true &&
+        (playlist.selected.contains(current) ||
+            _showEpisodeOnCurrentRoute(playlist)?.key == current.key)) {
+      // A new merged list may have arrived while this broadcast was playing.
+      setState(() => _showPlaylist = playlist);
+      return;
+    }
+    unawaited(_startPlayback(
+      anchor: playlist.current,
+      playWhenReady: true,
+      showPlaylist: playlist,
+    ));
+  }
+
   Future<void> _showEpisodes() {
     if (!_canChooseEpisode) return Future.value();
     if (_original != null) _discovering ??= _discoverRoutes();
@@ -2397,12 +2496,37 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return showCinemaTVPanel<void>(
         context,
         title: '选集',
-        builder: (panel) => CinemaTVEpisodePicker(
-          labels: episodes.map((e) => e.name).toList(),
-          current: _episodeIndex,
-          onSelected: (index) {
-            Navigator.pop(panel);
-            unawaited(_selectEpisode(_routeIndex, index, playWhenReady: true));
+        builder: (panel) => ValueListenableBuilder<int>(
+          valueListenable: _panelRevision,
+          builder: (_, _, _) {
+            final current = _selection;
+            if (_showPlaying && current != null) {
+              final rows = _showChoices(current);
+              if (rows.isNotEmpty) {
+                return CinemaShowPicker(
+                  televisionPanel: true,
+                  choices: rows,
+                  current: _requiresEpisodeSelection ? null : current,
+                  initialSection: _playOrder?.section ?? CinemaShowSection.main,
+                  playingLabel: _playingEpisodeName,
+                  select: (playlist) => _chooseProgramme(
+                    playlist, () => Navigator.pop(panel),
+                  ),
+                );
+              }
+            }
+            final route = _route;
+            if (route == null || route.episodes.isEmpty) {
+              return const Center(child: Text('暂时没有集数'));
+            }
+            return CinemaTVEpisodePicker(
+              labels: route.episodes.map(cinemaEpisodeDisplayName).toList(),
+              current: _episodeIndex,
+              onSelected: (index) {
+                Navigator.pop(panel);
+                unawaited(_selectEpisode(_routeIndex, index, playWhenReady: true));
+              },
+            );
           },
         ),
       );
@@ -2418,7 +2542,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           valueListenable: _panelRevision,
           builder: (_, _, _) => _episodePanel(
             includeSources: !_usesMacDesktopPlayer,
-            onChosen: _usesMacDesktopPlayer
+            onChosen: _usesMacDesktopPlayer || _showPlaying
                 ? () => Navigator.pop(sheetContext)
                 : null,
           ),
@@ -2467,6 +2591,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (playback == null || !playback.ready) return;
       playback.watchdog.reset();
       playback.originalStall.reset();
+      playback.cloudWatch.reset();
+      playback.supplyForecast.reset();
       if ((playback.position - position).inMilliseconds.abs() > 1500) {
         _cancelTVBackground('同步播放正在定位进度', reset: true);
         playback.danmaku?.prepareForSeek();
@@ -2571,7 +2697,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   Future<void> _startInitialPlayback({int? resumeAt}) async {
     final saved = _selection;
     var anchor = saved;
+    final quarkRequested = _quarkPlaybackOnly &&
+        (widget.initialOriginal != null ||
+            _qualityMode == CinemaPlaybackQuality.ultraHD);
     if (!_savedAddressChecked &&
+        !quarkRequested &&
         saved != null &&
         _isSavedRoute(saved) &&
         cinemaSavedAddressExpired(saved.episode.url, DateTime.now())) {
@@ -2584,7 +2714,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       resumeAt: resumeAt ?? widget.initialPositionSeconds,
       initial: true,
       // Preserve the episode and time, but recheck stale TV routes on this network.
-      resumeSavedRoute: _isSavedRoute(saved) && (!NakuDevice.isTV || !_autoBestRoute),
+      resumeSavedRoute: !quarkRequested &&
+          _isSavedRoute(saved) &&
+          (!NakuDevice.isTV || !_autoBestRoute),
     );
   }
 
@@ -2598,7 +2730,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (manual &&
         (routeIndex != _routeIndex ||
             _original == null &&
-                (!_originalEngine.available ||
+                ((_quarkPlaybackOnly
+                        ? _qualityMode != CinemaPlaybackQuality.ultraHD
+                        : !_canLookupOriginal) ||
                     cinemaHasMovieVersions(_title, routeIndex)))) {
       _manualRouteSelection = true;
     }
@@ -2693,18 +2827,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     _refusedRoutes.clear();
     _attempts = CinemaFailoverAttempts();
-    final stayOriginal =
-        !initial && _original != null && anchor.routeIndex == _routeIndex;
+    final stayOriginal = !initial &&
+        _original != null &&
+        (anchor.routeIndex == _routeIndex ||
+            _quarkPlaybackOnly && showPlaylist != null);
     final repeatOriginal = stayOriginal && _selection?.key == anchor.key
         ? _original
         : null;
+    final supplied = initial ? widget.initialOriginal : null;
+    final eligible = !_quarkPlaybackOnly ||
+        supplied == null ||
+        (supplied.edition.transport == OriginalTransport.cloud &&
+            (widget.manualRouteSelection ||
+                supplied.edition.online?.cloud?.manualOnly != true));
+    final requestedOriginal = eligible ? supplied : null;
     _selectionOriginals = initial
-        ? widget.initialOriginal?.matches
+        ? requestedOriginal?.matches
         : repeatOriginal?.matches;
     if (repeatOriginal == null) _pinnedOriginalVersion = false;
     _lookupOriginal(
       anchor,
-      existing: initial ? widget.initialOriginalLookup : null,
+      existing: initial && eligible ? widget.initialOriginalLookup : null,
       defer: NakuDevice.isTV && automaticSelection && !stayOriginal &&
           anchor.source.kind == CinemaSourceKind.maccms &&
           anchor.source.id != originalCatalogSource.id &&
@@ -2713,7 +2856,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
     final onlyOriginal = anchor.source.id == originalCatalogSource.id;
     final lookup = _originalLookup;
-    final requestedOriginal = initial ? widget.initialOriginal : null;
+    // A saved 4K preference is scoped to the episode, never to the expired
+    // catalogue URL or to a torrent hash left by a previous version.
+    final wantsQuark = _quarkPlaybackOnly &&
+        widget.offlinePaths == null &&
+        (onlyOriginal ||
+            supplied != null ||
+            stayOriginal ||
+            !_manualRouteSelection &&
+                _qualityMode == CinemaPlaybackQuality.ultraHD);
+    if (wantsQuark) lookup?.ensureCloudSearch();
     final restoreOriginal =
         NakuDevice.isTV &&
         initial &&
@@ -2744,7 +2896,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         ? anchor
         : null;
     if (_uhdAnchor != null) {
-      if (initial && !restoreOriginal &&
+      if (!_quarkPlaybackOnly &&
+          initial &&
+          !restoreOriginal &&
           requestedOriginal == null &&
           _qualityMode == CinemaPlaybackQuality.ultraHD) {
         lookup?.uhdRoutes.add(anchor.key);
@@ -2753,7 +2907,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (onlyOriginal &&
         _qualityMode == null &&
-        requestedOriginal == null &&
+        supplied == null &&
         !stayOriginal &&
         automaticSelection) {
       _discovering ??= _discoverRoutes();
@@ -2800,7 +2954,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     final wantsOriginal =
         widget.offlinePaths == null &&
-        (requestedOriginal != null ||
+        (wantsQuark ||
+            requestedOriginal != null ||
             _uhdAnchor != null && _playableOriginals != null ||
             stayOriginal ||
             onlyOriginal &&
@@ -2809,11 +2964,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (wantsOriginal &&
         lookup != null &&
         !restoreOriginal &&
-        !(initial && widget.initialOriginal != null) &&
-        _nextOriginal() == null &&
+        requestedOriginal == null &&
         !lookup.playbackDone) {
-      setState(() => _phase = '正在匹配原画');
-      await lookup.nextAvailable(_chooseOriginal, playback: true);
+      if (wantsQuark) {
+        setState(() => _phase = '正在匹配夸克原画');
+        await lookup.firstQuark(_chooseOriginal);
+      } else if (_nextOriginal() == null) {
+        setState(() => _phase = '正在匹配原画');
+        await lookup.nextAvailable(_chooseOriginal, playback: true);
+      }
     }
     if (wantsOriginal &&
         !_pinnedOriginalVersion &&
@@ -2826,13 +2985,21 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (!_isCurrent(generation)) return;
     final original = wantsOriginal
-        ? (_pinnedOriginalVersion ? repeatOriginal : null) ??
+        ? (widget.manualRouteSelection && requestedOriginal?.edition.transport == OriginalTransport.cloud
+              ? requestedOriginal : null) ??
+              (_pinnedOriginalVersion ? repeatOriginal : null) ??
               _nextOriginal() ??
               requestedOriginal
         : null;
-    if (restoreOriginal && original == null) {
+    final quarkMiss = wantsQuark && original == null;
+    if ((wantsQuark || restoreOriginal) && original == null) {
       _qualityMode = CinemaPlaybackQuality.fullHD;
       _uhdAnchor = null;
+      if (quarkMiss) {
+        _manualRouteSelection = false;
+        _automaticProbePending = false;
+        setState(() => _phase = '正在查找同集 1080p 线路');
+      }
     }
     // A validated VOD resume must not launch an entire provider search at
     // the same time as the first frame. Failure and the source picker both
@@ -2926,7 +3093,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     var selected = anchor;
-    if (automaticSelection &&
+    if ((automaticSelection || quarkMiss) &&
         original == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD &&
         (measured == null || compareShow)) {
@@ -2962,7 +3129,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (!_isCurrent(generation)) return;
     // A calendar or a duration probe may identify a different edit during the race.
-    if (automaticSelection &&
+    if ((automaticSelection || quarkMiss) &&
         original == null &&
         _showPlaylist?.section == CinemaShowSection.main &&
         selected.showEpisode.section != CinemaShowSection.main) {
@@ -3208,7 +3375,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (!_compareMacRoutes ||
         !_autoBestRoute ||
         _manualRouteSelection ||
-        _original != null ||
+        (_original != null && !_quarkPlaybackOnly) ||
         widget.offlinePaths != null) {
       return next;
     }
@@ -3290,7 +3457,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _reverseEpisodes = widget.store.extras['reverseEpisodes'] == true;
     _manualRouteSelection = widget.manualRouteSelection;
     // Resume and downloaded media can bypass the online route race.
-    if (_usesMacDesktopPlayer && cinemaVarietyCategory(widget.title.category)) {
+    if (cinemaVarietyCategory(widget.title.category) || widget.showPlaylist != null) {
       CinemaProgramme.instance.restore(widget.title);
       _programmeRevision = CinemaShowCalendar.of(widget.title)?.revision ?? 0;
       _programmeUpdates = CinemaShowCalendar.updates.listen((calendar) {
@@ -3463,6 +3630,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _closeOriginal(keepRace: preparedOriginal != null);
     _originalLease = preparedOriginal?.stream;
     _original = original;
+    if (!automatic || _quarkPlaybackOnly) {
+      _cloudSelection = _macCloud(original?.edition);
+      if (!automatic) _slowCloudMirrors.clear();
+    }
+    if (initial && widget.manualRouteSelection && original?.edition.transport == OriginalTransport.cloud) {
+      _pinnedOriginalVersion = true;
+    }
     if (original != null) {
       _automaticProbePending = false;
       _qualityMode = CinemaPlaybackQuality.ultraHD;
@@ -3471,9 +3645,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _pinnedOriginalVersion = false;
       // A manual move out of an original changes the recovery ladder too.
       // Keep the selected route pinned. The mode matters once auto resumes.
-      if (NakuDevice.isTV && selectedSource.kind == CinemaSourceKind.maccms &&
+      if ((NakuDevice.isTV ||
+              _quarkPlaybackOnly && _qualityMode == CinemaPlaybackQuality.ultraHD) &&
+          selectedSource.kind == CinemaSourceKind.maccms &&
           widget.offlinePaths == null) {
         _qualityMode = CinemaPlaybackQuality.fullHD;
+        if (_quarkPlaybackOnly) _uhdAnchor = null;
       }
     }
     _preparePlayerEntrance(
@@ -3637,6 +3814,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ? '正在尝试原画 $attempt/$count · ${request.edition.label}'
               : '正在连接原画 · ${request.edition.label}',
         );
+        if (_cloudSelection) _discovering ??= _discoverRoutes();
         var ready = preparedOriginal;
         if (ready == null) {
           if (NakuDevice.isTV) {
@@ -3825,6 +4003,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         onSeek: () {
           candidate.watchdog.reset();
           candidate.originalStall.reset();
+          candidate.cloudWatch.reset();
+          candidate.supplyForecast.reset();
           candidate.originalProgress.reset();
           candidate.danmaku?.prepareForSeek();
         },
@@ -4215,8 +4395,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!_isCurrent(generation)) return;
         if (original != null) {
           if(original.edition.transport==OriginalTransport.torrent ||
+             original.edition.transport==OriginalTransport.cloud ||
              original.edition.transport==OriginalTransport.archive){
             await configureLocalOriginalPlayback(native);
+            if (_macCloud(original.edition)) {
+              final reserve = originalCloudReserveSeconds(
+                _originalLease?.startup,
+                manual: _pinnedOriginalVersion || _quarkPlaybackOnly,
+                limited: original.edition.online?.cloud?.limitedAt(DateTime.now()) == true,
+                segmented: original.edition.online?.cloud?.segmented == true,
+                bufferBytes: _preferences.bufferSize,
+              );
+              if (reserve > 0 && _isCurrent(generation)) {
+                // This is a media-time threshold, not a fixed startup delay.
+                await native.setProperty('cache-pause-initial', 'yes');
+                final policy = OriginalCloudSeekBuffer(reserve, (value) async {
+                  if (_isCurrent(generation)) {
+                    await native.setProperty('cache-pause-wait', '$value');
+                  }
+                });
+                candidate.cloudSeekBuffer = policy;
+                await policy.prime(Duration(seconds: offset));
+              }
+            }
           }
           if (candidate.useMpvOriginalFrameSignal) {
             await native.setProperty('video-latency-hacks', 'no');
@@ -5707,6 +5908,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             });
           }
         }
+        if (playback.cloudSeekBuffer != null &&
+            position > playback.position &&
+            !playback.player.state.buffering &&
+            playback.player.state.playing) {
+          playback.cloudSeekBuffer!.progressed(position);
+        }
         playback.position = position;
         if (playback.awaitingTransfer && playback.firstFrameRendered && playback.ready) {
           final player = playback.player;
@@ -6116,7 +6323,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     int startSeconds,
   ) {
     playback.originalAttempt = _originalAttempts[original.edition.hash];
-    playback.originalDecodeClock = Stopwatch()..start();
+    playback.originalDecodeClock = monotonic.clock.stopwatch()..start();
     _logOriginalDecode(playback, 'starting');
     final guard = playback.originalStartupGuard;
     var requestedLinear = false;
@@ -6139,6 +6346,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           // The active indexed reader and normal startup guard remain valid.
         }));
       }
+      final cloudStarved = _macCloud(original.edition) &&
+          playback.cloudWatch.stalled(
+            now: playback.originalDecodeClock!.elapsed,
+            position: playback.position,
+            waiting: foreground && _pendingPlayIntent,
+            read: _originalLease?.readActivity,
+            requiredMbps: _originalLease?.startup?.mediaMbps,
+            firstFrame: false,
+          );
       final decision = guard.tick(
         foreground: foreground,
         backupReady: _originalRace?.hasPreparedBackup == true,
@@ -6148,7 +6364,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _originalRace?.hasSustainableBackup == true,
         neededMbps: _originalLease?.startup?.mediaMbps,
       );
-      if (decision == null) {
+      if (decision == null && !cloudStarved) {
         final lease = _originalLease;
         if (foreground && (guard.foregroundSeconds == 4 ||
             guard.foregroundSeconds == 12)) {
@@ -6172,8 +6388,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.miniCompanion?.cancel();
       final read = _originalLease?.readActivity;
       final constrained = decision == CinemaOriginalStartupTimeout.insufficientSupply;
-      playback.keepOriginalForRetry = constrained;
-      final waitingForData = constrained ||
+      playback.keepOriginalForRetry = constrained && !cloudStarved;
+      if (cloudStarved) {
+        _slowCloudMirrors.remember(original.edition);
+        _originalEngine.noteStarvation(original);
+        _recordUhd(original, stable: false);
+      }
+      final waitingForData = cloudStarved || constrained ||
           decision == CinemaOriginalStartupTimeout.noProgress &&
           read != null &&
           read.pending > 0 &&
@@ -6181,7 +6402,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _logOriginal(
         playback.originalAttempt ?? 0,
         'decode',
-        'status=startup-timeout reason=${decision.name} '
+        'status=startup-timeout reason=${decision?.name ?? 'cloud-starvation'} '
             'foregroundSeconds=${guard.foregroundSeconds}',
       );
       _fail(
@@ -6275,6 +6496,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _finishOriginalStartup(_CinemaPlayback playback) {
     if (_original == null) return;
     _logOriginalDecode(playback, 'first-frame');
+    playback.cloudWatch.reset();
     playback.originalStartupTimer?.cancel();
     final race = _originalRace;
     if (race == null || playback.reserveLimit != null) return;
@@ -6367,6 +6589,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     playback.ready = true;
+    // Give a newly opened track its own grace period for first presentation.
+    playback.cloudWatch.reset();
     unawaited(_restoreSkips(playback));
     _restorePlaybackTracks(playback);
     if (original != null && !playback.firstFrameRendered) {
@@ -6451,6 +6675,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _tvTimeline.active ||
             _tvHeldSeek != null) {
           playback.originalStall.reset();
+          if (playback.firstFrameRendered) playback.cloudWatch.reset();
+          playback.supplyForecast.reset();
           playback.originalProgress.reset();
           playback.resetPressure();
           playback.watchdog.reset();
@@ -6500,6 +6726,30 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           }
         }
         if (original != null) {
+          var depletedWithBackup = false;
+          if (Platform.isMacOS && !_pinnedOriginalVersion &&
+              playback.firstFrameRendered && !playback.completed) {
+            final elapsed = playback.presentationClock.elapsed;
+            final forecast = playback.supplyForecast;
+            final depleted = forecast.sample(elapsed:elapsed, position:playback.position,
+              ahead:ahead, playing:expected, buffering:state.buffering, rate:state.rate);
+            final last = playback.lastForecastWarm;
+            if (!(_quarkPlaybackOnly && _macCloud(original.edition)) &&
+                forecast.atRisk && _originalRace == null &&
+                (last == null || elapsed-last > const Duration(seconds:30))) {
+              final reserve = _nextOriginal();
+              if (reserve != null && reserve.matches.work.key == original.matches.work.key) {
+                playback.lastForecastWarm = elapsed;
+                final race = _startOriginalRace(reserve,playback.position);
+                race.prepareStandby();
+                playback.reserveLimit?.cancel();
+                playback.reserveLimit = Timer(const Duration(seconds:20),(){
+                  if (identical(race,_originalRace) && identical(playback,_playback)) _closeOriginalRace();
+                });
+              }
+            }
+            depletedWithBackup = depleted && _originalRace?.hasSustainableBackup == true;
+          }
           if (_originalRace != null && playback.reserveLimit != null) {
             playback.originalProgress.sampleOriginal(
               playback.presentationClock.elapsed,
@@ -6509,7 +6759,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               needsFrameCounter: diagnostics != null,
               rendered: diagnostics?.totalRendered,
             );
-            if (playback.originalProgress.releaseReserve(ahead, state.rate)) {
+            if (!playback.supplyForecast.atRisk &&
+                playback.originalProgress.releaseReserve(ahead, state.rate)) {
               _recordUhd(original, stable: true);
               playback.reserveLimit?.cancel();
               _closeOriginalRace();
@@ -6530,8 +6781,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             playbackRate: state.rate,
             videoFrameRate: diagnostics?.fps,
           );
-          if (reason != null || (automatic && playback.pressure.overloaded)) {
-            final starved = reason == OriginalStallReason.starvation;
+          final cloudStarved = _macCloud(original.edition) &&
+              playback.cloudWatch.stalled(
+                now: playback.presentationClock.elapsed,
+                position: playback.position,
+                waiting: _originalStartupVisible && expected && state.buffering,
+                read: _originalLease?.readActivity,
+                requiredMbps: _originalLease?.startup?.mediaMbps,
+                firstFrame: true,
+              );
+          if (reason != null || cloudStarved || depletedWithBackup || (automatic && playback.pressure.overloaded)) {
+            final starved = cloudStarved || depletedWithBackup || reason == OriginalStallReason.starvation;
+            if (starved && _macCloud(original.edition)) {
+              _slowCloudMirrors.remember(original.edition);
+            }
             if (starved){
               _originalEngine.noteStarvation(original);
               _recordUhd(original,stable:false);
@@ -6539,7 +6802,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _logOriginal(
               playback.originalAttempt ?? 0,
               starved ? 'video-read' : 'decode',
-              'status=playback-stall reason=${reason?.name ?? 'sustained-drops'} aheadMs=${ahead.inMilliseconds}',
+              'status=playback-stall reason=${reason?.name ?? (starved ? 'starvation' : 'sustained-drops')} aheadMs=${ahead.inMilliseconds}',
             );
             _fail(
               generation,
@@ -6761,7 +7024,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       // this episode. A decoder failure gets a restart on the same bytes.
       final readyAlternative =
           failure == CinemaPlaybackFailure.transientNetwork &&
-          !_pinnedOriginalVersion &&
+          (!_pinnedOriginalVersion || _macCloud(_original?.edition)) &&
           _originalRace?.hasPreparedBackup == true;
       if (recoverCurrent &&
           !readyAlternative &&
@@ -7678,16 +7941,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       _closeOriginalRace();
       if (recovering4K) {
-        // Still race measured Full HD first. When every matching route is
-        // lower resolution, keep its first frame instead of dropping the TV
-        // back into the loading screen with no viable candidate left.
-        _requireMeasuredFullHD = failedOriginal && !NakuDevice.isTV;
+        // Still race measured Full HD first. For TV and cloud playback allow
+        // a lower resolution if no matching Full HD route survived.
+        _requireMeasuredFullHD =
+            failedOriginal && !NakuDevice.isTV && !_cloudSelection;
         _castOriginalFallbackKey =
             failedOriginal && widget.castHandoff && NakuDevice.isTV ? anchor.key : null;
         _qualityMode = CinemaPlaybackQuality.fullHD;
         _discovering ??= _discoverRoutes();
         _manualRouteSelection = false;
-        if (NakuDevice.isTV || preferFullHD) {
+        if (NakuDevice.isTV || preferFullHD || _cloudSelection) {
           _autoBestRoute = true;
           _original = null;
           _originalStartup = null;
@@ -7915,7 +8178,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     ++_generation;
     _releasePlayback();
     setState(() {
-      if (NakuDevice.isTV && title.sourceId != originalCatalogSource.id) {
+      if ((NakuDevice.isTV || _quarkPlaybackOnly) &&
+          title.sourceId != originalCatalogSource.id) {
         _original = null;
         _pinnedOriginalVersion = false;
         _qualityMode = CinemaPlaybackQuality.fullHD;
@@ -8443,6 +8707,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             for (final entry
                 in policy.rateProperties(_preferences.bufferSize).entries) {
               if (!mounted || !identical(playback, _playback)) return;
+              if (playback.cloudSeekBuffer != null && entry.key == 'cache-pause-wait') continue;
               await native.setProperty(entry.key, entry.value);
             }
           } catch (_) {
@@ -8583,6 +8848,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.manualPlaybackRevision++;
       final intendedPlaying = !playback.player.state.playing;
       playback.originalStall.reset();
+      playback.cloudWatch.reset();
+      playback.supplyForecast.reset();
       if (NakuDevice.isTV) _pendingPlayIntent = intendedPlaying;
       await playback.player.playOrPause();
       if (identical(playback, _playback)) {
@@ -8792,6 +9059,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     widget.probeHandoff?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
+    _originalLookup?.stopUnusedCloudWork();
     _closeOriginal();
     _mobileControlsToggle.dispose();
     _cache.removeListener(_pauseCachePreferencesChanged);
@@ -9031,7 +9299,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               const SizedBox(width: 16),
               Expanded(
                 child: Text(
-                  _usesMacDesktopPlayer ? _macNowPlaying : widget.title.title,
+                  _usesMacDesktopPlayer || _showPlaying ? _nowPlayingTitle : widget.title.title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontSize: 15, color: _muted),
@@ -9193,7 +9461,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  '${_source.name}  /  ${_usesMacDesktopPlayer ? _macEpisodeName : _episode?.name ?? '暂无集数'}',
+                  '${_source.name}  /  ${_usesMacDesktopPlayer || _showPlaying ? _playingEpisodeName : _episode?.name ?? '暂无集数'}',
                   style: const TextStyle(color: _muted, fontSize: 13),
                 ),
               ],
@@ -9332,7 +9600,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             children: [
               Expanded(
                 child: Text(
-                  '${_title.title}${_episode == null ? '' : ' · ${_episode!.name}'}',
+                  _nowPlayingTitle,
+                  key: const ValueKey('tv-now-playing'),
                   style: const TextStyle(
                     color: Colors.white,
                     fontSize: 17,
@@ -9395,7 +9664,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   playing.data == true ? '暂停' : '播放',
                   _togglePlayback,
                 ),
-                if ((_route?.episodes.length ?? 0) > 1)
+                if (_hasTVEpisodes)
                   CinemaTVPlaybackAction(
                     _tvEpisodeFocus, Icons.playlist_play_rounded, '选集',
                     () => _showTVAction(_showEpisodes, _tvEpisodeFocus),
@@ -9648,8 +9917,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       mini: final mini,
     ) when generation == _generation) {
       final label = switch (phase) {
-        OriginalStartupPhase.startingEngine => '正在启动原画引擎',
-        OriginalStartupPhase.findingNodes => '正在连接节点',
+        OriginalStartupPhase.startingEngine =>
+          _quarkPlaybackOnly ? '正在打开夸克原画' : '正在启动原画引擎',
+        OriginalStartupPhase.findingNodes =>
+          _quarkPlaybackOnly ? '正在连接夸克' : '正在连接节点',
         OriginalStartupPhase.requestingVideo => '正在等待视频数据',
         OriginalStartupPhase.readingVideo => '正在读取视频',
         OriginalStartupPhase.openingVideo => '正在打开视频',
@@ -9763,8 +10034,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
                 Expanded(
-                  child: macDesktop
-                      ? _macPlaybackHeading()
+                  child: macDesktop || _showPlaying
+                      ? _playbackHeading()
                       : Text(
                           '${_title.title} · ${_episode?.name ?? ''}',
                           maxLines: 1,
@@ -10901,6 +11172,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.watchdog.reset();
     playback.resetPressure();
     playback.originalStall.reset();
+    playback.cloudWatch.reset();
+    playback.supplyForecast.reset();
     playback.originalProgress.reset();
     _castRequest++;
     _cancelTVBackground('用户正在定位播放进度', reset: true);
@@ -10919,15 +11192,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (_original != null && position <= Duration.zero) {
       playback.lastOriginalPosition = Duration.zero;
     }
+    final target = Duration(
+      milliseconds: position.inMilliseconds.clamp(0, limit.inMilliseconds),
+    );
+    final buffer = playback.cloudSeekBuffer;
     unawaited(
-      playback.player.seek(
-        Duration(
-          milliseconds: position.inMilliseconds.clamp(
-            0,
-            limit.inMilliseconds,
-          ),
-        ),
-      ),
+      buffer == null
+          ? playback.player.seek(target)
+          : buffer.seek(target, playback.player.seek).catchError((Object _) {
+              if (identical(playback, _playback) && mounted && !_closing) {
+                setState(() => _playbackNotice = '定位失败，请重试');
+              }
+            }),
     );
   }
 
@@ -11012,6 +11288,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final playback = _playback;
     if (playback != null &&
         playback.ready &&
+        (!_cloudSelection || playback.firstFrameRendered) &&
         playback.title.key == selected.key &&
         playback.routeIndex == routeIndex &&
         playback.episodeIndex == episodeIndex) {
@@ -11168,7 +11445,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   // The header is rebuilt as playback progresses. Recompute its identity only
   // when the media, an available route or the programme changes.
   (CinemaTitle, int, int, CinemaShowPlaylist?, int, int, bool)? _headingKey;
-  ({String label, CinemaShowPlaylist? order}) _macPresentation = (
+  ({String label, CinemaShowPlaylist? order}) _programmePresentation = (
     label: '',
     order: null,
   );
@@ -11179,13 +11456,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       cinemaVarietyCategory(widget.title.category);
 
   CinemaShowPlaylist? get _playOrder =>
-      !_usesMacDesktopPlayer || _showPlaylist == null
+      _showPlaylist == null
       ? _showPlaylist
-      : _macPlaying.order;
+      : _currentProgramme.order;
 
-  String get _macEpisodeName => _macPlaying.label;
+  String get _playingEpisodeName => _currentProgramme.label;
 
-  ({String label, CinemaShowPlaylist? order}) get _macPlaying {
+  ({String label, CinemaShowPlaylist? order}) get _currentProgramme {
     final current = _selection;
     if (current == null || _requiresEpisodeSelection) {
       return (label: '', order: null);
@@ -11202,7 +11479,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _programmeRevision,
       _manualRouteSelection,
     );
-    if (_headingKey == key) return _macPresentation;
+    if (_headingKey == key) return _programmePresentation;
     final rows = _showChoices(current);
     final row = cinemaPlayingShowRow(rows, current);
     final active = row ?? CinemaShowChoice(current);
@@ -11228,25 +11505,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             saved.info.section != active.info.section ||
             saved.issue.isEmpty && active.issue.isNotEmpty);
     _headingKey = key;
-    return _macPresentation = (
+    return _programmePresentation = (
       label: (useSaved ? saved : active).displayLabel,
       order: regroup ? CinemaShowPlaylist.select(rows, row) : _showPlaylist,
     );
   }
 
-  String get _macNowPlaying {
+  String get _nowPlayingTitle {
     final title = _showPlaying
         ? widget.title.title.replaceFirst(cinemaVarietyEdition, '').trim()
         : _title.title;
-    final episode = _macEpisodeName;
+    final episode = _playingEpisodeName;
     return [
       if (title.isNotEmpty) title,
       if (episode.isNotEmpty && episode != title) episode,
     ].join(' · ');
   }
 
-  Widget _macPlaybackHeading() {
-    final title = _macNowPlaying;
+  Widget _playbackHeading() {
+    final title = _nowPlayingTitle;
     return Tooltip(
       message: title,
       child: LayoutBuilder(
@@ -11254,10 +11531,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final compact =
               constraints.maxWidth <
               MediaQuery.textScalerOf(context).scale(14) * 19;
-          final episode = _macEpisodeName;
+          final episode = _playingEpisodeName;
           return Text(
             compact && _showPlaying && episode.isNotEmpty ? episode : title,
-            key: const ValueKey('mac-now-playing'),
+            key: ValueKey(_usesMacDesktopPlayer ? 'mac-now-playing' : 'mobile-now-playing'),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 14, color: Colors.white),
@@ -11279,15 +11556,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _catalogue.sourceFor,
       // The catalogue has already classified all sources together. A
       // filtered manual route cannot invalidate that shared evidence.
-      classify:
-          !_usesMacDesktopPlayer ||
-          !cinemaVarietyCategory(widget.title.category),
+      classify: !cinemaVarietyCategory(widget.title.category),
       road: _manualRouteSelection || widget.offlinePaths != null
           ? current.routeIndex
           : null,
     );
-    if (_usesMacDesktopPlayer &&
-        !_manualRouteSelection &&
+    if (!_manualRouteSelection &&
         widget.offlinePaths == null &&
         !rows.any((r) => r.contains(current)) &&
         current.showEpisode.section == CinemaShowSection.pure &&
@@ -11311,9 +11585,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final current = _selection;
     final playlist = _playOrder;
     final choices =
-        (_usesMacDesktopPlayer || widget.offlinePaths == null) &&
-            current != null &&
-            _showPlaying
+        current != null && _showPlaying
         ? _showChoices(current)
         : const <CinemaShowChoice>[];
     final route = _route;
@@ -11361,7 +11633,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             ),
           ],
         );
-    final filteredHeader = _usesMacDesktopPlayer && choices.isNotEmpty;
+    final filteredHeader = choices.isNotEmpty;
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -11375,28 +11647,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             choices: choices,
             headerBuilder: filteredHeader ? header : null,
             reverse: _reverseEpisodes,
-            current: _usesMacDesktopPlayer
-                ? (_requiresEpisodeSelection ? null : current)
-                : playlist?.current ?? current,
-            playingLabel: _usesMacDesktopPlayer ? _macEpisodeName : null,
+            current: _requiresEpisodeSelection ? null : current,
+            playingLabel: _playingEpisodeName,
             initialSection: playlist?.section ?? CinemaShowSection.main,
-            select: (playlist) {
-              onChosen?.call();
-              if (onChosen != null &&
-                  current != null &&
-                  _playback?.ready == true &&
-                  (playlist.selected.contains(current) ||
-                      _showEpisodeOnCurrentRoute(playlist)?.key == current.key)) {
-                return;
-              }
-              unawaited(
-                _startPlayback(
-                  anchor: playlist.current,
-                  playWhenReady: true,
-                  showPlaylist: playlist,
-                ),
-              );
-            },
+            select: (playlist) => _chooseProgramme(playlist, onChosen),
           ),
         if (includeSources) ...[_sourceControls(), const SizedBox(height: 20)],
         if (route == null || route.episodes.isEmpty)
@@ -11471,6 +11725,37 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             padding: const EdgeInsets.fromLTRB(22, 24, 22, 24),
             child: content,
           );
+  }
+
+  Future<void> _pickQuarkOriginal(
+    OriginalLookup lookup,
+    VoidCallback? onChosen,
+  ) async {
+    final generation = _generation;
+    final edition = await showCloudMovies(context, lookup);
+    if (!_isCurrent(generation) ||
+        !identical(lookup, _originalLookup) ||
+        edition == null) {
+      return;
+    }
+    final selection = lookup.selectCloudEdition(edition);
+    if (selection == null) return;
+    onChosen?.call();
+    if (_playback?.ready == true && _original?.edition.hash == edition.hash) {
+      return;
+    }
+    _triedOriginals.clear();
+    _originalAttempts.clear();
+    _pinnedOriginalVersion = true;
+    _manualRouteSelection = true;
+    _automaticProbePending = false;
+    await _playEpisode(
+      _routeIndex,
+      _episodeIndex,
+      resumeAt: _positionForEpisode(_routeIndex, _episodeIndex),
+      playWhenReady: _playWhenSwitchingSource,
+      original: selection,
+    );
   }
 
   Widget _sourceControls({VoidCallback? onChosen}) {
@@ -11631,7 +11916,23 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             style: TextStyle(color: _muted, fontSize: 11),
           ),
         const SizedBox(height: 10),
-        if (_originalLookup?.playbackMatches case final matches?
+        if (_originalLookup case final lookup? when _quarkPlaybackOnly)
+          ListTile(
+            title: const Text('夸克原画'),
+            subtitle: _original == null
+                ? (lookup.cloudFiles.any((e) => e.online?.cloud?.manualOnly == true)
+                    ? const Text('有文件待手动确认')
+                    : null)
+                : Text(
+                    _original!.edition.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+            selected: _original != null,
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: () => _pickQuarkOriginal(lookup, onChosen),
+          )
+        else if (_originalLookup?.playbackMatches case final matches?
             when matches.editions.isNotEmpty)
           ExpansionTile(
             title: const Text('原画'),
@@ -11678,7 +11979,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
             ],
           ),
-        if (_originalLookup case final lookup? when lookup.playbackMatches == null)
+        if (_originalLookup case final lookup?
+            when !_quarkPlaybackOnly && lookup.playbackMatches == null)
           ListTile(
             dense: true,
             title: const Text('原画'),
@@ -12054,6 +12356,9 @@ class _CinemaPlayback {
   Timer? fatalErrorTimer;
   final watchdog = CinemaPlaybackWatchdog();
   final originalStall = CinemaOriginalStallMonitor();
+  final cloudWatch = CloudPlaybackWatch();
+  final supplyForecast = CinemaSupplyForecast();
+  Duration? lastForecastWarm;
   final pressure = CinemaPlaybackPressure();
   int? remoteTrackKey;
   bool modeRemembered = false;
@@ -12169,6 +12474,7 @@ class _CinemaPlayback {
     token.cancel(reason);
   }
 
+  OriginalCloudSeekBuffer? cloudSeekBuffer;
   bool ready = false;
   bool completed = false;
   ({int position, int duration, bool completed})? persistedProgress;
@@ -12176,6 +12482,7 @@ class _CinemaPlayback {
 
   Future<void> dispose() => _disposal ??= _dispose();
   Future<void> _dispose() async {
+    cloudSeekBuffer?.close();
     standbyProbe?.cancel('播放已结束');
     timelineFrames.close();
     pauseCache?.close();

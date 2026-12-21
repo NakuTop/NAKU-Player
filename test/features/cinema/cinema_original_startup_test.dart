@@ -5,6 +5,7 @@ import 'cinema_video_metadata_test.dart' show metadataBox, metadataMp4;
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_tv_media_policy.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
@@ -97,6 +98,168 @@ void main() {
     expect(safe(3 << 20, 1000, null), isFalse);
     expect(safe(3 << 20, 1000, 15.57), isTrue);
   });
+
+  test('only a slow manual high-bitrate Quark file gets the longer reserve', () {
+    int reserve({
+      int bytes = 1 << 20,
+      int ms = 6000,
+      double? rate = 26.69,
+      bool segmented = true,
+      bool manual = true,
+      bool verified = true,
+      bool limited = false,
+      int budget = 128 << 20,
+    }) => originalCloudReserveSeconds(
+      (
+        confirmed4K: verified,
+        mediaBytes: bytes,
+        readTime: Duration(milliseconds: ms),
+        readyTime: Duration(milliseconds: ms),
+        mediaMbps: rate,
+      ),
+      manual: manual,
+      segmented: segmented,
+      bufferBytes: budget,
+      limited: limited,
+    );
+
+    expect(reserve(), 12);
+    expect(reserve(limited: true, rate: 12), 4);
+    expect(reserve(limited: true, rate: 22), 7);
+    expect(reserve(limited: true, rate: 42), 12);
+    expect(reserve(limited: true, rate: 26, bytes: 256 << 10, ms: 760), 12);
+    expect(reserve(limited: false, rate: 26, bytes: 256 << 10, ms: 760), 0);
+    expect(reserve(limited: true, rate: 26, bytes: 256 << 10, ms: 85), 0);
+    expect(reserve(limited: true, rate: 26, manual: false), 0);
+    expect(reserve(limited: true, rate: 26, segmented: false), 0);
+    expect(reserve(limited: true, rate: 26, verified: false), 0);
+    expect(reserve(bytes: 8 << 20, ms: 1200), 0);
+    expect(reserve(ms: 120), 0);
+    expect(reserve(verified: false), 0);
+    expect(reserve(manual: false), 0);
+    expect(reserve(segmented: false), 0);
+    expect(reserve(budget: 2 << 20), 0);
+    expect(reserve(rate: 120), 0);
+    expect(reserve(rate: 12), 0);
+    expect(reserve(rate: null), 0);
+    expect(reserve(bytes: 123), 0);
+  });
+
+  test('seek runway is restored only after motion at the destination', () async {
+    final writes = <int>[];
+    final seeks = <Duration>[];
+    final policy = OriginalCloudSeekBuffer(12, (v) async => writes.add(v));
+    const at = Duration(minutes: 45);
+    await policy.seek(at, (target) async => seeks.add(target));
+    policy.progressed(const Duration(minutes: 58));
+    policy.progressed(at);
+    policy.progressed(at + const Duration(milliseconds: 300));
+    expect(writes, [2]);
+    policy.progressed(at + const Duration(milliseconds: 400));
+    policy.progressed(at + const Duration(seconds: 1));
+    await Future<void>.delayed(Duration.zero);
+    expect(writes, [2, 12]);
+    expect(seeks, [at]);
+  });
+
+  test('cold open, resume and short seeks use bounded media runways', () async {
+    for (final reserve in [4, 7, 12]) {
+      final writes = <int>[];
+      final policy = OriginalCloudSeekBuffer(reserve, (v) async => writes.add(v));
+      const at = Duration(minutes: 7);
+      final short = reserve >= 7 ? 2 : 1;
+      await policy.prime(at);
+      policy.progressed(Duration.zero);
+      policy.progressed(at);
+      expect(writes, [short]);
+      policy.progressed(at + const Duration(milliseconds: 360));
+      await Future<void>.delayed(Duration.zero);
+      expect(writes, [short, reserve]);
+      await policy.seek(Duration.zero, (_) async {});
+      policy.progressed(const Duration(milliseconds: 400));
+      await Future<void>.delayed(Duration.zero);
+      expect(writes, [short, reserve, short, reserve]);
+      policy.close();
+    }
+  });
+
+  test('rapid scrubbing and disposal retire older seek intents', () async {
+    final gate = Completer<void>();
+    final seeks = <Duration>[];
+    final policy = OriginalCloudSeekBuffer(7, (_) => gate.future);
+    Future<void> jump(Duration target) async => seeks.add(target);
+    final a = policy.seek(const Duration(minutes: 3), jump);
+    final b = policy.seek(const Duration(minutes: 32), jump);
+    gate.complete();
+    await Future.wait([a, b]);
+    expect(seeks, [const Duration(minutes: 32)]);
+    final c = policy.seek(const Duration(minutes: 8), jump);
+    policy.close();
+    await c;
+    expect(seeks, hasLength(1));
+  });
+
+  test('unsupported buffer setting does not discard the requested seek', () async {
+    final policy = OriginalCloudSeekBuffer(7, (_) async => throw UnsupportedError("mpv"));
+    Duration? sought;
+    const at = Duration(minutes: 23);
+    await policy.seek(at, (position) async { sought = position; });
+    expect(sought, at);
+    policy.close();
+  });
+
+
+  test('selected Quark uses the inspected header and reads only the suffix', () async {
+    const prefixLength = 8192;
+    final data = (BytesBuilder(copy: false)
+      ..add(metadataBox('ftyp', 'isom0000'.codeUnits))
+      ..add(metadataMp4(width: 3840, height: 1600))
+      ..add(metadataBox('mdat', Uint8List(6 << 20)))).takeBytes();
+    final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => origin.close(force: true));
+    final starts = <int>[];
+    origin.listen((r) async {
+      final range = RegExp(r'bytes=(\d+)-(\d+)').firstMatch(r.headers.value('range')!)!;
+      final a = int.parse(range[1]!), b = int.parse(range[2]!);
+      starts.add(a);
+      try {
+        r.response
+          ..statusCode = 206
+          ..contentLength = b + 1 - a
+          ..headers.set('content-range', 'bytes $a-$b/${data.length}')
+          ..headers.set('etag', '"same"')
+          ..add(Uint8List.sublistView(data, a, b + 1));
+        await r.response.close();
+      } on IOException {
+        // The loopback player cancels its remaining lookahead at teardown.
+      }
+    });
+    final id = Uri.parse('naku-cloud:retained');
+    final uri = Uri.parse('http://127.0.0.1:${origin.port}/header');
+    final grant = (url: uri, length: data.length, version: 'current');
+    final media = CloudMedia(
+      id, uri, data.length, (_) async => grant,
+      head: CloudHead.capture(grant, '"same"', Uint8List.sublistView(data, 0, prefixLength)),
+      slowAt: DateTime.now(), verifiedSize: '3840×1600', segmented: true,
+    );
+    final file = OriginalEdition.fromOnline(
+      'Film (2020) 2160p.mp4',
+      OriginalOnline(OriginalTransport.cloud, id, cloud: media),
+      size: data.length,
+    );
+    final selection = (edition: file, matches: OriginalMatches(
+      OriginalWork(names: ['Film'], years: {'2020'}), [file],
+    ));
+    final ready = await CinemaOriginalEngine().openPlayable(
+      selection, cancel: CancelToken(), measurePayload: true, allowSlow: true,
+    );
+    addTearDown(ready.stream.close);
+    expect(ready.stream.startup?.confirmed4K, isTrue);
+    expect(starts, isNotEmpty);
+    expect(starts.every((v) => v >= prefixLength), isTrue);
+    expect(starts.where((v) => v == prefixLength), hasLength(1));
+  });
+
 
   test('TV reserves time to read a late file, but caps a silent peer', () async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

@@ -2,6 +2,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'cinema_models.dart';
+import 'cinema_tv_focus.dart';
+import 'cinema_tv_player_controls.dart';
 import 'cinema_show_calendar.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_seasons.dart';
@@ -181,8 +183,7 @@ class CinemaShowPlaylist {
       choices.where(
         (row) =>
             row.info.section == selected.info.section &&
-            (defaultTargetPlatform != TargetPlatform.macOS ||
-                row.group == selected.group),
+            row.group == selected.group,
       ),
     );
     return CinemaShowPlaylist._(section, section.indexOf(selected));
@@ -559,6 +560,7 @@ class CinemaShowPicker extends StatefulWidget {
     this.reverse = false,
     this.current,
     this.playingLabel,
+    this.televisionPanel = false,
     this.headerBuilder,
     this.initialSection = CinemaShowSection.main,
     this.onSectionChanged,
@@ -568,6 +570,7 @@ class CinemaShowPicker extends StatefulWidget {
   final bool reverse;
   final CinemaPlaybackCandidate? current;
   final String? playingLabel;
+  final bool televisionPanel;
   final Widget Function(int visibleCount)? headerBuilder;
   final CinemaShowSection initialSection;
   final ValueChanged<CinemaShowSection?>? onSectionChanged;
@@ -576,7 +579,11 @@ class CinemaShowPicker extends StatefulWidget {
 }
 
 class _CinemaShowPickerState extends State<CinemaShowPicker> {
-  bool get _mac => defaultTargetPlatform == TargetPlatform.macOS;
+  final _tabs = <String, FocusNode>{};
+  FocusNode _tabNode(String label) => _tabs.putIfAbsent(
+    label,
+    () => FocusNode(debugLabel: 'TV programme $label'),
+  );
   late CinemaShowSection? _section;
   String? _group;
   bool _locateOnOpen = false;
@@ -594,7 +601,7 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
   @override
   void didUpdateWidget(CinemaShowPicker oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_mac || widget.current == null || _query.isNotEmpty) return;
+    if (widget.current == null || _query.isNotEmpty) return;
     if (widget.current!.key != oldWidget.current?.key) {
       _followPlayback();
     } else if (!identical(widget.choices, oldWidget.choices)) {
@@ -613,14 +620,14 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
   }
 
   void _followPlayback() {
-    final current = _mac ? _playing : null;
+    final current = _playing;
     _section = current?.info.section ?? widget.initialSection;
     _group = current?.group;
-    _locateOnOpen = _mac && widget.current != null;
+    _locateOnOpen = widget.current != null;
   }
 
   String? get _filterGroup {
-    if (!_mac || _section != CinemaShowSection.extra) return null;
+    if (_section != CinemaShowSection.extra) return null;
     final editions = widget.choices.where(
       (row) => row.info.section == _section,
     );
@@ -666,6 +673,9 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
 
   @override
   void dispose() {
+    for (final tab in _tabs.values) {
+      tab.dispose();
+    }
     _input.dispose();
     _scroll.dispose();
     super.dispose();
@@ -713,9 +723,8 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
       ...editions.where((key) => key != '未标版本'),
       if (editions.contains('未标版本')) '未标版本',
     };
-    String label(CinemaShowChoice row) => !_mac
-        ? row.label
-        : identical(row, current) && widget.playingLabel != null
+    String label(CinemaShowChoice row) =>
+        identical(row, current) && widget.playingLabel != null
         ? widget.playingLabel!
         : row.displayLabel;
     final available = {
@@ -730,13 +739,9 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
       if (type != null && c.info.section != type) return false;
       if (group != null && c.group != group) return false;
       if (q.isEmpty) return true;
-      final haystack = _mac
-          ? identical(c, current) && widget.playingLabel != null
-                ? '${c.search} ${CinemaShowEpisode.searchText(widget.playingLabel!).toLowerCase()}'
-                : c.search
-          : CinemaShowEpisode.searchText(
-              '${c.label} ${c.info.text} ${c.info.section.label}',
-            ).toLowerCase();
+      final haystack = identical(c, current) && widget.playingLabel != null
+          ? '${c.search} ${CinemaShowEpisode.searchText(widget.playingLabel!).toLowerCase()}'
+          : c.search;
       return terms.every(haystack.contains);
     });
     final rows = (widget.reverse ? matches.toList().reversed : matches)
@@ -751,133 +756,155 @@ class _CinemaShowPickerState extends State<CinemaShowPicker> {
           row.info.section,
           row.info.edition,
           row.info.part,
-          _mac ? row.displayLabel : row.label,
+          row.displayLabel,
         )),
     ];
     final positions = {for (final (i, key) in keys.indexed) key: i};
-    _preserveViewport(keys, positions, q);
-    if (current != null && _locateOnOpen) {
-      _showSelected(rows.indexOf(current));
+    final tv = widget.televisionPanel;
+    if (!tv) {
+      _preserveViewport(keys, positions, q);
+      if (current != null && _locateOnOpen)
+        _showSelected(rows.indexOf(current));
     }
-    return SizedBox(
-      width: double.infinity,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (widget.headerBuilder case final header?) ...[
-            header(rows.length),
-            const SizedBox(height: 20),
-          ],
-          TextField(
-            controller: _input,
-            decoration: InputDecoration(
-              prefixIcon: const Icon(Icons.search),
-              hintText: '搜索期数、日期或片段名',
-              suffixIcon: current == null
-                  ? null
-                  : IconButton(
-                      tooltip: '定位当前集',
-                      icon: const Icon(Icons.my_location),
-                      onPressed: () => _locate(current),
-                    ),
+    final focusCurrent = tv && _locateOnOpen;
+    if (focusCurrent) _locateOnOpen = false;
+    Widget tab(CinemaShowSection? section, [String? edition]) {
+      final chosen = type == section && group == edition;
+      final text = edition ?? section?.label ?? '全部';
+      void choose() => setState(() => _setSection(section, edition));
+      if (tv) {
+        return OutlinedButton(
+          focusNode: _tabNode(text),
+          style: CinemaTVButtons.style(chosen: chosen).copyWith(
+            minimumSize: const WidgetStatePropertyAll(Size(64, 40)),
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 12),
             ),
-            onChanged: (v) => setState(() {
-              if (_query.isEmpty && v.isNotEmpty) _setSection(null);
-              _query = v;
-            }),
           ),
-          Wrap(
-            spacing: 8,
-            children: [
-              ChoiceChip(
-                label: const Text('全部'),
-                selected: type == null,
-                onSelected: (_) => setState(() => _setSection(null)),
-              ),
-              for (final s in CinemaShowSection.values)
-                if (_mac && s == CinemaShowSection.extra && ordered.isNotEmpty)
-                  for (final edition in ordered)
-                    ChoiceChip(
-                      label: Text(edition),
-                      selected: type == s && group == edition,
-                      onSelected: (_) =>
-                          setState(() => _setSection(s, edition)),
-                    )
-                else if (available.contains(s))
-                  ChoiceChip(
-                    label: Text(s.label),
-                    selected: type == s,
-                    onSelected: (_) => setState(() => _setSection(s)),
+          onPressed: choose,
+          child: Text(text),
+        );
+      }
+      return ChoiceChip(
+        label: Text(text),
+        selected: chosen,
+        onSelected: (_) => choose(),
+      );
+    }
+
+    final body = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (widget.headerBuilder case final header?) ...[
+          header(rows.length),
+          const SizedBox(height: 20),
+        ],
+        TextField(
+          controller: _input,
+          decoration: InputDecoration(
+            prefixIcon: const Icon(Icons.search),
+            hintText: '搜索期数、日期或片段名',
+            suffixText: tv ? '${rows.length} 项' : null,
+            suffixIcon: current == null
+                ? null
+                : IconButton(
+                    tooltip: '定位当前集',
+                    icon: const Icon(Icons.my_location),
+                    onPressed: () => _locate(current),
                   ),
-            ],
           ),
-          if (rows.isEmpty)
-            Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(
-                q.isEmpty && type != null ? '暂无${type.label}' : '没有匹配的期数或片段',
+          onChanged: (v) => setState(() {
+            if (_query.isEmpty && v.isNotEmpty) _setSection(null);
+            _query = v;
+          }),
+        ),
+        Wrap(
+          spacing: 8,
+          children: [
+            tab(null),
+            for (final s in CinemaShowSection.values)
+              if (s == CinemaShowSection.extra && ordered.isNotEmpty)
+                for (final edition in ordered) tab(s, edition)
+              else if (available.contains(s))
+                tab(s),
+          ],
+        ),
+        if (rows.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              q.isEmpty && type != null ? '暂无${type.label}' : '没有匹配的期数或片段',
+            ),
+          )
+        else if (tv)
+          Expanded(
+            child: CinemaTVEpisodePicker(
+              key: ValueKey((type, group, q)),
+              labels: rows.map(label).toList(),
+              current: current == null ? -1 : rows.indexOf(current),
+              focusOnOpen: focusCurrent,
+              onFilters: () =>
+                  _tabNode(group ?? type?.label ?? '全部').requestFocus(),
+              onSelected: (i) => widget.select(
+                CinemaShowPlaylist.select(widget.choices, rows[i]),
               ),
-            )
-          else
-            SizedBox(
-              height: (rows.length * _rowHeight).clamp(_rowHeight, 288.0),
-              child: Material(
-                type: MaterialType.transparency,
-                child: ListView.builder(
-                  key: ValueKey((type, group, q)),
-                  controller: _scroll,
-                  primary: false,
-                  itemExtent: _rowHeight,
-                  findChildIndexCallback: (key) => positions[key],
-                  itemCount: rows.length,
-                  itemBuilder: (_, i) => ListTile(
-                    key: keys[i],
-                    selected: identical(rows[i], current),
-                    selectedTileColor: _mac
-                        ? Theme.of(
-                            context,
-                          ).colorScheme.primary.withValues(alpha: .12)
-                        : null,
-                    shape: _mac
-                        ? RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                          )
-                        : null,
-                    title: _mac
-                        ? Tooltip(
-                            message: [
-                              label(rows[i]),
-                              if (rows[i].issue.isNotEmpty &&
-                                  rows[i].day.isNotEmpty)
-                                rows[i].dateLabel,
-                            ].join(' · '),
-                            child: Text(
-                              label(rows[i]),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          )
-                        : Text(
-                            rows[i].label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                    trailing: _mac && identical(rows[i], current)
-                        ? const Icon(
-                            Icons.graphic_eq_rounded,
-                            size: 18,
-                            semanticLabel: '正在播放',
-                          )
-                        : null,
-                    onTap: () => widget.select(
-                      CinemaShowPlaylist.select(widget.choices, rows[i]),
+            ),
+          )
+        else
+          SizedBox(
+            height: (rows.length * _rowHeight).clamp(_rowHeight, 288.0),
+            child: Material(
+              type: MaterialType.transparency,
+              child: ListView.builder(
+                key: ValueKey((type, group, q)),
+                controller: _scroll,
+                primary: false,
+                itemExtent: _rowHeight,
+                findChildIndexCallback: (key) => positions[key],
+                itemCount: rows.length,
+                itemBuilder: (_, i) => ListTile(
+                  key: keys[i],
+                  selected: identical(rows[i], current),
+                  selectedTileColor: Theme.of(
+                    context,
+                  ).colorScheme.primary.withValues(alpha: .12),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  title: Tooltip(
+                    message: [
+                      label(rows[i]),
+                      if (rows[i].issue.isNotEmpty && rows[i].day.isNotEmpty)
+                        rows[i].dateLabel,
+                    ].join(' · '),
+                    child: Text(
+                      label(rows[i]),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
+                  ),
+                  trailing: identical(rows[i], current)
+                      ? const Icon(
+                          Icons.graphic_eq_rounded,
+                          size: 18,
+                          semanticLabel: '正在播放',
+                        )
+                      : null,
+                  onTap: () => widget.select(
+                    CinemaShowPlaylist.select(widget.choices, rows[i]),
                   ),
                 ),
               ),
             ),
-        ],
-      ),
+          ),
+      ],
     );
+    if (tv) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: body,
+      );
+    }
+    return SizedBox(width: double.infinity, child: body);
   }
 }

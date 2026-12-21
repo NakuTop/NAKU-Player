@@ -42,6 +42,17 @@ class Paths extends PathProviderPlatform {
   Future<String?> getApplicationSupportPath() async => path;
 }
 
+class _CountingStore extends CinemaStore {
+  _CountingStore(File file) : super(file: file, defaults: []);
+
+  int captures = 0;
+  @override
+  Future<Map<String, dynamic>> accountSyncRecords() {
+    captures++;
+    return super.accountSyncRecords();
+  }
+}
+
 class Cloud extends CinemaNASClient {
   final Map<String, Map<String, dynamic>> revisions = {};
   bool fail = false, corrupt = false, loseAck = false;
@@ -257,6 +268,10 @@ void main() {
         for (final row in (await store.exportLibrary())['history'])
           'ch:${row['title']['sourceId']}::${row['title']['id']}': row,
       };
+      final records = await store.accountSyncRecords();
+      expect(records, await capture());
+      records.values.first['title']['title'] = 'unrelated edit';
+      expect(await store.accountSyncRecords(), await capture());
       final state = CinemaNASSyncState(account, deviceA);
       state.observe(all);
       expect(state.observe(await capture()), isFalse);
@@ -548,6 +563,109 @@ void main() {
       expect(sync.status, '全部历史和收藏已同步至 NAS');
     },
   );
+  test(
+    'idle polls still pull but avoid rebuilding the local library',
+    () async {
+      await GStorage.histories.clear();
+      await GStorage.collectibles.clear();
+      final cloud = Cloud()..conditional = true;
+      final store = _CountingStore(File('${root.path}/idle.json'));
+      await store.toggleFavorite(movie);
+      await store.setExtra('largeUnrelatedSetting', List.filled(4096, 'text'));
+      expect(await store.accountSyncRecords(), {
+        'cf:${movie.key}': movie.toJson(),
+      });
+      final sync = CinemaNASSync(
+        store,
+        client: cloud,
+        file: File('${root.path}/idle-sync.json'),
+      );
+      addTearDown(() async {
+        sync.dispose();
+        await store.flush();
+        store.dispose();
+      });
+      await sync.bind(account);
+      await settled(sync);
+      await sync.sync(); // Observe the revision produced by our first push.
+      final initial = store.captures;
+      final pulls = cloud.unchangedPulls;
+      for (var poll = 0; poll < 12; poll++) {
+        await sync.sync();
+      }
+      expect(cloud.unchangedPulls, pulls + 12);
+      expect(store.captures, initial);
+      expect(cloud.pushes, 1);
+      await sync.syncNow();
+      expect(store.captures, initial + 1);
+      cloud.fail = true;
+      await sync.sync();
+      expect(sync.needsAttention, isTrue);
+      cloud.fail = false;
+      await sync.sync();
+      expect(store.captures, initial + 2);
+
+      await GStorage.putCollectible(
+        CollectedBangumi(
+          subject(),
+          DateTime.fromMillisecondsSinceEpoch(1234),
+          2,
+        ),
+      );
+      await sync.sync();
+      expect(cloud.pushes, 2);
+      expect(cloud.revisions.values.last['document'], contains('af:101'));
+      await GStorage.collectibles.clear();
+    },
+  );
+
+  test('edits during a clean pull survive remote changes', () async {
+    await GStorage.histories.clear();
+    await GStorage.collectibles.clear();
+    final store = _CountingStore(File('${root.path}/during-pull.json'));
+    final remote = CinemaNASSyncState(account, deviceB);
+    remote.observe({'cf:${other.key}': other.toJson()});
+    var pulls = 0;
+    final pushes = <String>[];
+    final cloud = CinemaNASClient(
+      invoke: (method, args) async {
+        if (method == 'syncPush') {
+          pushes.add(args!['document'] as String);
+          return {};
+        }
+        expect(method, 'syncPull');
+        if (++pulls == 1) {
+          return {'revision': 'before', 'documents': <String>[]};
+        }
+        await store.toggleFavorite(movie);
+        return {
+          'revision': 'after',
+          'documents': [remote.encode()],
+        };
+      },
+    );
+    final sync = CinemaNASSync(
+      store,
+      client: cloud,
+      file: File('${root.path}/during-pull-sync.json'),
+    );
+    addTearDown(() async {
+      sync.dispose();
+      await store.flush();
+      store.dispose();
+    });
+    await sync.bind(account);
+    await settled(sync);
+    await sync.sync();
+    expect(sync.needsAttention, isFalse);
+    expect(
+      store.favorites.map((item) => item.key),
+      unorderedEquals([movie.key, other.key]),
+    );
+    expect(pushes.single, contains('cf:${movie.key}'));
+    expect(pushes.single, contains('cf:${other.key}'));
+  });
+
   test(
     'manual pull transfers only new remote snapshots without uploading them again',
     () async {

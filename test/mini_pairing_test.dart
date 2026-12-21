@@ -553,6 +553,42 @@ void main() {
   );
 
   test(
+    'verified byte ranges can resume a different offset only for recovery',
+    () async {
+      final pair = _Pair(await File(_fixture).readAsBytes());
+      await pair.start(helper: _helper);
+      pair.discover();
+      await _until(() => pair.host.televisionCount == 1 && pair.tv.connected);
+      final direct = await pair.open();
+      final bytes = await pair.read(direct.url, range: 'bytes=128-8191');
+      expect(bytes.status, 206);
+      expect(bytes.data.length, 8192 - 128);
+      Future<OriginalStream?> open(bool speculative) => pair.tv.open(
+        _selection(),
+        CancelToken(),
+        pair.phases.add,
+        mode: 'remux',
+        sharedOnly: speculative,
+        position: const Duration(seconds: 2),
+      );
+      expect(await open(true), isNull);
+      expect(pair.opens, 1);
+      final recovery = (await open(false))!;
+      expect(pair.opens, 1);
+      expect(recovery.miniOffset, const Duration(seconds: 2));
+      await direct.close();
+      expect(pair.released, 0);
+      expect(
+        (await pair.read(recovery.url.resolve('seg-000000.m4s'))).status,
+        200,
+      );
+      await recovery.close();
+      await _until(() => pair.released == 1);
+    },
+    skip: _fixture.isEmpty || _helper.isEmpty,
+  );
+
+  test(
     'paired TV re-opens a real HLS window at 2s and reaches the end of 9s film',
     () async {
       final pair = _Pair(

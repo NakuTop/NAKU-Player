@@ -1,9 +1,27 @@
+import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_original_stream_view.dart';
+
+// Simulates a URL request waiting for a pooled connection even after close.
+class _BlockedCueOrigin extends CloudOrigin {
+  _BlockedCueOrigin(super.file, this.stallAt);
+  final int stallAt;
+  bool blocked = false;
+
+  @override
+  Future<HttpClientResponse> range(HttpClient client, int start, int end) {
+    if (start == stallAt && !blocked) {
+      blocked = true;
+      return Completer<HttpClientResponse>().future;
+    }
+    return super.range(client, start, end);
+  }
+}
 
 class _Origin {
   _Origin(this.server, this.data, this.pauseAt, this.resume);
@@ -13,6 +31,9 @@ class _Origin {
   final Completer<void> resume;
   final firstPacket = Completer<void>();
   final ranges = <({int start, int end})>[];
+  int sent = 0;
+  int get requested =>
+      ranges.fold(0, (total, range) => total + range.end - range.start);
   int? disconnectAt;
 
   Uri get url => Uri.http('127.0.0.1:${server.port}', '/file');
@@ -71,6 +92,7 @@ class _Origin {
         res.add(Uint8List.sublistView(data, start, end));
       }
       await res.close();
+      sent += end - start;
     } on Exception {
       // The test also closes all readers while a temporary range is active.
     }
@@ -111,250 +133,819 @@ Future<void> _idle(CinemaOriginalStreamView view) async {
 }
 
 void main() {
-  test('a playing high-bitrate Mini reader builds a bounded reserve and keeps it after a seek', () async {
-    const mib = 1 << 20;
-    final origin = await _Origin.start(36 * mib);
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+  // Use the real CloudOrigin and count bytes at the origin, including any
+  // speculative ranges which the local forward reader has not consumed.
+  Future<CinemaOriginalStreamView> cloudView(
+    _Origin origin, {
+    int retained = 0,
+    bool segmented = false,
+  }) async {
+    final id = Uri.parse('naku-cloud:high-rate');
+    final size = origin.data.length;
     final view = await CinemaOriginalStreamView.open(
-      origin.url, origin.data.length, null, {}, television: true,
+      id,
+      size,
+      null,
+      {if (retained > 0) 0: Uint8List.sublistView(origin.data, 0, retained)},
+      archive: CloudOrigin(
+        CloudMedia(
+          id,
+          origin.url,
+          size,
+          (_) async => (url: origin.url, version: 'fixed', length: size),
+          segmented: segmented,
+        ),
+      ),
     );
     addTearDown(() async {
-      client.close(force: true);
       await view.close();
       await origin.close();
     });
-    await view.warmPlayback(start: 0, length: 3 * mib,
-        timeout: const Duration(seconds: 2), requiredMbps: 20);
-    await _idle(view);
-    expect(view.readActivity.bytes, 6 * mib, reason: 'a standby must remain small');
-    final first = await _range(client,view.url,'bytes=0-${mib-1}').then(_collect);
-    expect(first, Uint8List.sublistView(origin.data, 0, mib));
-    await _idle(view);
-    final loaded = view.readActivity.bytes;
-    expect(loaded,inInclusiveRange(12 * mib,24 * mib));
-    expect(origin.ranges,hasLength(1));
-    final seek = await _range(client,view.url,'bytes=${27*mib}-${28*mib-1}').then(_collect);
-    expect(seek, Uint8List.sublistView(origin.data,27*mib,28*mib));
-    await _idle(view);
-    expect(view.readActivity.bytes-loaded, 9 * mib);
-    expect(origin.ranges,hasLength(2));
-    final reuse = await _range(client,view.url,'bytes=${30*mib}-${30*mib+511}').then(_collect);
-    expect(reuse, Uint8List.sublistView(origin.data,30*mib,30*mib+512));
-    expect(origin.ranges,hasLength(2));
-  });
-  test('a fast header followed by empty responses cannot win the race', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    server.listen((r) async {
-      r.response.statusCode = HttpStatus.serviceUnavailable;
-      await r.response.close();
-    });
-    final view = await CinemaOriginalStreamView.open(
-      Uri.http('127.0.0.1:${server.port}', '/unavailable'),
-      7 << 20, null, {},
+    return view;
+  }
+
+  test('cloud seek skips an unfilled opening reservation', () async {
+    const mib = 1 << 20;
+    // Stop inside the first media range, even with 8 KiB seek slices.
+    final origin = await _Origin.start(16 * mib, pauseAt: 4096);
+    final view = await cloudView(origin, segmented: true);
+    final warm = view.warmPlayback(
+      start: 0,
+      length: 3 * mib,
+      timeout: const Duration(seconds: 6),
+      requiredMbps: 26.69,
+      earlyHandoff: true,
     );
-    try {
-      await expectLater(
-        view.warmPlayback(
-          start: 0, length: 3 << 20, requiredMbps: 16,
-          timeout: const Duration(seconds: 2),
-          recheck: const Duration(milliseconds: 200),
-        ),
-        throwsA(isA<HttpException>()),
+    await origin.firstPacket.future.timeout(const Duration(seconds: 2));
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    const start = 2 * mib + 147, end = start + 2 * mib;
+    final bytes = await _range(client, view.url, 'bytes=$start-${end - 1}')
+        .then(_collect)
+        .timeout(const Duration(seconds: 2));
+    expect(listEquals(bytes, Uint8List.sublistView(origin.data, start, end)), isTrue);
+    expect(origin.ranges.any((r) => r.start == start), isTrue);
+    origin.resume.complete();
+    await warm;
+  });
+
+  test('a track with no duration still gets lookahead after a distant seek', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(24 * mib);
+    final view = await cloudView(origin, segmented: true);
+    await view.warmPlayback(
+      start: 0, length: 3 * mib, timeout: const Duration(seconds: 5),
+      earlyHandoff: true,
+    );
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    const start = 14 * mib + 5, end = start + mib;
+    final data = await _range(client, view.url, 'bytes=$start-${end - 1}')
+        .then(_collect).timeout(const Duration(seconds: 5));
+    expect(listEquals(data, Uint8List.sublistView(origin.data, start, end)), isTrue);
+    for (var i = 0; i < 50 && !origin.ranges.any((v) => v.end > end); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(origin.ranges.any((v) => v.end > end), isTrue);
+  });
+
+  test('a queued cue read cannot strand an open-ended decoder seek', () async {
+    const size = 5 << 20, start = size - 802129;
+    final origin = await _Origin.start(size);
+    addTearDown(origin.close);
+    final id = Uri.parse('naku-cloud:cues');
+    final cloud = _BlockedCueOrigin(
+      CloudMedia(
+        id, origin.url, size,
+        (_) async => (url: origin.url, length: size, version: 'cues'),
+        segmented: true,
+      ),
+      start + (16 << 10),
+    );
+    final view = await CinemaOriginalStreamView.open(
+      id, size, null, const {},
+      indexSpans: [(start: start, end: size)],
+      prioritizeCloudIndexes: true,
+      archive: cloud,
+    );
+    addTearDown(view.close);
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    final data = await _range(client, view.url, 'bytes=$start-')
+        .then(_collect)
+        .timeout(const Duration(seconds: 14));
+    expect(cloud.blocked, isTrue);
+    expect(listEquals(data, Uint8List.sublistView(origin.data, start)), isTrue);
+    expect(origin.ranges.where((r) => r.start == start), hasLength(1));
+  });
+
+  test('selected cloud overlaps a bounded tail index with retained media', () async {
+    const mib = 1 << 20, size = 5 * mib, start = size - 65536;
+    final origin = await _Origin.start(size, pauseAt: start + 9000);
+    addTearDown(origin.close);
+    final id = Uri.parse('naku-cloud:tail');
+    final view = await CinemaOriginalStreamView.open(
+      id,
+      size,
+      null,
+      {0: Uint8List.sublistView(origin.data, 0, 16384)},
+      indexSpans: [(start: start, end: size)],
+      deferIndexes: true,
+      prioritizeCloudIndexes: true,
+      archive: CloudOrigin(CloudMedia(
+        id, origin.url, size,
+        (_) async => (url: origin.url, length: size, version: 'index'),
+        segmented: true,
+      )),
+    );
+    addTearDown(view.close);
+    await origin.firstPacket.future.timeout(const Duration(seconds: 2));
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    final prefix = await _range(client, view.url, 'bytes=0-1023').then(_collect)
+        .timeout(const Duration(seconds: 2));
+    expect(prefix, Uint8List.sublistView(origin.data, 0, 1024));
+    origin.resume.complete();
+    final data = await _range(client, view.url, 'bytes=$start-').then(_collect)
+        .timeout(const Duration(seconds: 2));
+    expect(listEquals(data, Uint8List.sublistView(origin.data, start)), isTrue);
+    expect(origin.ranges, hasLength(4));
+    expect(origin.requested, size - start);
+    expect(origin.ranges.every((r) => r.start >= start && r.end <= size), isTrue);
+  });
+
+
+  test('seeking back through cached intro rearms forward playback', () async {
+    const mib = 1 << 20, away = 18 * mib;
+    final origin = await _Origin.start(30 * mib);
+    final view = await cloudView(origin, segmented: true);
+    await view.warmPlayback(
+      start: 0,
+      length: 3 * mib,
+      timeout: const Duration(seconds: 6),
+      requiredMbps: 26.69,
+      earlyHandoff: true,
+    );
+    await _idle(view);
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    await _range(client, view.url, 'bytes=$away-${away + mib - 1}')
+        .then(_collect)
+        .timeout(const Duration(seconds: 6));
+    const start = 12345, end = 8 * mib;
+    final bytes = await _range(client, view.url, 'bytes=$start-${end - 1}')
+        .then(_collect)
+        .timeout(const Duration(seconds: 6));
+    expect(listEquals(bytes, Uint8List.sublistView(origin.data, start, end)), isTrue);
+    // The consumed prefix must not be fetched again. The new reader must
+    // fill beyond the end of this response, rather than the old seek.
+    expect(origin.ranges.where((r) => r.start == 0), hasLength(1));
+    expect(origin.ranges.any((r) => r.start >= end && r.start < away), isTrue);
+  });
+
+
+  test('cloud retries from the first missing byte while crossing windows', () async {
+    const mib = 1 << 20, retained = 213123, end = 19 * mib + 37;
+    final origin = await _Origin.start(24 * mib);
+    final view = await cloudView(origin, segmented: true, retained: retained);
+    const cut = retained + 39315;
+    origin.disconnectAt = cut;
+    final warm = await view.warmPlayback(
+      start: 0,
+      length: 3 * mib,
+      timeout: const Duration(seconds: 6),
+      requiredMbps: 26.69,
+      earlyHandoff: true,
+    );
+    expect(warm, isNotNull);
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    final bytes = await _range(client, view.url, 'bytes=0-${end - 1}')
+        .then(_collect)
+        .timeout(const Duration(seconds: 8));
+    expect(listEquals(bytes, Uint8List.sublistView(origin.data, 0, end)), isTrue);
+    expect(origin.ranges.where((r) => r.start == cut), hasLength(1));
+    expect(origin.ranges.any((r) => r.start < retained), isFalse);
+  });
+
+
+  test('manual cloud opens a partial range and reuses it for playback', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(16 * mib, pauseAt: 160 << 10);
+    final view = await cloudView(origin);
+    final warm = view.warmPlayback(
+      start: 0,
+      length: 3 * mib,
+      timeout: const Duration(seconds: 6),
+      requiredMbps: 26.69,
+      earlyHandoff: true,
+    );
+    await origin.firstPacket.future.timeout(const Duration(seconds: 2));
+    expect((await warm.timeout(const Duration(seconds: 2)))?.bytes, 128 << 10);
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    final initial = await _range(client, view.url, 'bytes=0-65535').then(_collect);
+    expect(listEquals(initial, Uint8List.sublistView(origin.data, 0, 65536)), isTrue);
+    origin.resume.complete();
+    final rest = await _range(client, view.url, 'bytes=65536-1048575').then(_collect);
+    expect(listEquals(rest, Uint8List.sublistView(origin.data, 65536, mib)), isTrue);
+    expect(origin.ranges.where((r) => r.start == 0), hasLength(1));
+  });
+
+  test(
+    'high-rate cloud keeps standby requests within the two windows',
+    () async {
+      const mib = 1 << 20;
+      final origin = await _Origin.start(72 * mib, pauseAt: 64 << 10);
+      final view = await cloudView(origin);
+      final warm = view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 5),
+        requiredMbps: 26.69,
+      );
+      await origin.firstPacket.future.timeout(const Duration(seconds: 2));
+      // Let the other lanes run ahead of the slow first lane.
+      final waiting = Stopwatch()..start();
+      while (origin.sent == 0 && waiting.elapsedMilliseconds < 1200) {
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+      expect(origin.sent, greaterThan(0));
+      expect(
+        origin.ranges.where((r) => r.start > 0 && r.end <= 3 * mib),
+        isNotEmpty,
+      );
+      expect(view.readActivity.bytes, lessThanOrEqualTo(64 << 10));
+      origin.resume.complete();
+      expect((await warm)?.bytes, 3 * mib);
+      await _idle(view);
+      expect(view.readActivity.bytes, 6 * mib);
+      expect(origin.requested, 6 * mib, reason: 'sent ${origin.sent}');
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      final data = await _range(
+        client,
+        view.url,
+        'bytes=0-${9 * mib - 1}',
+      ).then(_collect);
+      expect(
+        listEquals(data, Uint8List.sublistView(origin.data, 0, 9 * mib)),
+        isTrue,
       );
       await _idle(view);
-    } finally {
-      await view.close();
-      await server.close(force: true);
-    }
-  });
+      expect(origin.requested, inInclusiveRange(12 * mib, 33 * mib));
+    },
+  );
 
-  for (final tv in [false, true]) {
-    test('3 MiB sample rechecks and accepts a recovering peer (TV: $tv)', () async {
-      for (final recovers in [false, true]) {
-        final origin = await _Origin.start(7 << 20, pauseAt: 64 << 10);
-        final view = await CinemaOriginalStreamView.open(
-          origin.url, origin.data.length, null, {}, television: tv,
-        );
-        try {
-          final probing = view.warmPlayback(
-            start: 0, length: 3 << 20,
-            timeout: const Duration(milliseconds: 160),
-            recheck: const Duration(milliseconds: 480),
-            requiredMbps: 16,
-          );
-          if (recovers) {
-            await origin.firstPacket.future;
-            await Future<void>.delayed(const Duration(milliseconds: 230));
-            origin.resume.complete();
-            expect((await probing)?.bytes, 3 << 20);
-          } else {
-            await expectLater(probing, throwsA(isA<OriginalSupplyTooSlow>()));
-            await _idle(view);
-            expect(view.readActivity.bytes, 64 << 10);
-          }
-          expect(origin.ranges, [(start: 0, end: 7 << 20)]);
-        } finally {
-          await view.close();
-          await origin.close();
-        }
-      }
-    });
-
-    test('samples 3 MiB, reads ahead once and reuses one range (TV: $tv)', () async {
-      const mib = 1 << 20;
-      const size = 10 * mib;
-      final origin = await _Origin.start(size);
+  test(
+    'high-rate cloud streams the first seek packet and reuses a backtrack',
+    () async {
+      const mib = 1 << 20, seek = 40 * mib, cut = 64 << 10;
+      final origin = await _Origin.start(72 * mib, pauseAt: seek + cut);
+      final view = await cloudView(origin);
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 5),
+        requiredMbps: 26.69,
+      );
       final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      final firstByte = Completer<void>();
+      final bytes = BytesBuilder(copy: false);
+      final read = _range(client, view.url, 'bytes=$seek-${seek + 2 * mib - 1}')
+          .then((response) async {
+            await for (final chunk in response) {
+              bytes.add(chunk);
+              if (!firstByte.isCompleted) firstByte.complete();
+            }
+          });
+      await origin.firstPacket.future.timeout(const Duration(seconds: 3));
+      final wait = Stopwatch()..start();
+      await firstByte.future.timeout(const Duration(seconds: 2));
+      wait.stop();
+      expect(bytes.length, lessThanOrEqualTo(cut));
+      origin.resume.complete();
+      await read.timeout(const Duration(seconds: 5));
+      expect(
+        listEquals(
+          bytes.takeBytes(),
+          Uint8List.sublistView(origin.data, seek, seek + 2 * mib),
+        ),
+        isTrue,
+      );
+      await _idle(view);
+      final back = await _range(
+        client,
+        view.url,
+        'bytes=${11 * mib}-${12 * mib - 1}',
+      ).then(_collect);
+      expect(
+        listEquals(
+          back,
+          Uint8List.sublistView(origin.data, 11 * mib, 12 * mib),
+        ),
+        isTrue,
+      );
+      await _idle(view);
+      final prior = origin.requested;
+      final replay = await _range(
+        client,
+        view.url,
+        'bytes=${seek + 512}-${seek + mib + 511}',
+      ).then(_collect);
+      expect(
+        listEquals(
+          replay,
+          Uint8List.sublistView(origin.data, seek + 512, seek + mib + 512),
+        ),
+        isTrue,
+      );
+      expect(
+        wait.elapsedMilliseconds,
+        lessThan(500),
+        reason: 'backtrack bytes ${origin.requested - prior}',
+      );
+      expect(origin.requested, prior);
+    },
+  );
+
+  test(
+    'high-rate cloud rolls past the prefetch horizon without gaps or re-reading the primed header',
+    () async {
+      const mib = 1 << 20, prefix = 128 << 10;
+      const length = 51 * mib + 153;
+      const drop = 2 * mib + 322;
+      final origin = await _Origin.start(length);
+      origin.disconnectAt = drop;
+      final view = await cloudView(origin, retained: prefix);
+      final sample = await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 5),
+        requiredMbps: 26.69,
+      );
+      expect(sample?.bytes, 3 * mib - prefix);
+      await _idle(view);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      final response = await _range(client, view.url, 'bytes=0-');
+      var cursor = 0;
+      await for (final bytes in response.timeout(const Duration(seconds: 3))) {
+        final limit = cursor + bytes.length;
+        if (!listEquals(
+          bytes,
+          Uint8List.sublistView(origin.data, cursor, limit),
+        )) {
+          fail('wrong bytes at $cursor');
+        }
+        cursor = limit;
+      }
+      expect(cursor, length);
+      expect(origin.ranges.every((r) => r.start >= prefix), isTrue);
+      expect(origin.ranges.where((r) => r.start == drop), hasLength(1));
+      expect(view.readActivity.bytes, length - prefix);
+    },
+  );
+
+  test(
+    'cloud split reads preserve byte order, reuse opening media and resume truncated ranges',
+    () async {
+      const mib = 1 << 20;
+      final origin = await _Origin.start(27 * mib);
+      origin.disconnectAt = 375000;
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final id = Uri.parse('naku-cloud:sample');
+      final source = CloudOrigin(
+        CloudMedia(
+          id,
+          origin.url,
+          origin.data.length,
+          (_) async =>
+              (url: origin.url, version: 'v1', length: origin.data.length),
+        ),
+      );
       final view = await CinemaOriginalStreamView.open(
-        origin.url, size, null, {}, television: tv,
+        id,
+        origin.data.length,
+        null,
+        {},
+        mp4: true,
+        archive: source,
       );
       addTearDown(() async {
         client.close(force: true);
         await view.close();
         await origin.close();
       });
-
-      final sample = await view.warmPlayback(
-        start: 0, length: 3 * mib, timeout: const Duration(seconds: 2),
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 8),
+        requiredMbps: 12,
       );
-      expect(sample?.bytes, 3 * mib);
+      final full = await _range(
+        client,
+        view.url,
+        'bytes=0-${6 * mib - 1}',
+      ).then(_collect);
+      expect(full.length, 6 * mib);
+      for (var i = 0; i < full.length; i += 997) {
+        if (full[i] != origin.data[i]) fail('wrong byte at $i');
+      }
+      expect(origin.ranges.any((r) => r.start == 375000), isTrue);
+      final prefix = await _range(
+        client,
+        view.url,
+        'bytes=13-399',
+      ).then(_collect);
+      expect(prefix, origin.data.sublist(13, 400));
+      expect(origin.ranges.where((r) => r.start < 14), hasLength(1));
+      final seek = await _range(
+        client,
+        view.url,
+        'bytes=${19 * mib}-${20 * mib - 1}',
+      ).then(_collect);
+      expect(seek.length, mib);
+      expect(seek.first, origin.data[19 * mib]);
+      expect(seek.last, origin.data[20 * mib - 1]);
+      final tail = await _range(client, view.url, 'bytes=-58').then(_collect);
+      expect(tail, origin.data.sublist(origin.data.length - 58));
+    },
+  );
+
+  test(
+    'a playing high-bitrate Mini reader builds a bounded reserve and keeps it after a seek',
+    () async {
+      const mib = 1 << 20;
+      final origin = await _Origin.start(36 * mib);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        origin.data.length,
+        null,
+        {},
+        television: true,
+      );
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      });
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 2),
+        requiredMbps: 20,
+      );
       await _idle(view);
-      expect(view.readActivity.bytes, 6 * mib);
-      expect(origin.ranges, [(start: 0, end: size)]);
-      final prefix = await _range(client, view.url, 'bytes=0-1023').then(_collect);
-      expect(prefix, origin.data.sublist(0, 1024));
-      expect(view.readActivity.bytes, 6 * mib);
-      final data = await _range(client, view.url, 'bytes=0-').then(_collect);
-      expect(data.length, size);
-      expect(data, origin.data);
-      expect(view.readActivity.bytes, size);
-      expect(origin.ranges, [(start: 0, end: size)]);
-      final tail = await _range(client, view.url, 'bytes=-1024').then(_collect);
-      expect(tail, origin.data.sublist(size - 1024));
+      expect(
+        view.readActivity.bytes,
+        6 * mib,
+        reason: 'a standby must remain small',
+      );
+      final first = await _range(
+        client,
+        view.url,
+        'bytes=0-${mib - 1}',
+      ).then(_collect);
+      expect(first, Uint8List.sublistView(origin.data, 0, mib));
+      await _idle(view);
+      final loaded = view.readActivity.bytes;
+      expect(loaded, inInclusiveRange(12 * mib, 24 * mib));
       expect(origin.ranges, hasLength(1));
-    });
+      final seek = await _range(
+        client,
+        view.url,
+        'bytes=${27 * mib}-${28 * mib - 1}',
+      ).then(_collect);
+      expect(seek, Uint8List.sublistView(origin.data, 27 * mib, 28 * mib));
+      await _idle(view);
+      expect(view.readActivity.bytes - loaded, 9 * mib);
+      expect(origin.ranges, hasLength(2));
+      final reuse = await _range(
+        client,
+        view.url,
+        'bytes=${30 * mib}-${30 * mib + 511}',
+      ).then(_collect);
+      expect(
+        reuse,
+        Uint8List.sublistView(origin.data, 30 * mib, 30 * mib + 512),
+      );
+      expect(origin.ranges, hasLength(2));
+    },
+  );
+  test(
+    'a fast header followed by empty responses cannot win the race',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((r) async {
+        r.response.statusCode = HttpStatus.serviceUnavailable;
+        await r.response.close();
+      });
+      final view = await CinemaOriginalStreamView.open(
+        Uri.http('127.0.0.1:${server.port}', '/unavailable'),
+        7 << 20,
+        null,
+        {},
+      );
+      try {
+        await expectLater(
+          view.warmPlayback(
+            start: 0,
+            length: 3 << 20,
+            requiredMbps: 16,
+            timeout: const Duration(seconds: 2),
+            recheck: const Duration(milliseconds: 200),
+          ),
+          throwsA(isA<HttpException>()),
+        );
+        await _idle(view);
+      } finally {
+        await view.close();
+        await server.close(force: true);
+      }
+    },
+  );
+
+  for (final tv in [false, true]) {
+    test(
+      '3 MiB sample rechecks and accepts a recovering peer (TV: $tv)',
+      () async {
+        for (final recovers in [false, true]) {
+          final origin = await _Origin.start(7 << 20, pauseAt: 64 << 10);
+          final view = await CinemaOriginalStreamView.open(
+            origin.url,
+            origin.data.length,
+            null,
+            {},
+            television: tv,
+          );
+          try {
+            final probing = view.warmPlayback(
+              start: 0,
+              length: 3 << 20,
+              timeout: const Duration(milliseconds: 160),
+              recheck: const Duration(milliseconds: 480),
+              requiredMbps: 16,
+            );
+            if (recovers) {
+              await origin.firstPacket.future;
+              await Future<void>.delayed(const Duration(milliseconds: 230));
+              origin.resume.complete();
+              expect((await probing)?.bytes, 3 << 20);
+            } else {
+              await expectLater(probing, throwsA(isA<OriginalSupplyTooSlow>()));
+              await _idle(view);
+              expect(view.readActivity.bytes, 64 << 10);
+            }
+            expect(origin.ranges, [(start: 0, end: 7 << 20)]);
+          } finally {
+            await view.close();
+            await origin.close();
+          }
+        }
+      },
+    );
+
+    test(
+      'samples 3 MiB, reads ahead once and reuses one range (TV: $tv)',
+      () async {
+        const mib = 1 << 20;
+        const size = 10 * mib;
+        final origin = await _Origin.start(size);
+        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        final view = await CinemaOriginalStreamView.open(
+          origin.url,
+          size,
+          null,
+          {},
+          television: tv,
+        );
+        addTearDown(() async {
+          client.close(force: true);
+          await view.close();
+          await origin.close();
+        });
+
+        final sample = await view.warmPlayback(
+          start: 0,
+          length: 3 * mib,
+          timeout: const Duration(seconds: 2),
+        );
+        expect(sample?.bytes, 3 * mib);
+        await _idle(view);
+        expect(view.readActivity.bytes, 6 * mib);
+        expect(origin.ranges, [(start: 0, end: size)]);
+        final prefix = await _range(
+          client,
+          view.url,
+          'bytes=0-1023',
+        ).then(_collect);
+        expect(prefix, origin.data.sublist(0, 1024));
+        expect(view.readActivity.bytes, 6 * mib);
+        final data = await _range(client, view.url, 'bytes=0-').then(_collect);
+        expect(data.length, size);
+        expect(data, origin.data);
+        expect(view.readActivity.bytes, size);
+        expect(origin.ranges, [(start: 0, end: size)]);
+        final tail = await _range(
+          client,
+          view.url,
+          'bytes=-1024',
+        ).then(_collect);
+        expect(tail, origin.data.sublist(size - 1024));
+        expect(origin.ranges, hasLength(1));
+      },
+    );
   }
 
-  test('abandoning a long response cannot block the next decoder seek', () async {
-    const mib = 1 << 20;
-    const size = 16 * mib;
-    final origin = await _Origin.start(size);
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
-    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
-    addTearDown(() async {
-      client.close(force: true);
-      await view.close();
-      await origin.close();
-    });
-    await view.warmPlayback(
-      start: 0, length: 3 * mib, timeout: const Duration(seconds: 2),
-    );
-    await _idle(view);
-    final old = await _range(client, view.url, 'bytes=0-');
-    // Like mpv closing the original range to make a distant keyframe seek.
-    expect(await old.first, isNotEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 80));
-    final data = await _range(client, view.url, 'bytes=14680064-')
-        .then(_collect)
-        .timeout(const Duration(seconds: 2));
-    expect(data, origin.data.sublist(14 * mib));
-    expect(origin.ranges, [(start: 0, end: size), (start: 14 * mib, end: size)]);
-  });
+  test(
+    'abandoning a long response cannot block the next decoder seek',
+    () async {
+      const mib = 1 << 20;
+      const size = 16 * mib;
+      final origin = await _Origin.start(size);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        size,
+        null,
+        {},
+      );
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      });
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 2),
+      );
+      await _idle(view);
+      final old = await _range(client, view.url, 'bytes=0-');
+      // Like mpv closing the original range to make a distant keyframe seek.
+      expect(await old.first, isNotEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      final data = await _range(
+        client,
+        view.url,
+        'bytes=14680064-',
+      ).then(_collect).timeout(const Duration(seconds: 2));
+      expect(data, origin.data.sublist(14 * mib));
+      expect(origin.ranges, [
+        (start: 0, end: size),
+        (start: 14 * mib, end: size),
+      ]);
+    },
+  );
 
-  test('a stalled forward reader releases the old range during a seek', () async {
-    const mib = 1 << 20;
-    const size = 8 * mib;
-    final origin = await _Origin.start(size, pauseAt: 64 << 10);
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
-    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
-    addTearDown(() async {
-      client.close(force: true);
-      await view.close();
-      await origin.close();
-    });
-    final sample = await view.warmPlayback(
-      start: 0, length: 3 * mib, timeout: const Duration(milliseconds: 250),
-    );
-    expect(sample?.bytes, 64 << 10);
-    expect(view.readActivity.pending, 1);
-    final data = await _range(client, view.url, 'bytes=6291456-')
-        .then(_collect)
-        .timeout(const Duration(seconds: 2));
-    await _idle(view);
-    expect(data, origin.data.sublist(6 * mib));
-    expect(view.readActivity.bytes, (64 << 10) + 2 * mib);
-    expect(origin.ranges, [(start: 0, end: size), (start: 6 * mib, end: size)]);
-  });
+  test(
+    'a stalled forward reader releases the old range during a seek',
+    () async {
+      const mib = 1 << 20;
+      const size = 8 * mib;
+      final origin = await _Origin.start(size, pauseAt: 64 << 10);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        size,
+        null,
+        {},
+      );
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      });
+      final sample = await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(milliseconds: 250),
+      );
+      expect(sample?.bytes, 64 << 10);
+      expect(view.readActivity.pending, 1);
+      final data = await _range(
+        client,
+        view.url,
+        'bytes=6291456-',
+      ).then(_collect).timeout(const Duration(seconds: 2));
+      await _idle(view);
+      expect(data, origin.data.sublist(6 * mib));
+      expect(view.readActivity.bytes, (64 << 10) + 2 * mib);
+      expect(origin.ranges, [
+        (start: 0, end: size),
+        (start: 6 * mib, end: size),
+      ]);
+    },
+  );
 
-  test('a far seek retires the paused sample and reads only the new range', () async {
-    const mib = 1 << 20;
-    const size = 10 * mib;
-    final origin = await _Origin.start(size);
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
-    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
-    addTearDown(() async {
-      client.close(force: true);
-      await view.close();
-      await origin.close();
-    });
-    await view.warmPlayback(
-      start: 0, length: 3 * mib, timeout: const Duration(seconds: 2),
-    );
-    await _idle(view);
-    final data = await _range(client, view.url, 'bytes=8388608-').then(_collect);
-    expect(data, origin.data.sublist(8 * mib));
-    expect(view.readActivity.bytes, 8 * mib);
-    expect(origin.ranges, [(start: 0, end: size), (start: 8 * mib, end: size)]);
-  });
+  test(
+    'a far seek retires the paused sample and reads only the new range',
+    () async {
+      const mib = 1 << 20;
+      const size = 10 * mib;
+      final origin = await _Origin.start(size);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        size,
+        null,
+        {},
+      );
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      });
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 2),
+      );
+      await _idle(view);
+      final data = await _range(
+        client,
+        view.url,
+        'bytes=8388608-',
+      ).then(_collect);
+      expect(data, origin.data.sublist(8 * mib));
+      expect(view.readActivity.bytes, 8 * mib);
+      expect(origin.ranges, [
+        (start: 0, end: size),
+        (start: 8 * mib, end: size),
+      ]);
+    },
+  );
 
-  test('closing a paused forward reader releases it before its idle timeout', () async {
-    const mib = 1 << 20;
-    const size = 9 * mib;
-    final origin = await _Origin.start(size);
-    final view = await CinemaOriginalStreamView.open(origin.url, size, null, {});
-    addTearDown(origin.close);
-    await view.warmPlayback(
-      start: 0, length: 3 * mib, timeout: const Duration(seconds: 2),
-    );
-    await _idle(view);
-    await view.close().timeout(const Duration(seconds: 1));
-    expect(view.readActivity.bytes, 6 * mib);
-    expect(view.readActivity.pending, 0);
-    expect(origin.ranges, [(start: 0, end: size)]);
-  });
+  test(
+    'closing a paused forward reader releases it before its idle timeout',
+    () async {
+      const mib = 1 << 20;
+      const size = 9 * mib;
+      final origin = await _Origin.start(size);
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        size,
+        null,
+        {},
+      );
+      addTearDown(origin.close);
+      await view.warmPlayback(
+        start: 0,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 2),
+      );
+      await _idle(view);
+      await view.close().timeout(const Duration(seconds: 1));
+      expect(view.readActivity.bytes, 6 * mib);
+      expect(view.readActivity.pending, 0);
+      expect(origin.ranges, [(start: 0, end: size)]);
+    },
+  );
 
-  test('a linear MKV read crosses relocated attachments without peer reads', () async {
-    const start = 16;
-    const end = (384 << 10) + 13;
-    final origin = await _Origin.start(512 << 10);
-    final header = Uint8List.sublistView(origin.data, 0, start);
-    final voidHeader = Uint8List.fromList([0xec, 0x20, 0, 1]);
-    final firstCluster = Uint8List.sublistView(origin.data, end, end + 128);
-    final view = await CinemaOriginalStreamView.open(
-      origin.url,
-      origin.data.length,
-      (start: start, end: end, header: header, voidHeader: voidHeader),
-      {end: firstCluster},
-    );
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
-    try {
-      final bytes = await _range(client, view.url, 'bytes=0-${end + 127}')
-          .then(_collect);
-      expect(bytes.length, end + 128);
-      expect(bytes.sublist(0, start), header);
-      expect(bytes.sublist(start, start + 4), voidHeader);
-      expect(bytes.indexWhere((b) => b != 0, start + 4), greaterThanOrEqualTo(end));
-      expect(bytes.sublist(end), firstCluster);
-      expect(origin.ranges, isEmpty);
-      final tail = await _range(client, view.url, 'bytes=-8').then(_collect);
-      expect(tail, origin.data.sublist(end - 8, end));
-      expect(origin.ranges, [(start: end - 8, end: end)]);
-    } finally {
-      client.close(force: true);
-      await view.close();
-      await origin.close();
-    }
-  });
+  test(
+    'a linear MKV read crosses relocated attachments without peer reads',
+    () async {
+      const start = 16;
+      const end = (384 << 10) + 13;
+      final origin = await _Origin.start(512 << 10);
+      final header = Uint8List.sublistView(origin.data, 0, start);
+      final voidHeader = Uint8List.fromList([0xec, 0x20, 0, 1]);
+      final firstCluster = Uint8List.sublistView(origin.data, end, end + 128);
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        origin.data.length,
+        (start: start, end: end, header: header, voidHeader: voidHeader),
+        {end: firstCluster},
+      );
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      try {
+        final bytes = await _range(
+          client,
+          view.url,
+          'bytes=0-${end + 127}',
+        ).then(_collect);
+        expect(bytes.length, end + 128);
+        expect(bytes.sublist(0, start), header);
+        expect(bytes.sublist(start, start + 4), voidHeader);
+        expect(
+          bytes.indexWhere((b) => b != 0, start + 4),
+          greaterThanOrEqualTo(end),
+        );
+        expect(bytes.sublist(end), firstCluster);
+        expect(origin.ranges, isEmpty);
+        final tail = await _range(client, view.url, 'bytes=-8').then(_collect);
+        expect(tail, origin.data.sublist(end - 8, end));
+        expect(origin.ranges, [(start: end - 8, end: end)]);
+      } finally {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      }
+    },
+  );
 
   test('index serves an overlapping seek before the tail arrives', () async {
     const start = 1 << 20;
@@ -362,7 +953,10 @@ void main() {
     const cut = start + (32 << 10);
     final origin = await _Origin.start(2 << 20, pauseAt: cut);
     final view = await CinemaOriginalStreamView.open(
-      origin.url, origin.data.length, null, {},
+      origin.url,
+      origin.data.length,
+      null,
+      {},
       indexSpans: [(start: start, end: end)],
       deferIndexes: true,
     );
@@ -377,9 +971,11 @@ void main() {
         }),
       );
       await prefix.future.timeout(const Duration(seconds: 2));
-      final seek = await _range(client, view.url, 'bytes=$start-${start + 7}')
-          .then(_collect)
-          .timeout(const Duration(seconds: 1));
+      final seek = await _range(
+        client,
+        view.url,
+        'bytes=$start-${start + 7}',
+      ).then(_collect).timeout(const Duration(seconds: 1));
       expect(seek, Uint8List.sublistView(origin.data, start, start + 8));
       expect(view.readActivity.requests, 0);
       origin.resume.complete();
@@ -400,18 +996,26 @@ void main() {
     final origin = await _Origin.start(2 << 20);
     origin.disconnectAt = cut;
     final view = await CinemaOriginalStreamView.open(
-      origin.url, origin.data.length, null, {},
+      origin.url,
+      origin.data.length,
+      null,
+      {},
       indexSpans: [(start: start, end: end)],
       deferIndexes: true,
     );
     final client = HttpClient()..findProxy = (_) => 'DIRECT';
     try {
-      final bytes = await _range(client, view.url, 'bytes=$start-${end - 1}')
-          .then(_collect)
-          .timeout(const Duration(seconds: 3));
+      final bytes = await _range(
+        client,
+        view.url,
+        'bytes=$start-${end - 1}',
+      ).then(_collect).timeout(const Duration(seconds: 3));
       expect(bytes, Uint8List.sublistView(origin.data, start, end));
-      final prefix = await _range(client, view.url, 'bytes=$start-${cut - 1}')
-          .then(_collect);
+      final prefix = await _range(
+        client,
+        view.url,
+        'bytes=$start-${cut - 1}',
+      ).then(_collect);
       expect(prefix, Uint8List.sublistView(origin.data, start, cut));
       expect(origin.ranges, [(start: start, end: end), (start: cut, end: end)]);
     } finally {
@@ -421,41 +1025,53 @@ void main() {
     }
   });
 
-  test('only a blocked TV decoder index read signals delayed MKV startup', () async {
-    const start = 1 << 20;
-    final origin = await _Origin.start(2 << 20, pauseAt: start + 4);
-    final view = await CinemaOriginalStreamView.open(
-      origin.url, origin.data.length, null, {},
-      television: true, indexSpans: [(start: start, end: start + 512)],
-    );
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
-    try {
-      await origin.firstPacket.future;
-      expect(view.slowDecoderIndex, isFalse);
-      final playback = _range(client, view.url, 'bytes=$start-${start + 511}').then(_collect);
-      await Future<void>.delayed(const Duration(milliseconds: 2500));
-      expect(view.slowDecoderIndex, isTrue);
-      origin.resume.complete();
-      expect(await playback, Uint8List.sublistView(origin.data, start, start + 512));
-      expect(view.slowDecoderIndex, isFalse);
-      expect(origin.ranges, hasLength(1));
-    } finally {
-      client.close(force: true);
-      await view.close();
-      await origin.close();
-    }
-  });
+  test(
+    'only a blocked TV decoder index read signals delayed MKV startup',
+    () async {
+      const start = 1 << 20;
+      final origin = await _Origin.start(2 << 20, pauseAt: start + 4);
+      final view = await CinemaOriginalStreamView.open(
+        origin.url,
+        origin.data.length,
+        null,
+        {},
+        television: true,
+        indexSpans: [(start: start, end: start + 512)],
+      );
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      try {
+        await origin.firstPacket.future;
+        expect(view.slowDecoderIndex, isFalse);
+        final playback = _range(
+          client,
+          view.url,
+          'bytes=$start-${start + 511}',
+        ).then(_collect);
+        await Future<void>.delayed(const Duration(milliseconds: 2500));
+        expect(view.slowDecoderIndex, isTrue);
+        origin.resume.complete();
+        expect(
+          await playback,
+          Uint8List.sublistView(origin.data, start, start + 512),
+        );
+        expect(view.slowDecoderIndex, isFalse);
+        expect(origin.ranges, hasLength(1));
+      } finally {
+        client.close(force: true);
+        await view.close();
+        await origin.close();
+      }
+    },
+  );
 
   test(
     'TV probes beyond the first local burst, shares unfinished bytes and keeps sequential reads alive',
     () async {
       const size = 5 << 20, initial = 384 << 10, burst = 1 << 20;
       final origin = await _Origin.start(size, pauseAt: burst);
-      final view = await CinemaOriginalStreamView.open(
-        origin.url, size, null,
-        {0: Uint8List.sublistView(origin.data, 0, initial)},
-        television: true,
-      );
+      final view = await CinemaOriginalStreamView.open(origin.url, size, null, {
+        0: Uint8List.sublistView(origin.data, 0, initial),
+      }, television: true);
       final client = HttpClient()..findProxy = (_) => 'DIRECT';
       addTearDown(() async {
         client.close(force: true);
@@ -463,7 +1079,9 @@ void main() {
         await origin.close();
       });
       final sample = await view.warmPlayback(
-        start: 0, length: 6 << 20, timeout: const Duration(milliseconds: 200),
+        start: 0,
+        length: 6 << 20,
+        timeout: const Duration(milliseconds: 200),
       );
       expect(sample?.bytes, burst - initial);
       expect(origin.ranges, [(start: initial, end: size)]);
@@ -481,7 +1099,11 @@ void main() {
       const size = 2 << 20, cut = 512 << 10;
       final origin = await _Origin.start(size, pauseAt: cut);
       final view = await CinemaOriginalStreamView.open(
-        origin.url, size, null, {}, television: true,
+        origin.url,
+        size,
+        null,
+        {},
+        television: true,
       );
       final client = HttpClient()..findProxy = (_) => 'DIRECT';
       addTearDown(() async {

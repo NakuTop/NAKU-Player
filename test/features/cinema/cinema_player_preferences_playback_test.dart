@@ -104,6 +104,7 @@ class _OriginalFixture extends CinemaOriginalEngine {
   final bool failAll;
   Completer<void>? openGate;
   OriginalReadActivity? Function(String)? activity;
+  Duration? fileDuration;
   final attempts = <String>[], released = <String>[];
   final attemptTokens = <CancelToken>[];
   @override
@@ -127,11 +128,12 @@ class _OriginalFixture extends CinemaOriginalEngine {
     return _OriginalFixtureStream(
       Uri.parse('http://127.0.0.1:7777/video'),
       {},
-      const OriginalFile(3, 'episode.mkv', 100),
+      OriginalFile(3, 'episode.mkv', fileDuration == null ? 100 : edition.size),
       () async {
         released.add(edition.hash);
       },
       () => activity?.call(edition.hash),
+      fileDuration,
     );
   }
 }
@@ -143,7 +145,8 @@ class _OriginalFixtureStream extends OriginalStream {
     OriginalFile file,
     Future<void> Function() release,
     this.activity,
-  ) : super(originalUrl, headers, file, release);
+    Duration? fileDuration,
+  ) : super(originalUrl, headers, file, release, containerDuration: fileDuration);
   final OriginalReadActivity? Function() activity;
   @override
   OriginalReadActivity? get readActivity => activity();
@@ -164,6 +167,14 @@ class _ResumeLookup extends OriginalLookup {
     done = true;
     notifyListeners();
   }
+}
+
+class _QuarkIndex extends CinemaOriginalSearch {
+  _QuarkIndex() : super(quarkPlaybackOnly: true);
+  final lookup = _ResumeLookup();
+  @override
+  OriginalLookup findForPlayback(CinemaTitle title, String episode,
+      {required bool includeArchive}) => lookup;
 }
 
 class _ResumeIndex extends CinemaOriginalSearch {
@@ -1917,6 +1928,180 @@ void main() {
       expect(engine.released, manual ? isEmpty : ['second']);
       debugDefaultTargetPlatformOverride = null;
     });
+  }
+  for (final hasFile in [true, false]) {
+    testWidgets('Mac Quark requests wait for the drive and fall back to the same episode, file=$hasFile', (tester) async {
+      await enableMacSources(tester);
+      final index = _QuarkIndex();
+      final engine = _OriginalFixture(failHashes: {});
+      final file = OriginalEdition.fromOnline(
+        'Series S01E02 2160p',
+        OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:drive')),
+        size: 12 << 30,
+      );
+      await mount(
+        tester, {}, autoBest: true, initialEpisode: 1,
+        qualityMode: CinemaPlaybackQuality.ultraHD,
+        originalSearch: index, originalEngine: engine, probe: fullHDProbe(),
+        playerFactory: (config) {
+          final backend = _Backend(config,
+              videoWidth: hasFile ? 3840 : 1920, videoHeight: hasFile ? 2160 : 1080);
+          backends.add(backend);
+          return _Player(backend);
+        },
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(engine.attempts, isEmpty);
+      expect(backends, isEmpty);
+      index.lookup.deliver(OriginalMatches(
+        OriginalWork(names: ['Series'], years: {'2022'}, season: 1, episode: 2),
+        [if (hasFile) file],
+      ));
+      await tester.pumpAndSettle();
+      expect(engine.attempts, hasFile ? [file.hash] : isEmpty);
+      expect(backends.last.opened!.uri, hasFile
+          ? 'http://127.0.0.1:7777/video' : _title.routes.first.episodes[1].url);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    }, skip: !Platform.isMacOS);
+  }
+  for (final recovers in [true, false]) {
+    testWidgets(
+      'Mac slow cloud decoder keeps a late frame or resumes on HD, recovers=$recovers',
+      (tester) async {
+        await enableMacSources(tester);
+        final file = OriginalEdition.fromOnline(
+          'Series S01E02 2160p',
+          OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:cold')),
+          size: 12 << 30,
+        );
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: ['Series'],
+            years: {'2022'},
+            season: 1,
+            episode: 2,
+          ),
+          [file],
+        );
+        var received = 0;
+        final frame = Completer<void>();
+        final engine = _OriginalFixture()
+          ..fileDuration = const Duration(minutes: 100)
+          ..activity = (_) => (
+            requests: 1,
+            bytes: received,
+            pending: 1,
+            idle: Duration.zero,
+          );
+        await mount(
+          tester,
+          {},
+          autoBest: false,
+          stallFirst: true,
+          initialPosition: 134,
+          initialEpisode: 1,
+          manualRouteSelection: true,
+          initialOriginal: (matches: matches, edition: file),
+          originalSearch: _OriginalIndexFixture(matches),
+          originalFrameSignal: (_) => frame.future,
+          probe: fullHDProbe(),
+          originalEngine: engine,
+          playerFactory: (c) {
+            final b = _Backend(
+              c,
+              videoWidth: backends.isEmpty ? 3840 : 1920,
+              videoHeight: backends.isEmpty ? 2160 : 1080,
+            );
+            backends.add(b);
+            return _Player(b);
+          },
+        );
+        for (var s = 0; s < 12; s++) {
+          received += 90000;
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(backends, hasLength(1));
+        if (recovers) {
+          received += 4 << 20;
+          await tester.pump(const Duration(seconds: 1));
+          frame.complete();
+        }
+        for (var s = 0; s < 8; s++) {
+          received += 90000;
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(engine.attempts, [file.hash]);
+        expect(backends, hasLength(recovers ? 1 : 2));
+        expect(
+          backends.last.opened?.uri,
+          recovers
+              ? 'http://127.0.0.1:7777/video'
+              : _title.routes[0].episodes[1].url,
+        );
+        expect(backends.last.opened?.start, const Duration(seconds: 134));
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+  for (final exhaust in [true, false]) {
+    testWidgets(
+      'Mac manual cloud starts first, then same-episode recovery, exhausted=$exhaust',
+      (tester) async {
+        await enableMacSources(tester);
+        OriginalEdition file(String id) => OriginalEdition.fromOnline(
+          'Series S01E02 2160p $id',
+          OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:$id')),
+          size: 12 << 30,
+        );
+        final first = file('manual'), other = file('other');
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: ['Series'],
+            years: {'2022'},
+            season: 1,
+            episode: 2,
+          ),
+          [other, first],
+        );
+        final engine = _OriginalFixture(
+          failHashes: {first.hash, if (exhaust) other.hash},
+        );
+        await mount(
+          tester,
+          {},
+          autoBest: false,
+          initialPosition: 134,
+          initialEpisode: 1,
+          manualRouteSelection: true,
+          initialOriginal: (matches: matches, edition: first),
+          originalSearch: _OriginalIndexFixture(matches),
+          probe: fullHDProbe(),
+          originalEngine: engine,
+          playerFactory: (c) {
+            final b = _Backend(
+              c,
+              videoWidth: exhaust ? 1920 : 3840,
+              videoHeight: exhaust ? 1080 : 2160,
+            );
+            backends.add(b);
+            return _Player(b);
+          },
+        );
+        await tester.pumpAndSettle();
+        expect(engine.attempts, [first.hash, other.hash]);
+        expect(
+          backends.last.opened?.uri,
+          exhaust
+              ? _title.routes[0].episodes[1].url
+              : 'http://127.0.0.1:7777/video',
+        );
+        expect(backends.last.opened?.start, const Duration(seconds: 134));
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
   }
   for (final exhaust in [false, true]) {
     testWidgets(
@@ -4372,6 +4557,147 @@ void main() {
     await unmount(tester);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  for (final tv in [false, true]) {
+    testWidgets(
+      'Android programme follows playback and keeps editions separate, TV=$tv',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        NakuDevice.isTV = tv;
+        addTearDown(() {
+          NakuDevice.isTV = false;
+          debugDefaultTargetPlatformOverride = null;
+        });
+        final show = CinemaTitle(
+          id: _title.id,
+          sourceId: _source.id,
+          title: '后会友期',
+          category: '大陆综艺',
+          year: '2026',
+          routes: [
+            const CinemaRoute(
+              name: 'date',
+              episodes: [
+                CinemaEpisode(
+                  name: '第20261217期下',
+                  url: 'https://fixture.invalid/current.mp4',
+                ),
+                CinemaEpisode(
+                  name: '20261218沉浸版下',
+                  url: 'https://fixture.invalid/immersive.mp4',
+                ),
+                CinemaEpisode(
+                  name: '第10期下加更版',
+                  url: 'https://fixture.invalid/bonus.mp4',
+                ),
+                CinemaEpisode(
+                  name: '第10期下抢鲜版',
+                  url: 'https://fixture.invalid/advance.mp4',
+                ),
+              ],
+            ),
+            CinemaRoute(
+              name: 'numbers',
+              episodes: [
+                for (var i = 1; i <= 10; i++)
+                  for (final part in ['上', '下'])
+                    CinemaEpisode(
+                      name: '第$i期$part',
+                      url: 'https://fixture.invalid/$i-$part.mp4',
+                    ),
+              ],
+            ),
+          ],
+        );
+        await mount(
+          tester,
+          {},
+          selectedTitle: show,
+          viewport: tv ? const Size(960, 540) : const Size(390, 844),
+          mobileControls: !tv,
+          renderToolbar: !tv,
+        );
+        String? heading() => tester
+            .widget<Text>(
+              find.byKey(
+                ValueKey(tv ? 'tv-now-playing' : 'mobile-now-playing'),
+              ),
+            )
+            .data;
+        if (tv) {
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pump();
+          expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV episodes');
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        } else {
+          await tester.tap(find.byIcon(Icons.swap_horiz).first);
+          await tester.pump(const Duration(milliseconds: 380));
+        }
+        await tester.pumpAndSettle();
+        CinemaShowCalendar.register(show, {
+          'rows': [
+            for (final part in ['上', '下'])
+              {'issue': 10, 'date': '20261217', 'half': part, 'edition': '正片'},
+            {'issue': 10, 'date': '20261218', 'half': '下', 'edition': '沉浸'},
+          ],
+        });
+        await tester.pumpAndSettle();
+        if (tv) {
+          final picker = tester.widget<CinemaTVEpisodePicker>(
+            find.byType(CinemaTVEpisodePicker),
+          );
+          expect(picker.labels, hasLength(20));
+          expect(picker.labels[picker.current], '第10期下');
+          expect(find.text('第10期下').hitTestable(), findsOneWidget);
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+          await tester.pumpAndSettle();
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'TV programme 正片',
+          );
+          for (var i = 0; i < 2; i++) {
+            await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+            await tester.pumpAndSettle();
+          }
+          expect(
+            FocusManager.instance.primaryFocus?.debugLabel,
+            'TV programme 沉浸',
+          );
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+          await tester.pumpAndSettle();
+          expect(
+            tester
+                .widget<CinemaTVEpisodePicker>(
+                  find.byType(CinemaTVEpisodePicker),
+                )
+                .labels,
+            ['第10期下 · 沉浸版'],
+          );
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+          await tester.pumpAndSettle();
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        } else {
+          final active = find.widgetWithText(ListTile, '第10期下').hitTestable();
+          expect(tester.widget<ListTile>(active).selected, isTrue);
+          expect(find.text('20 项').hitTestable(), findsOneWidget);
+          await tester.tap(find.widgetWithText(ChoiceChip, '沉浸').hitTestable());
+          await tester.pumpAndSettle();
+          expect(find.text('1 项').hitTestable(), findsOneWidget);
+          await tester.tap(
+            find.widgetWithText(ListTile, '第10期下 · 沉浸版').hitTestable(),
+          );
+          await tester.pump(const Duration(milliseconds: 380));
+        }
+        await tester.pumpAndSettle();
+        expect(backends.last.opened!.uri, endsWith('immersive.mp4'));
+        expect(heading(), contains('第10期下 · 沉浸版'));
+        expect(backends.length, 2);
+        await unmount(tester);
+        NakuDevice.isTV = false;
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
 
   testWidgets(
     'Mac live episode name, selected row, visible count and raw date search agree',

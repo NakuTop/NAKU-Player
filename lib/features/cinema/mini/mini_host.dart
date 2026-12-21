@@ -65,6 +65,7 @@ class _Lease {
   MiniHlsSession? hls;
   int touched = miniNow;
   bool ready = false;
+  bool confirmedRange = false;
   MiniMap? failure;
   bool get failed => failure != null;
   Future<void> close() async {
@@ -389,14 +390,32 @@ class MiniHostController extends ChangeNotifier {
       await lease.hls!.serve(request, parts.last);
     } else {
       if (parts.last != 'source') throw const FormatException();
+      final range = miniRange(request);
+      final start = RegExp(r'^bytes=(\d+)-').firstMatch(range)?.group(1);
       await miniPipe(
         request,
         await lease.client.openUrl(request.method, lease.stream!.url),
+        onBytes:
+            start == null || request.method != 'GET' || lease.confirmedRange
+            ? null
+            : (count) {
+                // Content-Length alone does not establish random access.
+                if (count <= 0 ||
+                    lease.confirmedRange ||
+                    request.response.statusCode != HttpStatus.partialContent) {
+                  return;
+                }
+                final reply = request.response.headers.value('content-range');
+                lease.confirmedRange =
+                    reply != null &&
+                    reply.startsWith('bytes $start-') &&
+                    reply.endsWith('/${lease.stream!.file.length}');
+              },
       );
     }
   }
 
-  _MiniInput? _reuseDirectInput(_Lease next) {
+  _MiniInput? _reuseDirectInput(_Lease next, {required bool sharedOnly}) {
     if (next.mode == 'direct') return null;
     // A torrent hash can represent a full season. Bind the entire selection,
     // including episode and broadcast identity, and the authenticated TV.
@@ -409,9 +428,13 @@ class MiniHostController extends ChangeNotifier {
           // A speculative companion must open at exactly the original offset.
           // Recovery can also resume a different offset on a seekable input.
           (active.position != next.position &&
-              (next.position <= Duration.zero ||
-                  active.stream?.slowDecoderIndex == true ||
-                  active.stream?.file.length == 0)) ||
+              (sharedOnly ||
+                  !active.confirmedRange ||
+                  next.position <= Duration.zero ||
+                  active.stream?.slowDecoderIndex != false ||
+                  (active.stream?.file.length ?? 0) <= 0 ||
+                  (active.stream?.containerDuration != null &&
+                      next.position >= active.stream!.containerDuration!))) ||
           identity != jsonEncode(miniSelection(active.selection))) {
         continue;
       }
@@ -432,7 +455,7 @@ class MiniHostController extends ChangeNotifier {
 
     try {
       var selection = s.selection;
-      final shared = s.input = _reuseDirectInput(s);
+      final shared = s.input = _reuseDirectInput(s, sharedOnly: sharedOnly);
       if (sharedOnly && shared == null) throw const FormatException();
       if (shared == null &&
           selection.edition.transport == OriginalTransport.archive) {

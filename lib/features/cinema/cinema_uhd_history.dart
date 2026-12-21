@@ -51,7 +51,10 @@ class CinemaUhdHistory {
 
   String _key(String network, OriginalEdition edition) {
     final web = edition.online;
-    final version = web == null || web.kind == OriginalTransport.archive
+    final version =
+        web == null ||
+            web.kind == OriginalTransport.archive ||
+            web.kind == OriginalTransport.cloud
         ? edition.hash
         : [web.uri.origin, web.source];
     return _digest([network, edition.transport.name, version]);

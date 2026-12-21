@@ -1,3 +1,4 @@
+import 'cinema_cloud_origin.dart';
 import 'dart:math' as math;
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
@@ -73,7 +74,25 @@ final _encoderSetting = RegExp(
   r'((?:8|10|12)[ ._-]*bit[ ._-]+)s[5-9]\d(?=[ ._-]+[a-z])(?![ ._-]+(?:e(?:pisode|p)?|s(?:eason)?)[ ._-]*\d)',
   caseSensitive: false,
 );
+// "E01 - 2160p" is a rendition, while "E01-02" names two episodes.
+// A second spelling of the same episode is not a range either.
+final _technicalSeparator = RegExp(
+  r'[-–—]\s*(?=(?:2160p|4k|(?:3840|4096)\s*[x×]\s*\d{3,4}|(?:8|10|12)[ .-]*bit)(?![a-z0-9]))',
+  caseSensitive: false,
+);
+final _translatedEpisode = RegExp(
+  r'(e(\d{1,4}))\s*[-–—]\s*(第\s*(\d+)\s*[集话話])',
+  caseSensitive: false,
+);
 String _episodeIdentity(String text) {
+  if (text.contains('-') || text.contains('–') || text.contains('—')) {
+    text = text.replaceAll(_technicalSeparator, ' ').replaceAllMapped(
+      _translatedEpisode,
+      (m) => originalNumber(m[2]) == originalNumber(m[4])
+          ? '${m[1]} ${m[3]}'
+          : m[0]!,
+    );
+  }
   if (!text.contains('(') && !text.contains('[')) return text;
   return text.replaceAllMapped(_encoderBlock, (block) {
     final tag = block[0]!;
@@ -395,7 +414,7 @@ bool originalChineseSubtitles(String value) {
       );
 }
 
-enum OriginalTransport { torrent, archive, hls, file }
+enum OriginalTransport { torrent, archive, hls, file, cloud }
 
 /// Exists for the current playback only. Never store signed links in a
 /// torrent reference or send a provider's headers to a paired device.
@@ -404,9 +423,11 @@ class OriginalOnline {
     this.kind,
     this.uri, {
     this.headers = const {},
+    this.cloud,
     this.seconds = 0,
     this.source = '',
   });
+  final CloudMedia? cloud;
   final OriginalTransport kind;
   final Uri uri;
   final Map<String, String> headers;
@@ -495,6 +516,7 @@ class OriginalEdition {
   String get label {
     if (online case final media?) {
       return switch (media.kind) {
+        OriginalTransport.cloud => '${media.source} · ${(size / 1e9).toStringAsFixed(1)} GB',
         OriginalTransport.archive =>
           '公开原文件 · ${(size / 1e9).toStringAsFixed(1)} GB',
         OriginalTransport.hls => '${media.source} · HLS',
@@ -573,7 +595,7 @@ OriginalFile? originalMainFile(
   final hits = <OriginalFile>[];
   for (final f in videos) {
     final parts = f.path.replaceAll('\\', '/').split('/');
-    if (_multiple.hasMatch(parts.last)) continue;
+    if (_multiple.hasMatch(_episodeIdentity(parts.last))) continue;
     final scopes = parts
         .expand(
           (part) => _scope.allMatches(
