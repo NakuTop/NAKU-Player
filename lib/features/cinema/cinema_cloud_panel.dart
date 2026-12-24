@@ -242,6 +242,9 @@ List<_Choice> _choices(OriginalLookup lookup, int limitGB) {
     final measuredA = a.media.verifiedSize.isNotEmpty;
     final measuredB = b.media.verifiedSize.isNotEmpty;
     if (measuredA != measuredB) return measuredA ? -1 : 1;
+    if ((a.media.dvProfile == 5) != (b.media.dvProfile == 5)) {
+      return a.media.dvProfile == 5 ? 1 : -1;
+    }
     if (a.slow != b.slow) return a.slow ? 1 : -1;
     final size = a.edition.size.compareTo(b.edition.size);
     return size != 0 ? size : a.edition.hash.compareTo(b.edition.hash);
@@ -393,7 +396,7 @@ Future<OriginalEdition?> showCloudMovies(
                     title: Text(
                       [
                         if (file.media.verifiedSize.isNotEmpty)
-                          '4K · ${file.media.verifiedSize}'
+                          '4K · ${file.media.verifiedSize}${file.media.dvProfile == 5 ? " · 杜比视界 P5" : ""}'
                         else if (file.media.directorySize.isNotEmpty)
                           '目录 ${file.media.directorySize}'
                         else

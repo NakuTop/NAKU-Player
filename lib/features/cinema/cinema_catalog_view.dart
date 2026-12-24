@@ -394,6 +394,24 @@ List<CinemaTitle> _orderCinemaSearch(
       index: index,
     );
   }).toList();
+  // Some sources ignore the keyword or search plot summaries. Once the
+  // catalogue identifies an exact series, keep actual name and credit hits
+  // rather than filling the search wall with an unrelated provider feed.
+  if (search.requested == null &&
+      rows.any(
+        (row) =>
+            row.tier == 0 &&
+            row.title.sourceId == 'douban-discovery' &&
+            row.title.category == '电视剧',
+      )) {
+    final local = CinemaLocalQuery(query);
+    rows.removeWhere(
+      (row) =>
+          row.tier >= 6 &&
+          row.title.sourceId != 'douban-discovery' &&
+          !(variants[row.title.key] ?? [row.title]).any(local.accepts),
+    );
+  }
   rows.sort((a, b) {
     if (a.tier != b.tier) return a.tier.compareTo(b.tier);
     if (a.gap != b.gap) return a.gap.compareTo(b.gap);

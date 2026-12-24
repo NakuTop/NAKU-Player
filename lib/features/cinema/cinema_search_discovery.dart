@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'cinema_models.dart';
+import 'cinema_grouping.dart' show groupCinemaTitles;
 import 'cinema_media_identity.dart';
 import 'cinema_rating_lookup.dart' show cinemaImdbSuggestionId;
 import 'cinema_douban_access.dart';
@@ -91,6 +92,15 @@ class CinemaDiscoveryTitle {
     sourceDoubanScore: score,
     category: kind == 'tv' ? '电视剧' : (kind == 'movie' ? '电影' : ''),
   );
+  Iterable<String> get names => [
+    title,
+    originalTitle,
+    ...cinemaTitleAliases(aliases),
+  ].where((name) => name.isNotEmpty);
+
+  bool named(String query) =>
+      names.any((name) => cinemaSameSearchTitle(name, query, year));
+
   static CinemaDiscoveryTitle? parse(
     Map<String, dynamic> json, {
     bool verifyIdentity = false,
@@ -103,7 +113,9 @@ class CinemaDiscoveryTitle {
     final value = rating is Map ? double.tryParse('${rating['value']}') : null;
     final pic = json['pic'];
     final poster = textValue(
-      json['img'] ?? json['cover_url'] ?? (pic is Map ? pic['normal'] : null),
+      json['img'] ??
+          json['cover_url'] ??
+          (pic is Map ? pic['normal'] ?? pic['large'] : null),
     );
     final subtitle = textValue(json['card_subtitle']).split(' / ');
     final year = textValue(json['year']).isNotEmpty
@@ -266,6 +278,29 @@ class CinemaSearchDiscovery {
     return cinemaMatchesSeasonQuery(translated, requested) ? translated : null;
   }
 
+  // A provider may search the synopsis, ignore the keyword, or return
+  // another production with the same translated title. Only the matching
+  // work can contribute rows to an exact series alias lookup.
+  Iterable<CinemaTitle> matchingAlternatives(
+    Iterable<CinemaTitle> rows,
+    String keyword,
+    String alternate,
+  ) {
+    final anchors = titles
+        .where(
+          (t) => t.named(keyword) && t.named(alternate) && t.year.isNotEmpty,
+        )
+        .toList();
+    if (!anchors.any((t) => t.kind == 'tv')) return rows;
+    return groupCinemaTitles([
+          for (final title in anchors) title.metadata,
+          ...rows,
+        ], discoverySuggestions: true)
+        .where((g) => g.variants.any((v) => v.sourceId == 'douban-discovery'))
+        .expand((g) => g.variants)
+        .where((v) => v.sourceId != 'douban-discovery');
+  }
+
   final List<CinemaDiscoveryTitle> titles;
   final List<CinemaDiscoveryPerson> people;
   final List<String> queries;
@@ -349,7 +384,8 @@ class CinemaSearchDiscoveryRepository {
           'Accept': 'application/json',
           if (uri.host.endsWith('douban.com'))
             'Referer':
-                uri.path.contains('/movie/') && uri.pathSegments.length >= 5
+                (uri.path.contains('/movie/') || uri.path.contains('/tv/')) &&
+                    uri.pathSegments.length >= 5
                 ? 'https://m.douban.com/movie/subject/${uri.pathSegments[4]}/'
                 : 'https://m.douban.com/movie/',
         },
@@ -451,6 +487,18 @@ class CinemaSearchDiscoveryRepository {
             );
           }
         }
+        // A successful but empty suggestion list is common for older works.
+        // The public search catalogue identifies TV subjects separately.
+        if (people.isEmpty &&
+            cinemaSeasonName(input) == null &&
+            (raw.isEmpty ||
+                jsonMaps(raw).any((r) => r.containsKey('episode'))) &&
+            !titles.any((t) => t.kind == 'tv' && t.named(input))) {
+          final matches = await _seriesSubjects(input, cancelToken);
+          final ids = matches.map((t) => t.id).toSet();
+          titles.removeWhere((t) => ids.contains(t.id));
+          titles.addAll(matches);
+        }
         useFallback = titles.isEmpty && people.isEmpty;
       } catch (error) {
         if (error is DioException && CancelToken.isCancel(error)) rethrow;
@@ -468,6 +516,150 @@ class CinemaSearchDiscoveryRepository {
     final result = await _finish(input, titles, people, cancelToken);
     _checkCancellation(cancelToken);
     return _remember(key, result);
+  }
+
+  Future<List<CinemaDiscoveryTitle>> _seriesSubjects(
+    String query,
+    CancelToken? cancel,
+  ) async {
+    try {
+      final response = await _get('https://m.douban.com/rexxar/api/v2/search', {
+        'q': query,
+        'type': 'movie',
+        'count': 5,
+      }, cancel).timeout(const Duration(milliseconds: 2500));
+      if (response is! Map ||
+          response['subjects'] is! Map ||
+          textValue(response['banned']).isNotEmpty) {
+        return [];
+      }
+      final subjects = <CinemaDiscoveryTitle>[];
+      for (final row in jsonMaps(response['subjects']['items'])) {
+        final target = row['target'];
+        if (row['target_type'] != 'tv' || target is! Map) continue;
+        final year = textValue(target['year']);
+        if (!RegExp(r'^(?:18|19|20|21)\d{2}$').hasMatch(year)) continue;
+        final subtitle = textValue(target['card_subtitle']);
+        final title = CinemaDiscoveryTitle.parse({
+          ...Map<String, dynamic>.from(target),
+          'type': 'tv',
+          if (subtitle.isNotEmpty && !subtitle.startsWith(year))
+            'card_subtitle': '$year / $subtitle',
+        });
+        if (title != null &&
+            title.kind == 'tv' &&
+            RegExp(r'^[1-9]\d{1,11}$').hasMatch(title.id)) {
+          subjects.add(title);
+        }
+      }
+      final exact = subjects.where((t) => t.named(query)).toList();
+      if (exact.isNotEmpty || subjects.isEmpty) return exact;
+      // A regional name can match a subject without being its display name.
+      // Require that alias in the actual subject, never trust a fuzzy hit.
+      final candidates = await _hydrate(
+        subjects.take(2).toList(),
+        cancel,
+        exactSeries: true,
+      ).timeout(const Duration(milliseconds: 2200), onTimeout: () => []);
+      return candidates
+          .where((t) => t.identityVerified && t.named(query))
+          .toList();
+    } on Exception {
+      _checkCancellation(cancel);
+      return [];
+    }
+  }
+
+  /// Only an interactive catalogue search expands exact TV suggestions.
+  /// Speculative rating lookups continue to use the lightweight search above.
+  Future<CinemaSearchDiscovery> searchCatalog(
+    String keyword, {
+    CancelToken? cancelToken,
+    void Function(CinemaSearchDiscovery)? onPreview,
+  }) async {
+    _checkCancellation(cancelToken);
+    final query = keyword.trim();
+    if (query.isEmpty || cinemaSeasonName(query) != null) {
+      return search(query, cancelToken: cancelToken);
+    }
+    final chart = <String, CinemaDiscoveryTitle>{};
+    for (final row in CinemaDoubanAccess.recentSeries(now: _now())) {
+      final title = CinemaDiscoveryTitle.parse(row);
+      if (title != null && title.named(query)) chart[title.id] = title;
+    }
+    if (chart.isNotEmpty) {
+      onPreview?.call(CinemaSearchDiscovery(titles: chart.values.toList()));
+    }
+    CinemaSearchDiscovery result;
+    try {
+      result = await search(query, cancelToken: cancelToken);
+    } on Exception {
+      _checkCancellation(cancelToken);
+      if (chart.isEmpty) rethrow;
+      result = const CinemaSearchDiscovery();
+    }
+    if (result.celebrityId.isNotEmpty) return result;
+    final titles = {for (final t in result.titles) t.id: t};
+    for (final entry in chart.entries) {
+      final current = titles[entry.key];
+      if (current == null ||
+          !current.identityVerified &&
+              (current.year.isEmpty || current.year == entry.value.year)) {
+        titles[entry.key] = entry.value;
+      }
+    }
+    final exact = titles.values
+        .where(
+          (t) =>
+              t.kind == 'tv' &&
+              t.named(query) &&
+              RegExp(r'^\d{4}$').hasMatch(t.year),
+        )
+        .toList();
+    if (exact.isEmpty) return result;
+    CinemaSearchDiscovery build() {
+      final seen = {cinemaSearchKey(query)};
+      final queries = <String>[
+        for (final item in exact)
+          for (final name in titles[item.id]!.names)
+            if (name.length >= 2 &&
+                name.length <= 100 &&
+                seen.add(cinemaSearchKey(name)))
+              name,
+      ].take(3).toList();
+      return CinemaSearchDiscovery(
+        titles: titles.values.toList(),
+        queries: queries,
+        people: result.people,
+        message: result.message,
+      );
+    }
+
+    final pending = exact
+        .where(
+          (t) =>
+              !t.identityVerified && RegExp(r'^[1-9]\d{1,11}$').hasMatch(t.id),
+        )
+        .take(2)
+        .toList();
+    if (pending.isEmpty || !CinemaDoubanAccess.canRequestSubject(now: _now())) {
+      return build();
+    }
+    onPreview?.call(build());
+    final details = await _hydrate(
+      pending,
+      cancelToken,
+      exactSeries: true,
+    ).timeout(const Duration(milliseconds: 2200), onTimeout: () => pending);
+    _checkCancellation(cancelToken);
+    for (final title in details) {
+      if (title.identityVerified) titles[title.id] = title;
+    }
+    final enriched = build();
+    if (details.any((t) => t.identityVerified)) {
+      _remember(query.toLowerCase(), enriched);
+    }
+    return enriched;
   }
 
   /// Identity lookups verify suggestion records against public subject metadata.
@@ -1295,6 +1487,7 @@ class CinemaSearchDiscoveryRepository {
     List<CinemaDiscoveryTitle> titles,
     CancelToken? cancel, {
     int limit = 12,
+    bool exactSeries = false,
   }) async {
     final output = List<CinemaDiscoveryTitle>.of(titles);
     var next = 0;
@@ -1305,7 +1498,7 @@ class CinemaSearchDiscoveryRepository {
         final index = next++, original = output[index];
         try {
           final data = await _get(
-            'https://m.douban.com/rexxar/api/v2/movie/${original.id}',
+            'https://m.douban.com/rexxar/api/v2/${exactSeries ? 'tv' : 'movie'}/${original.id}',
             {},
             cancel,
           );
@@ -1317,6 +1510,12 @@ class CinemaSearchDiscoveryRepository {
             verifyIdentity: true,
           );
           if (found == null) continue;
+          if (exactSeries &&
+              (found.kind != 'tv' ||
+                  found.year != original.year ||
+                  !found.names.any(original.named))) {
+            continue;
+          }
           output[index] = CinemaDiscoveryTitle(
             id: found.id,
             imdbId: found.imdbId.isEmpty ? original.imdbId : found.imdbId,
@@ -1324,8 +1523,14 @@ class CinemaSearchDiscoveryRepository {
             originalTitle: found.originalTitle.isEmpty
                 ? original.originalTitle
                 : found.originalTitle,
+            episodeCount: found.episodeCount > 0
+                ? found.episodeCount
+                : original.episodeCount,
             aliases: {
               original.title,
+              if (original.originalTitle != found.originalTitle &&
+                  found.originalTitle.isNotEmpty)
+                original.originalTitle,
               original.aliases,
               found.aliases,
             }.where((s) => s.isNotEmpty).join(' / '),

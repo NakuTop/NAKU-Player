@@ -28,6 +28,23 @@ CinemaTitle title(
 
 void main() {
   test(
+    'a known series excludes unrelated provider feeds while retaining namesakes and credit hits',
+    () {
+      final show = title(
+        'show',
+        source: 'douban-discovery',
+        name: '三口之家',
+        year: '1968',
+      ).copyWith(category: '电视剧');
+      final movie = title('film', name: '三口之家');
+      final credit = title('credit', name: '旧年').copyWith(director: '三口之家');
+      final other = title('ignored', name: '热榜新片');
+      final results = rankCinemaSearch([other, show, movie, credit], '三口之家');
+      expect(results.map((t) => t.id), ['show', 'film', 'credit']);
+      expect(rankCinemaSearch([other, credit], '片段'), hasLength(2));
+    },
+  );
+  test(
     'dense aggregation coalesces batches and keeps the latest query',
     () async {
       final cache = CinemaCatalogViewCache();

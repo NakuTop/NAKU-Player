@@ -14,6 +14,7 @@ Uint8List metadataMp4({
   int width = 1920,
   int height = 1080,
   String codec = 'avc1',
+  List<int> children = const [],
 }) {
   final entry = Uint8List(78);
   ByteData.sublistView(entry)
@@ -28,12 +29,78 @@ Uint8List metadataMp4({
     0,
     0,
     1,
-    ...metadataBox(codec, entry),
+    ...metadataBox(codec, [...entry, ...children]),
   ]);
   for (final type in ['stbl', 'minf', 'mdia', 'trak', 'moov']) {
     bytes = metadataBox(type, bytes);
   }
   return bytes;
+}
+
+Uint8List hevcConfig(int level) => Uint8List.fromList([
+  1,
+  0x22,
+  0x20,
+  0,
+  0,
+  0,
+  0x90,
+  0,
+  0,
+  0,
+  0,
+  0,
+  level,
+  0xf0,
+  0,
+  0xfc,
+  0xfd,
+  0xfa,
+  0xfa,
+  0,
+  0,
+  0x0f,
+  1,
+  0xa7,
+  0,
+  1,
+  0,
+  3,
+  0x4e,
+  1,
+  0x80,
+]);
+
+Uint8List hevcMkv(List<int> config, {String codec = 'V_MPEGH/ISO/HEVC'}) {
+  List<int> tag(List<int> id, List<int> body) => [
+    ...id,
+    128 + body.length,
+    ...body,
+  ];
+  final track = tag(
+    [0xae],
+    [
+      ...tag([0x83], [1]),
+      ...tag([0x63, 0xa2], config),
+      ...tag([0x86], codec.codeUnits),
+      ...tag(
+        [0xe0],
+        [
+          ...tag([0xb0], [0x0f, 0]),
+          ...tag([0xba], [0x08, 0x70]),
+        ],
+      ),
+    ],
+  );
+  return Uint8List.fromList([
+    ...tag([0x1a, 0x45, 0xdf, 0xa3], []),
+    0x18,
+    0x53,
+    0x80,
+    0x67,
+    0xff,
+    ...tag([0x16, 0x54, 0xae, 0x6b], track),
+  ]);
 }
 
 Uint8List metadataTs() {
@@ -53,6 +120,7 @@ Uint8List metadataTs() {
 
 Uint8List hevcTs({
   int layers = 0,
+  int level = 120,
   int width = 3840,
   int height = 2160,
   int bottom = 0,
@@ -73,7 +141,7 @@ Uint8List hevcTs({
   put(0, 32);
   put(0, 32);
   put(0, 16);
-  put(120, 8);
+  put(level, 8);
   for (var i = 0; i < layers; i++) {
     put(1, 1);
     put(1, 1);
@@ -117,6 +185,66 @@ Uint8List hevcTs({
 }
 
 void main() {
+  test('HEVC levels come only from the selected track configuration', () {
+    final record = hevcConfig(183);
+    final mkv = cinemaVideoMetadata(hevcMkv(record));
+    expect((mkv?.width, mkv?.height, mkv?.hevcLevelIdc), (3840, 2160, 183));
+    expect(
+      cinemaVideoMetadata(
+        hevcMkv(record, codec: 'V_MPEG4/ISO/AVC'),
+      )?.hevcLevelIdc,
+      isNull,
+    );
+    final box = metadataBox('hvcC', record);
+    for (final sample in ['hvc1', 'hev1']) {
+      final data = metadataMp4(
+        codec: sample,
+        children: [
+          ...metadataBox('pasp', [0, 0, 0, 1, 0, 0, 0, 1]),
+          ...box,
+        ],
+      );
+      expect(cinemaVideoMetadata(data)?.hevcLevelIdc, 183);
+      expect(
+        cinemaVideoMetadata(
+          metadataMp4(codec: sample, children: metadataBox('free', box)),
+        )?.hevcLevelIdc,
+        isNull,
+      );
+    }
+    expect(
+      cinemaVideoMetadata(metadataMp4(children: box))?.hevcLevelIdc,
+      isNull,
+    );
+    expect(
+      cinemaVideoMetadata(hevcTs(layers: 2, level: 186))?.hevcLevelIdc,
+      186,
+    );
+    expect(cinemaVideoMetadata(hevcTs(level: 255))?.hevcLevelIdc, isNull);
+  });
+
+  test('missing or malformed hvcC preserves valid track dimensions', () {
+    for (final config in [
+      Uint8List(0),
+      hevcConfig(183).sublist(0, 13),
+      hevcConfig(183).sublist(0, 29),
+      hevcConfig(183)..[0] = 2,
+      hevcConfig(183)..[25] = 2,
+      hevcConfig(0),
+      hevcConfig(182),
+      hevcConfig(255),
+    ]) {
+      for (final data in [
+        hevcMkv(config),
+        metadataMp4(codec: 'hev1', children: metadataBox('hvcC', config)),
+      ]) {
+        final metadata = cinemaVideoMetadata(data);
+        expect(metadata?.codec, 'HEVC');
+        expect(metadata?.hevcLevelIdc, isNull);
+      }
+    }
+  });
+
   test('MP4 dimensions and codec come from the visual sample entry', () {
     for (final entry in {
       'avc1': 'H.264',

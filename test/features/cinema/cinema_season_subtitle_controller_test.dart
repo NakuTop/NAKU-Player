@@ -183,6 +183,7 @@ void main() {
     bool automateMissing = false,
     bool originalPlayback = false,
     List<SubtitleTrack> tracks = const [],
+    Future<({String name, String text})?> Function()? localChineseSubtitle,
     bool Function()? canResume,
   }) {
     final player = _Player(playing: playing, subtitles: tracks);
@@ -191,6 +192,7 @@ void main() {
       player: player,
       automateMissing: automateMissing,
       originalPlayback: originalPlayback,
+      localChineseSubtitle: localChineseSubtitle,
       store: store,
       seriesIdentity: series,
       mediaIdentity: 'private-media-S${season}E$episode?token=DO_NOT_SAVE',
@@ -266,6 +268,110 @@ void main() {
     null,
     codec: 'hdmv_pgs_subtitle',
   );
+  group('macOS local subtitle priority', () {
+    test(
+      'a complete Simplified Chinese track wins before a sidecar and network',
+      () async {
+        const simplified = SubtitleTrack('5', '简中英', 'cmn-Hans');
+        final client = _Client();
+        var localReads = 0;
+        final session = controller(
+          3,
+          originalPlayback: true,
+          client: client,
+          tracks: [
+            eng,
+            signs,
+            fullChinese,
+            const SubtitleTrack('4', 'Forced', 'zh-Hans'),
+            simplified,
+          ],
+          localChineseSubtitle: () async {
+            localReads++;
+            return null;
+          },
+        );
+        await session.load();
+        expect((session.player as _Player).selections, [simplified]);
+        expect(localReads, 0);
+        expect(client.requests, isEmpty);
+      },
+    );
+
+    test(
+      'verified Chinese sidecar wins over English and is restored offline',
+      () async {
+        final client = _Client();
+        final session = controller(
+          3,
+          originalPlayback: true,
+          tracks: [eng, signs],
+          client: client,
+          localChineseSubtitle: () async =>
+              (name: 'private/AHS.S10E03.ChsEng.ass', text: _line3),
+        );
+        await session.load();
+        expect(applied.single.text, _line3);
+        expect(applied.single.language, 'zh');
+        expect(applied.single.title, 'AHS.S10E03.ChsEng.ass');
+        expect(session.status.value, contains('同目录'));
+        expect(client.requests, isEmpty);
+        await session.flush();
+        session.close();
+        applied.clear();
+        final reopened = controller(3, originalPlayback: true, client: client);
+        await reopened.load();
+        expect(applied.single.text, cinemaSubtitleSrt(_line3));
+        expect(client.requests, isEmpty);
+      },
+    );
+
+    test(
+      'wrong episode and misleading language labels fall back to matching online captions',
+      () async {
+        for (final episode in [2, 3]) {
+          final client = _Client()..rows = [_row(episode)];
+          final session = controller(
+            episode,
+            originalPlayback: true,
+            client: client,
+            localChineseSubtitle: () async => episode == 2
+                ? (name: 'AHS.S10E03.CHS.srt', text: _line3)
+                : (
+                    name: 'AHS.S10E03.CHS.srt',
+                    text: '1\n00:00:01,000 --> 00:00:02,000\nEnglish only\n',
+                  ),
+          );
+          await session.load();
+          expect(client.requests.single.episode, episode);
+          expect(applied.last.text, episode == 2 ? _line2 : _line3);
+        }
+      },
+    );
+
+    test('manual selection cancels outstanding local reads', () async {
+      final started = Completer<void>();
+      final read = Completer<({String name, String text})?>();
+      final client = _Client();
+      final session = controller(
+        3,
+        originalPlayback: true,
+        client: client,
+        localChineseSubtitle: () {
+          started.complete();
+          return read.future;
+        },
+      );
+      final pending = session.load();
+      await started.future.timeout(const Duration(seconds: 3));
+      session.beginManualSelection();
+      read.complete((name: 'AHS.S10E03.Chs.srt', text: _line3));
+      await pending;
+      expect(applied, isEmpty);
+      expect(client.requests, isEmpty);
+    });
+  }, skip: !Platform.isMacOS);
+
   test(
     'original selects the full embedded Chinese PGS track without an online request',
     () async {

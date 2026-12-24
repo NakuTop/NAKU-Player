@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
+import 'package:kazumi/features/cinema/cinema_pan_search.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_quark.dart';
 import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 
@@ -50,6 +51,111 @@ void main() {
       ..seasonEpisodes.addAll(episodes)
       ..files.add(member);
   }
+
+  OriginalWork movie({String year = '2001', String id = 'tt0245429'}) =>
+      OriginalWork(names: ['千与千寻', 'Spirited Away'], years: {year}, imdbId: id);
+  CloudShare film({
+    String title = '千与千寻 Spirited Away 2001 4K',
+    String path = 'Spirited.Away.2001.2160p.mkv',
+    String suffix = '',
+  }) {
+    final hit = directory(title: title, episodes: [], suffix: suffix);
+    final file = hit.files.removeLast();
+    hit.files.add(
+      QuarkFile(path, file.size, file.width, file.height)
+        ..resolve = file.resolve
+        ..video = file.video,
+    );
+    return hit;
+  }
+
+  test('offline PanSou still offers a movie lead only after opt-in', () async {
+    await open().remember(movie(), film(), DateTime.now());
+    final index = CinemaCloudIndex.quark(
+      const CinemaCloudConfig(quark: true),
+      CinemaPanSearch(binary: '${root.path}/absent'),
+      open(),
+    );
+    final hits = <CloudShare>[];
+    Future<void> search(bool explicit) => index.search(
+      movie(),
+      (_) => fail('an uninspected lead must not start playback'),
+      explicit: explicit,
+      // Cancel on directory discovery, before any real Quark request.
+      current: () => hits.isEmpty,
+      share: hits.add,
+    );
+    await search(false);
+    expect(hits, isEmpty);
+    await search(true);
+    expect(hits.single.fromSeasonLibrary, isTrue);
+    expect(hits.single.files, isEmpty);
+    expect(hits.single.inspected, isFalse);
+  });
+
+  test(
+    'movie cold reopen keeps a public lead and current identity only',
+    () async {
+      await open().remember(movie(), film(), now);
+      final saved = await file.readAsString();
+      expect(saved, isNot(contains('mkv')));
+      expect(saved, isNot(contains('tt0245429')));
+      expect(saved, isNot(contains('https:')));
+      final plain = OriginalWork(names: ['千与千寻'], years: {'2001'});
+      final hit = (await open().recall(plain, now)).single;
+      expect(hit.link, film().link);
+      expect(hit.localWork!.names, contains('Spirited Away'));
+      expect(hit.localWork!.imdbId, isEmpty);
+      expect(hit.files, isEmpty);
+      expect(hit.code, isEmpty);
+      expect(await open().recall(movie(id: 'tt7654321'), now), isEmpty);
+      expect(await open().recall(movie(year: '2021'), now), isEmpty);
+      expect(
+        await open().recall(
+          OriginalWork(
+            names: plain.names,
+            years: plain.years,
+            season: 1,
+            episode: 1,
+          ),
+          now,
+        ),
+        isEmpty,
+      );
+      expect(
+        await open().recall(movie(), now.add(const Duration(days: 14))),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'movie leads reject unconfirmed, protected, episodic and split releases',
+    () async {
+      for (final hit in [
+        film(suffix: '?token=secret'),
+        film(title: '千与千寻 2021 4K'),
+        film(title: '千与千寻 2001 第1季'),
+        film(title: '千与千寻 2001 Part II'),
+        film(title: '千与千寻 2001 幕后'),
+        film(path: 'Spirited.Away.2001.2160p.CD1.mkv'),
+        film(path: 'Spirited.Away.2001.2160p.Bonus.mkv'),
+        film(path: 'Spirited.Away.2021.2160p.mkv'),
+        film()..seasonEpisodes.add(1),
+        film()..files.first.resolve = null,
+        film()
+          ..files.first.video = const CinemaVideoMetadata(1920, 1080, 'h264'),
+      ]) {
+        await open().remember(movie(), hit, now);
+      }
+      await open().remember(
+        OriginalWork(names: ['千与千寻'], years: {}),
+        film(),
+        now,
+      );
+      expect(await file.exists(), isFalse);
+    },
+  );
 
   test(
     'cold reopen another episode from a checked pack without media, grants or old coordinate',

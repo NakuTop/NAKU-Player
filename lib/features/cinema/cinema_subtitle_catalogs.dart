@@ -1,9 +1,19 @@
 import 'package:dio/dio.dart';
 import 'package:html/parser.dart' as html;
 import 'cinema_subtitle_network.dart';
+import 'cinema_macos_subtitles.dart';
+
+typedef CinemaSubtitleWebResult = ({String name, Uri page});
 
 class CinemaSubtitleCatalogResult {
-  const CinemaSubtitleCatalogResult(this.rows, this.status);
+  const CinemaSubtitleCatalogResult(
+    this.rows,
+    this.status, {
+    this.chineseWeb = const [],
+  });
+
+  // A public listing with a manual verification step is never a playable row.
+  final List<CinemaSubtitleWebResult> chineseWeb;
   final List<Map<String, dynamic>> rows;
   final Map<String, String> status;
 }
@@ -14,7 +24,7 @@ class CinemaSubtitleCatalogs {
   final Dio dio;
   final _cache = <String, CinemaSubtitleCatalogResult>{};
 
-  Future<String> _page(Uri uri) async {
+  Future<String> _page(Uri uri, {void Function(Uri)? onResolved}) async {
     Response<String> response;
     try {
       response = await _requestPage(uri);
@@ -27,6 +37,7 @@ class CinemaSubtitleCatalogs {
     if (text.isEmpty || text.length > 4 * 1024 * 1024) {
       throw const FormatException('字幕网站响应无效');
     }
+    onResolved?.call(response.realUri);
     return text;
   }
 
@@ -85,10 +96,12 @@ class CinemaSubtitleCatalogs {
       if (source == 'all' || source == 'assrt')
         () async {
           try {
+            Uri? target;
             final page = await _page(
               Uri.https('assrt.net', '/sub/', {'searchword': query}),
+              onResolved: (uri) => target = uri,
             );
-            final found = parseAssrt(page);
+            final found = parseAssrt(page, detail: target);
             rows.addAll(found);
             status['射手网'] = '${found.length} 条';
           } catch (error) {
@@ -118,8 +131,26 @@ class CinemaSubtitleCatalogs {
     return result;
   }
 
-  static List<Map<String, dynamic>> parseAssrt(String page) {
+  static List<Map<String, dynamic>> parseAssrt(String page, {Uri? detail}) {
     final doc = html.parse(page);
+    // A unique search hit redirects straight to the package detail page.
+    if (cinemaMacSubtitles &&
+        detail != null &&
+        _safe(detail, 'assrt.net') &&
+        RegExp(r'^/xml/sub/\d+/\d+\.xml$').hasMatch(detail.path)) {
+      final title = doc.querySelector('#movietitle1')?.text.trim() ?? '';
+      if (title.isNotEmpty && doc.querySelector('a#btn_download') != null) {
+        return [
+          {
+            'provider': '射手网',
+            'kind': 'package',
+            'url': Uri.https('assrt.net', detail.path).toString(),
+            'subtitleFileName': title,
+            'lang': 'all',
+          },
+        ];
+      }
+    }
     if (doc.querySelector('#key') == null || !page.contains('searchword')) {
       throw const FormatException('射手网需要浏览器验证');
     }
@@ -162,6 +193,12 @@ class CinemaSubtitleCatalogs {
           {
             'provider': 'SubHD',
             'kind': 'package',
+            if (cinemaMacSubtitles &&
+                RegExp(
+                  r'\bSUP\b|图形字幕|图片字幕',
+                  caseSensitive: false,
+                ).hasMatch(anchor.parent?.parent?.text ?? ''))
+              'imageOnly': true,
             'url': 'https://www.subhd.tv${anchor.attributes['href']}',
             'subtitleFileName': anchor.text.trim(),
             'releaseFormat':
@@ -185,6 +222,7 @@ class CinemaSubtitleCatalogs {
   }
 
   static String _fileLanguage(String name, String fallback) {
+    if (cinemaMacSubtitles && cinemaMacChineseLabel(name)) return 'zh';
     if (RegExp(
       r'简|繁|中英|中文|(?<![a-z])(?:chs|cht|chi|zho|zh)(?![a-z])',
       caseSensitive: false,

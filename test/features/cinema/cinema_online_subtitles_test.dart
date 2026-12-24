@@ -5,6 +5,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_online_subtitles.dart';
+import 'package:kazumi/features/cinema/cinema_macos_subtitles.dart';
+import 'package:kazumi/features/cinema/cinema_subtitle_catalogs.dart';
 import 'package:kazumi/features/cinema/cinema_subtitle_fallbacks.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -14,6 +16,7 @@ class _Adapter implements HttpClientAdapter {
   List<int>? subtitleBytes;
   dynamic Function(RequestOptions)? respond;
   String Function(RequestOptions)? subtitleText;
+  String? webListings;
   @override
   Future<ResponseBody> fetch(
     RequestOptions options,
@@ -21,6 +24,9 @@ class _Adapter implements HttpClientAdapter {
     Future<void>? cancelFuture,
   ) async {
     requests.add(options);
+    if (options.uri.host == 'www.subhd.tv' && webListings != null) {
+      return ResponseBody.fromString(webListings!, 200);
+    }
     if (options.uri.host == 'subs.example') {
       if (options.uri.path.contains('bad')) {
         return ResponseBody.fromString('<html>blocked</html>', 200);
@@ -63,6 +69,175 @@ class _Player implements Player {
 }
 
 void main() {
+  group('macOS playback subtitle metadata', () {
+    test(
+      'regional scripts and bilingual language labels preserve actual dialogue checks',
+      () {
+        for (final tag in [
+          'Chinese (Simplified)',
+          'cmn-Hant',
+          'zhHans',
+          'ChsEng',
+          'Cantonese',
+          '简中英',
+          '繁中',
+          '簡英雙語',
+        ]) {
+          expect(cinemaSubtitleLanguageMatches(tag, 'zh'), isTrue, reason: tag);
+        }
+        expect(cinemaSubtitleLanguageMatches('French', 'zh'), isFalse);
+        expect(
+          cinemaVerifiedChineseDialogue(
+            '1\n00:00:01,000 --> 00:00:02,000\nEnglish only',
+          ),
+          isFalse,
+        );
+        expect(
+          cinemaVerifiedChineseDialogue(
+            '1\n00:00:01,000 --> 00:00:02,000\n中文对白',
+          ),
+          isTrue,
+        );
+        final query = CinemaSubtitleQuery.parse(
+          '剧名',
+          episodeName: 'EP.12',
+          fallbackEpisode: 1,
+        );
+        expect(query.type, 'series');
+        expect(query.episode, 12);
+      },
+    );
+
+    test('mixed release titles require exact aliases, year and season', () {
+      final aliases = cinemaMacSubtitleAliases([
+        '剧名 第二季',
+        'Original Season 2',
+        'Other Season 3',
+        'file:///private/title',
+        'private.mkv',
+      ], season: 2);
+      expect(aliases, ['剧名', 'Original']);
+      expect(cinemaMacSubtitleSearchNames(['剧名', '地方译名', '别名', 'Original']), [
+        '剧名',
+        'Original',
+        '地方译名',
+      ]);
+      bool matches(String name) => cinemaSubtitleCandidateMatches(
+        {'subtitleFileName': name, 'kind': 'package'},
+        const CinemaSubtitleQuery('以他人之名', 'movie', 1, 1),
+        workNames: const ['Proxies'],
+      );
+      expect(matches('以他人之名/[发布组]Proxies.2026.1080p.NF.WEB-DL'), isTrue);
+      expect(
+        matches('[发布组]以他人之名.Proxies.A.K.A.En.nombre.de.otro.2026'),
+        isTrue,
+      );
+      expect(matches('[发布组]以他人之名.Proxies.2.2026'), isFalse);
+      expect(matches('Other.Proxies.2026.1080p'), isFalse);
+      expect(cinemaMacMovieYearMatches('Proxies.1921.WEB-DL', '2026'), isFalse);
+      expect(cinemaMacMovieYearMatches('Proxies.2026.WEB-DL', '2026年'), isTrue);
+    });
+
+    test('single-hit Assrt redirect and interactive SubHD pages stay distinct', () async {
+      final hit = CinemaSubtitleCatalogs.parseAssrt(
+        '<h1><span id="movietitle1">峡湾/Fjord.2026.WEB-DL</span></h1><a id="btn_download"></a>',
+        detail: Uri.parse('https://assrt.net/xml/sub/123/123456.xml'),
+      );
+      expect(hit.single['kind'], 'package');
+      final adapter = _Adapter()
+        ..webListings =
+            '<input name="subhd_search">'
+            '<div><div class="view-text"><a href="/a/okay">峡湾.Fjord.2026.chs</a></div>简体 双语</div>'
+            '<div><div class="view-text"><a href="/a/old">峡湾.Fjord.2020.chs</a></div>简体 双语</div>'
+            '<div><div class="view-text"><a href="/a/image">Fjord.2026.chs</a></div>简体 SUP</div>'
+            '<div><div class="view-text"><a href="/a/no">Other.Fjord.2026.chs</a></div>简体</div>'
+        ..answer = {'subtitles': <dynamic>[]};
+      final client = CinemaOnlineSubtitles(
+        dio: Dio()..httpClientAdapter = adapter,
+      )..useOriginalTitles(['Fjord']);
+      addTearDown(client.close);
+      final result = await client.aggregate(
+        '峡湾',
+        'movie',
+        imdbId: 'tt35410859',
+        year: '2026',
+      );
+      expect(result.rows, isEmpty);
+      expect(
+        result.chineseWeb.single.page.toString(),
+        'https://www.subhd.tv/a/okay',
+      );
+      expect(
+        adapter.requests.every((request) => request.method == 'GET'),
+        isTrue,
+      );
+    });
+
+    testWidgets(
+      'manual search uses the selected original episode and drops aliases on title change',
+      (tester) async {
+        final adapter = _Adapter()
+          ..answer = {'subtitles': <dynamic>[], 'metas': <dynamic>[]};
+        final client = CinemaOnlineSubtitles(
+          dio: Dio()..httpClientAdapter = adapter,
+        );
+        addTearDown(client.close);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: CinemaOnlineSubtitlesPanel(
+                player: _Player(),
+                title: '测试作品',
+                episodeNumber: 1,
+                imdbId: 'tt1234567',
+                client: client,
+                playback: const (
+                  query: CinemaSubtitleQuery('测试作品', 'series', 3, 9),
+                  names: ['Test Name', 'file:///private/movie.mkv'],
+                  release: '/private/secret.S03E09.mkv',
+                ),
+              ),
+            ),
+          ),
+        );
+        Future<void> search() async {
+          await tester.ensureVisible(find.text('聚合搜索字幕'));
+          await tester.tap(find.text('聚合搜索字幕'));
+          await tester.pumpAndSettle();
+        }
+
+        await search();
+        expect(
+          adapter.requests.any(
+            (r) => r.uri.path == '/subtitles/series/tt1234567:3:9.json',
+          ),
+          isTrue,
+        );
+        expect(
+          adapter.requests.any(
+            (r) => r.uri.queryParameters['searchword'] == 'Test Name S03E09',
+          ),
+          isTrue,
+        );
+        expect(
+          adapter.requests.any((r) => r.uri.toString().contains('private')),
+          isFalse,
+        );
+        adapter.requests.clear();
+        await tester.enterText(find.byType(TextField).first, 'Another');
+        await search();
+        expect(
+          adapter.requests.any(
+            (r) =>
+                r.uri.toString().contains('tt1234567') ||
+                r.uri.queryParameters['searchword'] == 'Test Name S03E09',
+          ),
+          isFalse,
+        );
+      },
+    );
+  }, skip: !Platform.isMacOS);
+
   test(
     'international original name and year disambiguate releases, not the first hit',
     () async {

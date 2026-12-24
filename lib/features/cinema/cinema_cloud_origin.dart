@@ -90,8 +90,13 @@ class CloudMedia {
     this.segmented = false,
     this.selectionLimitGB,
     this.head,
+    this.localChineseSubtitle,
+    this.dvProfile,
   });
   final CloudHead? head;
+  // These stay attached to a single validated grant, never the catalogue.
+  final Future<({String name, String text})?> Function()? localChineseSubtitle;
+  final int? dvProfile;
   final String authorization;
   final String directorySize;
   // A parsed video track. Independent from provider metadata and speed.
@@ -129,6 +134,11 @@ class CloudOrigin implements CinemaRangeOrigin {
   int get length => file.length;
   @override
   HttpClient client() => cloudClient();
+
+  // Speculative reads require both a stable object version and a strong
+  // HTTP validator. Every range still has to pass the same If-Range check.
+  bool get canRepairGaps => file.segmented && (_version?.isNotEmpty ?? false) &&
+      _etag != null && RegExp(r'^"[^"\x00-\x20\x7f]+"$').hasMatch(_etag!);
 
   CloudGrant? _current;
   Future<CloudGrant>? _pending;

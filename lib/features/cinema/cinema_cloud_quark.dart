@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -7,6 +8,8 @@ import 'cinema_cloud_origin.dart';
 import 'cinema_cloud_match.dart'
     show CloudFolderIdentity, CloudSeasonMembers, cloudScopedEpisode, cloudListedEpisode, cloudFolderIdentity;
 import 'cinema_video_metadata.dart';
+import 'cinema_online_subtitles.dart' show CinemaOnlineSubtitles, cinemaVerifiedChineseDialogue;
+import 'cinema_cloud_sidecar.dart';
 import 'cinema_original_match.dart'
     show OriginalWork, originalEpisode, originalQualityLabel, originalLowerResolution, originalExcludedRelease;
 
@@ -94,6 +97,32 @@ class CinemaQuarkDrive {
     List<Cookie>? renewed,
     required bool connected,
   }) async {
+    Future<Object?> once() => _request(client, path, query: query, data: data,
+        renewed: renewed, connected: connected);
+    // Read-only directory calls can fail before an HTTP response arrives.
+    // Never repeat an account error, rate-limit or download authorization.
+    if (!path.startsWith('share/sharepage/')) return once();
+    try {
+      return await once();
+    } catch (error) {
+      if (error is! TimeoutException && error is! SocketException &&
+          error is! HttpException &&
+          !(error is QuarkRequestError && const {502,504}.contains(error.code))) {
+        rethrow;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 160));
+      return once();
+    }
+  }
+
+  static Future<Object?> _request(
+    HttpClient client,
+    String path, {
+    Map<String, String>? query,
+    Map<String, Object>? data,
+    List<Cookie>? renewed,
+    required bool connected,
+  }) async {
     final url = Uri.https(service.host, '$_prefix$path', {
       'pr': 'ucpro',
       'fr': 'pc',
@@ -128,6 +157,9 @@ class CinemaQuarkDrive {
         throw const FormatException('分享目录过大');
       }
       bytes.addAll(chunk);
+    }
+    if (res.statusCode == 502 || res.statusCode == 504) {
+      throw QuarkRequestError(res.statusCode);
     }
     final body = jsonDecode(utf8.decode(bytes));
     if (res.statusCode != 200 || body is! Map || body['code'] != 0) {
@@ -210,6 +242,59 @@ class CinemaQuarkDrive {
       throw const FormatException('网盘目录为空');
     }
     return (data['list'] as List).whereType<Map>().toList();
+  }
+
+  // Re-list the directory using a current session on demand. Never reuse a
+  // movie URL for another file. Only read bounded text, never extract archives.
+  static Future<({String name, String text})?> _readChinese(
+    String id, String pass, String parent, int page, String movieId,
+    String movieName, int length, OriginalWork work,
+  ) async {
+    final client = cloudClient();
+    try {
+      Future<({String name, String text})?> read() async {
+        final token = await _token(client,id,pass,true);
+        final rows = await _list(client,id,token,parent,true,page:page);
+        if (!rows.any((row) => row['fid'] == movieId &&
+            row['file_name'] == movieName && row['size'] == length)) return null;
+        final files = rows.where((e) => e['dir'] != true).toList();
+        final folder = rows.where((e) => e['dir'] == true && e['fid'] is String &&
+            RegExp(r'^(?:字幕|中文字幕|外挂字幕|subs?|subtitles?)$',caseSensitive:false)
+                .hasMatch('${e['file_name']}')).firstOrNull;
+        if (folder != null) {
+          files.addAll(await _list(client,id,token,folder['fid'] as String,true));
+        }
+        for (final row in cloudSubtitleCandidates(work,movieName,files).take(2)) {
+          try {
+            final grant = await _grant(client,id,token,row,true);
+            final source = CloudOrigin(CloudMedia(Uri.parse('naku-cloud:subtitle'),
+                service,grant.length,(_) async => grant,
+                authorizeFirstHop:authorizeDownload));
+            final response = await source.range(client,0,grant.length);
+            final bytes = BytesBuilder(copy:false);
+            await for (final part in response.timeout(const Duration(seconds: 2))) {
+              if (bytes.length + part.length > grant.length) return null;
+              bytes.add(part);
+            }
+            if (bytes.length != grant.length) continue;
+            final text = CinemaOnlineSubtitles.decodeSubtitle(bytes.takeBytes());
+            if (cinemaVerifiedChineseDialogue(text)) {
+              return (name:row['file_name'] as String,text:text);
+            }
+          } on QuarkRequestError {
+            return null;
+          } on FormatException {
+            continue;
+          }
+        }
+        return null;
+      }
+      return await read().timeout(const Duration(seconds:6));
+    } on Exception {
+      return null;
+    } finally {
+      client.close(force:true);
+    }
   }
 
   static Future<CloudGrant> _grant(
@@ -676,6 +761,14 @@ class CinemaQuarkDrive {
               continue;
             }
             if (digest.isNotEmpty) markReadable?.call(digest, size);
+            if (Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI') &&
+                requestedWork != null && requestedWork.show == null &&
+                !info.manualOnly && rows.any(isCloudSubtitleEntry)) {
+              final parent = folder.key;
+              final page = folder.page;
+              info.localChineseSubtitle = () => _readChinese(
+                  id,code,parent,page,fid,name,size,requestedWork);
+            }
             CloudGrant? grant = initial;
             info.resolve = (http) async {
               final first = grant;
@@ -746,6 +839,7 @@ class QuarkFile {
       !originalLowerResolution(path) &&
       !originalExcludedRelease(path);
   CloudResolve? resolve;
+  Future<({String name, String text})?> Function()? localChineseSubtitle;
   int? blocked;
   bool needsIdentity = false, slow = false;
   bool folderBased = false, _manual = false;

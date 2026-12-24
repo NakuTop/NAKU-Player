@@ -602,6 +602,10 @@ class CinemaOriginalStreamView {
         // stream. Let the first successful blocks start the ramp.
         fastStart: forward != null && _manualRead,
         mediaRead: forward != null,
+        canRepairGap: forward != null && Platform.isMacOS &&
+            !const bool.fromEnvironment('NAKU_MINI') && _archive is CloudOrigin
+            ? () => (_archive as CloudOrigin).canRepairGaps
+            : null,
         warmCapacity: _cloudLanes ??
             (_manualRead ? (_cloudTarget / (10 << 10)).ceil().clamp(8, 192) : 8),
         onCapacity: (n) {

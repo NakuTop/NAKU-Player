@@ -580,6 +580,7 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
                             context,
                             widget.player,
                             title: widget.title,
+                            playback: widget.automation?.searchPlayback,
                             imdbId: widget.imdbId,
                             year: widget.year,
                             category: widget.category,

@@ -684,6 +684,26 @@ CloudFilmHint? cloudFilmHint(
     return null;
   }
   final uhd = originalQualityLabel(raw);
+  // A dated alternate title separated by a slash is only a lead. Do not
+  // add it as an alias: the independent member check remains mandatory.
+  if (film && quark && !originalLowerResolution(title) &&
+      !originalExcludedRelease(title) && work.years.isNotEmpty) {
+    final names = RegExp(
+      r'^([^/【】()]+(?:/[^/【】()]+){1,2})\s*\(((?:19|20)\d{2})\)(?:\s*【[^】]+】)*$',
+    ).firstMatch(title);
+    if (names != null && work.years.contains(names[2])) {
+      final alternatives = names[1]!.split('/').map((s) => s.trim());
+      if (!alternatives.any((s) => s.length < 2 || s.length > 80 ||
+          originalEpisode(s).episode != null ||
+          RegExp(r'续集|外传|第.+[部季]|https?:|[:?#@=]').hasMatch(s))) {
+        for (final alias in alternatives) {
+          if (work.keys.contains(originalNameKey(alias))) {
+            return CloudFilmHint('$alias (${names[2]})${uhd ? " 4K" : ""}', uhd ? 3 : 2);
+          }
+        }
+      }
+    }
+  }
   if (work.matchRelease(title, tagged4K: uhd) != null) {
     return CloudFilmHint(title, 3);
   }

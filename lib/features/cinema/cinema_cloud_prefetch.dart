@@ -17,6 +17,8 @@ class CinemaCloudPrefetch {
     this.warmCapacity = 8,
     this.fastStart = false,
     this.mediaRead = false,
+    this.canRepairGap,
+    this.gapTimeout = const Duration(milliseconds: 950),
   });
 
   final Stream<List<int>> Function(int start, int end) fetch;
@@ -29,6 +31,11 @@ class CinemaCloudPrefetch {
 
   /// Decoder media only. Header and cue probes must retain their own budget.
   final bool mediaRead;
+  final bool Function()? canRepairGap;
+  final Duration gapTimeout;
+  bool _repairing = false;
+  Duration? _lastRepair;
+
   final void Function(int)? onCapacity;
   // Same one-host ceiling as the Mac downloader. This is a ceiling for
   // one actively consumed high-bitrate object, never an initial fan-out.
@@ -195,11 +202,73 @@ class CinemaCloudPrefetch {
     }
   }
 
+  // One isolated straggler can hold back megabytes already delivered by
+  // other lanes. Race just its missing suffix, on an idle socket, without
+  // expanding concurrency or treating a globally slow origin as a gap.
+  Future<void> _repair(_Block block) async {
+    if (_stopped ||
+        _failed ||
+        _repairing ||
+        block.done ||
+        block.repaired ||
+        _running >= _limit ||
+        _queue.isEmpty ||
+        !identical(_queue.first, block) ||
+        !playing() ||
+        canRepairGap?.call() != true ||
+        _queue
+                .skip(1)
+                .where((b) => b.done && b.failure == null)
+                .take(2)
+                .length <
+            2 ||
+        _lastRepair != null &&
+            _period.elapsed - _lastRepair! < const Duration(seconds: 4))
+      return;
+    final initial = block.used;
+    final length = block.data.length - initial;
+    if (length <= 0 || length > 256 << 10) return;
+    _lastRepair = _period.elapsed;
+    _repairing = block.repaired = true;
+    _running++;
+    try {
+      final tail = Uint8List(length);
+      var cursor = 0;
+      await for (final bytes in fetch(block.start + initial, block.end)) {
+        if (_stopped || _failed || block.done || bytes.length > length - cursor)
+          return;
+        tail.setRange(cursor, cursor + bytes.length, bytes);
+        cursor += bytes.length;
+      }
+      if (cursor != length || _stopped || _failed || block.done) return;
+      // Preserve every byte the decoder has consumed. Do not splice
+      // conflicting transfers, even when an upstream reused a validator.
+      for (int i = initial; i < block.used; i++) {
+        if (tail[i - initial] != block.data[i]) return;
+      }
+      block.data.setRange(
+        block.used,
+        block.data.length,
+        tail,
+        block.used - initial,
+      );
+      block.used = block.data.length;
+      block.done = true;
+      block.signal();
+    } on Exception {
+      // The primary read still owns the response and its normal retries.
+    } finally {
+      _running--;
+      _repairing = false;
+      _fill();
+    }
+  }
+
   Future<void> _load(_Block block) async {
     final watch = Stopwatch()..start();
     try {
       await for (final part in fetch(block.start, block.end)) {
-        if (_stopped) return;
+        if (_stopped || block.done) return;
         if (part.isEmpty) continue;
         if (part.length > block.data.length - block.used) {
           throw const FormatException('夸克分片超出请求范围');
@@ -215,11 +284,13 @@ class CinemaCloudPrefetch {
           _fill();
         }
       }
+      if (block.done) return;
       if (!_stopped && block.used != block.data.length) {
         throw const FormatException('夸克分片未读完');
       }
       if (!_stopped) _sample(block.used, watch.elapsedMilliseconds);
     } catch (error, trace) {
+      if (block.done) return;
       _failed = true;
       block.failure = (error, trace);
     } finally {
@@ -256,7 +327,22 @@ class CinemaCloudPrefetch {
         } else if (block.done) {
           _queue.removeFirst();
         } else {
-          await block.more();
+          if (canRepairGap != null &&
+              !block.repaired &&
+              !_failed &&
+              !block.checked &&
+              mediaRead &&
+              playing()) {
+            await block.more().timeout(
+              gapTimeout,
+              onTimeout: () {
+                block.checked = true;
+                unawaited(_repair(block));
+              },
+            );
+          } else {
+            await block.more();
+          }
         }
       }
     } finally {
@@ -272,7 +358,7 @@ class _Block {
   final int start, end;
   final Uint8List data;
   int used = 0;
-  bool done = false;
+  bool done = false, repaired = false, checked = false;
   (Object, StackTrace)? failure;
   Completer<void>? _change;
   Future<void> more() => (_change ??= Completer<void>()).future;

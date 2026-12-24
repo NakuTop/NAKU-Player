@@ -1,10 +1,48 @@
 import 'dart:typed_data';
 
-/// Only dimensions read from a video header, never inferred from titles/bitrate.
+/// Read from the video header, never inferred from titles or bitrate.
 class CinemaVideoMetadata {
-  const CinemaVideoMetadata(this.width, this.height, this.codec);
+  const CinemaVideoMetadata(
+    this.width,
+    this.height,
+    this.codec, {
+    this.hevcLevelIdc,
+    this.dvProfile,
+  });
   final int width, height;
   final String codec;
+
+  /// HEVC general_level_idc, e.g. 183 for Level 6.1.
+  final int? hevcLevelIdc;
+  final int? dvProfile;
+}
+
+int? _hevcLevel(int idc) {
+  const levels = {30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186};
+  return levels.contains(idc) ? idc : null;
+}
+
+/// Both Matroska CodecPrivate and ISO BMFF hvcC carry an
+/// HEVCDecoderConfigurationRecord. Do not trust a truncated NAL array.
+int? _hevcConfigLevel(Uint8List bytes, int start, int end) {
+  if (end - start < 23 || bytes[start] != 1) return null;
+  final level = _hevcLevel(bytes[start + 12]);
+  if (level == null) return null;
+  final data = ByteData.sublistView(bytes);
+  var at = start + 23;
+  for (var arrays = bytes[start + 22]; arrays > 0; arrays--) {
+    if (at + 3 > end) return null;
+    final count = data.getUint16(at + 1);
+    at += 3;
+    for (var i = 0; i < count; i++) {
+      if (at + 2 > end) return null;
+      final length = data.getUint16(at);
+      at += 2;
+      if (length < 2 || length > end - at) return null;
+      at += length;
+    }
+  }
+  return at == end ? level : null;
 }
 
 CinemaVideoMetadata? cinemaVideoMetadata(
@@ -553,6 +591,28 @@ CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
   }
 }
 
+// Read only a structured Dolby Vision decoder configuration record. Profile
+// 5 has no HDR10 base. Never guess from HEVC, HDR or a filename alone.
+int? _dvProfile(Uint8List bytes, int start, int end) {
+  if (end - start < 5 || bytes[start] != 1 || bytes[start + 3] & 1 == 0)
+    return null;
+  final profile = bytes[start + 2] >> 1;
+  return profile > 0 && profile <= 10 ? profile : null;
+}
+
+int? _mkvDvProfile(Uint8List bytes, _EbmlElement mapping) {
+  int? kind;
+  _EbmlElement? extra;
+  for (final part in _ebmlChildren(bytes, mapping.start, mapping.end)) {
+    if (part.id == 0x41e7 && part.end - part.start == 4) {
+      kind = ByteData.sublistView(bytes).getUint32(part.start);
+    }
+    if (part.id == 0x41ed) extra = part;
+  }
+  if (extra == null || kind != 0x64766343 && kind != 0x64767643) return null;
+  return _dvProfile(bytes, extra.start, extra.end);
+}
+
 /// Read the first enabled video track from the Tracks header.
 CinemaVideoMetadata? _matroska(Uint8List bytes) {
   final data = ByteData.sublistView(bytes);
@@ -582,12 +642,16 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
       ).where((e) => e.id == 0xae)) {
         int type = 0, enabled = 1, width = 0, height = 0;
         String codec = '';
+        int? dv;
+        _EbmlElement? config;
         for (final field in _ebmlChildren(bytes, entry.start, entry.end)) {
           if (field.id == 0x83) type = number(field.start, field.end);
           if (field.id == 0xb9) enabled = number(field.start, field.end);
           if (field.id == 0x86 && field.end - field.start <= 64) {
             codec = String.fromCharCodes(bytes, field.start, field.end);
           }
+          if (field.id == 0x63a2) config = field;
+          if (field.id == 0x41e4) dv ??= _mkvDvProfile(bytes, field);
           if (field.id == 0xe0) {
             for (final p in _ebmlChildren(bytes, field.start, field.end)) {
               if (p.id == 0xb0) width = number(p.start, p.end);
@@ -596,13 +660,22 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
           }
         }
         if (type == 1 && enabled == 1 && _validSize(width, height)) {
-          return CinemaVideoMetadata(width, height, switch (codec) {
+          final name = switch (codec) {
             'V_MPEGH/ISO/HEVC' => 'HEVC',
             'V_MPEG4/ISO/AVC' => 'H.264',
             'V_AV1' => 'AV1',
             'V_VP9' => 'VP9',
             _ => codec,
-          });
+          };
+          return CinemaVideoMetadata(
+            width,
+            height,
+            name,
+            dvProfile: dv,
+            hevcLevelIdc: name == 'HEVC' && config != null
+                ? _hevcConfigLevel(bytes, config.start, config.end)
+                : null,
+          );
         }
       }
     }
@@ -614,6 +687,23 @@ CinemaVideoMetadata? _mp4(Uint8List bytes) {
   final data = ByteData.sublistView(bytes);
   String tag(int offset) =>
       String.fromCharCodes(bytes.sublist(offset, offset + 4));
+  ({int? level, int? profile}) sampleConfig(int start, int end) {
+    int? level, profile;
+    // VisualSampleEntry has 78 bytes of fixed fields before child boxes.
+    var at = start + 78;
+    for (var i = 0; at + 8 <= end && i < 4096; i++) {
+      final box = cinemaMp4Box(bytes, at, end - at);
+      if (box == null) break;
+      if (box.type == 0x68766343) {
+        level ??= _hevcConfigLevel(bytes, at + box.header, at + box.size);
+      } else if (box.type == 0x64766343 || box.type == 0x64767643) {
+        profile ??= _dvProfile(bytes, at + box.header, at + box.size);
+      }
+      at += box.size;
+    }
+    return (level: level, profile: profile);
+  }
+
   CinemaVideoMetadata? boxes(
     int start,
     int end,
@@ -637,21 +727,30 @@ CinemaVideoMetadata? _mp4(Uint8List bytes) {
       }
       if (size < header || size > end - offset) return null;
       final type = tag(offset + 4);
-      if (samples && size >= 36) {
+      final child = offset + header;
+      if (samples && size >= header + 28) {
         final codec = switch (type) {
           'avc1' || 'avc3' => 'H.264',
-          'hvc1' || 'hev1' => 'HEVC',
+          'hvc1' || 'hev1' || 'dvh1' || 'dvhe' => 'HEVC',
           'av01' => 'AV1',
           'vp09' => 'VP9',
           _ => '',
         };
-        final width = data.getUint16(offset + 32);
-        final height = data.getUint16(offset + 34);
+        final width = data.getUint16(child + 24);
+        final height = data.getUint16(child + 26);
         if (codec.isNotEmpty && _validSize(width, height)) {
-          return CinemaVideoMetadata(width, height, codec);
+          final config = codec == 'HEVC'
+              ? sampleConfig(child, offset + size)
+              : null;
+          return CinemaVideoMetadata(
+            width,
+            height,
+            codec,
+            hevcLevelIdc: config?.level,
+            dvProfile: config?.profile,
+          );
         }
       }
-      final child = offset + header;
       final nested = switch (type) {
         'moov' ||
         'trak' ||
@@ -808,7 +907,8 @@ CinemaVideoMetadata? _hevc(Uint8List bytes) {
   final layers = bits.read(3);
   if (layers > 6) return null;
   bits.read(1);
-  skip(96); // general profile_tier_level plus level_idc.
+  skip(88); // general profile, compatibility and constraint flags
+  final level = _hevcLevel(bits.read(8));
   final flags = [for (var i = 0; i < layers; i++) (bits.read(1), bits.read(1))];
   if (layers > 0) skip((8 - layers) * 2);
   for (final flag in flags) {
@@ -829,7 +929,7 @@ CinemaVideoMetadata? _hevc(Uint8List bytes) {
     height -= (top + bottom) * (chroma == 1 ? 2 : 1);
   }
   return _validSize(width, height)
-      ? CinemaVideoMetadata(width, height, 'HEVC')
+      ? CinemaVideoMetadata(width, height, 'HEVC', hevcLevelIdc: level)
       : null;
 }
 

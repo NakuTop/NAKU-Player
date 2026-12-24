@@ -1311,4 +1311,174 @@ void main() {
       expect(adapter.calls.length, 2);
     },
   );
+  const suggestion = {
+    'type': 'movie',
+    'episode': '26',
+    'title': '三口之家',
+    'sub_title': '3人家族',
+    'year': '1968',
+    'id': '3821075',
+  };
+  const subject = {
+    'type': 'tv',
+    'title': '三口之家',
+    'year': '1968',
+    'id': '3821075',
+    'original_title': '3人家族',
+    'aka': ['佳偶天成，三人家族', '三口之家'],
+    'episodes_count': 26,
+    'rating': {'max': 10, 'value': 8.9},
+    'card_subtitle': '1968 / 日本 / 爱情',
+  };
+  test(
+    'interactive discovery enriches a dated series and rejects namesake movie and remake alias hits',
+    () async {
+      final adapter = _Adapter((r) {
+        if (r.path.endsWith('subject_suggest')) {
+          return [
+            {'type': 'movie', 'title': '三口之家', 'year': '2024', 'id': '2345678'},
+            suggestion,
+          ];
+        }
+        expect(r.path, endsWith('/tv/3821075'));
+        return subject;
+      });
+      final repo = _repository(adapter);
+      final previews = <CinemaSearchDiscovery>[];
+      final result = await repo.searchCatalog('三口之家', onPreview: previews.add);
+      expect(previews.single.titles.last.kind, 'tv');
+      expect(previews.single.titles.last.identityVerified, isFalse);
+      expect(result.titles.last.identityVerified, isTrue);
+      expect(result.titles.last.episodeCount, 26);
+      expect(result.titles.last.metadata.sourceDoubanScore, 8.9);
+      expect(result.titles.last.metadata.routes, isEmpty);
+      expect(result.queries, ['3人家族', '佳偶天成', '三人家族']);
+      CinemaTitle edition(
+        String id,
+        String year,
+        String kind, [
+        String subject = '',
+      ]) => CinemaTitle(
+        id: id,
+        sourceId: 'provider',
+        title: '佳偶天成',
+        year: year,
+        category: kind,
+        doubanId: subject,
+      );
+      final rows = result.matchingAlternatives(
+        [
+          edition('1', '1968', '日本剧', '3821075'),
+          edition('2', '1968', '喜剧片'),
+          edition('3', '2026', '国产剧'),
+          edition('4', '1968', '日本剧', '7654321'),
+        ],
+        '三口之家',
+        '佳偶天成',
+      );
+      expect(rows.map((row) => row.id), ['1']);
+      final unlinked = edition('5', '1968', '日本剧');
+      expect(result.matchingAlternatives([unlinked], '三口之家', '佳偶天成'), [
+        unlinked,
+      ]);
+      expect(
+        result.matchingAlternatives(
+          [unlinked, edition('6', '1968', '日本剧', '7654321')],
+          '三口之家',
+          '佳偶天成',
+        ),
+        isEmpty,
+      );
+      await repo.searchCatalog('三口之家');
+      expect(adapter.calls, hasLength(2));
+    },
+  );
+  test(
+    'empty successful suggestions use typed public subjects and verify regional names',
+    () async {
+      for (final query in ['三口之家', '3人家族', '三人家族', '三口之家 1968']) {
+        final adapter = _Adapter((r) {
+          if (r.path.endsWith('subject_suggest')) return [];
+          if (r.path.endsWith('/search')) {
+            expect(r.queryParameters['q'], query);
+            return {
+              'contents': {
+                'items': [
+                  {
+                    'target_type': 'tv',
+                    'target': {...subject, 'id': '2222222'},
+                  },
+                ],
+              },
+              'subjects': {
+                'items': [
+                  {
+                    'target_type': 'movie',
+                    'target': {...subject, 'id': '3333333'},
+                  },
+                  {
+                    'target_type': 'tv',
+                    'target': {
+                      'title': '三口之家',
+                      'id': '3821075',
+                      'year': '1968',
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          expect(r.path, endsWith('/tv/3821075'));
+          return subject;
+        });
+        final result = await _repository(adapter).searchCatalog(query);
+        expect(result.titles.single.id, '3821075');
+        expect(result.titles.single.identityVerified, isTrue);
+        expect(result.queries, isNot(contains(query)));
+      }
+    },
+  );
+  test(
+    'a recent chart match survives a blocked suggestions service and expires',
+    () async {
+      var clock = DateTime(2026, 12, 24);
+      CinemaDoubanAccess.rememberFeedSubject({
+        ...subject,
+        'card': 'subject',
+      }, now: clock);
+      CinemaDoubanAccess.noteResponse(400, {'code': 1309}, now: clock);
+      final adapter = _Adapter(
+        (r) =>
+            r.path.endsWith('subject_suggest') ? _restricted() : {'search': []},
+      );
+      final repo = _repository(adapter, now: () => clock);
+      final result = await repo.searchCatalog('三人家族');
+      expect(result.titles.single.score, 8.9);
+      expect(result.titles.single.metadata.routes, isEmpty);
+      expect(adapter.calls.any((r) => r.uri.host == 'm.douban.com'), isFalse);
+      clock = clock.add(const Duration(minutes: 16));
+      expect((await repo.searchCatalog('三人家族')).titles, isEmpty);
+    },
+  );
+  test(
+    'a conflicting TV detail cannot overwrite the exact suggestion',
+    () async {
+      for (final invalid in [
+        {'id': '9999999'},
+        {'type': 'movie'},
+        {'year': '2025'},
+        {'title': '无关作品', 'original_title': '', 'aka': []},
+      ]) {
+        final adapter = _Adapter(
+          (r) => r.path.endsWith('subject_suggest')
+              ? [suggestion]
+              : {...subject, ...invalid},
+        );
+        final result = await _repository(adapter).searchCatalog('三口之家');
+        expect(result.titles.single.score, isNull);
+        expect(result.titles.single.identityVerified, isFalse);
+        expect(result.queries, ['3人家族']);
+      }
+    },
+  );
 }

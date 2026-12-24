@@ -1993,16 +1993,22 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         state.sourceStatus[source.name] = '搜索中';
       }
     });
+    final discoveryFuture = !loadMore && widget.enableSearchDiscovery
+        ? _discoverSearch(state, section, keyword, generation, sources)
+        : Future<void>.value();
     if (sources.isEmpty) {
+      await discoveryFuture;
+      if (!mounted || generation != state.generation) return;
       _changed(state, () {
-        state.error = '没有启用的片源，请先添加或启用。';
+        if (state.discovery.titles.isEmpty) {
+          state.error = '没有启用的片源，请先添加或启用。';
+        } else {
+          state.discoveryMessage = '没有启用的片源，当前仅显示作品资料。';
+        }
         state.loading = false;
       });
       return;
     }
-    final discoveryFuture = !loadMore && widget.enableSearchDiscovery
-        ? _discoverSearch(state, section, keyword, generation, sources)
-        : Future<void>.value();
     // Start verified alternate titles with the first useful provider batch.
     // Keep one supplemental request per destination in flight. A slow provider
     // holds neither the primary query nor the aliases on other destinations.
@@ -2212,9 +2218,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         mounted && generation == state.generation && !cancel.isCancelled;
     _changed(state, () => state.discoveryLoading = true);
     try {
-      final result = await _discoveryRepository.search(
+      final result = await _discoveryRepository.searchCatalog(
         keyword,
         cancelToken: cancel,
+        onPreview: (preview) {
+          if (current()) _changed(state, () => state.discovery = preview);
+        },
       );
       if (!current()) return;
       final season = cinemaSeasonName(keyword);
@@ -2239,7 +2248,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             );
             final matches =
                 (season == null
-                        ? candidates
+                        ? discovery.matchingAlternatives(
+                            candidates,
+                            keyword,
+                            query,
+                          )
                         : candidates
                               .map(
                                 (title) => discovery.matchSeasonAlternative(

@@ -278,9 +278,12 @@ class OriginalLookup extends ChangeNotifier {
         return;
       }
       final previous = _cloudCompleted;
-      final fresh = previous != null && DateTime.now().difference(previous) <
-          (_cloud.values.any((e) => e.online?.cloud?.manualOnly != true)
-              ? const Duration(minutes: 2) : const Duration(seconds: 6));
+      // A direct Play after a failed background lookup gets a fresh
+      // directory read. Repeated taps still join the same in-flight job.
+      final playable = _cloud.values.any((e) => e.online?.cloud?.manualOnly != true);
+      final fresh = previous != null && (playable || _explicitCloud && _unavailable.isEmpty) &&
+          DateTime.now().difference(previous) <
+              (playable ? const Duration(minutes: 2) : const Duration(seconds: 6));
       if ((_explicitCloud || config.bundled) && (_cloudBusy || fresh)) {
         _explicitCloud = true;
         notifyListeners();
@@ -386,6 +389,7 @@ class OriginalLookup extends ChangeNotifier {
   void _setWork(OriginalWork? value) {
     final changed =
         value?.key != _work?.key ||
+        value?.doubanId != _work?.doubanId ||
         value?.imdbId != _work?.imdbId ||
         value?.names.join('|') != _work?.names.join('|');
     final previous = _work;
@@ -704,7 +708,8 @@ class CinemaOriginalSearch {
                       null,
                 ) &&
                 DateTime.now().difference(previous.completedAt!) <
-                    (cloudOnly && previous.work == null
+                    (cloudOnly && (previous.work == null ||
+                        quarkPlaybackOnly && previous.playbackMatches == null)
                         ? const Duration(seconds: 6)
                         : previous.incomplete
                         ? const Duration(seconds: 15)

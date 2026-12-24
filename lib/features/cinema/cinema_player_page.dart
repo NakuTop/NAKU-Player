@@ -38,6 +38,8 @@ import 'cinema_quality_sheet.dart';
 import 'cinema_tracks_sheet.dart';
 import 'cinema_subtitle_appearance.dart';
 import 'cinema_online_subtitles.dart';
+import 'cinema_macos_subtitles.dart';
+import 'cinema_media_identity.dart' show cinemaTitleAliases;
 import 'cinema_live_subtitles.dart';
 import 'cinema_tv_native_player.dart';
 import 'cinema_tv_audio_tracks.dart';
@@ -4086,8 +4088,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       // requirements. A paired Mini supplies A/V via HLS, not the text tracks.
       final tvOriginal = NakuDevice.isTV &&
           (original != null || localFile != null && route.name == '原画');
-      final work = tvOriginal ? original?.matches.work : null;
-      final miniMovie = work != null && !work.series &&
+      final work = tvOriginal || originalPlayback ? original?.matches.work : null;
+      final miniMovie = tvOriginal && work != null && !work.series &&
           _originalLease?.miniOffset != null &&
           (_originalLease?.containerDuration ?? Duration.zero) <=
               (_originalLease?.miniOffset ?? Duration.zero);
@@ -4122,7 +4124,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : CinemaSubtitleQuery(subtitleQuery.title, work.series ? 'series' : 'movie',
                 work.season ?? subtitleQuery.season, work.episode ?? subtitleQuery.episode),
         imdbId: originalId.isNotEmpty ? originalId : selectedTitle.subtitleImdbId,
-        originalNames: work?.names ?? const [],
+        localChineseSubtitle: _quarkPlaybackOnly
+            ? _original?.edition.online?.cloud?.localChineseSubtitle
+            : null,
+        originalNames: cinemaMacSubtitles
+            ? cinemaMacSubtitleAliases(
+                [...?work?.names, ...cinemaTitleAliases(selectedTitle.aliases)],
+                season: work?.season ??
+                    (subtitleQuery.type == 'series' ? subtitleQuery.season : null),
+              )
+            : work?.names ?? const [],
         onMovieRuntime: miniMovie
             ? (runtime) {
                 if (!_isCurrent(generation) || !identical(_playback, candidate) ||
@@ -5090,6 +5101,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       context,
       playback.player,
       title: _title.title,
+      playback: playback.subtitles?.searchPlayback,
       imdbId: playback.subtitles?.imdbId ?? _title.subtitleImdbId,
       year: _title.year,
       category: _title.category,

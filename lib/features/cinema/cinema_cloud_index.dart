@@ -370,9 +370,11 @@ class CinemaCloudIndex {
             quarkLimitGB: stored.quarkLimitGB,
           )
         : stored;
-    final builtin =
-        config.pan == null && (explicit || config.bundled) && worker.available;
-    if ((!builtin && !config.enabled) || !current()) return;
+    final optedIn = config.pan == null && (explicit || config.bundled);
+    final builtin = optedIn && worker.available;
+    // Local Quark leads still need fresh inspection if PanSou is unavailable.
+    final useDirectory = builtin || (optedIn && config.quark && _library != null);
+    if ((!useDirectory && !config.enabled) || !current()) return;
     final names = cloudQueryNames(work);
     if (names.isEmpty) return;
     final client = cloudClient();
@@ -430,6 +432,8 @@ class CinemaCloudIndex {
               resolve,
               authorization: auth,
               head: inspectedFile?.head,
+              dvProfile: inspectedFile?.video?.dvProfile,
+              localChineseSubtitle: inspectedFile?.localChineseSubtitle,
               segmented: service == CinemaQuarkDrive.service && label == '夸克',
               selectionLimitGB:
                   service == CinemaQuarkDrive.service ? selectionLimitGB : null,
@@ -530,12 +534,20 @@ class CinemaCloudIndex {
           },
           found: (file) {
             if (!live()) return;
+            if (hit.fromSeasonLibrary &&
+                !work.series &&
+                (!CloudSeasonLibrary._singleFilm(file.path) ||
+                    file.resolve != null &&
+                        (file.manualOnly || file.verifiedSize.isEmpty))) {
+              return;
+            }
             if (file.blocked == 401 || file.blocked == 31001) loginExpired = true;
+            if (file.blocked == -1 && reported.add('夸克')) unavailable?.call('夸克');
             hit.files.add(file);
             updated?.call();
             if (file.resolve case final resolve?) {
               if (!file.manualOnly && !file.slow && file.verifiedSize.isNotEmpty) responsive++;
-              if (builtin && config.quark) {
+              if (useDirectory && config.quark) {
                 final now=DateTime.now();
                 _hints.remember(work, hit, now);
                 unawaited(_library?.remember(work,hit,now));
@@ -555,6 +567,7 @@ class CinemaCloudIndex {
         );
       } on Exception {
         hit.failed = true;
+        if (live() && reported.add('夸克')) unavailable?.call('夸克');
       } finally {
         hit.inspected = true;
         if (live()) updated?.call();
@@ -618,11 +631,11 @@ class CinemaCloudIndex {
     }
 
     Future<void> publicSearch() async {
-      if (builtin) {
+      if (useDirectory) {
         if (config.quark && live()) {
           final now = DateTime.now();
           final library = _library;
-          final saved = library == null || !work.series ? const <CloudShare>[] :
+          final saved = library == null ? const <CloudShare>[] :
               await library.recall(work,now).timeout(const Duration(milliseconds:180),onTimeout:()=> <CloudShare>[]);
           if (!live()) return;
           for (final hit in [...saved, ..._hints.recall(work, now)]) {
@@ -640,7 +653,9 @@ class CinemaCloudIndex {
             updated?.call();
           }
         }
-        await attempt('PanSou', () => worker.search(names, consume, live));
+        if (builtin && live()) {
+          await attempt('PanSou', () => worker.search(names, consume, live));
+        }
       } else if (config.pan case final base?) {
         await Future.wait([
           for (final q in names) attempt('PanSou', () => discover(base, q)),
@@ -659,7 +674,8 @@ class CinemaCloudIndex {
       // "builtin" already checks explicit intent or the user's opt-in to
       // search automatically on opening details.
       if (live() && builtin && quarkOnly && config.quark &&
-          !loginExpired && shares.isNotEmpty && seen.isEmpty && inspected < 24) {
+          !loginExpired && seen.isEmpty && inspected < 24 &&
+          (shares.isNotEmpty || reported.contains('PanSou'))) {
         await attempt('PanSou', () => worker.search(cloudRetryNames(work,names), consume, live));
         await drain();
       }

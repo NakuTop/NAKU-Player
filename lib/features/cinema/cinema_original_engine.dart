@@ -68,7 +68,7 @@ bool originalMeasuredStarvation(OriginalStartupEvidence evidence) =>
 /// A manual choice is always allowed to build a reserve.
 bool originalQuarkQuickStart(OriginalEdition edition) {
   final file = edition.online?.cloud;
-  return file != null && file.verifiedSize.isNotEmpty &&
+  return file != null && file.dvProfile != 5 && file.verifiedSize.isNotEmpty &&
       !file.manualOnly && edition.size > 0 && edition.size <= 32 * 1000000000;
 }
 
@@ -407,7 +407,15 @@ class CinemaOriginalEngine {
         if (file == null || !file.limitedAt(now)) return 0;
         return dryClouds.any(file.likelySamePayload) ? 2 : 1;
       }
-      var comparison = penalty(edition).compareTo(penalty(best));
+      // Avoid the non-backwards-compatible base layer on the Mac's
+      // automatic route. Explicit selections stay available above.
+      int colorRisk(OriginalEdition e) => Platform.isMacOS &&
+              !const bool.fromEnvironment('NAKU_MINI') &&
+              e.online?.cloud != null &&
+              (measured(matches, e)?.dvProfile ?? e.online?.cloud?.dvProfile) == 5
+          ? 1 : 0;
+      var comparison = colorRisk(edition).compareTo(colorRisk(best));
+      if (comparison == 0) comparison = penalty(edition).compareTo(penalty(best));
       if (comparison == 0) comparison = rank.compareTo(bestRank);
       if (comparison == 0 && historyRank != null) {
         comparison = historyRank(edition).compareTo(historyRank(best));

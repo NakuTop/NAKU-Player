@@ -1,7 +1,7 @@
 part of 'cinema_cloud_index.dart';
 
 /// Only a public catalogue lead survives the process. Reopening always
-/// lists the share again and checks the new episode, track and read grant.
+/// lists the share again and checks the requested file, track and read grant.
 class CloudSeasonLibrary {
   CloudSeasonLibrary(this._location);
   final Future<File> Function() _location;
@@ -17,12 +17,29 @@ class CloudSeasonLibrary {
     caseSensitive: false,
   );
 
+  static final _year = RegExp(r'^(?:18|19|20)\d\d$');
+  static final _parts = RegExp(
+    r'第\s*[一二三四五六七八九十百0-9]+\s*[季集部]|[上下]半?部|特典|特辑|幕后|番外|剧集|电视剧|全\s*\d+\s*集|'
+    r'(?<![a-z])(?:bonus|clips?|deleted|behind|interview|making[ ._-]?of|season|episode|part|disc|cd|pt|s\d+e\d+)(?![a-z])',
+    caseSensitive: false,
+  );
+
   bool _eligible(OriginalWork w) =>
       w.show == null &&
-      (w.season ?? 0) > 0 &&
-      (w.episode ?? 0) > 0 &&
+      (w.series
+          ? w.season! > 0 && (w.episode ?? 0) > 0
+          : w.episode == null &&
+                w.episodeCount <= 1 &&
+                w.years.every(_year.hasMatch)) &&
       w.keys.isNotEmpty &&
-      (w.years.isNotEmpty || w.doubanId.isNotEmpty || w.imdbId.isNotEmpty);
+      (w.years.isNotEmpty ||
+          w.doubanId.trim().isNotEmpty ||
+          w.imdbId.trim().isNotEmpty);
+
+  static bool _singleFilm(String value) =>
+      !cloudNonFeature(value) &&
+      !_parts.hasMatch(value) &&
+      originalEpisode(value) == (season: null, episode: null);
 
   // Serialise partial results from simultaneous searches. Never delay a
   // successful playback on a disk write or let a bad cache break discovery.
@@ -65,6 +82,13 @@ class CloudSeasonLibrary {
 
   Future<void> remember(OriginalWork work, CloudShare hit, DateTime now) async {
     final link = hit.link;
+    final scope = hit.localWork ?? work;
+    // Genre lists often contain '/' and made a verified movie disappear
+    // on a cold reopen. Retain no such fields, paths or arbitrary URL text.
+    final label = hit.title.replaceFirst(
+      RegExp(r'(?:【[\u3400-\u9fff]{2,6}(?:/[\u3400-\u9fff]{2,6}){1,5}】)+$'),
+      '',
+    ).trim();
     if (!_eligible(work) ||
         hit.code.isNotEmpty ||
         link.hasQuery ||
@@ -76,18 +100,34 @@ class CloudSeasonLibrary {
         link.pathSegments.length != 2 ||
         link.pathSegments.first != 's' ||
         !_identifier.hasMatch(link.pathSegments.last) ||
-        !_safeText(hit.title) ||
-        !hit.files.any(
-          (f) =>
-              f.resolve != null && !f.manualOnly && f.verifiedSize.isNotEmpty,
-        )) {
+        !_safeText(label)) {
       return;
     }
-    final scope = hit.localWork ?? work;
+    if (!work.series) {
+      // A repeat visit with fewer IDs must not overwrite a stronger identity.
+      if (hit.fromSeasonLibrary ||
+          hit.seasonEpisodes.isNotEmpty ||
+          hit.level == 0 ||
+          !_singleFilm(hit.title)) {
+        return;
+      }
+      final hint = cloudFilmHint(work, {'note': label}, quark: true);
+      if (hint == null || hint.level == 0) return;
+    }
+    final verified = hit.files.any((f) {
+      if (f.resolve == null || f.manualOnly || f.verifiedSize.isEmpty) {
+        return false;
+      }
+      if (work.series) return true;
+      if (f.needsIdentity || !_singleFilm(f.path)) return false;
+      return f.folderBased ||
+          CinemaCloudIndex.matches(scope, f.path, tagged4K: true);
+    });
+    if (!verified) return;
     final pack =
         hit.seasonEpisodes.length > 1 &&
         hit.seasonEpisodes.contains(work.episode);
-    if (!pack && !cloudSeasonDirectory(scope, hit.title)) return;
+    if (work.series && !pack && !cloudSeasonDirectory(scope, hit.title)) return;
     // Enriched metadata often arrives after a cold Chinese-only query.
     // Preserve the other title when the same listing explicitly spells it
     // out. The first cold open must not depend on metadata arriving again.
@@ -104,9 +144,10 @@ class CloudSeasonLibrary {
     final entry = {
       'at': now.millisecondsSinceEpoch,
       'directory': link.pathSegments.last,
+      if (!work.series) 'movie': true,
       'season': work.season,
       'episodes': ids,
-      'title': hit.title,
+      'title': label,
       'titles': work.keys.take(16).map(_hash).toList(),
       if (names.isNotEmpty) 'alias': names.first,
       'years': work.years.take(6).toList(),
@@ -132,17 +173,21 @@ class CloudSeasonLibrary {
 
   Future<List<CloudShare>> recall(OriginalWork work, DateTime now) async {
     if (!_eligible(work)) return [];
+    final movie = !work.series;
     final keys = work.keys.map(_hash).toSet();
     final result = <CloudShare>[];
     await _run((file) async {
       for (final r in await _read(file, now)) {
         final id = r['directory'], title = r['title'], alias = r['alias'];
-        if (r['season'] != work.season ||
+        if ((r['movie'] == true) != movie ||
+            r['season'] != work.season ||
             id is! String ||
             !_identifier.hasMatch(id) ||
             title is! String ||
             !_safeText(title) ||
             r['episodes'] is! List ||
+            (!work.series &&
+                ((r['episodes'] as List).isNotEmpty || !_singleFilm(title))) ||
             r['titles'] is! List ||
             r['years'] is! List ||
             !(r['titles'] as List).any(keys.contains)) {
@@ -179,7 +224,11 @@ class CloudSeasonLibrary {
           imdbId: work.imdbId,
         );
         final hint = cloudFilmHint(scope, {'note': title}, quark: true);
-        if (hint == null || originalEpisode(title).episode != null) continue;
+        if (hint == null ||
+            (movie && hint.level == 0) ||
+            originalEpisode(title).episode != null) {
+          continue;
+        }
         final known = (r['episodes'] as List)
             .whereType<int>()
             .where((n) => n > 0 && n < 10000)
