@@ -85,6 +85,17 @@ Map<String, dynamic> _decodeMacCmsBody(_MacCmsResponse response) {
       '${response.source.name}返回错误：${cleanCinemaText(data['msg'])}',
     );
   }
+  // An empty search may use JSON null instead of []. Only accept an
+  // explicitly successful, zero-total page. Errors and truncated responses
+  // must remain failures so they are neither cached nor ranked as misses.
+  if (data.containsKey('list') &&
+      data['list'] == null &&
+      textValue(data['code']) == '1' &&
+      textValue(data['total']) == '0' &&
+      (data['pagecount'] == null ||
+          const {'0', '1'}.contains(textValue(data['pagecount'])))) {
+    data['list'] = const <Object>[];
+  }
   if (data['list'] is! List) {
     throw const FormatException('缺少 MacCMS list 数组');
   }

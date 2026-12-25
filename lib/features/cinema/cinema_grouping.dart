@@ -745,6 +745,32 @@ class _Group {
     if (kind != _Kind.unknown &&
         candidate.kind != _Kind.unknown &&
         kind != candidate.kind) {
+      // A standalone documentary is a movie on a Douban chart and a
+      // documentary in native catalogues. Do not collapse the categories
+      // globally: reviews, documentary series and unrelated adaptations
+      // sometimes borrow the film's subject identifier.
+      if ({
+        kind,
+        candidate.kind,
+      }.containsAll({_Kind.movie, _Kind.documentary})) {
+        if (!sameYear ||
+            !sameSubject ||
+            !exactName ||
+            season != null ||
+            candidate.season != null) {
+          return false;
+        }
+        final chart = kind == _Kind.movie ? variants.first : candidate.title;
+        final docs = kind == _Kind.documentary ? variants : [candidate.title];
+        return chart.sourceId == 'douban-discovery' &&
+            (chart.genres.isEmpty ||
+                _kind(chart.genres) == _Kind.documentary) &&
+            docs.every(
+              (doc) =>
+                  !RegExp(r'剧|劇|系列').hasMatch(doc.category) &&
+                  !_episodic(doc, null),
+            );
+      }
       if ({kind, candidate.kind}.containsAll({_Kind.variety, _Kind.series}) &&
           sameSeason &&
           exactName &&
@@ -885,7 +911,7 @@ _Kind _kind(String value) {
       .replaceAll('電', '电');
   if (RegExp('解说|解說|影评|影評|说电影|說电影').hasMatch(name)) return _Kind.commentary;
   if (cinemaVarietyCategory(name)) return _Kind.variety;
-  if (RegExp('纪录|记录片').hasMatch(name)) return _Kind.documentary;
+  if (RegExp('纪录|记录片|紀錄|記錄片').hasMatch(name)) return _Kind.documentary;
   if (RegExp('动漫|动画|動漫|動畫').hasMatch(name)) return _Kind.anime;
   if (const {
     '现代都市',

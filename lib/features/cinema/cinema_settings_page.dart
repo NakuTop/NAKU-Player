@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 
 import 'cinema_theme.dart';
+import 'cinema_bili_login.dart';
+import 'cinema_bili_account.dart';
 import 'cinema_settings_catalog.dart';
 import 'cinema_window_close_settings.dart';
 import 'cinema_desktop_window_settings.dart';
@@ -95,6 +97,9 @@ class CinemaSettingsPage extends StatelessWidget {
                               : '已启用 $enabledSourceCount / $sourceCount 个片源',
                           onTap: onSources,
                         ),
+                        if ((platform ?? Theme.of(context).platform) ==
+                            TargetPlatform.macOS)
+                          _biliAccount(context),
                         if (onTools != null)
                           _entry(
                             key: 'settings-tools-v2',
@@ -308,6 +313,7 @@ class CinemaSettingsPage extends StatelessWidget {
                                 : '已启用 $enabledSourceCount / $sourceCount 个片源',
                             onTap: onSources,
                           ),
+                          _biliAccount(context),
                           if (onTools != null)
                             _entry(
                               key: 'settings-tools-v2',
@@ -461,6 +467,23 @@ class CinemaSettingsPage extends StatelessWidget {
     'proxy' => '动漫代理；影视沿用系统代理',
     _ => '',
   };
+
+  Widget _biliAccount(BuildContext context) {
+    final account = CinemaBiliAccount.shared;
+    return ListenableBuilder(
+      listenable: account,
+      builder: (context, _) => _entry(
+        key: 'settings-bilibili',
+        icon: Icons.live_tv_outlined,
+        title: 'B 站账号',
+        subtitle: account.signedIn
+            ? '${account.label} · 自动选择最高画质'
+            : account.label,
+        compact: true,
+        onTap: () => showBiliLogin(context),
+      ),
+    );
+  }
 
   Widget _entry({
     required String key,

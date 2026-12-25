@@ -86,6 +86,8 @@ class CloudMedia {
     this.slowAt,
     this.directorySize = '',
     this.verifiedSize = '',
+    this.supplemental = false,
+    this.supplementPart,
     this.manualOnly = false,
     this.segmented = false,
     this.selectionLimitGB,
@@ -101,6 +103,12 @@ class CloudMedia {
   final String directorySize;
   // A parsed video track. Independent from provider metadata and speed.
   final String verifiedSize;
+  // The supplemental lane can offer any measured resolution, including SD.
+  // It must never be merged into the 4K race or inherit its quality label.
+  final bool supplemental;
+
+  /// 1 and 2 designate independently validated upper/lower episode files.
+  final int? supplementPart;
   // Ambiguous members of a matching directory require a user selection.
   final bool manualOnly;
   // Only opt in for read-only Quark grants that support random byte ranges.

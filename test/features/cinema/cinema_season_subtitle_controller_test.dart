@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'package:dio/dio.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:kazumi/features/cinema/cinema_external_subtitles.dart';
@@ -26,6 +27,12 @@ class _Player implements Player {
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) async {
     selections.add(track);
+    if (rejected.contains(track.id)) throw StateError('bad track');
+  }
+
+  final rejected = <String>{};
+  void tracks(List<SubtitleTrack> value) {
+    _state = _state.copyWith(tracks: Tracks(subtitle: value));
   }
 
   int pauses = 0, plays = 0;
@@ -78,6 +85,7 @@ class _Client extends CinemaOnlineSubtitles {
   final aggregateStarted = Completer<void>();
   final downloadStarted = Completer<void>();
   bool emitEarly = false;
+  List<CinemaSubtitleWebResult> web = const [];
   int closes = 0;
   void Function()? onAggregate;
 
@@ -110,7 +118,11 @@ class _Client extends CinemaOnlineSubtitles {
     if (emitEarly) onVerified?.call(List.of(earlyRows ?? rows));
     if (!aggregateStarted.isCompleted) aggregateStarted.complete();
     await aggregateGate?.future;
-    return CinemaSubtitleCatalogResult(List.of(rows), const {});
+    return CinemaSubtitleCatalogResult(
+      List.of(rows),
+      const {},
+      chineseWeb: web,
+    );
   }
 
   @override
@@ -148,6 +160,7 @@ void main() {
   Completer<void>? applyEntered;
   Completer<void>? applyCompleted;
   var applyStarted = 0;
+  var failedAttachments = 0;
 
   Future<void> apply(
     Player player,
@@ -157,6 +170,10 @@ void main() {
     bool Function()? isCurrent,
   }) async {
     applyStarted++;
+    if (failedAttachments > 0) {
+      failedAttachments--;
+      throw const FormatException('unavailable native track');
+    }
     if (applyEntered case final signal? when !signal.isCompleted) {
       signal.complete();
     }
@@ -244,6 +261,7 @@ void main() {
     applyEntered = null;
     applyCompleted = null;
     applyStarted = 0;
+    failedAttachments = 0;
   });
 
   tearDown(() async {
@@ -268,7 +286,378 @@ void main() {
     null,
     codec: 'hdmv_pgs_subtitle',
   );
+  group('macOS local English-to-Chinese fallback', () {
+    const channel = MethodChannel('naku/subtitle-tools');
+    const source =
+        '1\n00:00:01,025 --> 00:00:02,080\nHello!\n\n'
+        '2\n00:00:15,012 --> 00:00:17,444\nLook up.\n\n'
+        '3\n00:01:30,055 --> 00:01:32,501\nHello!\n';
+    const englishUrl = 'https://public-subtitles.invalid/AHS.S10E03.eng.srt';
+    final english = {..._row(3, lang: 'eng'), 'url': englishUrl};
+    late _Client client;
+    late List<List<String>> batches;
+    late Completer<void> translating;
+    Completer<void>? responseGate;
+    bool installed = true;
+    bool channelFailure = false;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    setUp(() {
+      client = _Client()
+        ..rows = [english]
+        ..texts[englishUrl] = source;
+      installed = true;
+      channelFailure = false;
+      batches = [];
+      translating = Completer<void>();
+      responseGate = null;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'canTranslateEnglishCaptions') return installed;
+        if (call.method != 'translateEnglishCaptions') {
+          throw MissingPluginException();
+        }
+        final lines = List<String>.from(call.arguments as List);
+        batches.add(lines);
+        if (!translating.isCompleted) translating.complete();
+        await responseGate?.future;
+        if (channelFailure) throw PlatformException(code: 'translation-failed');
+        return [for (final line in lines) line == 'Hello!' ? '你好！' : '抬头看。'];
+      });
+    });
+    tearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    test(
+      'only the verified episode is translated, timed and restored offline',
+      () async {
+        client.rows = [
+          _row(2, lang: 'eng'),
+          {
+            ...english,
+            'subtitleFileName': 'Other.S10E03.srt',
+            'url': 'wrong-show',
+          },
+          {...english, 'verified': false, 'url': 'not-verified'},
+          english,
+        ];
+        final first = controller(
+          3,
+          client: client,
+          originalPlayback: true,
+          playing: true,
+        );
+        await first.load();
+        await first.flush();
+        expect(client.requests.single.language, 'zh-eng');
+        expect(client.downloads, [englishUrl]);
+        expect(batches, [
+          ['Hello!', 'Look up.'],
+        ]);
+        expect(applied.single.language, 'zh');
+        final session = cinemaExternalSubtitleState(first.player);
+        expect(session.active.value, isTrue);
+        expect(session.origin, 'automatic');
+        expect(session.cues.map((cue) => (cue.start, cue.end, cue.text)), [
+          (1025, 2080, '你好！'),
+          (15012, 17444, '抬头看。'),
+          (90055, 92501, '你好！'),
+        ]);
+        expect((first.player as _Player).pauses, 0);
+        final translated = session.normalizedSubtitle;
+        first.close();
+
+        installed = false;
+        final offline = _Client();
+        final reopened = controller(3, client: offline, originalPlayback: true);
+        await reopened.load();
+        expect(applied, hasLength(2));
+        expect(
+          cinemaExternalSubtitleState(reopened.player).normalizedSubtitle,
+          translated,
+        );
+        expect(offline.requests, isEmpty);
+        expect(offline.downloads, isEmpty);
+        expect(batches, hasLength(1));
+      },
+    );
+
+    test('an early English file waits for a later Chinese result', () async {
+      client
+        ..emitEarly = true
+        ..earlyRows = [english]
+        ..rows = [english, _row(3)];
+      final current = controller(3, client: client, originalPlayback: true);
+      await current.load();
+      expect(applied.single.text, _line3);
+      expect(client.downloads, [_row(3)['url']]);
+      expect(batches, isEmpty);
+    });
+
+    for (final action in ['disable', 'next episode', 'embedded Chinese']) {
+      test('late translation is discarded after $action', () async {
+        final response = responseGate = Completer<void>();
+        final current = controller(3, client: client, originalPlayback: true);
+        final pending = current.load();
+        await translating.future.timeout(const Duration(seconds: 3));
+        try {
+          if (action == 'disable') {
+            await current.disable();
+          } else if (action == 'next episode') {
+            current.close();
+            final next = controller(
+              4,
+              originalPlayback: true,
+              tracks: [fullChinese],
+            );
+            await next.load();
+            expect((next.player as _Player).selections, [fullChinese]);
+          } else {
+            final player = current.player as _Player;
+            player.tracks([fullChinese]);
+            await current.onEmbeddedTracksChanged();
+            expect(player.selections, [fullChinese]);
+          }
+        } finally {
+          response.complete();
+          await pending;
+        }
+        expect(applied, isEmpty);
+        expect(
+          cinemaExternalSubtitleState(current.player).active.value,
+          isFalse,
+        );
+      });
+    }
+
+    for (final missingModel in [false, true]) {
+      test(
+        missingModel
+            ? 'absent model keeps Chinese-only search'
+            : 'a failed translation never attaches English',
+        () async {
+          installed = !missingModel;
+          channelFailure = true;
+          final current = controller(
+            3,
+            client: client,
+            originalPlayback: true,
+            playing: true,
+          );
+          await current.load();
+          expect(
+            client.requests.single.language,
+            missingModel ? 'zh' : 'zh-eng',
+          );
+          expect(batches, hasLength(missingModel ? 0 : 1));
+          expect(client.downloads, missingModel ? isEmpty : [englishUrl]);
+          expect(applied, isEmpty);
+          expect(
+            cinemaExternalSubtitleState(current.player).active.value,
+            isFalse,
+          );
+          expect((current.player as _Player).pauses, 0);
+        },
+      );
+    }
+  }, skip: !Platform.isMacOS);
+
   group('macOS local subtitle priority', () {
+    test(
+      'distinguishes failed attachment from no match and keeps the video running',
+      () async {
+        failedAttachments = 1;
+        final client = _Client()..rows = [_row(3)];
+        final c = controller(
+          3,
+          playing: true,
+          client: client,
+          originalPlayback: true,
+        );
+        await c.load();
+        expect(c.status.value, contains('字幕已匹配'));
+        expect(applied, isEmpty);
+        expect((c.player as _Player).pauses, 0);
+      },
+    );
+    test(
+      'a failed attachment tries the next matching track, then reuses it on reopen',
+      () async {
+        failedAttachments = 1;
+        final client = _Client()
+          ..rows = [
+            _row(3),
+            {
+              ..._row(3),
+              'url': 'https://public-subtitles.invalid/alternate.srt',
+            },
+          ];
+        final first = controller(3, originalPlayback: true, client: client);
+        await first.load();
+        await first.flush();
+        expect(applied, hasLength(1));
+        expect(client.downloads, hasLength(2));
+        first.close();
+        final offline = _Client();
+        final second = controller(3, originalPlayback: true, client: offline);
+        await second.load();
+        expect(applied, hasLength(2));
+        expect(offline.requests, isEmpty);
+      },
+    );
+
+    test(
+      'late Chinese beats an active lookup and an English default',
+      () async {
+        final client = _Client()
+          ..rows = [_row(3)]
+          ..downloadGate = Completer<void>();
+        final c = controller(
+          3,
+          originalPlayback: true,
+          client: client,
+          tracks: [eng],
+        );
+        final starting = c.load();
+        await client.downloadStarted.future;
+        final p = c.player as _Player;
+        p.tracks([eng, fullChinese]);
+        await c.onEmbeddedTracksChanged();
+        await c.onEmbeddedTracksChanged();
+        client.downloadGate!.complete();
+        await starting;
+        expect(p.selections.last, fullChinese);
+        expect(p.selections.where((t) => t.id == fullChinese.id), hasLength(1));
+        expect(applied, isEmpty);
+        expect(p.pauses, 0);
+      },
+    );
+    test(
+      'late tracks respect manual selection, close and explicit off',
+      () async {
+        for (final op in ['manual', 'close', 'off']) {
+          final c = controller(
+            3,
+            originalPlayback: true,
+            tracks: [eng],
+            series: op,
+          );
+          await c.load();
+          if (op == 'close') c.close();
+          if (op == 'manual') c.beginManualSelection();
+          if (op == 'off') await c.disable();
+          final p = c.player as _Player;
+          p.tracks([eng, fullChinese]);
+          await c.onEmbeddedTracksChanged();
+          expect(p.selections, isNot(contains(fullChinese)));
+        }
+      },
+    );
+    test(
+      'rejected Simplified falls through to full Traditional before search',
+      () async {
+        final client = _Client();
+        const zh = SubtitleTrack('8', 'Simplified Chinese', 'zh-cn');
+        final c = controller(
+          3,
+          originalPlayback: true,
+          tracks: [signs, zh, fullChinese],
+          client: client,
+        );
+        final p = c.player as _Player;
+        p.rejected.add('8');
+        await c.load();
+        expect(p.selections, [zh, fullChinese]);
+        expect(client.requests, isEmpty);
+      },
+    );
+    test(
+      'late embedded metadata replaces an automatic sidecar but never a forced-only track',
+      () async {
+        final c = controller(
+          3,
+          originalPlayback: true,
+          localChineseSubtitle: () async =>
+              (name: 'AHS.S10E03.简中.srt', text: _line3),
+        );
+        final p = c.player as _Player;
+        await c.load();
+        expect(applied, hasLength(1));
+        p.tracks([eng, signs, const SubtitleTrack('9', '简体中文 仅招牌', 'zh')]);
+        await c.onEmbeddedTracksChanged();
+        expect(p.selections, isEmpty);
+        p.tracks([eng, fullChinese]);
+        await c.onEmbeddedTracksChanged();
+        expect(p.selections, [fullChinese]);
+      },
+    );
+    test(
+      'an old automatic English profile does not hide the original Chinese track',
+      () async {
+        final c = controller(3, originalPlayback: true, tracks: [fullChinese]);
+        await c.preferences.remember(
+          seriesIdentity: c.seriesIdentity,
+          season: 10,
+          fromEpisode: 2,
+          queryTitle: c.query.title,
+          row: _row(2, lang: 'eng'),
+        );
+        await c.load();
+        expect((c.player as _Player).selections, [fullChinese]);
+      },
+    );
+    test(
+      'website-only hits are not attached or counted as subtitles',
+      () async {
+        final client = _Client()
+          ..web = [(name: '候选', page: Uri.https('subhd.tv', '/example'))];
+        final c = controller(3, originalPlayback: true, client: client);
+        await c.load();
+        expect(c.status.value, '暂无匹配的中文字幕');
+        expect(applied, isEmpty);
+        expect(client.downloads, isEmpty);
+      },
+    );
+    test(
+      'an intentional English season choice survives playback and late Chinese metadata',
+      () async {
+        final client = _Client()..rows = [_row(3, lang: 'eng')];
+        final c = controller(
+          3,
+          originalPlayback: true,
+          tracks: [fullChinese],
+          client: client,
+        );
+        await c.preferences.remember(
+          seriesIdentity: c.seriesIdentity,
+          season: 10,
+          fromEpisode: 2,
+          queryTitle: c.query.title,
+          row: _row(2, lang: 'eng'),
+          manual: true,
+        );
+        await c.load();
+        await c.onEmbeddedTracksChanged();
+        expect((c.player as _Player).selections, isEmpty);
+        expect(client.requests.single.language, 'eng');
+      },
+    );
+    test(
+      'bad Chinese tag over Japanese dialogue falls through to a real Chinese result',
+      () async {
+        final client = _Client()
+          ..rows = [
+            {..._row(3), 'url': 'https://public-subtitles.invalid/bad.srt'},
+            _row(3),
+          ];
+        client.texts['https://public-subtitles.invalid/bad.srt'] =
+            '1\n00:00:00,100 --> 00:00:04,200\n今日は元気ですか\n';
+        final c = controller(3, originalPlayback: true, client: client);
+        await c.load();
+        expect(applied.single.text, _line3);
+      },
+    );
+
     test(
       'a complete Simplified Chinese track wins before a sidecar and network',
       () async {

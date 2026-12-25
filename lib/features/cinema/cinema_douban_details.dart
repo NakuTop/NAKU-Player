@@ -43,6 +43,9 @@ class DoubanSubjectDetails {
     this.title = '',
     this.year = '',
     this.originalTitle = '',
+    this.kind = '',
+    this.actors = const [],
+    this.directors = const [],
     this.imdbId = '',
     this.releaseDates = const [],
     this.durations = const [],
@@ -57,7 +60,8 @@ class DoubanSubjectDetails {
     this.note = '',
     this.stale = false,
   });
-  final String doubanId, title, year, originalTitle, imdbId, note;
+  final String doubanId, title, year, originalTitle, imdbId, note, kind;
+  final List<String> actors, directors;
   final List<String> releaseDates, durations, aliases;
 
   /// Descending 5 → 1 stars. Empty means unavailable, never five zero bars.
@@ -84,6 +88,9 @@ class DoubanSubjectDetails {
     title: title,
     year: year,
     originalTitle: originalTitle,
+    kind: kind,
+    actors: actors,
+    directors: directors,
     imdbId: imdbId,
     releaseDates: releaseDates,
     durations: durations,
@@ -105,6 +112,9 @@ class DoubanSubjectDetails {
     'title': title,
     'year': year,
     'originalTitle': originalTitle,
+    if (kind.isNotEmpty) 'kind': kind,
+    if (actors.isNotEmpty) 'actors': actors,
+    if (directors.isNotEmpty) 'directors': directors,
     'imdbId': imdbId,
     'releaseDates': releaseDates,
     'durations': durations,
@@ -136,6 +146,9 @@ class DoubanSubjectDetails {
       title: json['title'] as String? ?? '',
       year: json['year'] as String? ?? '',
       originalTitle: json['originalTitle'] as String? ?? '',
+      kind: _text(json['kind']),
+      actors: _strings(json['actors']),
+      directors: _strings(json['directors']),
       imdbId: _imdbId(json['imdbId']),
       releaseDates: _strings(json['releaseDates']),
       durations: _strings(json['durations']),
@@ -195,6 +208,9 @@ DoubanSubjectDetails parseDoubanSubjectJson(
     title: title,
     year: _text(data['year']),
     originalTitle: _text(data['original_title']),
+    kind: _text(data['type']),
+    actors: _credits(data['actors']),
+    directors: _credits(data['directors']),
     imdbId: _imdbId(data['imdb_id']),
     releaseDates: _strings(data['pubdate']),
     durations: _strings(data['durations']),
@@ -399,6 +415,13 @@ DoubanSubjectDetails parseDoubanSubjectHtml(String expectedId, String body) {
         RegExp(r'\d{4}').firstMatch(text('.year'))?.group(0) ??
         '',
     originalTitle: original.replaceFirst(RegExp(r'\s*[（(]\d{4}[）)]\s*$'), ''),
+    kind: switch (ld?['@type']) {
+      'Movie' => 'movie',
+      'TVSeries' || 'TVSeason' || 'TVEpisode' => 'tv',
+      _ => '',
+    },
+    actors: _credits(ld?['actor']),
+    directors: _credits(ld?['director']),
     imdbId: imdbIds.length == 1 ? imdbIds.single : '',
     releaseDates: releases.toSet().toList(),
     durations: durations.toSet().toList(),
@@ -410,6 +433,13 @@ DoubanSubjectDetails parseDoubanSubjectHtml(String expectedId, String body) {
     fetchedAt: DateTime.now(),
     note: '豆瓣官网公开页面',
   );
+}
+
+List<String> _credits(Object? entries) {
+  final rows = entries is List ? entries : [entries];
+  return rows.map((item) => _text(item is Map ? item['name'] : item))
+      .where((s) => s.isNotEmpty && s.length <= 80)
+      .toSet().take(16).toList();
 }
 
 String _imdbId(Object? value) {

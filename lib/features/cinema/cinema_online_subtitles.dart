@@ -7,8 +7,8 @@ import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'package:crypto/crypto.dart';
 import 'cinema_subtitle_catalogs.dart';
+import 'cinema_subtitle_cat.dart';
 import 'cinema_macos_subtitles.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'cinema_search_discovery.dart';
 import 'cinema_catalog_categories.dart';
 import 'cinema_models.dart' show CinemaTitle, parseCinemaImdbId;
@@ -789,12 +789,23 @@ class CinemaOnlineSubtitles {
             !cinemaSubtitleLanguageMatches('${identified['lang']}', language)) {
           return;
         }
+        if (row['machineTranslated'] == true) {
+          final chinese = identified['chineseCueCount'] as int? ?? 0;
+          final total = identified['cueCount'] as int? ?? 0;
+          if (chinese < 100 ||
+              chinese * 2 < total ||
+              (identified['lastCueMilliseconds'] as int? ?? 0) < 1200000) {
+            return;
+          }
+        }
         if (!fingerprints.add(sha256.convert(utf8.encode(text)).toString())) {
           return;
         }
         rows.add({
           ...identified,
-          if (mac && row['archiveEntry'] != null) ...{
+          if (mac &&
+              (row['archiveEntry'] != null ||
+                  row['machineTranslated'] == true)) ...{
             // Preserve the title match established with resolved original names.
             // The exact episode and dialogue were both checked above.
             'identityVerified': true,
@@ -808,7 +819,11 @@ class CinemaOnlineSubtitles {
           ),
         });
         sortResults();
-        onVerified?.call(List.of(rows));
+        // Multiple machine translations may correspond to different cuts.
+        // Wait for their release scores instead of pinning the first response.
+        if (row['machineTranslated'] != true) {
+          onVerified?.call(List.of(rows));
+        }
       } catch (error) {
         status['${row['provider'] ?? '字幕'}资源验证'] = cinemaSubtitleFailureMessage(
           error,
@@ -895,19 +910,21 @@ class CinemaOnlineSubtitles {
     // Public title searches do not depend on the metadata service. Start
     // them in parallel so an unavailable IMDb lookup cannot stall the Chinese catalog.
     final searches = <String, Future<CinemaSubtitleCatalogResult>>{};
-    Future<CinemaSubtitleCatalogResult> catalog(String name) =>
+    Future<CinemaSubtitleCatalogResult> catalog(String name, String source) =>
         searches.putIfAbsent(
-          name,
+          '$source:$name',
           () => _catalogs.search(
             name,
             resolvedType,
             season: season,
             episode: episode,
+            source: source,
           ),
         );
     if (mac) {
       for (final name in cinemaMacSubtitleSearchNames(searchNames)) {
-        unawaited(catalog(name));
+        unawaited(catalog(name, 'assrt'));
+        unawaited(catalog(name, 'subhd'));
       }
     }
     var works = <Map<String, dynamic>>[];
@@ -1045,54 +1062,93 @@ class CinemaOnlineSubtitles {
           ? 'tt1844624'
           : '',
     );
-    await Future.wait([
-      for (final name
-          in mac
-              ? cinemaMacSubtitleSearchNames(searchNames)
-              : searchNames.take(3))
-        () async {
-          final found = await catalog(name);
-          candidates.addAll(found.rows);
-          for (final item in found.status.entries) {
-            final count = candidates
-                .where((r) => r['provider'] == item.key)
-                .map((r) => r['url'])
-                .toSet()
-                .length;
-            status[item.key] = count > 0 ? '$count 条' : item.value;
-          }
-        }(),
-    ]);
+    final names = mac
+        ? cinemaMacSubtitleSearchNames(searchNames)
+        : searchNames.take(3);
+    Future<void> collect(String source) async {
+      final results = await Future.wait(
+        names.map((name) => catalog(name, source)),
+      );
+      for (final found in results) {
+        candidates.addAll(found.rows);
+        for (final item in found.status.entries) {
+          final count = candidates
+              .where((r) => r['provider'] == item.key)
+              .map((r) => r['url'])
+              .toSet()
+              .length;
+          status[item.key] = count > 0 ? '$count 条' : item.value;
+        }
+      }
+    }
+
+    bool hasChinese() => rows.any((row) => row['lang'] == 'zh');
+    // Search public metadata in parallel, but only fetch a machine-translated
+    // subtitle file after all preferred providers failed to supply Chinese.
+    Future<List<Map<String, dynamic>>?> translatedMovies() async {
+      if (!mac ||
+          resolvedType != 'movie' ||
+          hasChinese() ||
+          !cinemaSubtitleLanguageMatches('zh', language)) {
+        return null;
+      }
+      final title = cinemaMacSubtitleAliases(
+        [
+          if (works.isNotEmpty && works.first['name'] is String)
+            works.first['name'] as String,
+          ...searchNames,
+        ],
+        season: null,
+      ).where((name) => RegExp(r'^[a-zA-Z0-9]').hasMatch(name)).firstOrNull;
+      final releaseYear = cinemaCatalogYear(year);
+      if (title == null || releaseYear.isEmpty) return null;
+      try {
+        return await CinemaSubtitleCat(_dio).movies(
+          title: title,
+          year: releaseYear,
+          releaseScore: (name) =>
+              cinemaSubtitleReleaseScore(name, mediaRelease),
+        );
+      } on Exception catch (error) {
+        if (!hasChinese()) {
+          status[CinemaSubtitleCat.provider] = cinemaSubtitleFailureMessage(
+            error,
+          );
+        }
+        return null;
+      }
+    }
+
+    final translationListings = translatedMovies();
+    // A web listing can never be applied automatically. Do not make
+    // downloadable Chinese packages wait for its network retries.
+    final webSearch = mac ? collect('subhd') : null;
+    await collect(mac ? 'assrt' : 'all');
     await seedVerification;
-    final seen = <String>{};
-    final packages = candidates
-        .where(
-          (row) =>
-              row['kind'] == 'package' &&
-              row['imageOnly'] != true &&
-              eligible(row) &&
-              seen.add('${row['url']}'),
-        )
-        .toList();
     final episodeCode =
         'S${season.toString().padLeft(2, '0')}E${episode.toString().padLeft(2, '0')}';
-    packages.sort(
-      (a, b) =>
-          ('${b['subtitleFileName']}'.toUpperCase().contains(episodeCode)
-                  ? 1
-                  : 0)
-              .compareTo(
-                '${a['subtitleFileName']}'.toUpperCase().contains(episodeCode)
-                    ? 1
-                    : 0,
-              ),
-    );
-    // SubHD's prepare-download route leads to a browser verification page,
-    // not archive bytes. Keep the public listings separate from playable files.
-    final webPackages = mac
-        ? packages.where((p) => p['provider'] == 'SubHD').toList()
-        : const <Map<String, dynamic>>[];
-    if (mac) packages.removeWhere((p) => p['provider'] == 'SubHD');
+    List<Map<String, dynamic>> matchingPackages({required bool webOnly}) {
+      final seen = <String>{};
+      final matches = candidates
+          .where(
+            (row) =>
+                row['kind'] == 'package' &&
+                (mac && row['provider'] == 'SubHD') == webOnly &&
+                row['imageOnly'] != true &&
+                (!webOnly || chineseHint(row)) &&
+                eligible(row) &&
+                seen.add('${row['url']}'),
+          )
+          .toList();
+      int rank(Map<String, dynamic> row) =>
+          '${row['subtitleFileName']}'.toUpperCase().contains(episodeCode)
+          ? 1
+          : 0;
+      matches.sort((a, b) => rank(b).compareTo(rank(a)));
+      return matches;
+    }
+
+    final packages = matchingPackages(webOnly: false);
     // Limit each provider separately so an unavailable site's candidates cannot
     // occupy the entire download budget ahead of a working Chinese source.
     final providerCount = <String, int>{};
@@ -1139,6 +1195,17 @@ class CinemaOnlineSubtitles {
       );
     }
     await directVerification;
+    if (!hasChinese()) {
+      final files = await translationListings;
+
+      if (files != null) {
+        await verifyDirect(files);
+        if (hasChinese()) onVerified?.call(List.of(rows));
+        status[CinemaSubtitleCat.provider] =
+            '${rows.where((row) => row['provider'] == CinemaSubtitleCat.provider).length} 条';
+      }
+    }
+    await webSearch;
     sortResults();
     final chineseCount = rows
         .where((row) => cinemaSubtitleLanguageMatches('${row['lang']}', 'zh'))
@@ -1154,8 +1221,7 @@ class CinemaOnlineSubtitles {
     }
     final web = <CinemaSubtitleWebResult>[];
     if (mac && chineseCount == 0 && language != 'eng') {
-      for (final package in webPackages) {
-        if (!chineseHint(package)) continue;
+      for (final package in matchingPackages(webOnly: true)) {
         final page = Uri.tryParse('${package['url']}');
         final name = '${package['subtitleFileName'] ?? ''}'.trim();
         if (page == null ||
@@ -1290,14 +1356,27 @@ class CinemaOnlineSubtitles {
     }
     const limit = 8 * 1024 * 1024;
     final cancel = CancelToken();
-    final response = await _dio.getUri<List<int>>(
+    final translated = uri.host == CinemaSubtitleCat.host;
+    final fetch = _dio.getUri<List<int>>(
       uri,
-      options: Options(responseType: ResponseType.bytes),
+      options: Options(
+        responseType: ResponseType.bytes,
+        followRedirects: !translated,
+      ),
       cancelToken: cancel,
       onReceiveProgress: (count, total) {
         if (count > limit || total > limit) cancel.cancel('字幕文件过大');
       },
     );
+    final response = await (translated
+        ? fetch.timeout(
+            const Duration(seconds: 8),
+            onTimeout: () {
+              cancel.cancel();
+              throw const FormatException('字幕文件连接超时');
+            },
+          )
+        : fetch);
     final bytes = response.data;
     if (bytes == null || bytes.isEmpty || bytes.length > limit) {
       throw const FormatException('字幕文件无效');
@@ -1632,7 +1711,6 @@ class _CinemaOnlineSubtitlesPanelState
   String? _error, _selected;
   List<Map<String, dynamic>> _subtitles = [];
   Map<String, String> _sourceStatus = {};
-  List<CinemaSubtitleWebResult> _web = const [];
   @override
   void initState() {
     super.initState();
@@ -1674,7 +1752,6 @@ class _CinemaOnlineSubtitlesPanelState
       _error = null;
       _subtitles = [];
       _sourceStatus = {};
-      _web = const [];
       _selected = null;
       _resultQuery = null;
       _resultImdbId = '';
@@ -1780,10 +1857,13 @@ class _CinemaOnlineSubtitlesPanelState
         _subtitles = result.rows;
         _resultQuery = snapshot;
         _resultImdbId = imdbId;
-        _sourceStatus = result.status;
-        _web = result.chineseWeb;
-        if (result.rows.isEmpty && _web.isEmpty) {
-          _error = '未找到可直接加载的当前语言字幕。不可下载的候选资源已过滤。';
+        _sourceStatus = {
+          for (final entry in result.status.entries)
+            if (!cinemaMacSubtitles || entry.key != 'SubHD')
+              entry.key: entry.value,
+        };
+        if (result.rows.isEmpty) {
+          _error = '未找到可直接加载的字幕';
         }
       });
       _focusTVResult(generation);
@@ -1801,7 +1881,6 @@ class _CinemaOnlineSubtitlesPanelState
     _error = null;
     _resultQuery = null;
     _resultImdbId = '';
-    _web = const [];
     _sourceStatus = {};
   });
 
@@ -2076,7 +2155,6 @@ class _CinemaOnlineSubtitlesPanelState
               ? null
               : (v) => setState(() {
                   _type = v!;
-                  _web = const [];
                   _sourceStatus = {};
                   _subtitles = [];
                   _selected = null;
@@ -2155,33 +2233,7 @@ class _CinemaOnlineSubtitlesPanelState
           Text(
             '中文字幕 ${_subtitles.where((row) => cinemaSubtitleLanguageMatches('${row['lang']}', 'zh')).length} 条 · English ${_subtitles.where((row) => cinemaSubtitleLanguageMatches('${row['lang']}', 'eng')).length} 条',
           ),
-        if (_web.isNotEmpty && _language != 'eng') ...[
-          Text(
-            'SubHD 中文候选 · 请在网站验证并下载，再从「本地文件」导入',
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-          for (final item in _web)
-            ListTile(
-              title: Text(
-                item.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-              ),
-              trailing: const Icon(Icons.open_in_new),
-              onTap: () async {
-                try {
-                  if (await launchUrl(
-                    item.page,
-                    mode: LaunchMode.externalApplication,
-                  )) {
-                    return;
-                  }
-                } catch (_) {}
-                if (mounted) setState(() => _error = '无法打开字幕来源页');
-              },
-            ),
-        ],
-        if (_selected != null && rows.isEmpty && !_busy && _web.isEmpty)
+        if (_selected != null && rows.isEmpty && !_busy)
           Padding(
             padding: const EdgeInsets.all(12),
             child: Column(

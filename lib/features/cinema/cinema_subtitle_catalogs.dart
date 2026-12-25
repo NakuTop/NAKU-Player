@@ -25,13 +25,44 @@ class CinemaSubtitleCatalogs {
   final _cache = <String, CinemaSubtitleCatalogResult>{};
 
   Future<String> _page(Uri uri, {void Function(Uri)? onResolved}) async {
+    // Only the public search listing may retry a timeout. An interactive
+    // verification page, access denial or explicit cancellation is final.
+    final listing =
+        cinemaMacSubtitles &&
+        _safe(uri, 'www.subhd.tv') &&
+        uri.path.startsWith('/search/');
+    Future<Response<String>> read() async {
+      if (!listing) return _requestPage(uri);
+      // The network adapter may try multiple routes. Cap the whole attempt
+      // and cancel it before retrying, instead of stacking per-route timeouts.
+      const budget = Duration(milliseconds: 5500);
+      final cancel = CancelToken();
+      return _requestPage(uri, cancelToken: cancel).timeout(
+        budget,
+        onTimeout: () {
+          cancel.cancel();
+          throw DioException.receiveTimeout(
+            timeout: budget,
+            requestOptions: RequestOptions(path: uri.toString()),
+          );
+        },
+      );
+    }
+
     Response<String> response;
     try {
-      response = await _requestPage(uri);
+      response = await read();
     } on DioException catch (error) {
-      if (![502, 503, 504].contains(error.response?.statusCode)) rethrow;
+      final timeout =
+          listing &&
+          error.response == null &&
+          (error.type == DioExceptionType.connectionTimeout ||
+              error.type == DioExceptionType.receiveTimeout);
+      if (!timeout && ![502, 503, 504].contains(error.response?.statusCode)) {
+        rethrow;
+      }
       await Future<void>.delayed(const Duration(milliseconds: 500));
-      response = await _requestPage(uri);
+      response = await read();
     }
     final text = response.data ?? '';
     if (text.isEmpty || text.length > 4 * 1024 * 1024) {
@@ -41,14 +72,16 @@ class CinemaSubtitleCatalogs {
     return text;
   }
 
-  Future<Response<String>> _requestPage(Uri uri) => dio.getUri<String>(
-    uri,
-    options: Options(
-      responseType: ResponseType.plain,
-      receiveTimeout: const Duration(seconds: 12),
-      headers: {'Accept': 'text/html'},
-    ),
-  );
+  Future<Response<String>> _requestPage(Uri uri, {CancelToken? cancelToken}) =>
+      dio.getUri<String>(
+        uri,
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.plain,
+          receiveTimeout: const Duration(seconds: 12),
+          headers: {'Accept': 'text/html'},
+        ),
+      );
 
   static bool _safe(Uri uri, String host) =>
       uri.scheme == 'https' && uri.host == host && uri.userInfo.isEmpty;

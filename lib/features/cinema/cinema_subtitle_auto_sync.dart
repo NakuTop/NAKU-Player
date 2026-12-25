@@ -744,9 +744,15 @@ Future<bool> cinemaHasBurnedChinese(
   for (var i = 0; i < 3; i++) {
     if (isCurrent?.call() == false) return false;
     try {
-      final bytes = await player.screenshot(format: 'image/png');
+      final bytes = await player
+          .screenshot(format: 'image/png', includeLibassSubtitles: false)
+          .timeout(const Duration(milliseconds: 1500));
+      if (isCurrent?.call() == false) return false;
       if (bytes != null &&
-          await _tools.invokeMethod<bool>('hasChineseCaption', bytes) == true) {
+          await _tools
+                  .invokeMethod<bool>('hasChineseCaption', bytes)
+                  .timeout(const Duration(milliseconds: 1500)) ==
+              true) {
         found++;
       }
     } catch (_) {

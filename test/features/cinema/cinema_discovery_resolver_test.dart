@@ -61,6 +61,7 @@ class _Harness {
     WidgetTester tester, {
     required _Repository repository,
     required List<CinemaSource> sources,
+    bool showDetailWhenEmpty = false,
   }) async {
     await tester.pumpWidget(
       MaterialApp(
@@ -73,6 +74,7 @@ class _Harness {
                   await resolveCinemaDiscoverySources(
                     context,
                     anchor: _title('douban-discovery'),
+                    showDetailWhenEmpty: showDetailWhenEmpty,
                     sources: sources,
                     repository: repository,
                   ),
@@ -268,6 +270,17 @@ void main() {
     expect(repository.queried, ['a', 'b', 'c']);
     expect(find.text('下一页保持打开'), findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('eligible work keeps the detail when regular catalogues are empty', (tester) async {
+    final harness = _Harness();
+    await harness.open(tester, repository: _Repository(), sources: [_source('a')],
+        showDetailWhenEmpty: true);
+    await tester.pumpAndSettle();
+    final anchor = (await harness.result.future)!.single;
+    expect(anchor.title, '怒之杀');
+    expect(anchor.sourceId, 'douban-discovery');
+    expect(anchor.routes, isEmpty);
   });
 
   testWidgets('no match stays visible until explicitly closed', (tester) async {

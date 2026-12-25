@@ -21,7 +21,7 @@ final _traditional = RegExp(
   caseSensitive: false,
 );
 final _partial = RegExp(
-  r'forced|signs(?: and songs)?|commentary|强制|強制|仅标识|僅標識|评论|評論|仅特效|僅特效',
+  r'forced|signs(?: and songs)?|commentary|强制|強制|仅标识|僅標識|评论|評論|仅特效|僅特效|仅招牌|僅招牌|仅标牌|僅標牌|仅台标|僅台標|招牌字幕|特效字幕专用|songs? only|lyrics only|foreign parts only',
   caseSensitive: false,
 );
 

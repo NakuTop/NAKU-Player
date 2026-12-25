@@ -29,6 +29,7 @@ class _Missing extends CinemaCloudIndex {
     void Function()? updated,
     void Function(String)? unavailable,
     bool explicit = false,
+    bool supplemental = false,
   }) async {
     attempts++;
     if (explicit && current()) found(_video('recovered'));

@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'package:kazumi/features/cinema/cinema_bili_account.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:kazumi/features/cinema/cinema_tv_poster.dart';
 import 'package:flutter/material.dart';
@@ -133,6 +135,7 @@ void main() async {
   ProxyManager.applyProxy();
   MacOSSystemProxy.changes.addListener(ProxyManager.applyProxy);
   MacOSSystemProxy.startMonitoring();
+  if (Platform.isMacOS) unawaited(CinemaBiliAccount.shared.restore());
   runApp(
     ModularApp(
       module: appModule,

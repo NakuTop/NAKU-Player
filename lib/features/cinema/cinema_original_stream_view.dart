@@ -98,6 +98,7 @@ class CinemaOriginalStreamView {
     Map<int, Uint8List> media, {
     List<({int start, int end})> indexSpans = const [],
     bool mp4 = false,
+    String? legacy,
     bool deferIndexes = false,
     bool prioritizeCloudIndexes = false,
     bool television = false,
@@ -113,7 +114,10 @@ class CinemaOriginalStreamView {
     final token = base64Url.encode(
       List.generate(18, (_) => random.nextInt(256)),
     );
-    final extension = mp4 ? 'mp4' : 'mkv';
+    final extension = switch (legacy) {
+      'rmvb' || 'avi' => legacy!,
+      _ => mp4 ? 'mp4' : 'mkv',
+    };
     final url = Uri.http(
       '127.0.0.1:${server.port}',
       '/$token/video.$extension',
@@ -131,7 +135,11 @@ class CinemaOriginalStreamView {
       },
       server,
       url,
-      mp4 ? 'video/mp4' : 'video/x-matroska',
+      switch (extension) {
+        'rmvb' => 'application/vnd.rn-realmedia-vbr',
+        'avi' => 'video/x-msvideo',
+        _ => mp4 ? 'video/mp4' : 'video/x-matroska',
+      },
       television,
     );
     view._archive = archive;

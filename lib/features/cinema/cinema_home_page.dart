@@ -7,6 +7,12 @@ import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_search.dart';
 import 'cinema_archive_media.dart';
+import 'cinema_classic_sources.dart';
+import 'cinema_public_results.dart';
+import 'cinema_public_video_index.dart';
+import 'cinema_quark_supplement.dart';
+import 'cinema_supplemental_catalog.dart';
+import 'cinema_public_work.dart' show cinemaEnrichPublicWork, cinemaCanListPublicVideos;
 import 'cinema_cloud_panel.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
@@ -232,6 +238,7 @@ class CinemaHomePage extends StatefulWidget {
     this.windowControls,
     this.playerPageBuilder,
     this.detailMediaProbe,
+    this.classicSources,
     this.originalSearch,
     this.originalEngine,
     this.mobileLayout,
@@ -243,6 +250,7 @@ class CinemaHomePage extends StatefulWidget {
   /// Allows embedding the player or inspecting navigation without an engine.
   final Widget Function(CinemaPlayerPage)? playerPageBuilder;
   final CinemaMediaProbe? detailMediaProbe;
+  final CinemaClassicSources Function()? classicSources;
   final CinemaOriginalSearch? originalSearch;
   final CinemaOriginalEngine? originalEngine;
   final CinemaStore? store;
@@ -777,6 +785,18 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  Future<CinemaTitle> _enrichBoardCard(CinemaTitle anchor, {String releaseYear = ''}) async {
+    DoubanSubjectDetails? metadata;
+    try {
+      metadata = await _ratings.loadDoubanDetails(anchor)
+          .timeout(Duration(milliseconds: Platform.isMacOS ? 1500 : 5000));
+    } on Exception {
+      // Ratings, reviews and recommendations can lag the subject response.
+      metadata = _ratings.cachedSubjectForPlayback(anchor.doubanId);
+    }
+    return cinemaEnrichPublicWork(anchor, metadata, releaseYear: releaseYear);
+  }
+
   Future<void> _openDouban() async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -800,24 +820,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               score: title.score,
               identityVerified: true,
             ).metadata;
-            try {
-              final metadata = await _ratings
-                  .loadDoubanDetails(anchor)
-                  .timeout(const Duration(seconds: 5));
-              if (metadata.doubanId == title.id) {
-                anchor = anchor.copyWith(
-                  year: anchor.year.isEmpty ? metadata.year : anchor.year,
-                  aliases: {
-                    anchor.aliases,
-                    metadata.title,
-                    metadata.originalTitle,
-                    ...metadata.aliases,
-                  }.where((name) => name.isNotEmpty).join(' / '),
-                );
-              }
-            } catch (_) {
-              // The official card still supplies a usable search anchor.
-            }
+            anchor = await _enrichBoardCard(anchor, releaseYear: title.releaseYear);
             if (mounted) await _openTitle(anchor, keepBrowseRoute: true);
           },
         ),
@@ -2583,17 +2586,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   Future<void> _openDoubanRecommendation(
     DoubanRecommendation recommendation,
-  ) => _openTitle(
-    CinemaDiscoveryTitle(
+  ) async {
+    var work = CinemaDiscoveryTitle(
       id: recommendation.doubanId,
       title: recommendation.title,
       year: recommendation.year,
       poster: recommendation.poster,
-      // The recommendation metadata does not declare film versus television.
       kind: '',
-    ).metadata,
-    keepBrowseRoute: true,
-  );
+    ).metadata;
+    if (Platform.isMacOS) work = await _enrichBoardCard(work);
+    if (mounted) await _openTitle(work, keepBrowseRoute: true);
+  }
 
   Future<void> _openTitle(
     CinemaTitle title, {
@@ -2738,11 +2741,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
     if (title.isDirectMedia) {
       final saved = resume ?? _store.historyFor(title);
+      final resumeAt = saved == null ? null : cinemaResumeSelection(title, saved);
       _playTitle(
         title,
         cinemaDirectSource,
-        saved?.routeIndex ?? 0,
-        saved?.episodeIndex ?? 0,
+        resumeAt?.routeIndex ?? 0,
+        resumeAt?.episodeIndex ?? 0,
         const [],
         manualRouteSelection: true,
         autoSelectBestRoute: false,
@@ -2780,8 +2784,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
     if (resume == null &&
         title.sourceId == originalCatalogSource.id &&
-        parseCinemaDoubanId(title.doubanId).isNotEmpty &&
-        (widget.originalEngine ?? CinemaOriginalEngine.instance).available) {
+        (Platform.isMacOS && cinemaIsClassicWork(title) ||
+            parseCinemaDoubanId(title.doubanId).isNotEmpty &&
+            (widget.originalEngine ?? CinemaOriginalEngine.instance).available)) {
       originalOnly = true;
     }
     if (!restoreTVSources &&
@@ -2793,6 +2798,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           : await resolveCinemaDiscoverySources(
               context,
               anchor: title,
+              showDetailWhenEmpty: Platform.isMacOS &&
+                  title.sourceId == originalCatalogSource.id &&
+                  (cinemaCanFindArchiveMovie(title) || cinemaCanFindPublicSeries(title)),
               localOriginal:
                   (widget.originalEngine ?? CinemaOriginalEngine.instance)
                       .available
@@ -2939,6 +2947,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         : variants;
     Widget buildDetails(BuildContext context) => _TitleDetails(
       mediaProbe: widget.detailMediaProbe,
+      classicSources: widget.classicSources,
       originalSearch: widget.originalSearch,
       originalEngine: widget.originalEngine,
       originalIdentity: resourceCard,
@@ -3011,7 +3020,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               showPlaylist: showPlaylist,
               resumeHistory: restoreTVSources ? resume : null,
               initialPositionSeconds:
-                  historyEpisode != null &&
+                  original?.edition.online?.cloud?.supplementPart != null
+                  ? cinemaResumePosition(detail, saved, road, episode)
+                  : historyEpisode != null &&
                       saved != null &&
                       cinemaMatchPlaybackEpisode(
                             current: historyEpisode,
@@ -4736,6 +4747,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                     ),
                                     child: const Text('查看 Kazumi 开源项目'),
                                   ),
+                                  if (Platform.isMacOS) _tvMazeAttribution(),
                                 ],
                               );
                           }
@@ -4825,6 +4837,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  Widget _tvMazeAttribution() => TextButton(
+    onPressed: () => launchUrl(Uri.parse('https://www.tvmaze.com/api#licensing')),
+    child: const Text('剧集目录 · TVmaze（CC BY-SA）'),
+  );
+
   void _showDesktopAbout() => showAboutDialog(
     context: context,
     applicationName: 'NAKU播放器',
@@ -4840,6 +4857,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             launchUrl(Uri.parse('https://github.com/Predidit/Kazumi')),
         child: const Text('查看 Kazumi 开源项目'),
       ),
+      if (Platform.isMacOS) _tvMazeAttribution(),
     ],
   );
 
@@ -6845,6 +6863,7 @@ class _TitleDetails extends StatefulWidget {
     this.historyEpisode,
     this.tvPoster,
     this.mediaProbe,
+    this.classicSources,
     this.onQualityConfirmed,
     this.originalSearch,
     this.originalEngine,
@@ -6854,6 +6873,7 @@ class _TitleDetails extends StatefulWidget {
   final CinemaOriginalSearch? originalSearch;
   final CinemaTitle? originalIdentity;
   final CinemaMediaProbe? mediaProbe;
+  final CinemaClassicSources Function()? classicSources;
   final ValueChanged<int>? onQualityConfirmed;
   final Widget? tvPoster;
   final CinemaTitle title;
@@ -7020,7 +7040,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
   int _originalRoad = 0, _originalEpisode = 0;
 
   void _retryOriginalOnNetworkChange() {
-    if (mounted && !_disposing && _originalLookup?.playbackMatches == null) {
+    if (!mounted || _disposing) return;
+    if (_canSupplement && (_publicLookup != null || !_hasMeasuredRegular)) {
+      unawaited(_discoverPublic(retry: true));
+    }
+    if (_originalLookup?.playbackMatches == null) {
       _matchOriginal();
     }
   }
@@ -7062,8 +7086,15 @@ class _TitleDetailsState extends State<_TitleDetails> {
         }.where((s) => s.isNotEmpty && s != identity.title).join(' / '),
         year: identity.year.isNotEmpty ? identity.year : t.year,
         category: identity.category.isNotEmpty ? identity.category : t.category,
+        actors: identity.actors.isNotEmpty ? identity.actors : t.actors,
+        director: identity.director.isNotEmpty ? identity.director : t.director,
+        durationText: identity.durationText.isNotEmpty ? identity.durationText : t.durationText,
+        imdbId: identity.imdbId.isNotEmpty ? identity.imdbId : t.imdbId,
         doubanId: identity.doubanId.isNotEmpty ? identity.doubanId : t.doubanId,
       );
+      if (_supplementKey != null && !_hasMeasuredRegular) {
+        unawaited(_findQuarkSupplement());
+      }
       final lookup = _originalSearch.findForPlayback(
         subject,
         _originalLabel,
@@ -7145,6 +7176,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
     widget.onQualityConfirmed?.call(tier);
     final best = measured ?? _comparison.recommended;
+    _checkPublicFallback();
     if (!_variantChosen && !_routeChosen) {
       _recommended = best;
       final scoped = _comparison.catalogue.loaded(_selectedTitle);
@@ -7174,6 +7206,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaPlaybackQuality? qualityMode,
     CinemaShowPlaylist? showPlaylist,
   }) {
+    if (title.isDirectMedia) {
+      _comparison.pause();
+      widget.onPlay(title, source, route, episode, const [], true,
+          null, null, null, null, null, null);
+      return;
+    }
     source = title.sourceId == originalCatalogSource.id
         ? originalCatalogSource
         : widget.store.sources
@@ -7278,6 +7316,214 @@ class _TitleDetailsState extends State<_TitleDetails> {
     widget.title,
     ...widget.variants.where((v) => v.key != widget.title.key),
   ];
+  CinemaClassicSources? _publicLookup;
+  CinemaSupplementalCatalog? _extraCatalogue;
+  final _extraVariants = <String, CinemaTitle>{};
+  bool _checkingPublic = false, _checkingCatalogue = false;
+  List<CinemaPlaybackCandidate> _publicRoutes = const [];
+  CinemaPlaybackCandidate? _publicEpisodes;
+
+  late final _privateVideoIndex = CinemaPublicVideoIndex.private();
+  CinemaClassicSources _newPublicLibrary() =>
+      widget.classicSources?.call() ?? CinemaClassicSources(
+        videoIndex: CinemaPlayerPreferences.read().privateMode ? _privateVideoIndex : null,
+      );
+
+  bool _samePublicRoute(CinemaPlaybackCandidate? a, CinemaPlaybackCandidate b) =>
+      a != null && a.title.key == b.title.key && a.routeIndex == b.routeIndex;
+
+  Timer? _publicRetry, _boardDwell;
+  OriginalMatches? _quarkSupplement;
+  String? _supplementKey;
+  bool _checkingQuark = false;
+  int _supplementGeneration = 0;
+
+  OriginalSelection? get _supplementSelection {
+    final matches = _quarkSupplement;
+    if (matches == null || matches.work.key != _supplementKey) return null;
+    final edition = matches.editions.where(cinemaQuarkSupplementCandidate).firstOrNull;
+    return edition == null ? null : (matches: matches, edition: edition);
+  }
+
+  Future<void> _findQuarkSupplement({bool refresh = false}) async {
+    if (!_canSupplement || _disposing || !mounted ||
+        widget.classicSources != null || !_originalSearch.quarkPlaybackOnly) return;
+    final work = cinemaQuarkSupplementWork(_publicWork, episodeLabel: _originalLabel);
+    if (!refresh && _supplementKey == work?.key) return;
+    final ticket = ++_supplementGeneration;
+    bool current() => mounted && !_disposing && ticket == _supplementGeneration;
+    if (_supplementKey != work?.key) _quarkSupplement = null;
+    _supplementKey = work?.key;
+    _checkingQuark = work != null;
+    if (work == null) return;
+    // Respect the opt-in and the user's existing file-size limit. This is
+    // independent of the UHD chooser and never supplies its ranking pool.
+    try {
+      await cinemaQuarkSupplements(
+        work,
+        current: current,
+        index: _originalSearch.cloudIndex,
+        onResults: (matches) {
+          if (current()) setState(() => _quarkSupplement = matches);
+        },
+      );
+    } on Exception {
+      // Bilibili and the catalogue continue independently.
+    } finally {
+      if (current()) setState(() => _checkingQuark = false);
+    }
+  }
+
+  void _playQuarkSupplement(OriginalSelection selection) {
+    if (!cinemaQuarkSupplementCandidate(selection.edition)) return;
+    final media = originalPlaybackTarget(_publicWork, selection);
+    _playCompared(
+      media.title, media.source, media.road, media.episode, _variants, true,
+      original: selection, qualityMode: cinemaQuarkSupplementUhd(selection.edition)
+          ? CinemaPlaybackQuality.ultraHD : CinemaPlaybackQuality.fullHD,
+    );
+  }
+
+  CinemaTitle? _updatedPublicCard;
+  CinemaTitle get _publicWork =>
+      _updatedPublicCard ?? _originalSubject ?? widget.originalIdentity ?? widget.title;
+
+  // Slow chart metadata must not permanently skip discovery. This reuses
+  // the subject request started by the chart, even when ratings arrive late.
+  Future<void> _completePublicCard(CinemaTitle card) async {
+    if (!Platform.isMacOS || card.sourceId != originalCatalogSource.id ||
+        card.doubanId.isEmpty ||
+        card.year.isNotEmpty && card.durationText.isNotEmpty &&
+            card.category.isNotEmpty) return;
+    try {
+      final subject = await _artworkRatings.loadDoubanDetails(card);
+      if (!mounted || _disposing || card.doubanId != subject.doubanId ||
+          _publicWork.doubanId != card.doubanId) return;
+      final before = _publicWork;
+      final after = cinemaEnrichPublicWork(before, subject);
+      if (after.year == before.year && after.category == before.category &&
+          after.aliases == before.aliases && after.durationText == before.durationText &&
+          after.actors == before.actors && after.director == before.director) return;
+      final identityChanged = after.year != before.year || after.category != before.category;
+      if (!identityChanged && _publicRoutes.isNotEmpty) return;
+      setState(() {
+        _updatedPublicCard = after;
+        if (identityChanged) {
+          _publicRoutes = const [];
+          _publicEpisodes = null;
+        }
+      });
+      if (_canSupplement && _boardDwell?.isActive != true &&
+          (!_hasMeasuredRegular || _publicLookup != null)) {
+        unawaited(_discoverPublic(retry: true));
+      }
+    } on Exception {
+      // The partial chart card and other catalogues remain usable.
+    }
+  }
+  bool get _canSupplement =>
+      Platform.isMacOS && _compactQuality &&
+      (widget.source.id == originalCatalogSource.id ||
+          widget.source.kind == CinemaSourceKind.maccms) &&
+      (cinemaCanFindArchiveMovie(_publicWork) || cinemaCanFindPublicSeries(_publicWork));
+
+  bool get _hasMeasuredRegular => _comparison.candidates.any(
+      (c) => (_comparison.results[c.key]?.confirmedQualityTier ?? 0) > 0);
+
+  void _checkPublicFallback() {
+    if (_disposing || !mounted || !_canSupplement || _boardDwell?.isActive == true ||
+        _discovering || _comparison.running || _hasMeasuredRegular) return;
+    if (_publicLookup == null) unawaited(_discoverPublic());
+    if (_extraCatalogue == null) unawaited(_searchExtraCatalogue());
+    unawaited(_findQuarkSupplement());
+  }
+
+  Future<void> _searchExtraCatalogue() async {
+    if (!_canSupplement || _disposing || !mounted) return;
+    _extraCatalogue?.close();
+    final catalogue = _extraCatalogue = CinemaSupplementalCatalog(
+      sources: widget.store.enabledSources,
+      repository: widget.repository,
+    );
+    bool current() => mounted && !_disposing && _extraCatalogue == catalogue;
+    _checkingCatalogue = true;
+    try {
+      await catalogue.search(
+        _publicWork, known: _variants, cancelled: () => !current(),
+        onBatch: (items) {
+          if (!current()) return;
+          final enabled = widget.store.enabledSources.map((s) => s.id).toList();
+          final fresh = [
+            for (final item in items)
+              if (enabled.contains(item.sourceId) &&
+                  !_variants.any((v) => v.key == item.key)) item,
+          ];
+          if (fresh.isEmpty) return;
+          for (final item in fresh) {
+            _extraVariants[item.key] = item;
+          }
+          setState(() => _variants = orderCinemaVariants([..._variants, ...fresh], enabled));
+          _comparison.addVariants(fresh);
+        },
+      );
+    } on Exception {
+      // Independent of the primary catalogue and public streams.
+    } finally {
+      catalogue.close();
+      if (current()) setState(() => _checkingCatalogue = false);
+    }
+  }
+
+  Future<void> _discoverPublic({bool retry = false, bool afterPause = false}) async {
+    if (!mounted || _disposing || !_canSupplement ||
+        (_publicLookup != null && !retry)) return;
+    _publicRetry?.cancel();
+    _publicLookup?.close();
+    final lookup = _publicLookup = _newPublicLibrary();
+    bool current() => mounted && !_disposing && lookup == _publicLookup;
+    void publish(List<CinemaPlaybackCandidate> routes) {
+      if (!current()) return;
+      setState(() {
+        // A late, partial reply or a cooldown should not remove a working
+        // choice already on screen. A changed identity clears this list above.
+        if (routes.isEmpty && (lookup.limited || lookup.unavailable)) return;
+        _publicRoutes = routes;
+        // Do not keep a stale episode picker when a refresh replaces an upload.
+        if (_publicEpisodes != null) {
+          _publicEpisodes = _publicRoutes.where((r) => _samePublicRoute(_publicEpisodes, r)).firstOrNull;
+        }
+      });
+    }
+    _checkingPublic = true;
+    if (retry) {
+      setState(() {});
+      if (!afterPause && !_hasMeasuredRegular) {
+        unawaited(_searchExtraCatalogue());
+        unawaited(_findQuarkSupplement(refresh: true));
+      }
+    }
+    lookup.onFirst = publish;
+    try {
+      publish(await lookup.search(_publicWork));
+    } on Exception {
+      // A supplementary library must not invalidate an ordinary provider.
+      publish(const []);
+    } finally {
+      lookup.close();
+      if (current()) {
+        setState(() => _checkingPublic = false);
+        if (!afterPause && lookup.limited && _publicRoutes.isEmpty) {
+          _publicRetry = Timer(lookup.retryIn + const Duration(seconds: 1), () {
+            if (current() && !_hasMeasuredRegular &&
+                ModalRoute.of(context)?.isCurrent == true) {
+              unawaited(_discoverPublic(retry: true, afterPause: true));
+            }
+          });
+        }
+      }
+    }
+  }
+
   bool _discovering = true, _discoveryFailed = false;
   bool _variantChosen = false;
   bool _routeChosen = false;
@@ -7317,10 +7563,27 @@ class _TitleDetailsState extends State<_TitleDetails> {
     } else if (widget.resume == null && _variants.isNotEmpty) {
       _selectVariant(_variants.first, automatic: true);
     }
+    // Install the dwell timer before resuming comparisons: a synchronous
+    // cache hit or an empty catalogue may notify listeners immediately.
+    final classic = widget.source.id != cinemaNASSource.id &&
+        (_publicWork.sourceId == originalCatalogSource.id || cinemaIsClassicWork(_publicWork));
+    if (classic && Platform.isMacOS && widget.classicSources == null) {
+      _boardDwell = Timer(const Duration(milliseconds: 650), () {
+        if (!mounted || _disposing || _hasMeasuredRegular) return;
+        unawaited(_discoverPublic());
+        unawaited(_findQuarkSupplement());
+        _checkPublicFallback();
+      });
+    }
     _matchOriginal();
     if (widget.source.id != cinemaNASSource.id) {
       if (_discovering) _discover();
       _comparison.resume();
+      if (!_discovering) _checkPublicFallback();
+      if (classic) {
+        unawaited(_completePublicCard(_publicWork));
+        if (widget.classicSources != null) unawaited(_discoverPublic());
+      }
     }
   }
 
@@ -7347,7 +7610,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
             final priority = widget.store.enabledSources
                 .map((s) => s.id)
                 .toList();
-            setState(() => _variants = orderCinemaVariants(variants, priority));
+            final arrivals = {for (final v in [..._extraVariants.values, ...variants]) v.key: v};
+            setState(() => _variants = orderCinemaVariants(arrivals.values.toList(), priority));
             if (NakuDevice.isTV) debugPrint('NAKU-TV catalogue variants=${variants.length}');
             _comparison.addVariants(variants);
             if (!_variantChosen &&
@@ -7368,6 +7632,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           onDone: () {
             if (!mounted || _disposing) return;
             setState(() => _discovering = false);
+            _checkPublicFallback();
           },
           onError: (Object error, StackTrace stack) {
             if (mounted && !_disposing) {
@@ -7375,6 +7640,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 _discovering = false;
                 _discoveryFailed = true;
               });
+              _checkPublicFallback();
             }
           },
         );
@@ -7560,6 +7826,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
     _originalLookup?.removeListener(_originalChanged);
     _originalLookup?.stopUnusedCloudWork();
+    _publicRetry?.cancel();
+    _boardDwell?.cancel();
+    _publicLookup?.close();
+    _extraCatalogue?.close();
     _comparison.removeListener(_comparisonChanged);
     _comparison.dispose();
     _artworkRatings.changes.removeListener(_onArtworkIdentityChanged);
@@ -7754,12 +8024,25 @@ class _TitleDetailsState extends State<_TitleDetails> {
           .where((c) => !_comparison.isUltraHD(c))
           .firstOrNull;
     }
+    if (!_variantChosen && !_routeChosen && _publicRoutes.isNotEmpty &&
+        (regular == null || _comparison.results[regular.key]?.ok == false ||
+            !_hasMeasuredRegular && _catalogueSettled(snapshot))) {
+      regular = _publicRoutes.first;
+      final saved = widget.resume ?? widget.store.historyFor(regular.title);
+      final resume = saved == null ? null : cinemaResumeSelection(regular.title, saved);
+      if (resume != null && resume.routeIndex == regular.routeIndex) {
+        regular = CinemaPlaybackCandidate(
+          title: regular.title, source: regular.source,
+          routeIndex: regular.routeIndex, episodeIndex: resume.episodeIndex,
+        );
+      }
+    }
     if (selection == null ||
         !originalRequested && !_compactQuality && !_onlyOriginalPlayable) {
       return (regular: regular, ultraHD: streaming);
     }
     if (!_compactQuality && _onlyOriginalPlayable) regular = null;
-    if (regular != null &&
+    if (regular != null && !regular.title.isDirectMedia &&
         selection.matches.acceptsEpisode(regular.episode.name)) {
       return (
         regular: regular,
@@ -7810,6 +8093,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
         ? options.ultraHD
         : null;
     final target = options.regular ?? original?.route;
+    final cloudFallback = !_variantChosen && !_routeChosen &&
+            (target == null || original == null && !target.title.isDirectMedia &&
+                _comparison.results[target.key]?.ok == false)
+        ? _supplementSelection : null;
     final playable = target != null;
     final retryTV = NakuDevice.isTV &&
         !playable &&
@@ -7848,7 +8135,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   foregroundColor: const Color(0xFF111114),
                   padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
                 ),
-          onPressed: playable
+          onPressed: cloudFallback != null
+              ? () => _playQuarkSupplement(cloudFallback)
+              : playable
               ? () => _playCompared(
                   title,
                   source,
@@ -7872,7 +8161,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 : '开始观看',
           ),
         ),
-        if (NakuDevice.canDownload && playable)
+        if (NakuDevice.canDownload && playable && !title.isDirectMedia)
           IconButton(
             tooltip: '下载',
             onPressed: () async {
@@ -8006,6 +8295,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         snapshot.hasError ||
         _comparison.catalogue.errors.isNotEmpty;
     final status = switch ((target, original, waitingForRegular)) {
+      _ when cloudFallback != null => '夸克 · ${cloudFallback.edition.online!.cloud!.verifiedSize}',
       (_, final original?, _) when original.selection != null => '原画线路',
       (_, _?, _) when tier <= 0 => '超高清线路',
       (final route?, _, _) => [
@@ -8013,6 +8303,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
       ].join(' · '),
       (_, _, true) => '正在查找常规线路…',
+      _ when _checkingPublic || _checkingCatalogue || _checkingQuark => '正在查找其他片源…',
       _ when retryTV && _supportedOriginal != null =>
         '暂无常规线路，可手动选择 4K 原画',
       _ when !_uhdReady(snapshot) => '正在匹配原画…',
@@ -8027,6 +8318,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     };
     final canRetry =
         !retryTV &&
+        cloudFallback == null && !_checkingQuark && !_checkingPublic && !_checkingCatalogue &&
         !waitingForRegular &&
         _catalogueSettled(snapshot) &&
         (target == null && _uhdReady(snapshot) ||
@@ -8099,6 +8391,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     required bool highlighted,
     required VoidCallback? onPlay,
     VoidCallback? onPick,
+    String pickHint = '选择夸克原画版本',
   }) {
     final tint = _posterPalette.firstOrNull ?? const Color(0xFFB5C9D0);
     return CinemaSourceGlow(
@@ -8161,7 +8454,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             if (onPick != null)
               IconButton(
                 key: const ValueKey('detail-cloud-files'),
-                tooltip: '选择夸克原画版本',
+                tooltip: pickHint,
                 onPressed: onPick,
                 icon: const Icon(Icons.expand_more_rounded, size: 19),
               ),
@@ -8173,6 +8466,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _retryQualityOptions() {
     if (_discovering || _comparison.running) return;
+    unawaited(_discoverPublic(retry: true));
     setState(() {
       _discovering = true;
       _discoveryFailed = false;
@@ -8326,11 +8620,25 @@ class _TitleDetailsState extends State<_TitleDetails> {
   ) {
     final options = _qualityOptions(title, snapshot);
     final regular = options.regular, original = options.ultraHD;
+    final supplemental = _supplementSelection;
+    final parts = <OriginalSelection>[
+      if (supplemental != null) supplemental,
+      if (supplemental != null && supplemental.edition.online!.cloud!.supplementPart == 1)
+        for (final next in supplemental.matches.editions.where((e) =>
+            cinemaQuarkSupplementCandidate(e) && e.online!.cloud!.supplementPart == 2).take(1))
+          (matches: supplemental.matches, edition: next),
+    ];
     final sample = regular == null ? null : _comparison.results[regular.key];
     final showChoices = _availableShowChoices();
-    final episodes = showChoices.isEmpty
-        ? _comparison.episodeChoices(original: original?.route)
-        : const <CinemaPlaybackCandidate>[];
+    final direct = _publicEpisodes ??
+        (regular?.title.isDirectMedia == true ? regular : null);
+    final episodes = direct != null && direct.route.episodes.length > 1
+        ? [for (var i = 0; i < direct.route.episodes.length; i++)
+            CinemaPlaybackCandidate(title: direct.title, source: direct.source,
+                routeIndex: direct.routeIndex, episodeIndex: i)]
+        : showChoices.isEmpty
+            ? _comparison.episodeChoices(original: original?.route)
+            : const <CinemaPlaybackCandidate>[];
     final hdReady = _hdReady(snapshot), uhdReady = _uhdReady(snapshot);
     return Wrap(
       key: const ValueKey('cinema-detail-qualities'),
@@ -8338,7 +8646,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       runSpacing: 10,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _qualityChip(
+        if (regular?.title.isDirectMedia != true && (regular != null || supplemental == null))
+          _qualityChip(
           (sample?.confirmedQualityTier ?? 0) > 0
               ? _qualityLabel(sample!.confirmedQualityTier, sample)
               : '常规',
@@ -8351,6 +8660,47 @@ class _TitleDetailsState extends State<_TitleDetails> {
               : '优先播放 1080p',
           onPlay: regular == null ? null : () => _playQuality(regular),
         ),
+        for (final (i, part) in parts.indexed)
+          _qualityChip(
+            '夸克 · ${part.edition.online!.cloud!.verifiedSize}'
+            '${parts.length > 1 ? (i == 0 ? ' 上' : ' 下') : ''}',
+            key: ValueKey('detail-quark-supplement-$i'),
+            highlighted: i == 0 && regular == null && original == null,
+            hint: '播放夸克补充片源',
+            onPlay: () => _playQuarkSupplement(part),
+          ),
+        if (_canSupplement && _publicRoutes.isEmpty && supplemental == null)
+          TextButton.icon(
+            key: const ValueKey('detail-supplement'),
+            onPressed: _checkingPublic || _checkingCatalogue || _checkingQuark
+                ? null
+                : () => unawaited(_discoverPublic(retry: true)),
+            icon: Icon(_publicLookup == null ? Icons.travel_explore_rounded : Icons.refresh_rounded, size: 18),
+            label: Text(_checkingPublic || _checkingCatalogue || _checkingQuark
+                ? '补搜中…'
+                : _publicLookup == null ? '补充片源'
+                : _publicLookup!.limited ? 'B站暂限 · 重查其他片源'
+                : _publicLookup!.unavailable ? '连接失败 · 重查补充片源'
+                : '重查补充片源'),
+          ),
+        for (final (i, route) in _publicRoutes.indexed)
+          _qualityChip(
+            _publicRoutes.where((other) => other.source.name == route.source.name).length == 1
+                ? route.source.name
+                : '${route.source.name} ${_publicRoutes.take(i).where((other) => other.source.name == route.source.name).length + 1}',
+            key: ValueKey(route.routeIndex == 0 ? 'detail-public-${route.title.id}'
+                : 'detail-public-${route.title.id}-${route.routeIndex}'),
+            highlighted: _samePublicRoute(regular, route),
+            hint: '播放 ${route.source.name}',
+            onPlay: () => _playQuality(_samePublicRoute(regular, route) ? regular! : route),
+            pickHint: '选择${route.source.name}集数',
+            onPick: route.route.episodes.length < 2 || _samePublicRoute(regular, route) ? null : () {
+              setState(() {
+                _publicEpisodes = route;
+                _episodesExpanded = true;
+              });
+            },
+          ),
         if (_originalSearch.quarkPlaybackOnly && _originalLookup != null)
           _qualityChip(
             '4K 原画',
@@ -8387,7 +8737,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),
-            onPressed: _toggleEpisodes,
+            onPressed: () {
+              if (_episodesExpanded) _publicEpisodes = null;
+              _toggleEpisodes();
+            },
             icon: const Icon(Icons.playlist_play_rounded, size: 19),
             label: Text(_episodesExpanded ? '收起选集' : '选集'),
           ),
@@ -8407,7 +8760,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
           _episodeList(
             episodes.length,
             (i) => episodes[i].episode.name,
-            (i) => _playChosenEpisode(episodes[i]),
+            (i) => episodes[i].title.isDirectMedia
+                ? _playQuality(episodes[i])
+                : _playChosenEpisode(episodes[i]),
           ),
       ],
     );
@@ -9109,6 +9464,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   snapshot.connectionState == ConnectionState.done &&
                       !_discovering,
               child: _sourceControls(title, snapshot),
+            ),
+          if (Platform.isMacOS && _compactQuality &&
+              (widget.source.id == originalCatalogSource.id ||
+                  widget.source.kind == CinemaSourceKind.maccms) &&
+              cinemaCanListPublicVideos(_publicWork))
+            CinemaPublicResults(
+              key: ValueKey((_publicWork.key, _publicWork.title, _publicWork.doubanId)),
+              work: _publicWork,
+              create: _newPublicLibrary,
+              matches: _publicRoutes,
+              onPlay: _playQuality,
             ),
         ],
       );

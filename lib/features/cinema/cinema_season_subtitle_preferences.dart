@@ -22,12 +22,13 @@ class CinemaSeasonSubtitleProfile {
     this.provider = '',
     this.releaseFormat = '',
     this.bilingual = false,
+    this.manual = false,
     this.timing = const CinemaSubtitleTiming(),
   });
 
   final int season, fromEpisode;
   final String queryTitle, imdbId, language, name, provider, releaseFormat;
-  final bool bilingual;
+  final bool bilingual, manual;
   final CinemaSubtitleTiming timing;
 
   bool appliesTo(int episode) => episode >= fromEpisode && episode <= 9999;
@@ -43,6 +44,7 @@ class CinemaSeasonSubtitleProfile {
         provider: provider,
         releaseFormat: releaseFormat,
         bilingual: bilingual,
+        manual: manual,
         timing: value,
       );
 
@@ -56,6 +58,7 @@ class CinemaSeasonSubtitleProfile {
     'provider': provider,
     'releaseFormat': releaseFormat,
     'bilingual': bilingual,
+    if (manual) 'manual': true,
     'scale': timing.scale,
     'offset': timing.offsetSeconds,
   };
@@ -103,6 +106,7 @@ class CinemaSeasonSubtitleProfile {
       releaseFormat: release,
       imdbId: imdb,
       bilingual: value['bilingual'] as bool,
+      manual: value['manual'] == true,
       timing: CinemaSubtitleTiming(
         scale: scale.toDouble(),
         offsetSeconds: offset.toDouble(),
@@ -143,6 +147,7 @@ class CinemaSeasonSubtitlePreferences {
     required String queryTitle,
     String imdbId = '',
     required Map<String, dynamic> row,
+    bool manual = false,
     CinemaSubtitleTiming timing = const CinemaSubtitleTiming(),
   }) {
     final title = _publicText(queryTitle);
@@ -169,6 +174,7 @@ class CinemaSeasonSubtitlePreferences {
       provider: _publicText('${row['provider'] ?? ''}'),
       releaseFormat: _publicText('${row['releaseFormat'] ?? ''}'),
       bilingual: row['bilingual'] == true,
+      manual: manual,
       timing: timing,
     );
     return _mutate((records) {

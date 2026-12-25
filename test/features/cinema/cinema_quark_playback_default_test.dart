@@ -29,6 +29,7 @@ class _Drive extends CinemaCloudIndex {
     void Function()? updated,
     void Function(String)? unavailable,
     bool explicit = false,
+    bool supplemental = false,
   }) async {
     if (!explicit) return;
     calls++;

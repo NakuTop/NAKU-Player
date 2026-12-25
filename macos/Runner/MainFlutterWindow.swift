@@ -588,6 +588,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
     }
 
     for (channelName, service) in [
+      ("naku/bili-credentials", "com.shenminghao.yingchuan.bilibili.playback"),
       ("naku/danmaku-credentials", "com.shenminghao.yingchuan.dandanplay"),
       ("naku/logvar-credentials", "com.shenminghao.yingchuan.logvar"),
     ] {
@@ -617,7 +618,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
       switch call.method {
       case "read":
         var request = query
-        if channelName == "naku/logvar-credentials" {
+        if channelName != "naku/danmaku-credentials" {
           let authentication = LAContext()
           authentication.interactionNotAllowed = true
           request[kSecUseAuthenticationContext as String] = authentication
@@ -630,7 +631,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
         guard status == errSecSuccess else { failure(status); return }
         guard let data = value as? Data,
               let credentials = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
-          respond(FlutterError(code: "keychain_data", message: "弹幕凭据无法读取，请重新填写", details: nil))
+          respond(FlutterError(code: "keychain_data", message: "本机凭据无法读取，请重新登录", details: nil))
           return
         }
         respond(credentials)
@@ -641,7 +642,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
               !id.contains("\n"), !id.contains("\r"),
               !secret.contains("\n"), !secret.contains("\r"),
               let data = try? JSONSerialization.data(withJSONObject: ["id": id, "secret": secret]) else {
-          respond(FlutterError(code: "invalid", message: "请填写有效的弹幕凭据", details: nil)); return
+          respond(FlutterError(code: "invalid", message: "本机凭据无效", details: nil)); return
         }
         let updates = [kSecValueData as String: data] as CFDictionary
         var status = SecItemUpdate(query as CFDictionary, updates)
@@ -658,7 +659,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
       default: respond(FlutterMethodNotImplemented)
       }
       }
-      if channelName == "naku/logvar-credentials" {
+      if channelName != "naku/danmaku-credentials" {
         credentialQueue.async(execute: handle)
       } else { handle() }
     }

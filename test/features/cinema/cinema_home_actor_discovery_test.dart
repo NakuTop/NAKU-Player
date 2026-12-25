@@ -1,12 +1,16 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_card_ratings.dart';
+import 'package:kazumi/features/cinema/cinema_classic_sources.dart';
 import 'package:kazumi/features/cinema/cinema_home_page.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
+import 'package:kazumi/features/cinema/cinema_original_search.dart';
+import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_player_page.dart';
 import 'package:kazumi/features/cinema/cinema_ratings.dart';
 import 'package:kazumi/features/cinema/cinema_ratings_panel.dart';
@@ -17,6 +21,7 @@ import 'package:kazumi/features/cinema/douban/douban_models.dart';
 import 'package:kazumi/features/cinema/douban/douban_repository.dart';
 import 'package:kazumi/features/cinema/douban/douban_page.dart';
 import 'package:kazumi/features/cinema/douban/douban_themes.dart';
+import 'empty_public_library.dart';
 
 const _source = CinemaSource(
   id: 'actor-source',
@@ -246,6 +251,60 @@ class _BoardCatalogue extends _Catalogue {
   }) async => [];
 }
 
+class _GenreBoard extends _BoardCatalogue {
+  _GenreBoard(Dio dio) : chartsApi = DoubanRepository(dio: dio);
+  final DoubanRepository chartsApi;
+
+  @override
+  Future<DoubanCharts> charts({required CancelToken cancelToken}) =>
+      chartsApi.charts(cancelToken: cancelToken);
+
+  @override
+  Future<List<DoubanTitle>> genreChart(
+    String type, {
+    required CancelToken cancelToken,
+    int start = 0,
+  }) => chartsApi.genreChart(type, cancelToken: cancelToken, start: start);
+
+  @override
+  Future<String> chartPoster(String id) async => '';
+}
+
+class _ChartLibrary extends CinemaClassicSources {
+  @override
+  Future<List<CinemaPublicVideo>> titleVideos(CinemaTitle work) async => const [];
+
+  _ChartLibrary(this.requests);
+  final List<CinemaTitle> requests;
+
+  @override
+  Future<List<CinemaPlaybackCandidate>> search(CinemaTitle work) async {
+    requests.add(work);
+    return [
+      CinemaPlaybackCandidate(
+        title: work.copyWith(
+          sourceId: cinemaDirectSource.id,
+          id: 'fixture-${work.doubanId}',
+          routes: const [
+            CinemaRoute(
+              name: 'B站',
+              episodes: [
+                CinemaEpisode(
+                  name: '正片',
+                  url: 'https://www.bilibili.com/video/BV1234567890?cid=27',
+                ),
+              ],
+            ),
+          ],
+        ),
+        source: cinemaDirectSource.copyWith(name: 'B站'),
+        routeIndex: 0,
+        episodeIndex: 0,
+      ),
+    ];
+  }
+}
+
 const _ratingResult = CinemaRatings(
   // Keep the review section inactive: this test checks identity plumbing via
   // its input title and never makes a real ratings/reviews/network request.
@@ -361,7 +420,12 @@ void main() {
       )
       .title;
 
-  Future<void> mount(WidgetTester tester, {DoubanRepository? catalogue}) async {
+  Future<void> mount(
+    WidgetTester tester, {
+    DoubanRepository? catalogue,
+    CinemaClassicSources Function()? classics,
+    Widget Function(CinemaPlayerPage)? playerPageBuilder,
+  }) async {
     tester.view.physicalSize = const Size(1440, 1100);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -369,6 +433,14 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: CinemaHomePage(
+          classicSources: classics ?? EmptyPublicLibrary.new,
+          playerPageBuilder: playerPageBuilder,
+          originalSearch: classics == null
+              ? null
+              : CinemaOriginalSearch(
+                  identity: (_) async => [],
+                  get: (_) async => null,
+                ),
           store: store,
           repository: repository,
           ratingsRepository: ratings,
@@ -610,6 +682,107 @@ void main() {
         expect(find.text('更多参演作品'), findsNothing);
         expect(tester.takeException(), isNull);
       },
+    );
+  }
+
+  for (final (id, title, date, year, actor, alias, origin) in [
+    ('1293182', '十二怒汉', '1957-04-10', '1957', '亨利·方达', '', 'date'),
+    ('1292001', '海上钢琴师', '2019-11-15', '1998', '蒂姆·罗斯', '海上钢琴家', 'subject'),
+    ('1292722', '泰坦尼克号', '1998-04-03', '1997', '凯特·温丝莱特', 'Titanic', 'year'),
+    // An unindexed work prevents a bundled ID-to-title mapping from making
+    // the test pass when ordinary genre cards still lose their metadata.
+    ('99000781', '一座空城的夏天', '1973', '1973', '演员甲', '夏日空城', 'unindexed'),
+  ]) {
+    testWidgets(
+      'Douban genre chart opens a supplemental movie using $origin metadata',
+      (tester) async {
+        // Exercise the same raw /j/chart/top_list parser as the ranking UI.
+        // A release_date may refer to a local reissue rather than the premiere.
+        final dio = Dio();
+        addTearDown(dio.close);
+        dio.interceptors.add(
+          InterceptorsWrapper(
+            onRequest: (options, handler) {
+              final chart = options.uri.path == '/chart';
+              if (!chart) {
+                expect(options.uri.path, '/j/chart/top_list');
+                expect(options.queryParameters['type'], '11');
+              }
+              handler.resolve(
+                Response(
+                  requestOptions: options,
+                  statusCode: 200,
+                  data: chart
+                      ? '<ul id="listCont2"><li><a href="/subject/1234567/">其他作品</a></li></ul>'
+                            '<div class="types"><a href="/typerank?type=11">剧情</a></div>'
+                      : jsonEncode([
+                          {
+                            'id': id,
+                            'title': title,
+                            'release_date': date,
+                            if (origin == 'year') 'year': year,
+                            'actors': [actor, '演员乙'],
+                            if (origin != 'subject' && alias.isNotEmpty)
+                              'alias': [alias],
+                            'types': ['剧情'],
+                            'score': '9.3',
+                          },
+                        ]),
+                ),
+              );
+            },
+          ),
+        );
+        if (origin == 'subject') {
+          ratings.detailsResult = DoubanSubjectDetails(
+            doubanId: id,
+            title: title,
+            year: year,
+            aliases: [alias],
+          );
+        }
+        final requests = <CinemaTitle>[];
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          catalogue: _GenreBoard(dio),
+          classics: () => _ChartLibrary(requests),
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
+          },
+        );
+        await tester.tap(find.byTooltip('豆瓣榜单'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('排行榜'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(ChoiceChip, '剧情'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.widgetWithText(ListTile, title));
+        final source = find.byKey(ValueKey('detail-public-fixture-$id'));
+        for (var i = 0; i < 60 && source.evaluate().isEmpty; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(requests, isNotEmpty);
+        final work = requests.last;
+        expect(work.doubanId, id);
+        expect(work.title, title);
+        expect(work.year, year);
+        expect(work.category, '电影');
+        expect(work.actors, contains(actor));
+        if (alias.isNotEmpty) expect(work.aliases, contains(alias));
+        expect(source, findsOneWidget);
+        await tester.ensureVisible(source);
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.tap(source);
+        await tester.pumpAndSettle();
+        expect(opened?.source.name, 'B站');
+        expect(opened?.title.doubanId, id);
+        expect(opened?.title.routes.single.episodes.single.name, '正片');
+        expect(opened?.manualRouteSelection, isTrue);
+        expect(opened?.initialOriginal, isNull);
+      },
+      skip: !Platform.isMacOS,
     );
   }
 

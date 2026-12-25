@@ -13,6 +13,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite/sqflite.dart'
     show databaseFactory, databaseFactorySqflitePlugin;
 import 'package:kazumi/features/cinema/cinema_home_page.dart';
+import 'package:kazumi/features/cinema/cinema_classic_sources.dart';
+import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_player_page.dart';
 import 'package:kazumi/features/cinema/cinema_source_glow.dart';
@@ -33,6 +35,7 @@ import 'package:kazumi/features/cinema/cinema_theme.dart';
 import 'package:kazumi/features/cinema/douban/douban_models.dart';
 import 'package:kazumi/features/cinema/douban/douban_repository.dart';
 import 'package:kazumi/services/network/proxy_aware_image_cache_manager.dart';
+import 'empty_public_library.dart';
 
 const _sources = [
   CinemaSource(
@@ -66,6 +69,49 @@ class _Poster extends ImageStreamCompleter {
   void complete(ui.Image frame) => setImage(ImageInfo(image: frame.clone()));
   void fail() =>
       reportError(exception: StateError('poster fixture failed'), silent: true);
+}
+
+class _PublicFixture extends CinemaClassicSources {
+  @override
+  Future<List<CinemaPublicVideo>> titleVideos(CinemaTitle work) async => [
+    for (var i=1; i<=10; i++) CinemaPublicVideo(
+      bv:'BV00000000${i.toString().padLeft(2,'0')}', title:'搜索视频 $i', rank:i),
+  ];
+
+  @override
+  Future<CinemaTitle> selectedVideo(CinemaPublicVideo hit) async => CinemaTitle(
+    title:hit.title, id:'bili-upload-${hit.bv}', sourceId: cinemaDirectSource.id,
+    routes:[CinemaRoute(name:'B站',episodes:[
+      for (var i=1;i<=5;i++) CinemaEpisode(name:'P$i · 片段',url:'https://www.bilibili.com/video/${hit.bv}?cid=$i'),
+    ])],
+  );
+
+  @override
+  Future<CinemaPlaybackCandidate> preparePart(CinemaTitle title, int part) async =>
+      CinemaPlaybackCandidate(title:title, source:cinemaDirectSource.copyWith(name:'B站'),
+        routeIndex:0,episodeIndex:part);
+
+  @override
+  Future<List<CinemaPlaybackCandidate>> search(CinemaTitle work) async {
+    final title = work.copyWith(
+      id: 'bili-fixture',
+      sourceId: cinemaDirectSource.id,
+      routes: [
+        for (final name in ['B站','B站 · 原版 MP4'])
+          CinemaRoute(name: name, episodes: [
+            for (var n = 1; n <= 4; n++)
+              CinemaEpisode(name: '第$n集',
+                  url: 'https://www.bilibili.com/video/BV1234567890?cid=$n'),
+          ]),
+      ],
+    );
+    return [
+      for (final (i, r) in title.routes.indexed)
+        CinemaPlaybackCandidate(title: title,
+          source: cinemaDirectSource.copyWith(name: r.name),
+          routeIndex: i, episodeIndex: 0),
+    ];
+  }
 }
 
 class _Repository extends CinemaRepository {
@@ -172,7 +218,7 @@ class _OriginalEngine extends CinemaOriginalEngine {
 }
 
 class _DetailProbe extends CinemaMediaProbe {
-  final bool fasterSecond, fasterFirst, verified;
+  final bool fasterSecond, fasterFirst, verified, failed;
   final measuredUrls = <String>[];
   Completer<void>? gate;
   Completer<void>? firstSourceGate;
@@ -180,6 +226,7 @@ class _DetailProbe extends CinemaMediaProbe {
     this.fasterSecond = false,
     this.fasterFirst = false,
     this.verified = true,
+    this.failed = false,
   }) : super(transport: CinemaMediaTransport(dio: Dio()));
   @override
   Future<CinemaMediaProbeResult> measure(
@@ -195,7 +242,7 @@ class _DetailProbe extends CinemaMediaProbe {
       await firstSourceGate!.future;
     }
     return CinemaMediaProbeResult(
-      ok: true,
+      ok: !failed,
       elapsedMs: 180,
       firstByteMs: 80,
       mbps:
@@ -406,6 +453,7 @@ void main() {
     bool animateAtmosphere = false,
     Widget Function(CinemaPlayerPage)? playerPageBuilder,
     CinemaMediaProbe? detailProbe,
+    CinemaClassicSources Function()? classics,
     CinemaOriginalSearch? originalSearch,
   }) async {
     tester.view.physicalSize = size;
@@ -480,6 +528,7 @@ void main() {
         home: CinemaHomePage(
           playerPageBuilder: playerPageBuilder,
           detailMediaProbe: detailProbe,
+          classicSources: classics ?? EmptyPublicLibrary.new,
           originalEngine: originalSearch == null ? null : _OriginalEngine(),
           originalSearch: originalSearch,
           store: store,
@@ -662,6 +711,80 @@ void main() {
       },
       skip: !Platform.isMacOS,
     );
+  }
+
+  for (final failed in [false, true]) {
+    testWidgets('Mac supplemental playback after modern provider probes fail=$failed', (tester) async {
+      final probe = _DetailProbe(failed: failed);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      var calls = 0;
+      await mount(tester, detailProbe: probe, classics: () {
+        calls++;
+        return _PublicFixture();
+      });
+      posters['ready-a']!.complete(frame);
+      ratings.complete('ready-a');
+      await tester.pumpAndSettle();
+      expect(probe.measuredUrls, isNotEmpty);
+      await tester.pump(const Duration(milliseconds:600));
+      await tester.pumpAndSettle();
+      expect(calls, failed ? 2 : 1);
+      expect(find.text('搜索视频 10'), findsOneWidget);
+      expect(find.byKey(const ValueKey('detail-public-bili-fixture')),
+          failed ? findsOneWidget : findsNothing);
+    }, skip: !Platform.isMacOS);
+  }
+
+  for (final pick in ['primary', 'source', 'episode', 'results', 'originalMP4']) {
+    testWidgets('Mac public stream opens in the same player via $pick',
+        (tester) async {
+      repository.emptyRoutes = true;
+      repository.episodic = true;
+      CinemaPlayerPage? opened;
+      await mount(tester, classics: _PublicFixture.new,
+          playerPageBuilder: (page) {
+        opened = page;
+        return const SizedBox();
+      });
+      ratings.complete('ready-a');
+      posters['ready-a']!.complete(frame);
+      await tester.pumpAndSettle();
+      expect(find.text('去 B 站搜索'), findsNothing);
+      final chip = find.byKey(const ValueKey('detail-public-bili-fixture'));
+      expect(highlighted(tester, chip), isTrue);
+      if (pick == 'results') {
+        await tester.pump(const Duration(milliseconds:600));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('detail-bili-link')),findsNothing);
+        for (final k in ['bili-result-10','bili-part-2']) {
+          final target=find.byKey(ValueKey(k));
+          await tester.ensureVisible(target);
+          await tester.pumpAndSettle();
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+      } else if (pick == 'episode') {
+          await tester.tap(find.byKey(const ValueKey('detail-quality-episodes')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text('第3集'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('第3集'));
+      } else {
+        final original = find.byKey(const ValueKey('detail-public-bili-fixture-1'));
+        expect(highlighted(tester, original), isFalse);
+        final target = pick == 'originalMP4' ? original : pick == 'primary' ? primary : chip;
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+      }
+      await tester.pumpAndSettle();
+      expect(opened?.title.id, pick == 'results' ? 'bili-upload-BV0000000010' : 'bili-fixture');
+      expect(opened?.source.name, pick == 'originalMP4' ? 'B站 · 原版 MP4' : 'B站');
+      expect(opened?.routeIndex,pick == 'originalMP4' ? 1 : 0);
+      expect(opened?.manualRouteSelection, isTrue);
+      expect(opened?.episodeIndex, pick == 'episode' || pick == 'results' ? 2 : 0);
+      expect(opened?.initialOriginal, isNull);
+    }, skip: !Platform.isMacOS);
   }
 
   testWidgets(

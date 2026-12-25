@@ -8,6 +8,7 @@ import 'cinema_original_match.dart';
 import 'cinema_uhd_online.dart';
 import 'cinema_uhd_history.dart';
 import 'cinema_original_engine.dart';
+import 'cinema_quark_supplement.dart';
 import 'cinema_original_stream_view.dart' show OriginalSupplyTooSlow;
 import 'cinema_original_playback_race.dart';
 import 'cinema_original_stall_monitor.dart';
@@ -39,6 +40,7 @@ import 'cinema_tracks_sheet.dart';
 import 'cinema_subtitle_appearance.dart';
 import 'cinema_online_subtitles.dart';
 import 'cinema_macos_subtitles.dart';
+import 'cinema_file_captions.dart';
 import 'cinema_media_identity.dart' show cinemaTitleAliases;
 import 'cinema_live_subtitles.dart';
 import 'cinema_tv_native_player.dart';
@@ -63,6 +65,7 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'cinema_download_sheet.dart';
 import 'cinema_media_source.dart';
+import 'cinema_public_series.dart';
 import 'cinema_nas_media.dart';
 import 'cinema_scene_marks.dart';
 import 'cinema_scene_panel.dart';
@@ -1255,7 +1258,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             acceptsVideo: pinned && first.edition.hash == hash
                 ? null
                 : (v) =>
-                      (v.width >= 3840 || v.height >= 2160) &&
+                      (v.width >= 3840 || v.height >= 2160 ||
+                          cinemaVerifiedQuarkSupplement(
+                            selection.edition.online?.cloud, v.width, v.height,
+                          )) &&
                       (television?.supportsOriginalVideo(v) ?? true),
             onStage: reportStage,
           );
@@ -1784,6 +1790,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   _lastPlaybackProgress;
   bool _loading = true;
   String? _mobileMpvSelection;
+  BiliPlaybackQuality? _biliQuality;
   bool _pendingPlayIntent = true;
   bool _queueingDownload = false;
   bool _closing = false;
@@ -2867,7 +2874,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             stayOriginal ||
             !_manualRouteSelection &&
                 _qualityMode == CinemaPlaybackQuality.ultraHD);
-    if (wantsQuark) lookup?.ensureCloudSearch();
+    if (wantsQuark && requestedOriginal?.edition.online?.cloud?.supplemental != true) {
+      lookup?.ensureCloudSearch();
+    }
     final restoreOriginal =
         NakuDevice.isTV &&
         initial &&
@@ -3592,6 +3601,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     bool? playWhenReady,
     String? selectionNotice,
     OriginalSelection? original,
+    BiliPlaybackQuality? biliQuality,
     PreparedOriginal? preparedOriginal,
   }) async {
     final requested = title ?? _title;
@@ -3641,7 +3651,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     if (original != null) {
       _automaticProbePending = false;
-      _qualityMode = CinemaPlaybackQuality.ultraHD;
+      _qualityMode = original.edition.online?.cloud?.supplemental == true &&
+              !cinemaQuarkSupplementUhd(original.edition)
+          ? CinemaPlaybackQuality.fullHD : CinemaPlaybackQuality.ultraHD;
       _selectionOriginals = original.matches;
     } else {
       _pinnedOriginalVersion = false;
@@ -3676,6 +3688,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     _probeTokens.clear();
     final old = _playback;
+    _biliQuality = null;
     _stopEntranceSound();
     final generation = ++_generation;
     _nasConnectionTimer?.cancel();
@@ -3800,7 +3813,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       var mediaFormat = VideoSourceFormat.auto;
       Map<String, String> mediaHeaders = const {};
       final nas = localFile == null && isNASMediaReference(episode.url);
-      final routingPolicy = _ordinaryDirect && original == null && !nas
+      final publicVideo = selectedTitle.isDirectMedia &&
+          isCinemaPublicVideo(episode.url);
+      final routingPolicy = _ordinaryDirect && original == null && !nas &&
+          !publicVideo
           ? CinemaMediaRoutingPolicy.directOnly
           : CinemaMediaRoutingPolicy.configured;
       if (original != null) {
@@ -3812,7 +3828,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _triedOriginals.length +
             (_triedOriginals.contains(original.edition.hash) ? 0 : 1);
         setState(
-          () => _phase = attempt > 1
+          () => _phase = request.edition.online?.cloud?.supplemental == true
+              ? '正在连接夸克 · ${request.edition.online!.cloud!.verifiedSize}'
+              : attempt > 1
               ? '正在尝试原画 $attempt/$count · ${request.edition.label}'
               : '正在连接原画 · ${request.edition.label}',
         );
@@ -3929,7 +3947,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!cinemaUsesDirectMedia(selectedSource, route, episode)) {
           setState(() => _phase = '正在解析播放页面');
         }
+        final quality = _biliQuality = publicVideo && Platform.isMacOS
+            ? (biliQuality ?? BiliPlaybackQuality())
+            : null;
         final resolved = await resolveCinemaMedia(
+          biliQuality: quality,
           source: selectedSource,
           route: route,
           episode: episode,
@@ -3957,6 +3979,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final originalPlayback =
           Platform.isMacOS &&
           (original != null || localFile != null && route.name == '原画');
+      // An original NAS file and an Archive movie use normal transport,
+      // but need mpv image subtitles and the same automatic caption policy.
+      final originalFileCaptions = cinemaMacSubtitles &&
+          (nas && _nasResolution == nasOriginalFileProfile ||
+              selectedTitle.isDirectMedia &&
+                  Uri.tryParse(episode.url)?.host == 'archive.org');
       // Media3 reports a frame actually presented to the phone's surface.
       // Keep mpv for explicit decoder options, shaders and local originals.
       final nativeHls = Platform.isAndroid &&
@@ -3979,8 +4007,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         generation,
         _preferences,
         widget.createPlayer,
-        originalPlayback: originalPlayback,
-        playedOriginal: original != null,
+        originalPlayback: originalPlayback || originalFileCaptions,
+        playedOriginal: original != null &&
+            (original.edition.online?.cloud?.supplemental != true ||
+                cinemaQuarkSupplementUhd(original.edition)),
         androidNativeHls: nativeHls,
         useMpvOriginalFrameSignal:
             Platform.isAndroid &&
@@ -4094,7 +4124,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           (_originalLease?.containerDuration ?? Duration.zero) <=
               (_originalLease?.miniOffset ?? Duration.zero);
       if (miniMovie) {
-        candidate.movieEstimate = cinemaMovieRuntime(selectedTitle.durationText);
+        candidate.movieEstimate = cinemaMovieRuntime(selectedTitle.durationText.split(' / ').first);
       }
       final subtitleQuery = CinemaSubtitleQuery.parse(
         selectedTitle.title, category: selectedTitle.category,
@@ -4124,8 +4154,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : CinemaSubtitleQuery(subtitleQuery.title, work.series ? 'series' : 'movie',
                 work.season ?? subtitleQuery.season, work.episode ?? subtitleQuery.episode),
         imdbId: originalId.isNotEmpty ? originalId : selectedTitle.subtitleImdbId,
-        localChineseSubtitle: _quarkPlaybackOnly
-            ? _original?.edition.online?.cloud?.localChineseSubtitle
+        localChineseSubtitle: originalPlayback && localFile != null
+            ? () => cinemaFileCaptionCompanion(localFile)
+            : cinemaMacSubtitles
+            ? original?.edition.online?.cloud?.localChineseSubtitle
             : null,
         originalNames: cinemaMacSubtitles
             ? cinemaMacSubtitleAliases(
@@ -4146,7 +4178,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         year: selectedTitle.year.isNotEmpty || work == null || work.years.length != 1
             ? selectedTitle.year : work.years.single,
         mediaRelease: original?.edition.name ?? _subtitleEpisodeName,
-        originalPlayback: originalPlayback || tvOriginal,
+        originalPlayback: originalPlayback || originalFileCaptions || tvOriginal,
         canResume: () =>
             _isCurrent(generation) &&
             identical(_playback, candidate) &&
@@ -5891,7 +5923,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
 
     playback.subscriptions.addAll([
-      playback.player.stream.tracks.listen((_) => _restorePlaybackTracks(playback)),
+      playback.player.stream.tracks.listen((_) {
+        if (!current()) return;
+        _restorePlaybackTracks(playback);
+        unawaited(playback.subtitles?.onEmbeddedTracksChanged());
+      }),
       playback.player.stream.log.listen((event) {
         if (playback.useMpvOriginalFrameSignal &&
             event.text.trim() == 'first video frame after restart shown') {
@@ -6579,7 +6615,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         original.edition,
         CinemaVideoMetadata(playback.width, playback.height, ''),
       );
-      if ((!_pinnedOriginalVersion || original.edition.online!=null) &&
+      final file = original.edition.online?.cloud;
+      if (file?.supplemental == true && !cinemaVerifiedQuarkSupplement(
+        file, playback.width, playback.height,
+      )) {
+        _fail(generation, '此文件的实际画质与预检不一致。', failure: CinemaPlaybackFailure.format);
+        return;
+      }
+      if (file?.supplemental != true &&
+          (!_pinnedOriginalVersion || original.edition.online!=null) &&
           playback.width < 3840 &&
           playback.height < 2160) {
         _fail(generation, '此版本实测低于 4K。', failure: CinemaPlaybackFailure.format);
@@ -6857,6 +6901,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             return;
           }
         }
+        if (_biliQuality?.starved(
+              now: playback.presentationClock.elapsed,
+              position: playback.position,
+              waiting: state.buffering && expected && _pendingPlayIntent,
+            ) == true &&
+            _lowerBiliQuality(generation)) {
+          return;
+        }
         if (playback.watchdog.sample(
           now: DateTime.now(),
           position: playback.position,
@@ -6934,6 +6986,33 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
+  // Reopen just this BV/CID, preserving its timeline, before considering
+  // another upload. A user selection or a new episode gets a fresh ladder.
+  bool _lowerBiliQuality(int generation) {
+    final quality = _biliQuality;
+    final current = _selection;
+    if (quality == null ||
+        !_isCurrent(generation) ||
+        current == null ||
+        !isCinemaPublicVideo(current.episode.url) ||
+        !quality.downgrade()) {
+      return false;
+    }
+    final position = _positionForEpisode(current.routeIndex, current.episodeIndex);
+    unawaited(_playEpisode(
+      current.routeIndex,
+      current.episodeIndex,
+      title: current.title,
+      source: current.source,
+      resumeAt: position,
+      automatic: true,
+      playWhenReady: _pendingPlayIntent,
+      selectionNotice: 'B 站 · 正在调整画质',
+      biliQuality: quality,
+    ));
+    return true;
+  }
+
   void _fail(
     int generation,
     String message, {
@@ -6958,6 +7037,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     final selection = _selection;
     final currentPlayer = _playback;
+    if ((failure == CinemaPlaybackFailure.transientNetwork ||
+            failure == CinemaPlaybackFailure.decoder ||
+            failure == CinemaPlaybackFailure.format) &&
+        _lowerBiliQuality(generation)) {
+      return;
+    }
     if (selection != null && currentPlayer?.androidNativeHls == true &&
         _mobileMpvSelection != selection.key &&
         (failure == CinemaPlaybackFailure.decoder || failure == CinemaPlaybackFailure.format)) {

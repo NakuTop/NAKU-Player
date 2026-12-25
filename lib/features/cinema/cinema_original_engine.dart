@@ -1,4 +1,5 @@
 import 'cinema_cloud_origin.dart';
+import 'cinema_legacy_stream.dart';
 import 'cinema_cloud_quark.dart' show CinemaQuarkDrive;
 import 'cinema_cloud_prefetch.dart';
 import 'cinema_archive_media.dart';
@@ -14,6 +15,37 @@ import 'cinema_original_match.dart';
 import 'cinema_media_routing.dart';
 import 'cinema_video_metadata.dart';
 import 'cinema_original_stream_view.dart';
+
+/// Only files whose parsed track and remote range were verified separately
+/// may enter the non-UHD path. Recheck the same dimensions at open and decode.
+bool cinemaVerifiedQuarkSupplement(CloudMedia? media, int width, int height) =>
+    media != null && media.service == CinemaQuarkDrive.service &&
+    media.supplemental && media.segmented && !media.manualOnly &&
+    media.dvProfile != 5 && width >= 240 && height >= 144 &&
+    width <= 8192 && height <= 4320 && media.verifiedSize == '$width×$height';
+
+/// RealMedia PROP.duration is expressed in milliseconds. Walk object
+/// boundaries so arbitrary text in a tag cannot set the timeline.
+Duration? cinemaRealMediaDuration(Uint8List header) {
+  if (header.length < 10) return null;
+  final bytes = ByteData.sublistView(header);
+  if (bytes.getUint32(0) != 0x2e524d46) return null;
+  int offset = 0;
+  for (var i = 0; i < 128 && offset + 10 <= header.length; i++) {
+    final size = bytes.getUint32(offset + 4);
+    if (size < 10 || offset + size > header.length) break;
+    if (bytes.getUint32(offset) == 0x50524f50 && size >= 50 &&
+        bytes.getUint16(offset + 8) == 0) {
+      final ms = bytes.getUint32(offset + 30);
+      if (ms > 0 && ms <= const Duration(hours: 24).inMilliseconds) {
+        return Duration(milliseconds: ms);
+      }
+      return null;
+    }
+    offset += size;
+  }
+  return null;
+}
 
 /// Once real bytes arrive, give the demuxer and decoder time to produce a frame,
 /// even when the peer connected near the end of the discovery window.
@@ -246,7 +278,8 @@ class OriginalStream {
   bool Function(CinemaVideoMetadata)? _acceptsHeader;
   final Uri originalUrl;
   CinemaOriginalStreamView? _view;
-  Uri get url => _view?.url ?? originalUrl;
+  CinemaLegacyStream? _legacy;
+  Uri get url => _legacy?.url ?? _view?.url ?? originalUrl;
   bool get hasPrimedMedia => _view != null || miniMode != null;
   bool get slowDecoderIndex => _view?.slowDecoderIndex ?? miniSlowIndex?.call() ?? false;
   OriginalReadActivity? get readActivity => _view?.readActivity ?? miniRead?.call();
@@ -259,7 +292,11 @@ class OriginalStream {
     if (!_closed) {
       _closed = true;
       try {
-        await _view?.close();
+        try {
+          await _legacy?.close();
+        } finally {
+          await _view?.close();
+        }
       } finally {
         await _release();
       }
@@ -375,6 +412,7 @@ class CinemaOriginalEngine {
     for (final edition in matches.editions) {
       if (excluding.contains(edition.hash)) continue;
       final media = edition.online?.cloud;
+      if (media?.supplemental == true) continue;
       if (media != null &&
           media.service == CinemaQuarkDrive.service &&
           (media.length != edition.size || !CinemaQuarkDrive.acceptsMedia(media))) {
@@ -971,7 +1009,10 @@ class CinemaOriginalEngine {
         }
         if (lease.archive != null) {
           final evidence = lease._startup!;
-          if (!evidence.confirmed4K ||
+          final supplemental = video != null && cinemaVerifiedQuarkSupplement(
+            choice.edition.online?.cloud, video.width, video.height,
+          );
+          if ((!evidence.confirmed4K && !supplemental) ||
               lease._view == null ||
               evidence.mediaBytes < 64 << 10) {
             throw const FormatException('未确认 4K 视频轨或有效视频数据');
@@ -988,6 +1029,18 @@ class CinemaOriginalEngine {
               evidence.mediaMbps!,
             );
           }
+        }
+        final legacyDuration = lease.containerDuration;
+        if (Platform.isMacOS && legacyDuration != null &&
+            choice.edition.online?.cloud?.supplemental == true &&
+            lease.url.path.endsWith('/video.rmvb') &&
+            await File(CinemaLegacyStream.bundledHelper).exists()) {
+          final local = await CinemaLegacyStream.open(lease.url, legacyDuration);
+          if (token.isCancelled || result.isCompleted || lease._closed) {
+            await local.close();
+            return;
+          }
+          lease._legacy = local;
         }
         if (originalSustainedSupply(lease._startup!)) {
           _starved.remove(_supplyKey(choice));
@@ -1082,7 +1135,7 @@ class CinemaOriginalEngine {
           origin is CloudOrigin &&
           origin.file.segmented &&
           origin.file.verifiedSize.isNotEmpty &&
-          origin.file.slowAt != null;
+          (origin.file.slowAt != null || origin.file.supplemental);
       if (fastHeader) client.maxConnectionsPerHost = 12;
       Stream<List<int>> range(int start, int end) async* {
         if (stream.archive case final archive?) {
@@ -1340,7 +1393,19 @@ class CinemaOriginalEngine {
           }
         }
       }
-      var metadata = earlyVideo ?? cinemaVideoMetadata(prefix);
+      // Legacy containers are restricted to separately verified cloud
+      // supplements. They are served byte-for-byte, including the tail index.
+      final supplement = origin is CloudOrigin && origin.file.supplemental;
+      final legacy = supplement && prefix.length >= 12
+          ? switch (String.fromCharCodes(prefix, 0, 4)) {
+              '.RMF' => 'rmvb',
+              'RIFF' when String.fromCharCodes(prefix, 8, 12) == 'AVI ' => 'avi',
+              _ => null,
+            }
+          : null;
+      var metadata = legacy == null
+          ? earlyVideo ?? cinemaVideoMetadata(prefix)
+          : CinemaQuarkDrive.supplementMetadata(prefix);
       ({int offset, Uint8List bytes})? index;
       final afterMedia = metadata == null
           ? cinemaMp4AfterMedia(prefix, stream.file.length)
@@ -1383,6 +1448,12 @@ class CinemaOriginalEngine {
       if (stream._duration == null && index != null) {
         stream._duration = cinemaMp4IndexDuration(index.bytes);
       }
+      if (legacy == 'rmvb') {
+        stream._duration = cinemaRealMediaDuration(prefix);
+        if (stream._duration == null) {
+          throw const FormatException('未能读取视频总时长');
+        }
+      }
       stream._duration ??= hint;
       final mkv =
           used >= 4 &&
@@ -1402,7 +1473,8 @@ class CinemaOriginalEngine {
         stream.file.length,
         used,
       );
-      var offset = primed ? leading.end : payload?.offset;
+      var offset = legacy != null && metadata != null
+          ? prefix.length : primed ? leading.end : payload?.offset;
       final firstOffset = offset;
       var validateCluster = false;
       if (mkv &&
@@ -1456,17 +1528,22 @@ class CinemaOriginalEngine {
           offset != null &&
           offset >= 0 &&
           metadata != null &&
-          (metadata.width >= 3840 || metadata.height >= 2160) &&
+          (metadata.width >= 3840 || metadata.height >= 2160 ||
+              (stream.archive is CloudOrigin && cinemaVerifiedQuarkSupplement(
+                (stream.archive as CloudOrigin).file, metadata.width, metadata.height,
+              ))) &&
           sampleRoom >= const Duration(milliseconds: 120);
       if (!cancel.isCancelled &&
           !stream._closed &&
-          (primed || (leading == null && mkv && metadata != null) || mp4)) {
+          (primed || (leading == null && mkv && metadata != null) || mp4 ||
+              (legacy != null && metadata != null && sampleMedia))) {
         final view = await CinemaOriginalStreamView.open(
           stream.originalUrl,
           stream.file.length,
           leading,
           blocks,
           mp4: mp4,
+          legacy: legacy,
           archive: stream.archive,
           deferIndexes: sampleMedia,
           prioritizeCloudIndexes: fastHeader,
@@ -1491,7 +1568,7 @@ class CinemaOriginalEngine {
             final handoff = stream._allowSlow &&
                 origin is CloudOrigin &&
                 origin.file.verifiedSize.isNotEmpty &&
-                origin.file.segmented && origin.file.slowAt != null;
+                origin.file.segmented && (origin.file.slowAt != null || origin.file.supplemental);
             const recheck = Duration(milliseconds: 3300);
             stream._startupSample = await view.warmPlayback(
               start: offset,

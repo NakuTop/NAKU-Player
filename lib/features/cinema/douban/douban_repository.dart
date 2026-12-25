@@ -350,6 +350,11 @@ class DoubanRepository {
         if (DoubanTitle.fromJson({
               'id': row['id'],
               'title': row['title'],
+              'year': row['year'],
+              'release_date': row['release_date'],
+              'actors': row['actors'],
+              'original_title': row['original_title'],
+              'aka': row['aka'] ?? row['alias'],
               'type': 'movie',
               'card': 'subject',
               'pic': {'large': row['cover_url']},

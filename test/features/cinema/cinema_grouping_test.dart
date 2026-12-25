@@ -613,6 +613,81 @@ void main() {
     }
   });
 
+  test('a public documentary retains both spellings of its native sources', () {
+    const card = CinemaTitle(
+      id: '100501',
+      sourceId: 'douban-discovery',
+      title: '山川四季6',
+      year: '1998',
+      category: '电影',
+      genres: '纪录片 / 传记',
+      aliases: 'Mountains 6 / 山川四季第六季',
+      doubanId: '100501',
+    );
+    final provider = _title(
+      '11',
+      source: 'row1',
+      name: card.title,
+      year: card.year,
+      category: '纪录片',
+      doubanId: card.doubanId,
+    );
+    final variant = provider.copyWith(sourceId: 'row2', category: '记录片');
+    for (final records in [
+      [card, provider, variant],
+      [variant, provider, card],
+    ]) {
+      expect(groupCinemaTitles(records).single.variants, records);
+    }
+    for (final other in [
+      provider.copyWith(year: '2002'),
+      provider.copyWith(doubanId: '100502'),
+      provider.copyWith(doubanId: ''),
+      provider.copyWith(category: '纪录剧集'),
+      provider.copyWith(category: '电影解说'),
+      provider.copyWith(category: '欧美剧'),
+      provider.copyWith(
+        routes: const [
+          CinemaRoute(
+            name: 'series',
+            episodes: [
+              CinemaEpisode(name: '第01集', url: 'https://example.com/a.m3u8'),
+              CinemaEpisode(name: '第02集', url: 'https://example.com/b.m3u8'),
+            ],
+          ),
+        ],
+      ),
+      _title(
+        '12',
+        name: '山川四季7',
+        year: card.year,
+        category: '纪录片',
+        doubanId: card.doubanId,
+      ),
+      _title(
+        '13',
+        name: '山川四季第六季',
+        year: card.year,
+        category: '纪录片',
+        doubanId: card.doubanId,
+      ),
+    ]) {
+      expect(
+        groupCinemaTitles([card, other]),
+        hasLength(2),
+        reason: other.title,
+      );
+    }
+    expect(
+      groupCinemaTitles([card.copyWith(category: '电视剧'), provider]),
+      hasLength(2),
+    );
+    expect(
+      groupCinemaTitles([card.copyWith(sourceId: 'movie'), provider]),
+      hasLength(2),
+    );
+  });
+
   test('movies series anime commentary and documentaries cannot be mixed', () {
     for (final id in ['', '1889243']) {
       final groups = groupCinemaTitles([

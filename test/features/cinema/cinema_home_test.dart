@@ -17,6 +17,7 @@ import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/douban/douban_repository.dart';
 import 'package:kazumi/features/cinema/douban/douban_models.dart';
+import 'empty_public_library.dart';
 
 const _source = CinemaSource(
   id: 'fixture',
@@ -456,6 +457,7 @@ void main() {
         home: RepaintBoundary(
           key: const ValueKey('home-capture'),
           child: CinemaHomePage(
+            classicSources: EmptyPublicLibrary.new,
             enableSearchDiscovery: discovery != null,
             searchDiscovery: discovery,
             catalogDiscovery: catalogDiscovery,
@@ -787,7 +789,19 @@ void main() {
       expect(discovery.calls, ['Jason Statham']);
       await tester.ensureVisible(find.text('怒之杀').first);
       await tester.tap(find.text('怒之杀').first);
-      await tester.pumpAndSettle();
+      if (Platform.isMacOS) {
+        // The new fallback opens an animated detail page even without a
+        // provider. Wait for the source decision independently of artwork.
+        final retry = find.byKey(const ValueKey('cinema-detail-retry-sources'));
+        for (int i = 0; i < 80 && retry.evaluate().isEmpty; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+        expect(retry, findsOneWidget);
+        expect(find.byKey(const ValueKey('cinema-detail-primary-play')),
+            findsOneWidget);
+      } else {
+        await tester.pumpAndSettle();
+      }
       expect(repository.searched, contains('怒之杀'));
       expect(tester.takeException(), isNull);
     },

@@ -9,6 +9,7 @@ import 'package:kazumi/features/cinema/cinema_ratings.dart';
 import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/cinema_settings_host_binding.dart';
+import 'empty_public_library.dart';
 
 const sourceA = CinemaSource(
   id: 'source-a',
@@ -189,6 +190,7 @@ void main() {
           child: child!,
         ),
         home: CinemaHomePage(
+          classicSources: EmptyPublicLibrary.new,
           playerPageBuilder: playerPageBuilder,
           enableSearchDiscovery: false,
           enableWatchTogether: false,

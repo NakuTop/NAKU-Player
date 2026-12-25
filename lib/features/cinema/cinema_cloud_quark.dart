@@ -6,7 +6,16 @@ import 'package:flutter_inappwebview_platform_interface/flutter_inappwebview_pla
     hide Cookie;
 import 'cinema_cloud_origin.dart';
 import 'cinema_cloud_match.dart'
-    show CloudFolderIdentity, CloudSeasonMembers, cloudScopedEpisode, cloudListedEpisode, cloudFolderIdentity;
+    show
+        CloudFolderIdentity,
+        CloudSeasonMembers,
+        cloudScopedEpisode,
+        cloudListedEpisode,
+        cloudFolderIdentity,
+        cloudSupplementalFeature,
+        cloudSupplementalMember,
+        cloudSupplementPart,
+        cloudSupplementPairs;
 import 'cinema_video_metadata.dart';
 import 'cinema_online_subtitles.dart' show CinemaOnlineSubtitles, cinemaVerifiedChineseDialogue;
 import 'cinema_cloud_sidecar.dart';
@@ -253,10 +262,16 @@ class CinemaQuarkDrive {
     final client = cloudClient();
     try {
       Future<({String name, String text})?> read() async {
-        final token = await _token(client,id,pass,true);
-        final rows = await _list(client,id,token,parent,true,page:page);
-        if (!rows.any((row) => row['fid'] == movieId &&
-            row['file_name'] == movieName && row['size'] == length)) return null;
+        final token = await _token(client, id, pass, true);
+        final rows = await _list(client, id, token, parent, true, page: page);
+        if (!rows.any(
+          (row) =>
+              row['fid'] == movieId &&
+              row['file_name'] == movieName &&
+              row['size'] == length,
+        )) {
+          return null;
+        }
         final files = rows.where((e) => e['dir'] != true).toList();
         final folder = rows.where((e) => e['dir'] == true && e['fid'] is String &&
             RegExp(r'^(?:字幕|中文字幕|外挂字幕|subs?|subtitles?)$',caseSensitive:false)
@@ -364,6 +379,79 @@ class CinemaQuarkDrive {
     }.contains(String.fromCharCodes(bytes, 4, 8));
   }
 
+  static bool _supplementHeader(List<int> bytes) =>
+      bytes.length >= 12 &&
+      (String.fromCharCodes(bytes, 0, 4) == '.RMF' ||
+          String.fromCharCodes(bytes, 0, 4) == 'RIFF' &&
+              String.fromCharCodes(bytes, 8, 12) == 'AVI ');
+
+  static CinemaVideoMetadata? supplementMetadata(Uint8List bytes) {
+    if (!_supplementHeader(bytes)) return cinemaVideoMetadata(bytes);
+    final data = ByteData.sublistView(bytes);
+    String tag(int pos) => String.fromCharCodes(bytes, pos, pos + 4);
+    // Read a RealVideo MDPR, walking bounded, size-prefixed RM objects and
+    // both length-prefixed strings. Do not match VIDO in comments or audio.
+    if (tag(0) == '.RMF') {
+      var at = 0;
+      for (var i = 0; i < 128 && at + 10 <= bytes.length; i++) {
+        final n = data.getUint32(at + 4), end = at + n;
+        if (n < 10 || end > bytes.length || tag(at) == 'DATA') return null;
+        if (tag(at) == 'MDPR' && n >= 62 && data.getUint16(at + 8) == 0) {
+          var p = at + 40;
+          p += bytes[p] + 1;
+          if (p >= end) return null;
+          p += bytes[p] + 1;
+          if (p + 20 > end) return null;
+          final len = data.getUint32(p);
+          p += 4;
+          if (len >= 16 &&
+              p + len <= end &&
+              tag(p + 4) == 'VIDO' &&
+              const {'RV10', 'RV20', 'RV30', 'RV40'}.contains(tag(p + 8))) {
+            final w = data.getUint16(p + 12), h = data.getUint16(p + 14);
+            if (w > 0 && h > 0) return CinemaVideoMetadata(w, h, tag(p + 8));
+          }
+        }
+        at = end;
+      }
+      return null;
+    }
+    // AVI stream dimensions must come from BITMAPINFOHEADER in a video
+    // stream list. RIFF sizes are little-endian and chunks are word-aligned.
+    int le(int p) => data.getUint32(p, Endian.little);
+    CinemaVideoMetadata? walk(int at, int limit, int level) {
+      var video = false;
+      for (var i = 0; i < 256 && at + 8 <= limit; i++) {
+        final type = tag(at);
+        final n = le(at + 4), start = at + 8, end = start + n;
+        if (end > limit) return null;
+        if (type == 'LIST' &&
+            n >= 4 &&
+            level < 2 &&
+            tag(start) == (level == 0 ? 'hdrl' : 'strl')) {
+          final found = walk(start + 4, end, level + 1);
+          if (found != null) return found;
+        } else if (level == 2 && type == 'strh') {
+          video = n >= 48 && tag(start) == 'vids';
+        } else if (level == 2 &&
+            video &&
+            type == 'strf' &&
+            n >= 40 &&
+            le(start) >= 40 &&
+            le(start) <= n &&
+            data.getUint16(start + 12, Endian.little) == 1) {
+          final w = data.getInt32(start + 4, Endian.little);
+          final h = data.getInt32(start + 8, Endian.little).abs();
+          if (w > 0 && h > 0) return CinemaVideoMetadata(w, h, tag(start + 16));
+        }
+        at = end + (n & 1);
+      }
+      return null;
+    }
+
+    return walk(12, (le(4) + 8).clamp(0, bytes.length), 0);
+  }
+
   static Future<bool> _probe(
     HttpClient client,
     CloudGrant grant,
@@ -395,6 +483,7 @@ class CinemaQuarkDrive {
       n,
       // Once the track is known, a slow range can start preparing the
       // decoder immediately. Unknown headers keep the full probe window.
+      supplemental: file.supplemental,
       hasTrack: () {
         file.checkVideo(head.toBytes());
         return file.video != null;
@@ -402,6 +491,19 @@ class CinemaQuarkDrive {
     );
     final prefix = head.takeBytes();
     file.checkVideo(prefix);
+    if (file.supplemental) {
+      await file.verifySupplement(prefix, (start, end) async {
+        final bytes = BytesBuilder(copy: false);
+        final part = await origin.range(client, start, end);
+        await for (final chunk in part.timeout(const Duration(seconds: 4))) {
+          if (chunk.length > end - start - bytes.length) {
+            throw const FormatException('视频分段越界');
+          }
+          bytes.add(chunk);
+        }
+        return bytes.takeBytes();
+      });
+    }
     file.head = CloudHead.capture(grant, tag, prefix);
     return slow;
   }
@@ -413,6 +515,7 @@ class CinemaQuarkDrive {
     int length, {
     Duration budget = const Duration(milliseconds: 1300),
     bool Function()? hasTrack,
+    bool supplemental = false,
   }) async {
     final watch = Stopwatch();
     final header = <int>[];
@@ -425,7 +528,10 @@ class CinemaQuarkDrive {
       if (!watch.isRunning) {
         header.addAll(chunk.take(12 - header.length));
         if (header.length < 12) continue;
-        if (!mediaHeader(header)) throw const FormatException('未读到视频文件');
+        if (!mediaHeader(header) &&
+            !(supplemental && _supplementHeader(header))) {
+          throw const FormatException('未读到视频文件');
+        }
         initial = bytes;
         watch.start();
       } else if (watch.elapsed >= budget ||
@@ -553,6 +659,7 @@ class CinemaQuarkDrive {
     Uri link,
     String pass, {
     required bool connected,
+    bool supplemental = false,
     int limitGB = defaultLimitGB,
     void Function(int bytes)? sizeSkipped,
     required bool Function(String path) matches,
@@ -572,6 +679,7 @@ class CinemaQuarkDrive {
     bool Function(String digest, int length)? alreadyChecked,
     void Function(String digest, int length)? markReadable,
   }) async {
+    if (supplemental && (!connected || requestedWork == null)) return;
     if (link.host != 'pan.quark.cn' ||
         link.pathSegments.length < 2 ||
         link.pathSegments.first != 's') {
@@ -635,6 +743,8 @@ class CinemaQuarkDrive {
           rows.where((entry) => entry['dir'] != true &&
               RegExp(r'\.(?:mkv|mp4|m4v|mov|avi|wmv|m2ts|ts|iso|webm)$', caseSensitive: false)
                   .hasMatch('${entry['file_name']}')).take(2).length == 1;
+      final splitFiles = <String, QuarkFile>{};
+      late final splitPairs = cloudSupplementPairs(members);
       var matchingSeasons = 0;
       for (final row in rows) {
         if (!live() || count >= 3 || attempts >= 6) return;
@@ -649,10 +759,15 @@ class CinemaQuarkDrive {
         }
         final path = '${folder.path}/$name';
         if (row['dir'] == true) {
-          if (!RegExp(
-            r'(?:1080|720)p|花絮|预告|^(?:字幕|subs?|subtitles?|extras?|samples?)$',
-            caseSensitive: false,
-          ).hasMatch(name)) {
+          if ((supplemental ||
+                  !RegExp(
+                    r'(?:1080|720)p',
+                    caseSensitive: false,
+                  ).hasMatch(name)) &&
+              !RegExp(
+                r'花絮|预告|^(?:字幕|subs?|subtitles?|extras?|samples?)$',
+                caseSensitive: false,
+              ).hasMatch(name)) {
             final folderEntry = (key: fid, path: path, page: 1);
             final relevant = related(name);
             if (collection &&
@@ -680,8 +795,18 @@ class CinemaQuarkDrive {
         // or spend a probe slot on a member above the chosen limit.
         if (size is! int ||
             !acceptsSize(size, limitGB: limitsGB.last) ||
-            !_memberExt.hasMatch(name) ||
+            !(supplemental
+                ? cloudSupplementalMember(name)
+                : _memberExt.hasMatch(name)) ||
             originalExcludedRelease(name)) {
+          continue;
+        }
+        if (supplemental && !cloudSupplementalFeature(requestedWork!, path)) {
+          continue;
+        }
+        final split = supplemental ? cloudSupplementPart(name) : null;
+        if (split != null &&
+            (!completePage || !splitPairs.contains(split.pair))) {
           continue;
         }
         final width = row['video_width'], height = row['video_height'];
@@ -691,11 +816,15 @@ class CinemaQuarkDrive {
           int.tryParse('$width') ?? 0,
           int.tryParse('$height') ?? 0,
           limitGB: limitGB,
+          supplemental: supplemental,
+          supplementPart: split?.number,
         );
         // Some exact, dated releases have neither a quality label nor directory
         // dimensions. They are probe candidates only, never inferred as UHD.
         final exact = matches(path);
-        if (!exact && folderIdentity != null && size >= 1000000000) {
+        if (!exact &&
+            folderIdentity != null &&
+            size >= (supplemental ? 64 << 20 : 1000000000)) {
           final folderMatch = folderIdentity(path);
           if (folderMatch != CloudFolderIdentity.none) {
             info.matchFolder(folderMatch, oneMember: oneMember);
@@ -709,14 +838,22 @@ class CinemaQuarkDrive {
           }
         }
         final identified = exact || info.folderBased;
+        if (supplemental && (!identified || !info.supplementCandidate)) {
+          continue;
+        }
         if (!acceptsSize(size, limitGB: limitGB)) {
-          if (identified && info._resolutionCandidate(tagged: tagged)) {
+          if (identified &&
+              (supplemental || info._resolutionCandidate(tagged: tagged))) {
             sizeSkipped?.call(size);
           }
           continue;
         }
-        final blind = connected && info.canInspectUnlabelled && identified;
-        if (!info.eligible(tagged: tagged) && !blind) {
+        final blind =
+            !supplemental &&
+            connected &&
+            info.canInspectUnlabelled &&
+            identified;
+        if (!supplemental && !info.eligible(tagged: tagged) && !blind) {
           if (width is int &&
               width > 0 &&
               width < 3840 &&
@@ -751,7 +888,9 @@ class CinemaQuarkDrive {
             if (!live()) return;
             info.slow = await _probe(client, initial, info);
             if (!live()) return;
-            if (info.belowUhd) {
+            if (supplemental) {
+              if (!info.verifiedSupplement || info.manualOnly) continue;
+            } else if (info.belowUhd) {
               lower(
                 QuarkFile(path, size, info.video!.width, info.video!.height),
               );
@@ -800,6 +939,18 @@ class CinemaQuarkDrive {
             info.blocked = -1;
           }
         }
+        if (split != null && info.resolve != null) {
+          final other = splitFiles.remove(split.pair);
+          if (other == null) {
+            splitFiles[split.pair] = info;
+            continue;
+          }
+          if (other.supplementPart == info.supplementPart || !live()) continue;
+          found(other.supplementPart == 1 ? other : info);
+          found(other.supplementPart == 2 ? other : info);
+          count += 2;
+          continue;
+        }
         if (!connected || info.resolve != null) count++;
         if (live() &&
             (!blind || info.video != null || info.eligible(tagged: tagged))) {
@@ -820,18 +971,104 @@ class QuarkFile {
     this.width,
     this.height, {
     this.limitGB = CinemaQuarkDrive.defaultLimitGB,
+    this.supplemental = false,
+    this.supplementPart,
   });
   final int limitGB;
+  final bool supplemental;
+  final int? supplementPart;
   final String path;
   final int size, width, height;
   CloudHead? head;
   CinemaVideoMetadata? video;
-  void checkVideo(Uint8List bytes) => video = cinemaVideoMetadata(bytes);
+  void checkVideo(Uint8List bytes) {
+    _rangeChecked = false;
+    video = supplemental
+        ? CinemaQuarkDrive.supplementMetadata(bytes)
+        : cinemaVideoMetadata(bytes);
+  }
   bool get belowUhd =>
       video != null && (video!.width < 3840 || video!.height < 1440);
+  bool _rangeChecked = false;
+  bool get supplementCandidate =>
+      supplemental &&
+      !_manual &&
+      size >= 1 << 20 &&
+      !originalExcludedRelease(path);
+  bool get _supplementTrack =>
+      video != null &&
+      video!.width >= 240 &&
+      video!.width <= 8192 &&
+      video!.height >= 144 &&
+      video!.height <= 4320 &&
+      video!.dvProfile != 5;
+  bool get verifiedSupplement =>
+      supplementCandidate && _rangeChecked && _supplementTrack;
   String get verifiedSize =>
-      video == null || belowUhd ? '' : '${video!.width}×${video!.height}';
+      video == null || (supplemental ? !verifiedSupplement : belowUhd)
+      ? ''
+      : '${video!.width}×${video!.height}';
+
+  /// Require a real, supported video track and a byte range away from the
+  /// prefix. The provider's directory dimensions and a 200 response are not
+  /// enough. This proves random reads, not decoded frames or seek latency.
+  Future<void> verifySupplement(
+    Uint8List prefix,
+    Future<Uint8List> Function(int start, int end) read,
+  ) async {
+    _rangeChecked = false;
+    if (!supplementCandidate ||
+        !CinemaQuarkDrive.acceptsSize(size, limitGB: limitGB) ||
+        !CinemaQuarkDrive.mediaHeader(prefix) &&
+            !CinemaQuarkDrive._supplementHeader(prefix)) {
+      return;
+    }
+    checkVideo(prefix);
+    Future<Uint8List> exact(int start, int end) async {
+      final bytes = await read(start, end);
+      if (bytes.length != end - start) {
+        throw const FormatException('视频分段不完整');
+      }
+      return bytes;
+    }
+
+    // Older MP4 encodes often have a large or trailing moov. Follow declared
+    // top-level box offsets. Never fetch the intervening media to locate it.
+    if (video == null &&
+        ByteData.sublistView(prefix).getUint32(4) == 0x66747970) {
+      var offset = 0, extraReads = 0, mediaEnd = -1;
+      for (var i = 0; i < 24 && offset <= size - 8; i++) {
+        final inPrefix = offset + 16 <= prefix.length;
+        // Only follow a header outside the prefix after a real mdat box.
+        if (!inPrefix && (mediaEnd < 0 || ++extraReads > 2)) break;
+        final header = inPrefix
+            ? prefix
+            : await exact(offset, (offset + (32 << 10)).clamp(offset, size));
+        final at = inPrefix ? offset : 0;
+        final box = cinemaMp4Box(header, at, size - offset);
+        if (box == null) break;
+        if (box.type == 0x6d6f6f76) {
+          if (box.size > 8 << 20) break;
+          final bytes = BytesBuilder(copy: false);
+          final end = (at + box.size).clamp(at, header.length);
+          bytes.add(Uint8List.sublistView(header, at, end));
+          if (bytes.length < box.size) {
+            bytes.add(await exact(offset + bytes.length, offset + box.size));
+          }
+          checkVideo(bytes.takeBytes());
+          break;
+        }
+        offset += box.size;
+        if (box.type == 0x6d646174) mediaEnd = offset;
+      }
+    }
+    if (!_supplementTrack) return;
+    final middle = size ~/ 2;
+    await exact(middle, middle + 4096);
+    _rangeChecked = true;
+  }
   bool get canInspectUnlabelled =>
+      !supplemental &&
       CinemaQuarkDrive.acceptsSize(size, limitGB: limitGB) &&
       width == 0 &&
       height == 0 &&
@@ -850,6 +1087,7 @@ class QuarkFile {
   }
   bool get wide => width >= 3840 && (height == 0 || height >= 1440);
   bool eligible({required bool tagged}) =>
+      !supplemental &&
       CinemaQuarkDrive.acceptsSize(size, limitGB: limitGB) &&
       _resolutionCandidate(tagged: tagged);
   bool _resolutionCandidate({required bool tagged}) {

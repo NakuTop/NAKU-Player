@@ -177,11 +177,32 @@ originalPlaybackTarget(CinemaTitle title, OriginalSelection selection) {
   );
   final anchor = originalCatalogAnchor(chosen, selection.matches);
   if (anchor != null) {
+    final episode = (work.episode ?? 1) - 1;
+    final part = selection.edition.online?.cloud?.supplementPart;
+    if (part != null && episode >= 0 &&
+        episode < anchor.routes.first.episodes.length) {
+      // Two independently seekable files do not share a playback clock.
+      final route = anchor.routes.first;
+      final tag = part == 1 ? '上' : '下';
+      final episodes = route.episodes.toList();
+      final ep = episodes[episode];
+      episodes[episode] = CinemaEpisode(
+        name: '${ep.name}（$tag）',
+        seasonEpisode: ep.seasonEpisode,
+        url: '${ep.url}-part-$part',
+      );
+      return (
+        title: anchor.copyWith(routes: [
+          CinemaRoute(name:'夸克 · $tag',episodes:episodes),
+        ]),
+        source: originalCatalogSource, road: 0, episode: episode,
+      );
+    }
     return (
       title: anchor,
       source: originalCatalogSource,
       road: 0,
-      episode: (work.episode ?? 1) - 1,
+      episode: episode,
     );
   }
   // Some providers have an IMDb identity and no Douban subject. Retain their

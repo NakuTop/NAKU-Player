@@ -5,6 +5,56 @@ import FlutterMacOS
 import Vision
 import Speech
 import AVFoundation
+import Translation
+
+/// Never ask the OS to install language models. A batch is valid only when
+/// every cue has exactly one reply with its original identifier.
+enum NakuCaptionTranslation {
+  enum Failure: Error { case input, unavailable, incomplete }
+
+  private static let english = Locale.Language(identifier: "en")
+  private static let chinese = Locale.Language(identifier: "zh-Hans")
+
+  static func available() async -> Bool {
+    guard #available(macOS 26.0, *) else { return false }
+    return await LanguageAvailability().status(from: english, to: chinese) == .installed
+  }
+
+  static func translate(_ lines: [String]) async throws -> [String] {
+    guard lines.count <= 48 else { throw Failure.input }
+    var remaining = 24 * 1024
+    for line in lines {
+      remaining -= line.utf8.count
+      guard remaining >= 0 else { throw Failure.input }
+    }
+    guard #available(macOS 26.0, *), await available() else {
+      throw Failure.unavailable
+    }
+    var pending = [String: Int]()
+    var requests = [TranslationSession.Request]()
+    for (index, line) in lines.enumerated() {
+      if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+      let id = String(index)
+      pending[id] = index
+      requests.append(.init(sourceText: line, clientIdentifier: id))
+    }
+    guard !requests.isEmpty else { return lines }
+    try Task.checkCancellation()
+    let session = TranslationSession(installedSource: english, target: chinese)
+    let replies = try await session.translations(from: requests)
+    try Task.checkCancellation()
+    var translated = lines
+    for reply in replies {
+      guard let id = reply.clientIdentifier, let index = pending.removeValue(forKey: id),
+            !reply.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw Failure.incomplete
+      }
+      translated[index] = reply.targetText
+    }
+    guard pending.isEmpty else { throw Failure.incomplete }
+    return translated
+  }
+}
 
 /// Works only on decoded media supplied by the player. Never records a microphone
 /// or sends audio, frames or dialogue to a remote service.
@@ -14,6 +64,28 @@ final class NakuSubtitleTools {
   static func register(with messenger: FlutterBinaryMessenger) {
     let channel = FlutterMethodChannel(name: "naku/subtitle-tools", binaryMessenger: messenger)
     channel.setMethodCallHandler { call, result in
+      if call.method == "canTranslateEnglishCaptions" {
+        Task { @MainActor in result(await NakuCaptionTranslation.available()) }
+        return
+      }
+      if call.method == "translateEnglishCaptions" {
+        guard let lines = call.arguments as? [String] else {
+          result(FlutterError(code: "input", message: "字幕内容无效", details: nil))
+          return
+        }
+        Task { @MainActor in
+          do {
+            result(try await NakuCaptionTranslation.translate(lines))
+          } catch NakuCaptionTranslation.Failure.input {
+            result(FlutterError(code: "input", message: "每批字幕最多 48 条、24 KiB", details: nil))
+          } catch NakuCaptionTranslation.Failure.unavailable {
+            result(FlutterError(code: "unavailable", message: "本机未安装可用的英译简中语言包", details: nil))
+          } catch {
+            result(FlutterError(code: "translation", message: "本地字幕翻译未完成", details: nil))
+          }
+        }
+        return
+      }
       if call.method == "cancelRecognition", let id = call.arguments as? String {
         recognitionTasks.removeValue(forKey: id)?.cancel()
         result(nil); return

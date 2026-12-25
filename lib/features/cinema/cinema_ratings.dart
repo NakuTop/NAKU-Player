@@ -2473,6 +2473,10 @@ class CinemaRatingsRepository {
     });
   }
 
+  /// Subject metadata can arrive before ratings and related works.
+  DoubanSubjectDetails? cachedSubjectForPlayback(String id) =>
+      _verifiedSubject(id);
+
   /// Full details and distribution requests are separate from card scoring.
   Future<DoubanSubjectDetails> loadDoubanDetails(
     CinemaTitle title, {
@@ -2612,7 +2616,12 @@ class CinemaRatingsRepository {
       result = DoubanSubjectDetails(
         doubanId: id,
         title: primary.title,
-        year: primary.year,
+        year: primary.year.isNotEmpty ? primary.year
+            : (page?.year.isNotEmpty == true ? page!.year : previous?.year ?? ''),
+        kind: primary.kind.isNotEmpty ? primary.kind
+            : (page?.kind.isNotEmpty == true ? page!.kind : previous?.kind ?? ''),
+        actors: {...primary.actors, ...?page?.actors, ...?previous?.actors}.take(16).toList(),
+        directors: {...primary.directors, ...?page?.directors, ...?previous?.directors}.take(8).toList(),
         originalTitle: primary.originalTitle.isNotEmpty
             ? primary.originalTitle
             : (page?.originalTitle.isNotEmpty == true

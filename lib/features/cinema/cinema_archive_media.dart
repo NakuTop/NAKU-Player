@@ -271,6 +271,7 @@ class CinemaArchiveOrigin implements CinemaRangeOrigin {
   @override
   final int length;
   Uri? _resolved;
+  Uri? get verifiedLocation => _resolved;
   static bool allows(Uri u) =>
       u.scheme == 'https' &&
       u.userInfo.isEmpty &&

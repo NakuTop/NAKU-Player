@@ -153,7 +153,11 @@ class CloudShare {
     'yadi.sk': 'Yandex Disk',
   };
 
-  static CloudShare? parse(OriginalWork work, Map row) {
+  static CloudShare? parse(
+    OriginalWork work,
+    Map row, {
+    bool supplemental = false,
+  }) {
     final link = Uri.tryParse(row['url'].toString().trim());
     if (link == null ||
         link.scheme != 'https' ||
@@ -172,7 +176,28 @@ class CloudShare {
             !RegExp(r'^[\w-]{5,64}$').hasMatch(link.pathSegments[1]))) {
       return null;
     }
-    final hint = cloudFilmHint(work, row, quark: quark);
+    if (supplemental) {
+      if (!quark || work.show != null) return null;
+      final note = (row['note'] ?? '').toString().trim().split('\n').first;
+      if (note.length > 500) return null;
+      final name = cloudSupplementalIdentity(note);
+      if (RegExp(
+        r'(?<![a-z])(?:pdf|epub|mobi|cbz|cbr)(?![a-z])|漫画合集|漫畫合集|有声书',
+        caseSensitive: false,
+      ).hasMatch(name)) {
+        return null;
+      }
+      final year = row['year']?.toString();
+      final datedTitle =
+          !work.series &&
+          year != null &&
+          work.years.contains(year) &&
+          work.keys.contains(originalNameKey(name));
+      row = {...row, 'note': datedTitle ? '$name ($year)' : name};
+    }
+    final hint =
+        cloudFilmHint(work, row, quark: quark) ??
+        (supplemental ? cloudSupplementalHint(work, row) : null);
     if (hint == null) return null;
     final code = (row['password'] ?? '').toString().trim();
     return CloudShare(
@@ -330,6 +355,7 @@ class CinemaCloudIndex {
   final bool quarkOnly;
   final CinemaPanSearch worker;
   final _hints = CloudDirectoryHints();
+  final _supplementalHints = CloudDirectoryHints();
   final CloudSeasonLibrary? _library;
   static final instance = CinemaCloudIndex.quark(null, const CinemaPanSearch(),
       Platform.isMacOS ? CloudSeasonLibrary(CloudSeasonLibrary.localFile) : null);
@@ -344,6 +370,7 @@ class CinemaCloudIndex {
   }
   void configure(CinemaCloudConfig value) {
     _hints.clear();
+    _supplementalHints.clear();
     if (!value.quark) unawaited(_library?.clear());
     _config = value;
     revision++;
@@ -357,13 +384,17 @@ class CinemaCloudIndex {
     void Function()? updated,
     void Function(String)? unavailable,
     bool explicit = false,
+    bool supplemental = false,
   }) async {
     final generation = revision;
     final stored = await configuration;
     if (generation != revision) return;
     // Preserve prior settings on disk. The Mac app never dispatches requests
     // to a previously configured endpoint or to another drive.
-    final config = quarkOnly
+    if (supplemental && (!stored.quark || work.show != null)) return;
+    final hints = supplemental ? _supplementalHints : _hints;
+    final library = supplemental ? null : _library;
+    final config = quarkOnly || supplemental
         ? CinemaCloudConfig(
             bundled: stored.bundled,
             quark: stored.quark,
@@ -373,9 +404,10 @@ class CinemaCloudIndex {
     final optedIn = config.pan == null && (explicit || config.bundled);
     final builtin = optedIn && worker.available;
     // Local Quark leads still need fresh inspection if PanSou is unavailable.
-    final useDirectory = builtin || (optedIn && config.quark && _library != null);
+    final useDirectory =
+        builtin || (optedIn && config.quark && library != null);
     if ((!useDirectory && !config.enabled) || !current()) return;
-    final names = cloudQueryNames(work);
+    final names = cloudQueryNames(work, supplemental: supplemental);
     if (names.isEmpty) return;
     final client = cloudClient();
     final limitGB = config.quarkLimitGB;
@@ -404,11 +436,19 @@ class CinemaCloudIndex {
       if (!live() ||
           size <= 0 ||
           seen.length >= 24 ||
-          (!(service == CinemaQuarkDrive.service && inspectedFile?.folderBased == true) &&
+          (supplemental &&
+              (inspectedFile == null ||
+                  !inspectedFile.supplemental ||
+                  !inspectedFile.verifiedSupplement ||
+                  inspectedFile.manualOnly)) ||
+          (!(service == CinemaQuarkDrive.service &&
+                  inspectedFile?.folderBased == true) &&
               !matches(
                 localWork ?? work,
-                path,
+                supplemental ? inspectedFile!.path : path,
                 tagged4K: service == CinemaQuarkDrive.service,
+                supplemental: supplemental,
+                listingTitle: directory?.title ?? '',
               ))) {
         return;
       }
@@ -437,6 +477,8 @@ class CinemaCloudIndex {
               segmented: service == CinemaQuarkDrive.service && label == '夸克',
               selectionLimitGB:
                   service == CinemaQuarkDrive.service ? selectionLimitGB : null,
+              supplemental: supplemental,
+              supplementPart: inspectedFile?.supplementPart,
               verifiedSize: inspectedFile?.verifiedSize ?? '',
               manualOnly: inspectedFile?.manualOnly ?? false,
               slowAt: inspectedFile?.slow == true ? DateTime.now() : null,
@@ -482,9 +524,10 @@ class CinemaCloudIndex {
           hit.link,
           hit.code,
           connected: config.quark,
+          supplemental: supplemental,
           requestedWork: hit.localWork ?? work,
           listingTitle: hit.title,
-          seasonEpisodes: work.series && work.show == null
+          seasonEpisodes: !supplemental && work.series && work.show == null
               ? (episodes) { if (live()) hit.seasonEpisodes.addAll(episodes); } : null,
           limitGB: limitGB,
           sizeSkipped: (bytes) {
@@ -498,15 +541,22 @@ class CinemaCloudIndex {
           markReadable: (digest, size) =>
               readable.update((digest, size), (n) => n + 1, ifAbsent: () => 1),
           live: live,
-          matches: (path) =>
-              matches(hit.localWork ?? work, path, tagged4K: true),
+          matches: (path) => matches(
+            hit.localWork ?? work,
+            path,
+            tagged4K: true,
+            supplemental: supplemental,
+            listingTitle: hit.title,
+          ),
           listedEpisode: work.series && work.show == null
               ? (path, siblings) => cloudListedEpisode(
                   hit.localWork ?? work, path, listing: hit.title, siblings: siblings,
                 )
               : null,
           folderIdentity: (path) => cloudFolderIdentity(
-            hit.localWork ?? work, path, listing: hit.title,
+            hit.localWork ?? work,
+            supplemental ? cloudSupplementalIdentity(path) : path,
+            listing: hit.title,
           ),
           plausible: (path) =>
               !work.series &&
@@ -549,8 +599,8 @@ class CinemaCloudIndex {
               if (!file.manualOnly && !file.slow && file.verifiedSize.isNotEmpty) responsive++;
               if (useDirectory && config.quark) {
                 final now=DateTime.now();
-                _hints.remember(work, hit, now);
-                unawaited(_library?.remember(work,hit,now));
+                hints.remember(work, hit, now);
+                unawaited(library?.remember(work, hit, now));
               }
               media(
                 '夸克',
@@ -565,7 +615,12 @@ class CinemaCloudIndex {
             }
           },
         );
-      } on Exception {
+      } on Exception catch (error) {
+        if (supplemental &&
+            error is QuarkRequestError &&
+            (error.code == 401 || error.code == 31001)) {
+          loginExpired = true;
+        }
         hit.failed = true;
         if (live() && reported.add('夸克')) unavailable?.call('夸克');
       } finally {
@@ -579,6 +634,7 @@ class CinemaCloudIndex {
           (work.series && work.show == null && cloudSeasonDirectory(hit.localWork ?? work,hit.title) ? 60 : 0);
       pending.sort((a, b) => priority(b).compareTo(priority(a)));
       while (live() &&
+          (!supplemental || !loginExpired && responsive < 2) &&
           inspecting.length < 3 &&
           pending.isNotEmpty &&
           inspected < (config.quark && responsive < 2 ? 24 : 12)) {
@@ -600,7 +656,7 @@ class CinemaCloudIndex {
       for (final result in groups.values.whereType<List>()) {
         for (final row in result.whereType<Map>().take(128)) {
           if (!live() || shares.length >= 128) break;
-          final hit = CloudShare.parse(work, row);
+          final hit = CloudShare.parse(work, row, supplemental: supplemental);
           if (hit == null) continue;
           final isQuark = hit.link.host == 'pan.quark.cn';
           if (!isQuark && (quarkOnly || nonQuark >= 20)) continue;
@@ -634,11 +690,10 @@ class CinemaCloudIndex {
       if (useDirectory) {
         if (config.quark && live()) {
           final now = DateTime.now();
-          final library = _library;
           final saved = library == null ? const <CloudShare>[] :
               await library.recall(work,now).timeout(const Duration(milliseconds:180),onTimeout:()=> <CloudShare>[]);
           if (!live()) return;
-          for (final hit in [...saved, ..._hints.recall(work, now)]) {
+          for (final hit in [...saved, ...hints.recall(work, now)]) {
             if (!shares.add(
               _hash('${hit.link.host}/${hit.link.pathSegments[1]}'),
             )) {
@@ -673,10 +728,22 @@ class CinemaCloudIndex {
       // Keep the existing share IDs, so the same grant is never requested twice.
       // "builtin" already checks explicit intent or the user's opt-in to
       // search automatically on opening details.
-      if (live() && builtin && quarkOnly && config.quark &&
-          !loginExpired && seen.isEmpty && inspected < 24 &&
-          (shares.isNotEmpty || reported.contains('PanSou'))) {
-        await attempt('PanSou', () => worker.search(cloudRetryNames(work,names), consume, live));
+      if (live() &&
+          builtin &&
+          (quarkOnly || supplemental) &&
+          config.quark &&
+          !loginExpired &&
+          seen.isEmpty &&
+          inspected < 24 &&
+          (supplemental || shares.isNotEmpty || reported.contains('PanSou'))) {
+        await attempt(
+          'PanSou',
+          () => worker.search(
+            cloudRetryNames(work, names, supplemental: supplemental),
+            consume,
+            live,
+          ),
+        );
         await drain();
       }
     }
@@ -804,7 +871,41 @@ class CinemaCloudIndex {
     return work.keys.any((name) => key.contains(name));
   }
 
-  static bool matches(OriginalWork work, String path, {bool tagged4K = false}) {
+  static bool matches(
+    OriginalWork work,
+    String path, {
+    bool tagged4K = false,
+    bool supplemental = false,
+    String listingTitle = '',
+  }) {
+    if (supplemental) {
+      if (work.show != null || !cloudSupplementalFeature(work, path)) {
+        return false;
+      }
+      path = cloudSupplementalIdentity(path);
+      if (cloudYearFirstFilm(work, path.split('/').last)) return true;
+      if (work.series && cloudSupplementalPack(work, path, listingTitle)) {
+        return true;
+      }
+      if (cloudSupplementPart(path.split('/').last) != null) return false;
+      final members = path.split('/').where((part) => part.isNotEmpty).toList();
+      if (!work.series &&
+          listingTitle.isNotEmpty &&
+          (members.length == 1 ||
+              members.length == 2 &&
+                  work.keys.contains(originalNameKey(members.first))) &&
+          cloudScopedFilm(
+            work,
+            '${cloudSupplementalIdentity(listingTitle)}/${members.last}',
+            tagged: true,
+            supplemental: true,
+          )) {
+        return true;
+      }
+      // Only the work identity is established here. Playback requires
+      // a second, independent media inspection and a nonzero Range read.
+      tagged4K = true;
+    }
     final parts = path.split('/');
     final file = parts.last;
     // A UHD share or parent directory is a discovery hint only. A child
@@ -812,10 +913,11 @@ class CinemaCloudIndex {
     final parents = parts.take(parts.length - 1);
     if (parents.any(originalExcludedRelease)) return false;
     final tagged = tagged4K || parents.any(originalQualityLabel);
-    if (!RegExp(
-      r'\.(?:mkv|mp4|mov|m4v)$',
-      caseSensitive: false,
-    ).hasMatch(file)) {
+    if (!supplemental &&
+        !RegExp(
+          r'\.(?:mkv|mp4|mov|m4v)$',
+          caseSensitive: false,
+        ).hasMatch(file)) {
       return false;
     }
     if (work.matchRelease(file, tagged4K: tagged) == false) return true;
@@ -834,7 +936,12 @@ class CinemaCloudIndex {
         ).hasMatch(file)) {
       return work.matchRelease('$parent $file', tagged4K: tagged) == false;
     }
-    return cloudScopedFilm(work, path, tagged: tagged);
+    return cloudScopedFilm(
+      work,
+      path,
+      tagged: tagged,
+      supplemental: supplemental,
+    );
   }
 
   Future<void> _dav(
