@@ -3,6 +3,8 @@ import FlutterMacOS
 import window_manager
 import CFNetwork
 import SystemConfiguration
+import Network
+import IOKit.ps
 import CryptoKit
 import Sparkle
 import Security
@@ -442,10 +444,16 @@ class MainFlutterWindow: NakuFullscreenWindow {
   private var miniDiscovery: NakuMiniDiscovery?
   private var desktopControls: NakuDesktopWindowController?
   private var cinemaStartupSound: NakuCinemaStartupSound?
+  private var routeStore: SCDynamicStore?
+  private let routePath = NWPathMonitor()
+  private var powerSource: CFRunLoopSource?
   private var playbackPowerObservers: [NSObjectProtocol] = []
 
   deinit {
     miniDiscovery?.stop()
+    if let store = routeStore { SCDynamicStoreSetDispatchQueue(store, nil) }
+    if let source = powerSource { CFRunLoopSourceInvalidate(source) }
+    routePath.cancel()
     for token in playbackPowerObservers { NotificationCenter.default.removeObserver(token) }
     cinemaStartupSound?.stop()
     if let activity = downloadActivity { ProcessInfo.processInfo.endActivity(activity) }
@@ -469,18 +477,33 @@ class MainFlutterWindow: NakuFullscreenWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
     let playbackPowerChannel = FlutterMethodChannel(name: "naku/playback-power",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
-    let readPower: () -> [String: Bool] = {
+    let pathMonitor = routePath
+    let readPower: () -> [String: Bool] = { [weak pathMonitor] in
       let info = ProcessInfo.processInfo
       let thermal = info.thermalState
-      return ["lowPowerMode": info.isLowPowerModeEnabled,
+      let battery = IOPSGetProvidingPowerSourceType(nil)?.takeUnretainedValue() as String?
+      let path = pathMonitor?.currentPath
+      return ["onBattery": battery == "Battery Power",
+              "metered": path?.isExpensive == true || path?.isConstrained == true,
+              "lowPowerMode": info.isLowPowerModeEnabled,
               "thermalPressure": thermal == .serious || thermal == .critical]
     }
     playbackPowerChannel.setMethodCallHandler { call, result in
-      if call.method == "state" {
+      if call.method == "reserveSpace" {
+        DispatchQueue.global(qos: .utility).async {
+          let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSTemporaryDirectory())
+          let bytes = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value ?? -1
+          DispatchQueue.main.async { result(bytes) }
+        }
+      } else if call.method == "state" {
         result(readPower())
       } else { result(FlutterMethodNotImplemented) }
     }
-    let powerEvents: [Notification.Name] = [
+    powerSource = IOPSNotificationCreateRunLoopSource({ _ in
+      NotificationCenter.default.post(name: Notification.Name("NAKU.PowerSource"), object: nil)
+    }, nil)?.takeRetainedValue()
+    if let source = powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
+    let powerEvents: [Notification.Name] = [Notification.Name("NAKU.PowerSource"),
       .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification
     ]
     playbackPowerObservers = powerEvents.map { name in
@@ -692,44 +715,70 @@ class MainFlutterWindow: NakuFullscreenWindow {
     let networkChannel = FlutterMethodChannel(
       name: "yingchuan/network",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
+    // Subscribe to changes, including VPN, proxy and DNS changes that keep
+    // the same Wi-Fi interface. Only re-read the full snapshot on demand.
+    let patterns = ["State:/Network/Global/IPv[46]", "State:/Network/Global/DNS",
+                    "State:/Network/Service/.*/IPv[46]", "State:/Network/Service/.*/DHCP"]
+    let routeChanged = Notification.Name("NAKU.RouteChanged")
+    let center = NotificationCenter.default
+    playbackPowerObservers.append(center.addObserver(forName: routeChanged, object: nil, queue: .main) { _ in
+      networkChannel.invokeMethod("changed", arguments: nil)
+    })
+    if let store = SCDynamicStoreCreate(nil, "NAKU.NetworkEvents" as CFString, { _, _, _ in
+      NotificationCenter.default.post(name: Notification.Name("NAKU.RouteChanged"), object: nil)
+    }, nil), SCDynamicStoreSetNotificationKeys(store, nil,
+      (patterns + ["State:/Network/Global/Proxies", "Setup:/Network/.*/Proxies"]) as CFArray),
+      SCDynamicStoreSetDispatchQueue(store, DispatchQueue.main) {
+      routeStore = store
+    }
+    pathMonitor.pathUpdateHandler = { [weak pathMonitor] _ in
+      guard pathMonitor != nil else { return }
+      playbackPowerChannel.invokeMethod("changed", arguments: readPower())
+      networkChannel.invokeMethod("changed", arguments: nil)
+    }
+    pathMonitor.start(queue: .main)
+    let eventsAvailable = routeStore != nil
+    let routeQueue = DispatchQueue(label: "NAKU.NetworkSnapshot", qos: .utility)
     networkChannel.setMethodCallHandler { call, result in
+      if call.method == "eventsAvailable" { result(eventsAvailable); return }
       guard call.method == "systemProxy" else {
         result(FlutterMethodNotImplemented)
         return
       }
-      let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
-      let keys = ["HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort",
-                  "ExceptionsList", "ExcludeSimpleHostnames", "ProxyAutoConfigEnable"]
-      var snapshot: [String: Any] = [:]
-      for key in keys { if let value = settings[key] { snapshot[key] = value } }
-      // Include a local-only network signature even when a hotel's HTTP proxy
-      // configuration is identical to the home network. No Wi-Fi location
-      // permission, network name, or address is sent to a remote service.
-      if let store = SCDynamicStoreCreate(nil, "NAKU.RouteIdentity" as CFString, nil, nil) {
-        let patterns = ["State:/Network/Global/IPv[46]", "State:/Network/Global/DNS",
-                        "State:/Network/Service/.*/IPv[46]", "State:/Network/Service/.*/DHCP"]
-        var state: [String: Any] = [:]
-        func jsonValue(_ value: Any) -> Any {
-          if let data = value as? Data { return data.base64EncodedString() }
-          if let date = value as? Date { return date.timeIntervalSince1970 }
-          if let values = value as? [String: Any] { return values.mapValues { jsonValue($0) } }
-          if let values = value as? [Any] { return values.map { jsonValue($0) } }
-          if value is String || value is NSNumber { return value }
-          return String(describing: value)
-        }
-        for pattern in patterns {
-          let keys = SCDynamicStoreCopyKeyList(store, pattern as CFString) as? [String] ?? []
-          for key in keys {
-            if let value = SCDynamicStoreCopyValue(store, key as CFString) {
-              state[key] = jsonValue(value)
+      routeQueue.async {
+        let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+        let keys = ["HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort",
+                    "ExceptionsList", "ExcludeSimpleHostnames", "ProxyAutoConfigEnable"]
+        var snapshot: [String: Any] = [:]
+        for key in keys { if let value = settings[key] { snapshot[key] = value } }
+        // Include a local-only network signature even when a hotel's HTTP proxy
+        // configuration is identical to the home network. No Wi-Fi location
+        // permission, network name, or address is sent to a remote service.
+        if let store = SCDynamicStoreCreate(nil, "NAKU.RouteIdentity" as CFString, nil, nil) {
+          var state: [String: Any] = [:]
+          func jsonValue(_ value: Any) -> Any {
+            if let data = value as? Data { return data.base64EncodedString() }
+            if let date = value as? Date { return date.timeIntervalSince1970 }
+            if let values = value as? [String: Any] { return values.mapValues { jsonValue($0) } }
+            if let values = value as? [Any] { return values.map { jsonValue($0) } }
+            if value is String || value is NSNumber { return value }
+            return String(describing: value)
+          }
+          for pattern in patterns {
+            let keys = SCDynamicStoreCopyKeyList(store, pattern as CFString) as? [String] ?? []
+            for key in keys {
+              if let value = SCDynamicStoreCopyValue(store, key as CFString) {
+                state[key] = jsonValue(value)
+              }
             }
           }
+          if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
+            snapshot["NAKUNetworkSignature"] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+          }
         }
-        if let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
-          snapshot["NAKUNetworkSignature"] = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        }
+        let value = snapshot
+        DispatchQueue.main.async { result(value) }
       }
-      result(snapshot)
     }
 
     let downloadPowerChannel = FlutterMethodChannel(

@@ -13,6 +13,16 @@ class MacOSPlaybackPower extends ChangeNotifier {
   final bool supported;
   bool lowPowerMode = false, _disposed = false;
   bool thermalPressure = false;
+  bool onBattery = false, metered = false;
+  Future<int> reserveSpace() async {
+    if (!supported || _disposed) return -1;
+    try {
+      return await _channel.invokeMethod<int>('reserveSpace') ?? -1;
+    } on Exception {
+      return -1;
+    }
+  }
+
   int _revision = 0;
   Future<void>? _initializing;
 
@@ -40,7 +50,16 @@ class MacOSPlaybackPower extends ChangeNotifier {
     if (_disposed || value is! Map || value['lowPowerMode'] is! bool) return;
     final next = value['lowPowerMode'] as bool;
     final hot = value['thermalPressure'] == true;
-    if (next == lowPowerMode && hot == thermalPressure) return;
+    final battery = value['onBattery'] == true;
+    final limited = value['metered'] == true;
+    if (next == lowPowerMode &&
+        hot == thermalPressure &&
+        battery == onBattery &&
+        limited == metered) {
+      return;
+    }
+    onBattery = battery;
+    metered = limited;
     thermalPressure = hot;
     lowPowerMode = next;
     notifyListeners();

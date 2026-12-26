@@ -24,6 +24,8 @@ func picture(_ text: String) -> Data {
   return bitmap.representation(using: .png, properties: [:])!
 }
 check(try NakuSubtitleTools.hasChineseCaption(picture("这是自写的中文字幕")), "Chinese picture subtitles detected")
+check(try !NakuSubtitleTools.hasChineseCaption(picture("高清")), "a short watermark is not dialogue")
+check(try !NakuSubtitleTools.hasChineseCaption(picture("A long English caption")), "English is not Chinese")
 check(try !NakuSubtitleTools.hasChineseCaption(picture("")), "blank image has no subtitles")
 var metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileURLWithPath: args[2]))) as! [String: Any]
 metadata["speech"] = [UInt8](speech)

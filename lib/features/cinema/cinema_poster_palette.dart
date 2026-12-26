@@ -1,4 +1,8 @@
 import 'dart:ui' as ui;
+import 'dart:typed_data';
+import 'dart:math' as math;
+import 'package:flutter/foundation.dart'
+    show compute, defaultTargetPlatform, TargetPlatform, listEquals;
 
 import 'package:flutter/painting.dart';
 
@@ -40,46 +44,64 @@ Future<List<Color>> cinemaPosterPalette(ui.Image image) async {
       format: ui.ImageByteFormat.rawRgba,
     );
     if (pixels == null) return const [];
-    final sums = List.generate(3, (_) => List<double>.filled(4, 0));
-    for (var y = 0; y < height; y++) {
-      for (var x = 0; x < width; x++) {
-        final offset = (y * width + x) * 4;
-        if (pixels.getUint8(offset + 3) < 128) continue;
-        final rgb = [
-          for (var c = 0; c < 3; c++) pixels.getUint8(offset + c) / 255,
-        ];
-        final high = rgb.reduce((a, b) => a > b ? a : b);
-        final low = rgb.reduce((a, b) => a < b ? a : b);
-        // Ignore letterboxes and bright neutral lettering, retaining neutral
-        // tones in the actual composition rather than inventing accent colors.
-        if (high < .08 || (low > .92 && high - low < .08)) continue;
-        final weight = .25 + (high - low) * .75;
-        final bucket = sums[x ~/ 12];
-        for (var c = 0; c < 3; c++) {
-          bucket[c] += rgb[c] * weight;
-        }
-        bucket[3] += weight;
-      }
+    final bytes = Uint8List.view(
+      pixels.buffer,
+      pixels.offsetInBytes,
+      pixels.lengthInBytes,
+    );
+    if (defaultTargetPlatform != TargetPlatform.macOS) return _sample(bytes);
+    // Coalesce repeated sampling of the same artwork without retaining the
+    // decoded poster. Only thumbnail bytes travel to the worker isolate.
+    for (final entry in _recent.entries) {
+      if (listEquals(entry.key, bytes)) return await entry.value;
     }
-    final valid = sums.where((sum) => sum[3] > 0).toList();
-    if (valid.isEmpty) return const [];
-    return List.unmodifiable([
-      for (final sum in sums)
-        Color.from(
-          alpha: 1,
-          red: (sum[3] == 0 ? valid.first[0] / valid.first[3] : sum[0] / sum[3])
-              .clamp(0.0, 1.0),
-          green:
-              (sum[3] == 0 ? valid.first[1] / valid.first[3] : sum[1] / sum[3])
-                  .clamp(0.0, 1.0),
-          blue:
-              (sum[3] == 0 ? valid.first[2] / valid.first[3] : sum[2] / sum[3])
-                  .clamp(0.0, 1.0),
-        ),
-    ]);
+    if (_recent.length >= 8) _recent.remove(_recent.keys.first);
+    final sample = compute(_sample, bytes, debugLabel: 'NAKU poster colors');
+    _recent[bytes] = sample;
+    try {
+      return await sample;
+    } catch (_) {
+      _recent.remove(bytes);
+      return _sample(bytes);
+    }
   } finally {
     thumbnail?.dispose();
     picture?.dispose();
     source.dispose();
   }
+}
+
+final _recent = <Uint8List, Future<List<Color>>>{};
+
+List<Color> _sample(Uint8List pixels) {
+  final sums = List.generate(3, (_) => List<double>.filled(4, 0));
+  for (int offset = 0; offset + 3 < pixels.length; offset += 4) {
+    if (pixels[offset + 3] < 128) continue;
+    final r = pixels[offset] / 255,
+        g = pixels[offset + 1] / 255,
+        b = pixels[offset + 2] / 255;
+    final high = math.max(r, math.max(g, b));
+    final low = math.min(r, math.min(g, b));
+    if (high < .08 || (low > .92 && high - low < .08)) continue;
+    final weight = .25 + (high - low) * .75;
+    final bucket = sums[offset ~/ 4 % 36 ~/ 12];
+    bucket[0] += r * weight;
+    bucket[1] += g * weight;
+    bucket[2] += b * weight;
+    bucket[3] += weight;
+  }
+  final valid = sums.where((sum) => sum[3] > 0).toList();
+  if (valid.isEmpty) return const [];
+  return List.unmodifiable([
+    for (final sum in sums)
+      Color.from(
+        alpha: 1,
+        red: (sum[3] == 0 ? valid.first[0] / valid.first[3] : sum[0] / sum[3])
+            .clamp(0.0, 1.0),
+        green: (sum[3] == 0 ? valid.first[1] / valid.first[3] : sum[1] / sum[3])
+            .clamp(0.0, 1.0),
+        blue: (sum[3] == 0 ? valid.first[2] / valid.first[3] : sum[2] / sum[3])
+            .clamp(0.0, 1.0),
+      ),
+  ]);
 }

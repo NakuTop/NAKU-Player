@@ -1,3 +1,5 @@
+import 'dart:isolate';
+import 'cinema_cloud_read_hints.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -170,7 +172,9 @@ class CinemaQuarkDrive {
     if (res.statusCode == 502 || res.statusCode == 504) {
       throw QuarkRequestError(res.statusCode);
     }
-    final body = jsonDecode(utf8.decode(bytes));
+    final body = bytes.length >= 64 << 10
+        ? await _parseDirectory(Uint8List.fromList(bytes))
+        : jsonDecode(utf8.decode(bytes));
     if (res.statusCode != 200 || body is! Map || body['code'] != 0) {
       throw QuarkRequestError(
         body is Map && body['code'] is int
@@ -692,6 +696,11 @@ class CinemaQuarkDrive {
     final queue = <({String key, String path, int page})>[
       (key: '0', path: '', page: 1),
     ];
+    // Only reorder folders reached via a fresh parent listing. Never reuse
+    // old path metadata, an expired token or the previous episode's grant.
+    final scopeKey = jsonEncode([id,season,supplemental,requestedWork?.imdbId,
+      requestedWork?.doubanId, requestedWork?.keys.toList()?..sort()]);
+    final preferred = CloudReadHints.instance.lookupDirectory(scopeKey,DateTime.now());
     final suspects = <QuarkFile>[];
     final fileIds = <String>{};
     final reportedEpisodes = <int>{};
@@ -702,7 +711,9 @@ class CinemaQuarkDrive {
         visited.length < 12 &&
         count < 3 &&
         attempts < 6) {
-      final folder = queue.removeAt(0);
+      final preferredIndex = preferred == null ? -1 : queue.indexWhere(
+          (entry) => entry.key == preferred.folder && entry.page <= preferred.page);
+      final folder = queue.removeAt(preferredIndex < 0 ? 0 : preferredIndex);
       if (!visited.add('${folder.key}/${folder.page}')) continue;
       final rows = await _list(
         client,
@@ -939,6 +950,9 @@ class CinemaQuarkDrive {
             info.blocked = -1;
           }
         }
+        if (live() && info.resolve != null && info.video != null && split == null) {
+          CloudReadHints.instance.rememberDirectory(scopeKey,folder.key,folder.page,DateTime.now());
+        }
         if (split != null && info.resolve != null) {
           final other = splitFiles.remove(split.pair);
           if (other == null) {
@@ -1107,4 +1121,9 @@ class QuarkFile {
           null => resolve == null ? '需读取授权' : '',
           _ => '暂不可读取',
         };
+}
+
+Future<Object?> _parseDirectory(Uint8List bytes) {
+  final transfer = TransferableTypedData.fromList([bytes]);
+  return Isolate.run(() => jsonDecode(utf8.decode(transfer.materialize().asUint8List())));
 }

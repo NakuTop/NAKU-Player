@@ -1,0 +1,323 @@
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_read_hints.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_prefetch.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
+import 'package:kazumi/features/cinema/cinema_mac_playback.dart';
+import 'package:kazumi/features/cinema/cinema_original_stream_view.dart';
+import 'package:kazumi/features/cinema/cinema_rolling_reserve.dart';
+
+const mib = 1 << 20;
+
+void main() {
+  test('disk target observes media, global and power budgets', () {
+    int target({
+      int used = 0,
+      bool metered = false,
+      bool hot = false,
+      bool battery = false,
+      bool economy = true,
+      bool paused = false,
+      bool private = false,
+      bool weak = false,
+      double rate = 1,
+    }) => MacPlaybackBudget.reserve(
+      quota: 2048 * mib,
+      occupied: used,
+      enabled: !private,
+      mbps: 20,
+      metered: metered,
+      constrained: hot,
+      battery: battery,
+      paused: paused,
+      hidden: false,
+      economy: economy,
+      preferredSeconds: 300,
+      atRisk: weak,
+      rate: rate,
+    );
+    expect(target(), inInclusiveRange(710 * mib, 716 * mib));
+    expect(target(used: 2016 * mib), 30 * mib);
+    expect(target(used: 2049 * mib), 0);
+    expect(target(metered: true), 0);
+    expect(target(hot: true), 0);
+    expect(target(private: true), 0);
+    expect(target(paused: true, battery: true), 0);
+    expect(
+      target(paused: true, battery: true, economy: false),
+      lessThan(144 * mib),
+    );
+    expect(target(paused: true, economy: false), greaterThan(target()));
+    expect(target(weak: true), greaterThan(target()));
+    expect(target(weak: true, rate: 3), 1536 * mib);
+  });
+  test('warm standbys only protect an active, automatic at-risk original', () {
+    bool warm({
+      bool pinned = false,
+      bool metered = false,
+      bool constrained = false,
+      bool buffering = false,
+      bool playing = true,
+      bool risk = true,
+      int ahead = 1,
+    }) => MacPlaybackBudget.mayPrepare(
+      pinned: pinned,
+      metered: metered,
+      constrained: constrained,
+      buffering: buffering,
+      playing: playing,
+      atRisk: risk,
+      localSeconds: ahead,
+    );
+    expect(warm(), isTrue);
+    expect([
+      warm(pinned: true),
+      warm(metered: true),
+      warm(constrained: true),
+      warm(buffering: true),
+      warm(playing: false),
+      warm(risk: false),
+      warm(ahead: 4),
+    ], everyElement(isFalse));
+  });
+  test('memory pressure favors decoder, quality restores conservatively', () {
+    final normal = MacPlaybackBudget.visuals(
+      limited: false,
+      original: false,
+      playerBytes: 32 * mib,
+    );
+    final big = MacPlaybackBudget.visuals(
+      limited: false,
+      original: true,
+      playerBytes: 32 * mib,
+    );
+    final limited = MacPlaybackBudget.visuals(
+      limited: true,
+      original: true,
+      playerBytes: 32 * mib,
+    );
+    expect(big.images, lessThan(normal.images));
+    expect(limited.frames, lessThan(big.frames));
+    final controller = MacVideoLoad();
+    bool sample(
+      int t, {
+      bool hot = false,
+      bool stable = true,
+      bool cpu = false,
+      bool lost = false,
+    }) => controller.update(
+      now: Duration(seconds: t),
+      hot: hot,
+      stable: stable,
+      softwareUhd: cpu,
+      overloaded: lost,
+    );
+    expect(sample(0, hot: true), isTrue);
+    expect(sample(1), isFalse);
+    expect(sample(12, stable: false), isFalse);
+    expect(sample(13), isFalse);
+    expect(sample(24), isFalse);
+    expect(sample(25), isTrue);
+    expect(controller.light, isFalse);
+    expect(sample(26, lost: true), isTrue);
+    expect(sample(27, cpu: true), isFalse);
+    expect(controller.light, isTrue);
+  });
+  test(
+    'metadata reuse requires exact identity and bounds, cleared sessions stay clear',
+    () async {
+      final cache = CloudReadHints();
+      final now = DateTime.utc(2026);
+      int calls = 0;
+      Future<Uint8List> read(int a, int b) async {
+        calls++;
+        return Uint8List(b - a)..[0] = 9;
+      }
+
+      final d = await cache.readIndex('A', 10, 22, read, now);
+      d[0] = 5;
+      expect((await cache.readIndex('A', 10, 22, read, now)).first, 9);
+      expect(calls, 1);
+      await cache.readIndex('A', 11, 22, read, now);
+      await cache.readIndex('B', 10, 22, read, now);
+      await cache.readIndex('A', 10, 22, read, now.add(Duration(minutes: 11)));
+      for (int i = 0; i < 2; i++) {
+        await cache.readIndex(null, 10, 22, read, now);
+      }
+      expect(calls, 6);
+      for (int i = 0; i < 6; i++) {
+        await cache.readIndex('B$i', 2, 2 + 2 * mib, read, now);
+      }
+      expect(cache.bytes, lessThanOrEqualTo(8 * mib));
+      cache.rememberDirectory('season1', 'sub', 2, now);
+      expect(cache.lookupDirectory('season2', now), isNull);
+      expect(cache.lookupDirectory('season1', now)?.page, 2);
+      expect(
+        cache.lookupDirectory('season1', now.add(Duration(minutes: 16))),
+        isNull,
+      );
+      final pending = cache.readIndex('P', 2, 37, read, now);
+      cache.clear();
+      await pending;
+      expect(cache.bytes, 0);
+      expect(cache.lookupDirectory('season1', now), isNull);
+    },
+  );
+  test(
+    'rolling slots rotate without aliasing and respect the disk floor',
+    () async {
+      final low = CinemaRollingReserve(() async => 2 << 30, 16, 32);
+      expect(await low.store(Object(), Uint8List(16)), isNull);
+      await low.close();
+      final disk = CinemaRollingReserve(() async => 4 << 30, 16, 32);
+      addTearDown(disk.close);
+      final a = Object(), b = Object(), c = Object();
+      final first = await disk.store(a, Uint8List(16));
+      final second = await disk.store(b, Uint8List(16)..[0] = 31);
+      expect(disk.full, isTrue);
+      disk.release(first!, a);
+      final next = await disk.store(c, Uint8List(16)..[0] = 99);
+      expect(next, first);
+      await expectLater(disk.load(first, a), throwsA(isA<HttpException>()));
+      expect((await disk.load(next!, c)).first, 99);
+      disk.resize(0);
+      expect(disk.enabled, isFalse);
+      expect((await disk.load(second!, b)).first, 31);
+      await disk.close();
+      expect(CinemaRollingReserve.allocatedBytes, 0);
+    },
+  );
+  test(
+    'fast cloud transfer grows only after confirming the leading bytes',
+    () async {
+      final lengths = <int>[];
+      const total = 20 * mib;
+      final reader = CinemaCloudPrefetch(
+        fetch: (a, b) async* {
+          lengths.add(b - a);
+          yield Uint8List(b - a);
+        },
+        horizon: () => total,
+        cancelled: () => false,
+        playing: () => true,
+        mediaRead: true,
+        targetBytesPerSecond: mib,
+        adaptiveLead: true,
+      );
+      expect(
+        await reader.read(0, total).fold<int>(0, (n, b) => n + b.length),
+        total,
+      );
+      expect(lengths.first, 32 << 10);
+      expect(lengths.take(32).reduce(max), lessThanOrEqualTo(64 << 10));
+      expect(lengths.reduce(max), 256 << 10);
+      expect(lengths.length, lessThan(total ~/ (64 << 10)));
+    },
+  );
+  test(
+    'paused range spills, preview cannot steal the active stream or refetch it',
+    () async {
+      const length = 99 * mib;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      final uri = Uri.http('127.0.0.1:${server.port}', '/data');
+      final id = Uri.parse('naku-cloud:pause');
+      final block = Uint8List.fromList(
+        List.generate(mib + 251, (i) => i % 251),
+      );
+      var hit60 = 0;
+      server.listen((q) async {
+        final m = RegExp(
+          r'bytes=(\d+)-(\d+)',
+        ).firstMatch(q.headers.value('range')!)!;
+        int s = int.parse(m[1]!), stop = int.parse(m[2]!) + 1;
+        final resp = q.response
+          ..statusCode = 206
+          ..contentLength = stop - s;
+        resp.headers.set('Content-Range', 'bytes $s-${stop - 1}/$length');
+        if (s <= 60 * mib && stop > 60 * mib) hit60++;
+        try {
+          while (s < stop) {
+            final n = min(stop - s, 4096);
+            resp.add(Uint8List.sublistView(block, s % 251, s % 251 + n));
+            s += n;
+          }
+          await resp.close();
+        } on IOException {
+          /* The player cancelled a range. */
+        }
+      });
+      final view = await CinemaOriginalStreamView.open(
+        id,
+        length,
+        null,
+        {0: Uint8List.sublistView(block, 0, mib)},
+        archive: CloudOrigin(
+          CloudMedia(
+            id,
+            uri,
+            length,
+            (_) async => (url: uri, version: 'fixed', length: length),
+            segmented: true,
+            verifiedSize: '3840x2160',
+          ),
+        ),
+      );
+      addTearDown(() async {
+        client.close(force: true);
+        await view.close();
+        await server.close(force: true);
+      });
+
+      final sample = await view.warmPlayback(
+        start: mib,
+        length: 3 * mib,
+        timeout: const Duration(seconds: 5),
+        requiredMbps: 20.495,
+        earlyHandoff: false,
+        adaptiveRead: true,
+      );
+      expect(sample, isNotNull);
+      view.setReserve(() async => 10 << 30, 72 * mib);
+      Future<void> fetch(int s, int stop, {bool preview = false}) async {
+        final req = await client.getUrl(preview ? view.previewUrl! : view.url);
+        req.headers.set('Range', 'bytes=$s-${stop - 1}');
+        final rsp = await req.close();
+        expect(rsp.statusCode, 206);
+        int p = s;
+        await for (final data in rsp) {
+          for (int j = 0; j < data.length; j++) {
+            if (data[j] != (j + p) % 251) throw StateError('corrupt ${p + j}');
+          }
+          p += data.length;
+        }
+        expect(p, stop);
+      }
+
+      await fetch(0, 8 * mib);
+      final clock = Stopwatch()..start();
+      while (view.aheadBytes < 62 * mib && clock.elapsed.inSeconds < 8) {
+        await Future<void>.delayed(const Duration(milliseconds: 25));
+      }
+      expect(view.diskBytes, inInclusiveRange(3 * mib, 72 * mib));
+      expect(view.previewUrl, isNotNull);
+      final hits = hit60;
+      expect(hits, 1);
+      await fetch(60 * mib, 61 * mib, preview: true);
+      expect(hit60, hits);
+      await fetch(60 * mib, 61 * mib);
+      expect(hit60, hits);
+      // Advance far enough to rotate the saturated disk window, then replay
+      // the previous window without a second download or a stale read.
+      await fetch(60 * mib, 67 * mib);
+      await fetch(60 * mib, 61 * mib);
+      expect(hit60, hits);
+      expect(view.diskAllocation, lessThanOrEqualTo(72 * mib));
+      await view.close();
+      expect(CinemaRollingReserve.allocatedBytes, 0);
+    },
+    timeout: const Timeout(Duration(seconds: 25)),
+  );
+}

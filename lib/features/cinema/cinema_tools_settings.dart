@@ -416,8 +416,10 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
                         if (_cache.diskFiles != null)
                           SwitchListTile.adaptive(
                             title: const Text('暂停时节省流量与耗电'),
-                            subtitle: const Text(
-                              '暂停 30 秒，或在隐藏窗口、系统低电量模式下暂停时减少预读；继续播放后恢复。已有缓存保留。',
+                            subtitle: Text(
+                              Platform.isMacOS
+                                  ? '接电暂停时，原画会继续预读。使用电池或隐藏窗口时暂停预读，保留已有缓存。'
+                                  : '暂停 30 秒，或在隐藏窗口、系统低电量模式下暂停时减少预读。继续播放后恢复。',
                             ),
                             value: prefs.pauseEconomy,
                             onChanged: _busy

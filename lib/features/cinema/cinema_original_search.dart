@@ -1,3 +1,4 @@
+import 'cinema_cloud_read_hints.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -532,8 +533,9 @@ class OriginalLookup extends ChangeNotifier {
     void changed() {
       final next = select(playback ? playbackMatches : matches);
       if ((next != null || (playback ? playbackDone : done)) &&
-          !result.isCompleted)
+          !result.isCompleted) {
         result.complete(next);
+      }
     }
 
     addListener(changed);
@@ -613,6 +615,7 @@ class CinemaOriginalSearch {
   /// Only release our cache references. A visible picker, live player or
   /// in-flight request still owns its lookup, and keeps its read grant.
   void releaseIdleLookups() {
+    CloudReadHints.instance.clear();
     _queries.removeWhere((_, entry) => entry._dormant);
     _indexCache.clear();
     _indexBytes = 0;
@@ -626,7 +629,7 @@ class CinemaOriginalSearch {
       if (cinemaVarietyCategory(title.category)) episode,
       title.doubanId.isEmpty ? title.key : title.doubanId,
       cinemaWorkTitleKey(title.title, title.year),
-      cinemaTitleAliases(title.aliases).toList(),
+      cinemaTitleAliases(title.aliases).toSet().toList()..sort(),
       title.originalReference?.premiere,
       title.originalReference?.season,
       title.originalReference?.episode,
@@ -785,8 +788,9 @@ class CinemaOriginalSearch {
       final show = CinemaShowEpisode(label);
       if (show.day.isEmpty && show.issue.isEmpty ||
           show.section == CinemaShowSection.pure ||
-          show.section == CinemaShowSection.special)
+          show.section == CinemaShowSection.special) {
         return null;
+      }
       final season = cinemaSeasonName(t.title);
       return OriginalWork(
         names: [season?.work ?? cinemaCleanWorkTitle(t.title, t.year)],
@@ -951,8 +955,9 @@ class CinemaOriginalSearch {
               : null);
       if (premiere != null) years.add(premiere);
     }
-    if (names.isEmpty || !series && years.isEmpty && releaseId.isEmpty)
+    if (names.isEmpty || !series && years.isEmpty && releaseId.isEmpty) {
       return null;
+    }
     if (series &&
         season! > 1 &&
         localSeason != null &&
@@ -1082,8 +1087,9 @@ class CinemaOriginalSearch {
                           work.imdbId.isNotEmpty &&
                           work.imdbId == chosen.imdbId,
                     ) ==
-                    null)
+                    null) {
               continue;
+            }
             final prior = rows[e.hash];
             lookup._pendingFiles.remove(e.hash);
             final merged = prior?.mergeIndexEvidence(e) ?? e;
@@ -1201,11 +1207,13 @@ class CinemaOriginalSearch {
                 '209',
                 '211',
                 '212',
-              }.contains('${row['category']}'))
+              }.contains('${row['category']}')) {
                 return null;
+              }
               final id = parseCinemaImdbId(row['imdb']);
-              if (id.isNotEmpty && work.imdbId.isNotEmpty && id != work.imdbId)
+              if (id.isNotEmpty && work.imdbId.isNotEmpty && id != work.imdbId) {
                 return null;
+              }
               return _originalEdition(
                 work,
                 name: row['name'],
@@ -1367,8 +1375,9 @@ class CinemaOriginalSearch {
                 if (meta is! Map ||
                     meta['type'] != kind ||
                     parseCinemaImdbId(meta['id']) != id ||
-                    meta['name'] is! String)
+                    meta['name'] is! String) {
                   return null;
+                }
                 final name = (meta['name'] as String).trim();
                 if (name.isEmpty || name.length > 150) return null;
                 final premiere =

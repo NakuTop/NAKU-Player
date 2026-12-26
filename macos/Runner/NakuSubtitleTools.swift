@@ -222,8 +222,17 @@ final class NakuSubtitleTools {
     request.regionOfInterest = CGRect(x: 0.08, y: 0.02, width: 0.84, height: 0.43)
     try VNImageRequestHandler(data: data).perform([request])
     return (request.results ?? []).contains { observation in
-      guard let text = observation.topCandidates(1).first, text.confidence >= 0.65 else { return false }
-      return text.string.unicodeScalars.filter { (0x3400...0x9FFF).contains(Int($0.value)) }.count >= 3
+      guard let text = observation.topCandidates(1).first else { return false }
+      let line = text.string.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }
+      let chinese = line.filter { (0x3400...0x9FFF).contains(Int($0.value)) }.count
+      if text.confidence >= 0.65 { return chinese >= 3 }
+      // Vision occasionally scores an otherwise intact line at 0.5 when
+      // it missed a single glyph. Only accept a long, predominantly Han
+      // line in the centre of the subtitle strip at this lower confidence.
+      let rect = observation.boundingBox
+      return text.confidence >= 0.5 && chinese >= 6 && chinese * 4 >= line.count * 3
+        && (0.30...0.70).contains(rect.midX) && rect.width >= 0.16
+        && rect.width >= rect.height * 1.8
     }
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
@@ -147,6 +148,12 @@ class CloudOrigin implements CinemaRangeOrigin {
   // HTTP validator. Every range still has to pass the same If-Range check.
   bool get canRepairGaps => file.segmented && (_version?.isNotEmpty ?? false) &&
       _etag != null && RegExp(r'^"[^"\x00-\x20\x7f]+"$').hasMatch(_etag!);
+
+  // The current grant and its strong HTTP validator must both be known.
+  String? get indexIdentity => !canRepairGaps || _current == null ||
+          file.id.hasQuery || file.id.hasFragment || file.id.userInfo.isNotEmpty
+      ? null
+      : jsonEncode([file.service.host, file.id.toString(), length, _version, _etag]);
 
   CloudGrant? _current;
   Future<CloudGrant>? _pending;

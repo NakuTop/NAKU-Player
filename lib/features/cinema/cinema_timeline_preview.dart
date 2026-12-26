@@ -19,6 +19,13 @@ class CinemaTimelineFrames {
   Future<Uint8List?>? _pending;
   int? _pendingBucket;
   bool _closed = false;
+  int _capacity = 12;
+  void limit(int count) {
+    _capacity = count.clamp(1, 12);
+    while (_frames.length > _capacity) {
+      _frames.remove(_frames.keys.first);
+    }
+  }
 
   static int bucket(Duration time) => time.inSeconds ~/ 2;
   Uint8List? cached(Duration time) {
@@ -58,7 +65,7 @@ class CinemaTimelineFrames {
         if (_closed) return null;
         if (result != null) {
           _frames[key] = result;
-          if (_frames.length > 12) _frames.remove(_frames.keys.first);
+          if (_frames.length > _capacity) _frames.remove(_frames.keys.first);
           _retryAfter.remove(key);
         } else if (stillInterested()) {
           if (_retryAfter.length >= 12) {
@@ -88,22 +95,35 @@ class CinemaTimelineFrames {
     }
   }
 
-  void close() {
-    _closed = true;
+  void trim() {
     _frames.clear();
     _retryAfter.clear();
+  }
+
+  void close() {
+    _closed = true;
+    trim();
   }
 }
 
 /// Decode from a local file or one HLS fragment already handled by the
 /// playback cache. Keep this player isolated from main playback and audio.
 Future<Uint8List?> decodeCinemaPreview(CinemaPreviewMedia source) async {
-  if (source.url.scheme != 'file') return null;
+  final uri = source.url;
+  final cached =
+      uri.scheme == 'http' &&
+      uri.host == '127.0.0.1' &&
+      uri.hasPort &&
+      uri.userInfo.isEmpty &&
+      !uri.hasQuery &&
+      !uri.hasFragment &&
+      RegExp(r'^/[A-Za-z0-9_-]{24}/preview[.](mkv|mp4)$').hasMatch(uri.path);
+  if (uri.scheme != 'file' && !cached) return null;
   final player = Player(
-    configuration: const PlayerConfiguration(
+    configuration: PlayerConfiguration(
       muted: true,
       bufferSize: 1024 * 1024,
-      protocolWhitelist: ['file'],
+      protocolWhitelist: cached ? const ['http', 'tcp'] : const ['file'],
     ),
   );
   try {
@@ -123,6 +143,17 @@ Future<Uint8List?> decodeCinemaPreview(CinemaPreviewMedia source) async {
       await native.setProperty('sid', 'no');
       await native.setProperty('vd-lavc-threads', '1');
       await native.setProperty('hr-seek', 'yes');
+      if (cached) {
+        await native.setProperty('http-proxy', '');
+        await native.setProperty('cache', 'no');
+        await native.setProperty('network-timeout', '1');
+        await native.setProperty('demuxer', 'lavf');
+        await native.setProperty(
+          'demuxer-lavf-format',
+          uri.path.endsWith('.mkv') ? 'matroska' : 'mov',
+        );
+        await native.setProperty('hr-seek', 'no');
+      }
       if (source.hlsSegment) {
         // A remote fragment is data, never a local playlist or a container
         // with indirections. Decode it only as a standalone transport stream.
@@ -134,10 +165,9 @@ Future<Uint8List?> decodeCinemaPreview(CinemaPreviewMedia source) async {
         );
       }
     }
-    await player.open(
-      Media(source.url.toString(), start: source.offset),
-      play: false,
-    );
+    await player
+        .open(Media(source.url.toString(), start: source.offset), play: false)
+        .timeout(const Duration(seconds: 2));
     await controller.waitUntilFirstFrameRendered.timeout(
       const Duration(milliseconds: 1200),
     );

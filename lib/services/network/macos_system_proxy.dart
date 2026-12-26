@@ -11,23 +11,60 @@ abstract final class MacOSSystemProxy {
 
   static final changes = ValueNotifier<int>(0);
   static int get revision => changes.value;
-  static Timer? _monitor;
-  static bool _reading = false;
+  static Timer? _monitor, _debounce;
+  static bool _reading = false, _dirty = false;
+  static int _generation = 0;
+  static bool _active = false;
   static void startMonitoring() {
-    if (!Platform.isMacOS || _monitor != null) return;
-    _monitor = Timer.periodic(
-      const Duration(seconds: 3),
-      (_) => unawaited(initialize()),
-    );
+    if (!Platform.isMacOS || _active) return;
+    _active = true;
+    final generation = ++_generation;
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'changed' || !_active) return;
+      _debounce?.cancel();
+      _debounce = Timer(const Duration(milliseconds: 220), initialize);
+    });
+    unawaited(_subscribe(generation));
+  }
+
+  static Future<void> _subscribe(int generation) async {
+    bool supported = false;
+    try {
+      supported =
+          await _channel
+              .invokeMethod<Object?>('eventsAvailable')
+              .timeout(const Duration(seconds: 3)) ==
+          true;
+    } on Exception {
+      // Older hosts fall back to sparse samples.
+    }
+    if (generation != _generation || !_active) return;
+    if (!supported) {
+      _monitor = Timer.periodic(
+        const Duration(seconds: 30),
+        (_) => unawaited(initialize()),
+      );
+    }
+    // Covers a network change between application start and subscription.
+    await initialize();
   }
 
   static void stopMonitoring() {
+    if (!_active) return;
+    _active = false;
+    _generation++;
+    _channel.setMethodCallHandler(null);
     _monitor?.cancel();
-    _monitor = null;
+    _debounce?.cancel();
+    _monitor = _debounce = null;
   }
 
   static Future<void> initialize() async {
-    if (!Platform.isMacOS || _reading) return;
+    if (!Platform.isMacOS) return;
+    if (_reading) {
+      _dirty = true;
+      return;
+    }
     _reading = true;
     try {
       final value = await _channel
@@ -42,6 +79,10 @@ abstract final class MacOSSystemProxy {
       // A missed sample is not proof that the system removed its proxy.
     } finally {
       _reading = false;
+      if (_dirty) {
+        _dirty = false;
+        unawaited(initialize());
+      }
     }
   }
 

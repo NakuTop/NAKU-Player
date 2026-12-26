@@ -1,3 +1,5 @@
+import 'cinema_mac_playback.dart';
+import 'cinema_cloud_read_hints.dart';
 import 'mini/mini_client.dart';
 import 'cinema_player_inspector.dart';
 import 'cinema_presentation_progress.dart';
@@ -545,8 +547,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (_closing ||
           !mounted ||
           ticket != _networkCheck ||
-          _mediaNetwork.revision != epoch)
+          _mediaNetwork.revision != epoch) {
         return;
+      }
       _uhdNetwork = network;
       _uhdRevision = epoch;
     }());
@@ -1054,7 +1057,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (_originalStartup != stage) setState(() => _originalStartup = stage);
   }
 
-  OriginalPlaybackRace _startOriginalRace(OriginalSelection first, Duration start) {
+  OriginalPlaybackRace _startOriginalRace(OriginalSelection first, Duration start, {bool forecastOnly = false}) {
     final pinned = _pinnedOriginalVersion;
     final television = NakuDevice.isTV
         ? CinemaTVMediaEnvironment.instance
@@ -1252,7 +1255,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             // Quark already inspected the file. Let the segmented reader
             // build a reserve on a slow start, without pinning auto choices.
             allowSlow: pinned && first.edition.hash == hash ||
-                _quarkPlaybackOnly && _macCloud(selection.edition) &&
+                !forecastOnly && _quarkPlaybackOnly && _macCloud(selection.edition) &&
                     originalQuarkQuickStart(selection.edition),
             cancel: cancel,
             acceptsVideo: pinned && first.edition.hash == hash
@@ -2434,13 +2437,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   bool get _canChooseSource => widget.offlinePaths == null && !_usesNASPlayback;
   bool get _canChooseEpisode {
     if (!_usesMacDesktopPlayer) return true;
-    if (_showPlaylist != null || cinemaVarietyCategory(_title.category))
+    if (_showPlaylist != null || cinemaVarietyCategory(_title.category)) {
       return true;
+    }
     final route = _route;
     if (route == null || route.episodes.isEmpty) return false;
     if (!_canChooseSource) return route.episodes.length > 1;
-    if (cinemaMatchesAggregateKind(_title, CinemaAggregateKind.series))
+    if (cinemaMatchesAggregateKind(_title, CinemaAggregateKind.series)) {
       return true;
+    }
     return !cinemaHasMovieVersions(_title, _routeIndex) &&
         (route.episodes.length > 1 ||
             !cinemaMatchesAggregateKind(_title, CinemaAggregateKind.movies));
@@ -2672,8 +2677,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         candidate.source.kind == CinemaSourceKind.direct ||
         candidate.source.id == originalCatalogSource.id ||
         candidate.source.id == cinemaNASSource.id ||
-        candidate.title.key != widget.title.key)
+        candidate.title.key != widget.title.key) {
       return false;
+    }
     final route = widget.title.routes.elementAtOrNull(widget.routeIndex);
     final episode = route?.episodes.elementAtOrNull(widget.episodeIndex);
     return episode != null &&
@@ -3882,8 +3888,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _originalLease = stream;
         mediaUrl = stream.url.toString();
         mediaHeaders = stream.headers;
-        if (request.edition.transport == OriginalTransport.hls)
+        if (request.edition.transport == OriginalTransport.hls) {
           mediaFormat = VideoSourceFormat.hls;
+        }
         if (stream.miniMode != null) {
           if (stream.miniMode != 'direct') mediaFormat = VideoSourceFormat.hls;
           _probeStatus = switch (stream.miniMode) {
@@ -4189,6 +4196,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       pendingNAS = null;
       _playback = candidate;
       candidate.mediaUrl = mediaUrl;
+      if (Platform.isMacOS && original != null) {
+        candidate.cachedPreview = _originalLease?.previewUrl;
+        _syncReserve(candidate);
+      }
       candidate.mediaHeaders = mediaHeaders;
       candidate.mediaFormat = mediaFormat;
       // Local files and local original streams say nothing about an online
@@ -4471,7 +4482,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         // Probe each input independently. Forcing HLS globally also forces
         // external SRT/ASS inputs through the HLS demuxer and rejects them.
         try {
-          await PlaybackQualityPreferences.read().apply(native);
+          final quality = PlaybackQualityPreferences.read();
+          await quality.apply(native);
+          if (Platform.isMacOS) candidate.quality = quality;
         } catch (_) {
           _playbackNotice = '部分画质增强无法应用，已保留原始播放';
         }
@@ -5618,8 +5631,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       VoidCallback? change(double? value) => value == null
                           ? null
                           : () {
-                              if (identical(_playback, playback))
+                              if (identical(_playback, playback)) {
                                 unawaited(_setRate(value));
+                              }
                             };
                       return Wrap(
                         alignment: WrapAlignment.spaceBetween,
@@ -6515,11 +6529,74 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
+  // Playback routes can overlap during transitions. Restore the original
+  // image ceiling only when the last owner has released its share.
+  static final _imageLimits = <Object,int>{};
+  static int? _appLimit;
+  void _limitImages(int? limit) {
+    if (_imageLimits[this] == limit) return;
+    final cache = PaintingBinding.instance.imageCache;
+    _appLimit ??= cache.maximumSizeBytes;
+    if (limit == null) {
+      _imageLimits.remove(this);
+    } else {
+      _imageLimits[this] = limit;
+    }
+    final next = _imageLimits.values.fold<int>(_appLimit!, math.min);
+    if (cache.maximumSizeBytes != next) cache.maximumSizeBytes = next;
+    if (_imageLimits.isEmpty) _appLimit = null;
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    super.didHaveMemoryPressure();
+    if (!Platform.isMacOS) return;
+    CloudReadHints.instance.clear();
+    final playback = _playback;
+    if (playback == null) return;
+    playback.memoryAlert = playback.presentationClock.elapsed;
+    playback.timelineFrames.trim();
+    playback.cancelNextWarmup('优先保留当前视频');
+    _syncReserve(playback);
+  }
+
+  void _syncReserve(_CinemaPlayback playback) {
+    final lease = _originalLease;
+    if (!Platform.isMacOS || !identical(_playback,playback) || _closing || !mounted) return;
+    final power = MacOSPlaybackPower.instance;
+    final limits = MacPlaybackBudget.visuals(
+      limited: playback.memoryLimited || power.thermalPressure,
+      original: lease != null, playerBytes: _preferences.bufferSize);
+    _limitImages(limits.images);
+    playback.timelineFrames.limit(limits.frames);
+    if (lease == null || lease.previewUrl == null && lease.startup?.confirmed4K != true) return;
+    final prefs = _cache.preferences;
+    final state = playback.player.state;
+    final size = MacPlaybackBudget.reserve(
+      mbps: lease.startup?.mediaMbps ?? 0,
+      quota: prefs.quotaMB << 20,
+      occupied: math.max(0, _cache.totalCacheBytes - lease.diskAllocation),
+      enabled: prefs.enabled && !_preferences.privateMode &&
+        _preferences.bufferSize >= (16 << 20) && !playback.completed,
+      battery: power.onBattery,
+      metered: power.metered,
+      constrained: power.lowPowerMode || power.thermalPressure || playback.memoryLimited,
+      paused: !state.playing && !state.buffering,
+      economy: prefs.pauseEconomy,
+      hidden: _windowControls.hidden || _backgroundPaused,
+      atRisk: playback.supplyForecast.atRisk,
+      preferredSeconds: prefs.forwardSeconds,
+      rate: state.rate,
+    );
+    lease.setReserve(power.reserveSpace, size);
+  }
+
   void _syncPauseCache(_CinemaPlayback playback) {
     if (!Platform.isMacOS || !identical(_playback, playback) || _closing) {
       return;
     }
     final state = playback.player.state;
+    _syncReserve(playback);
     playback.pauseCache?.update(
       playing: state.playing,
       buffering: state.buffering,
@@ -6763,7 +6840,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             shown: diagnostics?.totalRendered,
             fps: diagnostics?.fps ?? playback.sourceFps,
           );
-          playback.danmaku?.reduceLoad = pressure.reduceOverlay;
+          if (Platform.isMacOS) {
+            _syncReserve(playback);
+            playback.updateVideoLoad(expected);
+          }
+          playback.danmaku?.reduceLoad = pressure.reduceOverlay ||
+              (Platform.isMacOS && playback.videoLoad.light);
           if (pressure.holdPrefetch) {
             playback.cacheSession?.backgroundPrefetchAllowed = false;
             playback.cancelNextWarmup('优先保证当前播放');
@@ -6790,13 +6872,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             final depleted = forecast.sample(elapsed:elapsed, position:playback.position,
               ahead:ahead, playing:expected, buffering:state.buffering, rate:state.rate);
             final last = playback.lastForecastWarm;
-            if (!(_quarkPlaybackOnly && _macCloud(original.edition)) &&
-                forecast.atRisk && _originalRace == null &&
+            final power = MacOSPlaybackPower.instance;
+            final localSeconds = (_originalLease?.reserveBytes ?? 0) ~/
+                math.max(1, ((_originalLease?.startup?.mediaMbps ?? 0)*125000).ceil());
+            final drive = _quarkPlaybackOnly && _macCloud(original.edition);
+            if (forecast.atRisk && (!drive || MacPlaybackBudget.mayPrepare(
+                  pinned: _pinnedOriginalVersion,
+                  metered: power.metered,
+                  constrained: power.lowPowerMode || power.thermalPressure || playback.memoryLimited,
+                  buffering: state.buffering,
+                  playing: expected,
+                  atRisk: forecast.atRisk,
+                  localSeconds: localSeconds,
+                )) && _originalRace == null &&
                 (last == null || elapsed-last > const Duration(seconds:30))) {
               final reserve = _nextOriginal();
-              if (reserve != null && reserve.matches.work.key == original.matches.work.key) {
+              if (reserve != null && reserve.edition.hash != original.edition.hash &&
+                  reserve.matches.work.key == original.matches.work.key) {
                 playback.lastForecastWarm = elapsed;
-                final race = _startOriginalRace(reserve,playback.position);
+                final race = _startOriginalRace(reserve,playback.position,forecastOnly:true);
                 race.prepareStandby();
                 playback.reserveLimit?.cancel();
                 playback.reserveLimit = Timer(const Duration(seconds:20),(){
@@ -7022,8 +7116,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (!_isCurrent(generation) ||
         _miniRestart != null ||
         _recoveryTimer != null ||
-        _refreshingAddressGeneration == generation)
+        _refreshingAddressGeneration == generation) {
       return;
+    }
     _playback?.miniCompanion?.cancel();
     if (NakuDevice.isTV) _forgetTVResume();
     _cancelTVBackground('当前播放正在恢复', reset: true);
@@ -7491,7 +7586,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             _qualityMode != CinemaPlaybackQuality.ultraHD) {
           for (final candidate in candidates) {
             if (!recent.covers(candidate, network: _mediaNetwork.revision,
-                offset: position, speed: _rate, now: DateTime.now())) continue;
+                offset: position, speed: _rate, now: DateTime.now())) {
+              continue;
+            }
             final sample = recent.measured;
             if (_canReuseMeasurement(sample)) _probeResults[candidate.key] = sample!;
             _forgetTVResume();
@@ -9150,6 +9247,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   @override
   void dispose() {
+    _limitImages(null);
     unawaited(_programmeUpdates?.cancel());
     if (Platform.isMacOS) CinemaCatalogWork.instance.leave(this);
     _recoveryProbe?.cancel('退出播放');
@@ -11272,6 +11370,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.cloudWatch.reset();
     playback.supplyForecast.reset();
     playback.originalProgress.reset();
+    if (playback.lastForecastWarm != null && _originalRace != null) {
+      playback.reserveLimit?.cancel();
+      _closeOriginalRace();
+    }
     _castRequest++;
     _cancelTVBackground('用户正在定位播放进度', reset: true);
     playback.warmupPolicy.reset();
@@ -11775,8 +11877,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       onChosen?.call();
                       if (onChosen != null &&
                           _playback?.ready == true &&
-                          _isSelectedEpisode(index))
+                          _isSelectedEpisode(index)) {
                         return;
+                      }
                       unawaited(_selectEpisode(_routeIndex, index));
                     },
                     style: OutlinedButton.styleFrom(
@@ -12051,8 +12154,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     onChosen?.call();
                     if (onChosen != null &&
                         _playback?.ready == true &&
-                        _original?.edition.hash == edition.hash)
+                        _original?.edition.hash == edition.hash) {
                       return;
+                    }
                     _triedOriginals.clear();
                     _originalAttempts.clear();
                     _pinnedOriginalVersion = true;
@@ -12475,6 +12579,16 @@ class _CinemaPlayback {
     try {
       final engine = player.platform;
       if (engine is! NativePlayer) return;
+      if (Platform.isMacOS && firstFrameRendered && _software == null && width > 0) {
+        try {
+          final decoder = await engine.getProperty('hwdec-current')
+              .timeout(const Duration(milliseconds: 300));
+          if (epoch != counterEpoch || _disposal != null) return;
+          _software = decoder.isEmpty || decoder == 'no';
+        } catch (_) {
+          _software = false;
+        }
+      }
       final counters = await Future.wait([
         engine.getProperty('frame-drop-count'),
         engine.getProperty('decoder-frame-drop-count'),
@@ -12510,6 +12624,49 @@ class _CinemaPlayback {
   Duration? firstFrameTimeout;
   int manualPlaybackRevision = 0;
   String? mediaUrl;
+  Uri? cachedPreview;
+  Duration? memoryAlert;
+  bool get memoryLimited => memoryAlert != null &&
+      presentationClock.elapsed - memoryAlert! < const Duration(seconds: 45);
+  final videoLoad = MacVideoLoad();
+  PlaybackQualityPreferences? quality;
+  bool? _software;
+  bool _settingQuality = false;
+  void updateVideoLoad(bool advancing) {
+    final preferences = quality;
+    if (preferences == null || _settingQuality || !firstFrameRendered ||
+        !advancing || _disposal != null) {
+      return;
+    }
+    final native = player.platform;
+    if (native is! NativePlayer) return;
+    if (!videoLoad.update(
+        now: presentationClock.elapsed,
+        hot: MacOSPlaybackPower.instance.thermalPressure || memoryLimited,
+        overloaded: pressure.reduceOverlay,
+        stable: pressure.stable,
+        softwareUhd: _software == true && (width >= 3840 || height >= 2160))) {
+      return;
+    }
+    if (!preferences.smoothMotion && !preferences.fineScaling) return;
+    _settingQuality = true;
+    unawaited(() async {
+      try {
+        final active = videoLoad.light ? const PlaybackQualityPreferences() : preferences;
+        // Restore exactly the original scalers. Never change URL, track,
+        // presentation time, stream quality or hardware decoder mid-session.
+        for (final entry in active.properties.entries) {
+          if (_disposal != null) break;
+          if (entry.key == 'hls-bitrate' || entry.key == 'deband-grain') continue;
+          await native.setProperty(entry.key, entry.value);
+        }
+      } catch (_) {
+        // A missing optional filter must never cause a source failover.
+      } finally {
+        _settingQuality = false;
+      }
+    }());
+  }
   late final timelineFrames = CinemaTimelineFrames(_previewMedia);
   Future<CinemaPreviewMedia?> _previewMedia(Duration target) async {
     final uri = Uri.tryParse(mediaUrl ?? '');
@@ -12519,6 +12676,10 @@ class _CinemaPlayback {
     final at = target > last ? last : target;
     if (uri.scheme == 'file') {
       return (url: uri, offset: at, hlsSegment: false);
+    }
+    if (memoryLimited || videoLoad.light || pressure.holdPrefetch) return null;
+    if (cachedPreview case final preview?) {
+      return (url: preview, offset: at, hlsSegment: false);
     }
     final session = cacheSession;
     if (session == null) return null;
@@ -12621,8 +12782,8 @@ class _CinemaPlayback {
     // Disk pruning and NAS teardown can finish after the decoder is released.
     final housekeeping = Future.wait<void>([
       closingExternal,
-      if (closingCache != null) closingCache,
-      if (closingNAS != null) closingNAS,
+      ?closingCache,
+      ?closingNAS,
     ]);
     housekeeping.ignore();
     watchdogTimer?.cancel();

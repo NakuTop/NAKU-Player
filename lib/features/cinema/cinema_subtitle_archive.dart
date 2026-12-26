@@ -1,3 +1,4 @@
+import 'dart:isolate';
 import 'dart:io' as io;
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -120,6 +121,15 @@ abstract final class CinemaSubtitleArchive {
 
   static Future<List<String>> list(List<int> bytes) async {
     _validate(bytes);
+    if (io.Platform.isMacOS && isZip(bytes) && bytes.length >= 32 << 10) {
+      final data = TransferableTypedData.fromList([Uint8List.fromList(bytes)]);
+      return Isolate.run(() => _list(data.materialize().asUint8List()));
+    }
+    return _list(bytes);
+  }
+
+  static Future<List<String>> _list(List<int> bytes) async {
+    _validate(bytes);
     if (isZip(bytes)) {
       return [
         for (final header in _zip(bytes))
@@ -142,6 +152,17 @@ abstract final class CinemaSubtitleArchive {
   }
 
   static Future<List<int>> extract(List<int> bytes, String entry) async {
+    _validate(bytes);
+    if (io.Platform.isMacOS && isZip(bytes)) {
+      // Even a tiny ZIP may inflate to several MiB. Keep size, path and
+      // checksum checks inside the worker for the entire operation.
+      final data = TransferableTypedData.fromList([Uint8List.fromList(bytes)]);
+      return Isolate.run(() => _extract(data.materialize().asUint8List(),entry));
+    }
+    return _extract(bytes,entry);
+  }
+
+  static Future<List<int>> _extract(List<int> bytes, String entry) async {
     _validate(bytes);
     if (!safeName(entry)) throw const FormatException('字幕包路径无效');
     if (isZip(bytes)) {

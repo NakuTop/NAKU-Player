@@ -1,3 +1,6 @@
+import 'cinema_cloud_read_hints.dart';
+import 'dart:isolate';
+import 'cinema_cloud_connection.dart';
 import 'cinema_cloud_origin.dart';
 import 'cinema_legacy_stream.dart';
 import 'cinema_cloud_quark.dart' show CinemaQuarkDrive;
@@ -280,6 +283,11 @@ class OriginalStream {
   CinemaOriginalStreamView? _view;
   CinemaLegacyStream? _legacy;
   Uri get url => _legacy?.url ?? _view?.url ?? originalUrl;
+  Uri? get previewUrl => _view?.previewUrl;
+  int get reserveBytes => _view?.aheadBytes ?? 0;
+  int get diskAllocation => _view?.diskAllocation ?? 0;
+  void setReserve(Future<int> Function() freeBytes, int bytes) =>
+      _view?.setReserve(freeBytes, bytes);
   bool get hasPrimedMedia => _view != null || miniMode != null;
   bool get slowDecoderIndex => _view?.slowDecoderIndex ?? miniSlowIndex?.call() ?? false;
   OriginalReadActivity? get readActivity => _view?.readActivity ?? miniRead?.call();
@@ -1136,6 +1144,12 @@ class CinemaOriginalEngine {
           origin.file.segmented &&
           origin.file.verifiedSize.isNotEmpty &&
           (origin.file.slowAt != null || origin.file.supplemental);
+      // Use the same destination-keyed tunnel policy for the header, Cues
+      // and media ranges. Do not override a user's proxy with direct retries.
+      if (origin is CloudOrigin && origin.file.segmented &&
+          origin.file.service.scheme == 'https') {
+        segmentedCloudClient(client);
+      }
       if (fastHeader) client.maxConnectionsPerHost = 12;
       Stream<List<int>> range(int start, int end) async* {
         if (stream.archive case final archive?) {
@@ -1252,6 +1266,11 @@ class CinemaOriginalEngine {
         return bytes.takeBytes();
       }
 
+      Future<Uint8List> readIndex(int start,int end) =>
+          CloudReadHints.instance.readIndex(
+            origin is CloudOrigin && Platform.isMacOS ? origin.indexIdentity : null,
+            start,end,readRange,DateTime.now());
+
       final head = Uint8List(n);
       int used = 0;
       int nextInspection = fastHeader ? 1024 : 16 << 10;
@@ -1278,7 +1297,7 @@ class CinemaOriginalEngine {
             pendingIndex = (
               start: span.start,
               end: span.end,
-              bytes: readRange(span.start, span.end).then<Uint8List?>(
+              bytes: readIndex(span.start, span.end).then<Uint8List?>(
                 (value) => value, onError: (Object _) => null,
               ),
             );
@@ -1421,7 +1440,7 @@ class CinemaOriginalEngine {
                 await _readMp4Index(
                   afterMedia,
                   stream.file.length,
-                  readRange,
+                  readIndex,
                   cloud: stream.archive is CloudOrigin,
                 ).timeout(
                   room < indexBudget ? room : indexBudget,
@@ -1504,7 +1523,7 @@ class CinemaOriginalEngine {
                   if (data == null) throw const FormatException('索引读取失败');
                   return data;
                 }
-                return readRange(start, end);
+                return readIndex(start, end);
               },
               streamCluster: streamResume,
             ).timeout(room < limit ? room : limit);
@@ -1565,14 +1584,17 @@ class CinemaOriginalEngine {
             // The manual cloud route already has a real track and a speed
             // sample from discovery. Preserve the full test for auto races.
             final origin = stream.archive;
+            final adaptive = Platform.isMacOS && origin is CloudOrigin &&
+                origin.file.segmented && origin.file.verifiedSize.isNotEmpty;
             final handoff = stream._allowSlow &&
-                origin is CloudOrigin &&
-                origin.file.verifiedSize.isNotEmpty &&
-                origin.file.segmented && (origin.file.slowAt != null || origin.file.supplemental);
+                origin is CloudOrigin && origin.file.verifiedSize.isNotEmpty &&
+                origin.file.segmented &&
+                (adaptive || origin.file.slowAt != null || origin.file.supplemental);
             const recheck = Duration(milliseconds: 3300);
             stream._startupSample = await view.warmPlayback(
               start: offset,
               earlyHandoff: handoff,
+              adaptiveRead: adaptive,
               validateCluster: validateCluster,
               length: 3 << 20,
               timeout: sampleRoom < limit ? sampleRoom : limit,
@@ -1597,6 +1619,7 @@ class CinemaOriginalEngine {
                 stream._startupSample = await view.warmPlayback(
                   start: firstOffset,
                   earlyHandoff: handoff,
+                  adaptiveRead: adaptive,
                   length: 3 << 20,
                   timeout: left < limit ? left : limit,
                   requiredMbps: requiredMbps,
@@ -1650,7 +1673,7 @@ class CinemaOriginalEngine {
       cues = await read(range.start, range.end);
       blocks[range.start] = cues;
     }
-    final offset = cinemaMkvResumeOffset(prefix, cues, length, resumeAt);
+    final offset = await _resumeOffset(prefix, cues, length, resumeAt);
     if (offset == null) return null;
     for (final block in [...retained.entries, ...blocks.entries]) {
       final at = offset - block.key;
@@ -1730,4 +1753,16 @@ class CinemaOriginalEngine {
     }
     if (d != null) await _remove(d);
   }
+}
+
+Future<int?> _resumeOffset(Uint8List prefix, Uint8List cues, int length,
+    Duration resumeAt) async {
+  if (!Platform.isMacOS || cues.length < 64 << 10) {
+    return cinemaMkvResumeOffset(prefix, cues, length, resumeAt);
+  }
+  // Capture data only, never the client's HttpClient, stream or cancel token.
+  final head = TransferableTypedData.fromList([prefix]);
+  final index = TransferableTypedData.fromList([cues]);
+  return Isolate.run(() => cinemaMkvResumeOffset(head.materialize().asUint8List(),
+      index.materialize().asUint8List(), length, resumeAt));
 }

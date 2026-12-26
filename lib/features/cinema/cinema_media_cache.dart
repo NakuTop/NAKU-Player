@@ -1,3 +1,4 @@
+import 'cinema_rolling_reserve.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -301,7 +302,7 @@ class CinemaMediaCache extends ChangeNotifier {
   final CinemaDiskCacheFiles? diskFiles;
   final _externalFiles = <String, CinemaCacheFile>{};
   int otherBytes = 0;
-  int get totalCacheBytes => bytesUsed + otherBytes;
+  int get totalCacheBytes => bytesUsed + otherBytes + CinemaRollingReserve.allocatedBytes;
   bool get canSetTotalLimit => diskFiles != null && _historyStore != null;
   Future<void> setTotalLimit(int mb) async {
     final store = _historyStore;

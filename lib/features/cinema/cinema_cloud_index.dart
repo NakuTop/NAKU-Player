@@ -1,3 +1,4 @@
+import 'cinema_cloud_read_hints.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -369,6 +370,7 @@ class CinemaCloudIndex {
     return _config ??= loaded;
   }
   void configure(CinemaCloudConfig value) {
+    CloudReadHints.instance.clear();
     _hints.clear();
     _supplementalHints.clear();
     if (!value.quark) unawaited(_library?.clear());
@@ -690,22 +692,26 @@ class CinemaCloudIndex {
       if (useDirectory) {
         if (config.quark && live()) {
           final now = DateTime.now();
-          final saved = library == null ? const <CloudShare>[] :
-              await library.recall(work,now).timeout(const Duration(milliseconds:180),onTimeout:()=> <CloudShare>[]);
-          if (!live()) return;
-          for (final hit in [...saved, ...hints.recall(work, now)]) {
-            if (!shares.add(
-              _hash('${hit.link.host}/${hit.link.pathSegments[1]}'),
-            )) {
-              continue;
+          // Start the strongest in-memory leads while the season library
+          // is still reading. All leads must pass a fresh listing and probe.
+          void use(Iterable<CloudShare> hits, {bool saved = false}) {
+            for (final hit in hits) {
+              if (!shares.add(_hash('${hit.link.host}/${hit.link.pathSegments[1]}'))) continue;
+              hit.fromSeasonLibrary = saved;
+              pending.add(hit);
+              share?.call(hit);
             }
-            hit.fromSeasonLibrary = saved.contains(hit);
-            pending.add(hit);
-            share?.call(hit);
+            if (pending.isNotEmpty) {
+              pump();
+              updated?.call();
+            }
           }
-          if (pending.isNotEmpty) {
-            pump();
-            updated?.call();
+          use(hints.recall(work, now));
+          if (library != null) {
+            final saved = await library.recall(work,now)
+                .timeout(const Duration(milliseconds:180),onTimeout:()=> <CloudShare>[]);
+            if (!live()) return;
+            use(saved, saved:true);
           }
         }
         if (builtin && live()) {
