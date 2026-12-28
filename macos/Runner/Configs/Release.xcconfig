@@ -1,2 +1,5 @@
 #include "../../Flutter/Flutter-Release.xcconfig"
 #include "Warnings.xcconfig"
+
+// NAKU for macOS targets Apple silicon, including Flutter Assemble.
+ARCHS = arm64

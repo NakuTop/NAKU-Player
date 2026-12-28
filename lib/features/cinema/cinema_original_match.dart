@@ -152,6 +152,7 @@ class OriginalWork {
   OriginalWork({
     required this.names,
     required this.years,
+    this.actors = '',
     this.doubanId = '',
     this.imdbId = '',
     this.episodeCount = 0,
@@ -160,6 +161,8 @@ class OriginalWork {
     this.episode,
   }) : keys = names.map(originalNameKey).where((s) => s.isNotEmpty).toSet();
   final List<String> names;
+  // Used locally to corroborate masked folder names only. Never a query.
+  final String actors;
   final String doubanId, imdbId;
   final Set<String> keys, years;
   final int? season, episode;
@@ -196,15 +199,17 @@ class OriginalWork {
     );
     if (target.section != label.section ||
         target.edition != label.edition ||
-        target.part != label.part)
+        target.part != label.part) {
       return false;
+    }
     if (target.day.isNotEmpty &&
             label.day.isNotEmpty &&
             target.day != label.day ||
         target.issue.isNotEmpty &&
             label.issue.isNotEmpty &&
-            target.issue != label.issue)
+            target.issue != label.issue) {
       return false;
+    }
     return target.day.isNotEmpty && target.day == label.day ||
         target.issue.isNotEmpty && target.issue == label.issue;
   }
@@ -287,12 +292,14 @@ class OriginalWork {
       if (mark == null || !matchesBroadcast(normalized)) return null;
       final prefix = normalized.substring(0, mark.start);
       final statedSeason = _scope.firstMatch(prefix);
-      if (statedSeason != null && _numbers(statedSeason).season != season)
+      if (statedSeason != null && _numbers(statedSeason).season != season) {
         return null;
+      }
       if (!_matchesPrefix(
         statedSeason == null ? prefix : prefix.substring(0, statedSeason.start),
-      ))
+      )) {
         return null;
+      }
       if (season != 1 && statedSeason == null && show!.day.isEmpty) return null;
       return false;
     }

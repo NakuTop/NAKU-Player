@@ -1,3 +1,4 @@
+import 'cinema_cloud_read_hints.dart';
 import 'cinema_cloud_origin.dart';
 import 'cinema_cloud_connection.dart';
 import 'cinema_cloud_prefetch.dart';
@@ -204,11 +205,29 @@ class CinemaOriginalStreamView {
       budget -= count;
       view._indexReads[span] = null;
     }
+    if (Platform.isMacOS && !television && archive is CloudOrigin && mp4) {
+      final entry = media.entries.where((e) => e.key > 0).firstOrNull;
+      if (entry != null) {
+        final index = CloudReadHints.instance.movieIndex(
+          archive.indexIdentity,
+          entry.key,
+          length - entry.key,
+          entry.value,
+        );
+        final cached = index?.complete;
+        if (cached != null) {
+          view._blocks[entry.key] = cached;
+        } else {
+          view._movieIndex = index;
+        }
+      }
+    }
     if (archive is CloudOrigin &&
+        view._movieIndex == null &&
         mp4 &&
         length > 4 << 20 &&
         indexSpans.isEmpty &&
-        !media.entries.any((e) => e.key + e.value.length >= length)) {
+        !view._blocks.entries.any((e) => e.key + e.value.length >= length)) {
       // libavformat probes trailing MP4 atoms even if moov is at the front.
       // Do this while measuring the payload, not in the first-frame path.
       view._indexReads[(start: length - (64 << 10), end: length)] = null;
@@ -607,7 +626,10 @@ class CinemaOriginalStreamView {
         () => flow.cancelled,
         forward: flow,
       );
+      var offset = flow.head.start;
       await for (final chunk in source) {
+        if (!flow.cancelled) _movieIndex?.append(offset, chunk);
+        offset += chunk.length;
         var copied = 0;
         while (copied < chunk.length && !flow.cancelled) {
           final window = flow.writable;
@@ -675,6 +697,7 @@ class CinemaOriginalStreamView {
   }
 
   static const _archiveBlock = 12 << 20;
+  CloudMovieIndex? _movieIndex;
   CinemaRangeOrigin? _archive;
   HttpClient _directClient() =>
       _archive?.client() ??
@@ -753,6 +776,9 @@ class CinemaOriginalStreamView {
         // The selected stream reads ahead during decoder setup. Avoid opening hundreds
         // of small requests based only on a slow discovery sample.
         adaptiveLead: _adaptiveRead && forward != null,
+        measuredRamp: Platform.isMacOS &&
+            !const bool.fromEnvironment('NAKU_MINI'),
+        verifiedCapacity: forward == null ? 0 : _cloudLanes ?? 0,
         gapTimeout: Duration(milliseconds: _adaptiveRead ? 550 : 950),
         onSupply: !_adaptiveRead || forward == null
             ? null
@@ -1455,6 +1481,7 @@ class CinemaOriginalStreamView {
 
   Future<void> _close() async {
     _closed = true;
+    _movieIndex?.detach();
     final closing = _cancelForward();
     for (final window in _mediaReads.values) {
       window.finish();

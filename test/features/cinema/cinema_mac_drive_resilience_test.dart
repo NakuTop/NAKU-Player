@@ -17,6 +17,17 @@ import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 import 'cinema_video_metadata_test.dart'
     show metadataBox, metadataMp4, hevcConfig;
 
+class _LiveLookup extends OriginalLookup {
+  @override
+  bool get cloudBusy => true;
+  bool get listening => hasListeners;
+
+  void publish(OriginalMatches value) {
+    this.matches = value;
+    notifyListeners();
+  }
+}
+
 class _Missing extends CinemaCloudIndex {
   _Missing() : super.quark(const CinemaCloudConfig(quark: true, bundled: true));
   int attempts = 0;
@@ -36,7 +47,7 @@ class _Missing extends CinemaCloudIndex {
   }
 }
 
-OriginalEdition _video(String name, {int? dv, int size = 10000000000}) {
+OriginalEdition _video(String name, {int? dv, int size = 10000000000, bool slow = false}) {
   final id = Uri.parse('naku-cloud:$name');
   return OriginalEdition.fromOnline(
     '$name.mkv',
@@ -51,6 +62,7 @@ OriginalEdition _video(String name, {int? dv, int size = 10000000000}) {
         (_) async => throw StateError('unexpected'),
         segmented: true,
         verifiedSize: '3840×1600',
+        slowAt: slow ? DateTime.now() : null,
         dvProfile: dv,
       ),
     ),
@@ -60,6 +72,68 @@ OriginalEdition _video(String name, {int? dv, int size = 10000000000}) {
 
 void main() {
   final film = OriginalWork(names: ['峡湾', 'Fjord'], years: {'2026'});
+  test('a lighter same-episode 4K may end the slow-start comparison early', () {
+    final tv = OriginalWork(names: ['Fixture'], years: {'2024'},
+        season: 1, episode: 3);
+    final other = OriginalWork(names: ['Fixture'], years: {'2024'},
+        season: 1, episode: 4);
+    final big = _video('big', size: 7000000000, slow: true);
+    final small = _video('small', size: 3900000000, slow: true);
+    final fast = _video('fast');
+    final matches = OriginalMatches(tv, [big, small, fast]);
+    final first = (matches: matches, edition: big);
+    final choice = (matches: matches, edition: small);
+    final found = big.online!.cloud!.slowAt!;
+    expect(originalQuarkChoiceWindow(first, now: found).inMilliseconds, 2700);
+    expect(
+      originalQuarkChoiceWindow(
+        first,
+        now: found.add(const Duration(milliseconds: 2400)),
+      ).inMilliseconds,
+      300,
+    );
+    expect(
+      originalQuarkChoiceWindow(first, now: found.add(const Duration(seconds: 5))),
+      Duration.zero,
+    );
+    expect(originalQuarkChoiceWindow((matches: matches, edition: fast)), Duration.zero);
+    expect(originalQuarkReadyInstead(first, choice), isTrue);
+    expect(originalQuarkReadyInstead(first, first), isFalse);
+    expect(originalQuarkReadyInstead(first,
+        (matches: OriginalMatches(other, [small]), edition: small)), isFalse);
+    expect(originalQuarkReadyInstead(choice, first), isFalse);
+    final engine = CinemaOriginalEngine();
+    final slow = OriginalMatches(tv, [big, small]);
+    expect(engine.preferred(slow)?.edition, same(small));
+    expect(engine.preferred(slow, preferredHash: big.hash)?.edition, same(big));
+  });
+
+  test('a pending detail lookup may replace the first heavy result before opening', () async {
+    final first = _video('large', size: 38000000000, slow: true);
+    final small = _video('light', size: 11000000000, slow: true);
+    final lookup = _LiveLookup();
+    addTearDown(lookup.dispose);
+    final current = OriginalMatches(film, [first]);
+    lookup.publish(current);
+    final engine = CinemaOriginalEngine();
+    final result = lookup.firstQuark(
+      (matches) => engine.preferred(matches),
+      available: engine.preferred(current),
+    );
+    lookup.publish(OriginalMatches(film, [first, small]));
+    expect((await result.timeout(const Duration(milliseconds: 300)))?.edition, same(small));
+    expect(lookup.listening, isFalse);
+  });
+
+  test('a fast initial result is returned without waiting for more directories', () async {
+    final fast = _video('original', size: 28000000000);
+    final lookup = _LiveLookup()..publish(OriginalMatches(film, [fast]));
+    addTearDown(lookup.dispose);
+    final result = lookup.firstQuark((matches) => CinemaOriginalEngine().preferred(matches));
+    expect((await result.timeout(const Duration(milliseconds: 300)))?.edition, same(fast));
+    expect(lookup.listening, isFalse);
+  });
+
   test(
     'a user tap recovers immediately from a background miss and joins concurrent taps',
     () async {

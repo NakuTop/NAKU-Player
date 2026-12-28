@@ -12,7 +12,8 @@ lipo "$ffmpeg" -verify_arch arm64
 "$ffmpeg" -hide_banner -encoders 2>/dev/null | grep -q ' aac '
 helper="$app/Contents/Helpers/ffmpeg"
 mkdir -p "$app/Contents/Helpers"
-/usr/bin/ditto --norsrc --noextattr --noacl "$ffmpeg" "$helper"
+/usr/bin/ditto --arch arm64 --norsrc --noextattr --noacl "$ffmpeg" "$helper"
+[ "$(lipo -archs "$helper")" = arm64 ]
 "$ffmpeg" -L > "$app/Contents/Resources/FFmpeg-license.txt" 2>&1
 codesign --force --sign "${NAKU_LOCAL_SIGN_IDENTITY:--}" --timestamp=none --entitlements "$(dirname "$0")/OriginalMedia/inherit.plist" "$helper"
 codesign --verify --strict "$helper"

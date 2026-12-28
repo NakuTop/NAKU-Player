@@ -185,6 +185,23 @@ Uint8List hevcTs({
 }
 
 void main() {
+  test('partial MP4 index trusts only a complete mvhd in the real file', () {
+    final body = Uint8List(20);
+    ByteData.sublistView(body)
+      ..setUint32(12, 1000)
+      ..setUint32(16, 600000);
+    final header = metadataBox('moov', metadataBox('mvhd', body));
+    ByteData.sublistView(header).setUint32(0, 28 << 20);
+    expect(cinemaMp4IndexDuration(header), isNull);
+    expect(cinemaMp4IndexDuration(header, remaining: 27 << 20), isNull);
+    expect(cinemaMp4IndexDuration(header, remaining: 28 << 20),
+        const Duration(minutes: 10));
+    for (var i = 0; i < header.length; i++) {
+      expect(cinemaMp4IndexDuration(Uint8List.sublistView(header, 0, i),
+          remaining: 28 << 20), isNull);
+    }
+  });
+
   test('HEVC levels come only from the selected track configuration', () {
     final record = hevcConfig(183);
     final mkv = cinemaVideoMetadata(hevcMkv(record));

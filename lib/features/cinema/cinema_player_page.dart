@@ -2981,12 +2981,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (wantsOriginal &&
         lookup != null &&
         !restoreOriginal &&
-        requestedOriginal == null &&
         !lookup.playbackDone) {
-      if (wantsQuark) {
+      if (wantsQuark && requestedOriginal == null) {
         setState(() => _phase = '正在匹配夸克原画');
         await lookup.firstQuark(_chooseOriginal);
-      } else if (_nextOriginal() == null) {
+      } else if (wantsQuark &&
+          !widget.manualRouteSelection &&
+          !_pinnedOriginalVersion &&
+          requestedOriginal != null &&
+          lookup.work?.key == requestedOriginal.matches.work.key &&
+          requestedOriginal.edition.online?.cloud?.limitedAt(DateTime.now()) == true) {
+        // A detail card may already have handed us the first slow result.
+        // Count its age and use the same bounded choice as a cold start.
+        await lookup.firstQuark(_chooseOriginal, available: requestedOriginal);
+      } else if (requestedOriginal == null && _nextOriginal() == null) {
         setState(() => _phase = '正在匹配原画');
         await lookup.nextAvailable(_chooseOriginal, playback: true);
       }

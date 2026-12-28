@@ -22,7 +22,7 @@ final _skipListing = RegExp(
   caseSensitive: false,
 );
 final _leadingLabel = RegExp(
-  r'^(?:(?:[\s\p{So}\uFE0F]+)|(?:(?:【标题】\s*[:：]?\s*|(?:标题|资源名称|影片名称|片名|名称|电影)\s*[:：]\s*))|(?:[\[【](?:电影|影视|动画电影|动画|原盘|修复版|剧集|资源|高清|4K|UHD|蓝光|豆瓣\s*TOP\s*\d{1,4})[\]】]))+',
+  r'^(?:(?:[\s\p{So}\uFE0F]+)|(?:(?:【标题】\s*[:：]?\s*|(?:标题|资源名称|影片名称|片名|名称|电影)\s*[:：]\s*))|(?:[\[【](?:电影|影视|动画电影|动画|原盘|修复版|剧集|资源|夸克网盘|夸克|高清|4K|UHD|蓝光|豆瓣\s*TOP\s*\d{1,4})[\]】]))+',
   unicode: true,
   caseSensitive: false,
 );
@@ -123,6 +123,9 @@ List<String> cloudQueryNames(OriginalWork work, {bool supplemental = false}) {
     }
     if (latin != null) ordered.add(plain(latin));
   }
+  if (!supplemental && !work.series && work.show == null) {
+    ordered.addAll(_discoveryParts(primary));
+  }
   ordered.addAll(choices);
   // Short film names often fill the result page with unrelated titles. Use a
   // spare slot for the verified premiere only, never a series or reissue year.
@@ -138,6 +141,31 @@ List<String> cloudQueryNames(OriginalWork work, {bool supplemental = false}) {
     ordered.add('$base $year');
   }
   return ordered.take(6).toList();
+}
+
+// Only discovery uses a shortened franchise name or a subtitle. Neither
+// enters OriginalWork.keys or proves the identity of a playable member.
+final _numberedFilm = RegExp(r'^(.{2,48}?)([1-9]\d?)\s*[:：]\s*(.{2,64})$');
+final _chapterOnly = RegExp(
+  r'^第?[零一二三四五六七八九十百0-9]+[部季集篇章]$|^(?:剧场版|特别篇|最终章|大结局)$',
+);
+
+List<String> _discoveryParts(String raw) {
+  final title = cinemaIdentityTypography(raw);
+  if (!_han.hasMatch(title) || title.length > 120 || title.contains('://')) {
+    return const [];
+  }
+  final split = title.lastIndexOf(':');
+  if (split < 2) return const [];
+  final episode = _numberedFilm.firstMatch(title);
+  final subtitle = title.substring(split + 1).trim();
+  final parent = (episode?[1] ?? title.substring(0, split)).trim();
+  return [
+    if (originalNameKey(subtitle).length >= 3 &&
+        !_chapterOnly.hasMatch(subtitle))
+      subtitle,
+    if (originalNameKey(parent).length >= 3 && _han.hasMatch(parent)) parent,
+  ];
 }
 
 // Give season-pack and UHD terminology a second pass only after
@@ -192,7 +220,11 @@ List<String> cloudRetryNames(
     };
     return candidates.where((s) => s.length <= 150).take(6).toList();
   }
+  final split = !work.series && work.show == null
+      ? _discoveryParts(base)
+      : const <String>[];
   final queries = <String>{
+    ...split,
     ?other,
     base,
     if (season != null && work.show == null) ...[
@@ -524,6 +556,94 @@ bool cloudScopedFilm(
   return work.keys.contains(originalNameKey(stripped));
 }
 
+// A mixed folder is a lead, not an assertion about all the files inside.
+// A 1080p filename or a dedicated 1080p subfolder always wins over its parent.
+bool cloudLowerRendition(String path, {bool directory = false}) {
+  if (!originalLowerResolution(path)) return false;
+  final parts = path.split('/');
+  if (!directory && originalLowerResolution(parts.removeLast())) return true;
+  return parts.any(
+    (part) => originalLowerResolution(part) && !originalQualityLabel(part),
+  );
+}
+
+final _rangePack = RegExp(
+  r'(?<![a-z0-9])s(\d{1,2})\s*[-~–—至到]\s*s?(\d{1,2})(?![a-z0-9])',
+  caseSensitive: false,
+);
+final _includedSeasons = RegExp(
+  r'(?:附带?|含|包含|含有)\s*前\s*([一二三四五六七八九十两兩0-9]{1,3})\s*季',
+);
+final _fileIndex = RegExp(
+  r'^(?:[a-z][ ._-]+(?=[\u3400-\u9fff])|(?:top\s*)?\d{3}[.、]\s*)',
+  caseSensitive: false,
+);
+final _noisePrefix = RegExp(
+  r'^(?:(?:美剧|韩剧|日剧|英剧|国产剧|纪录片|动画|电影)\s*[:：]\s*|【(?:收藏版|超清|纪录片|美剧|经典电影)】\s*)',
+);
+
+// Require the entire base name (or both known translations). A range,
+// update marker or "附前几季" is never used as an episode coordinate.
+bool _containsSeason(OriginalWork work, String raw, {bool directory = false}) {
+  final n = work.season;
+  if (n == null ||
+      work.show != null ||
+      n < 1 ||
+      raw.length > 500 ||
+      _skipListing.hasMatch(raw) ||
+      _extraEpisode.hasMatch(raw) ||
+      originalExcludedRelease(raw) ||
+      originalLowerResolution(raw) && !originalQualityLabel(raw)) {
+    return false;
+  }
+  final title = cinemaIdentityTypography(raw)
+      .replaceFirst(_leadingLabel, '')
+      .replaceFirst(_noisePrefix, '')
+      .replaceFirst(_fileIndex, '')
+      .trim();
+  bool namesMatch(String prefix) {
+    if (_sameListingNames(work, prefix)) return true;
+    final y = _filmYear.allMatches(prefix).lastOrNull;
+    return y != null &&
+        work.years.contains(y[1]) &&
+        originalNameKey(prefix.substring(y.end)).isEmpty &&
+        _sameListingNames(work, prefix.substring(0, y.start));
+  }
+
+  final span = _seasonSpan.firstMatch(title) ?? _rangePack.firstMatch(title);
+  if (span != null && namesMatch(title.substring(0, span.start))) {
+    final lo = cinemaSeasonNumber(span[1]!);
+    final hi = cinemaSeasonNumber(span[2]!);
+    return lo != null &&
+        hi != null &&
+        lo > 0 &&
+        lo <= n &&
+        n <= hi &&
+        (!directory || originalEpisode(title).episode == null);
+  }
+  final pack = _seasonCollection.firstMatch(title);
+  if (pack != null && namesMatch(title.substring(0, pack.start))) {
+    return (cinemaSeasonNumber(pack[1] ?? pack[2]!) ?? 0) >= n &&
+        (!directory || originalEpisode(title).episode == null);
+  }
+  if (directory) return false;
+  final attached = _includedSeasons.firstMatch(title);
+  if (attached == null) return false;
+  final count = cinemaSeasonNumber(attached[1]!);
+  if (count == null || n > count) return false;
+  final before = title.substring(0, attached.start);
+  final season =
+      _seasonLabel.firstMatch(before) ??
+      RegExp(r'\bS(\d{1,2})E\d+', caseSensitive: false).firstMatch(before);
+  if (season == null || !namesMatch(before.substring(0, season.start))) {
+    return false;
+  }
+  final current = originalNumber(
+    season[1] ?? (season.groupCount >= 2 ? season[2] : null),
+  );
+  return current != null && current > count;
+}
+
 enum CloudFolderIdentity { none, manual, exact }
 
 // A title in a share description is a discovery lead only. A real directory
@@ -540,6 +660,180 @@ final _extraMember = RegExp(
   r'(?:^|[^a-z])(?:bonus|extras?|featurette|deleted|behind|interview|clips?|making[ ._-]?of|disc[ ._-]?\d+|cd[ ._-]?\d+|part[ ._-]?\d+)(?![a-z])|特典|特辑|制作花絮|幕后|预览|删减片段|上半部|下半部',
   caseSensitive: false,
 );
+
+// Some catalogues mask a title but repeat the same structured name on
+// both the directory and the feature. Never use the share title alone.
+final _catalogueFolder = RegExp(
+  r'^([^_/]{2,50})_((?:19|20)\d{2})_([\u3400-\u9fff]{2,20})_([^_/]{2,40})_([a-z0-9]{4,8})$',
+  caseSensitive: false,
+);
+final _castDelimiter = RegExp(r'[,，、/|;；\n]');
+final _sequelToken = RegExp(
+  r'(?:^|[^a-z])(?:ii+|iv|v|vi+|ix|x|part|chapter|episode|sequel|vol|return|trilogy)(?:$|[^a-z])',
+  caseSensitive: false,
+);
+
+// A numbered subtitle or a dotted abbreviation must have a real, matching
+// parent and a second identity signal. Never expand an acronym globally.
+bool _shortenedFilm(
+  OriginalWork work,
+  String folder,
+  String leaf,
+  String listing,
+) {
+  final year = work.years.singleOrNull;
+  if (year == null ||
+      work.series ||
+      work.show != null ||
+      !work.keys.contains(originalNameKey(folder)) ||
+      !originalVideoFilename(leaf) ||
+      cloudNonFeature(leaf) ||
+      cloudNonFeature(listing) ||
+      originalExcludedRelease(folder) ||
+      originalEpisode(leaf) != (season: null, episode: null)) {
+    return false;
+  }
+  final stem = leaf.replaceFirst(_chartVideo, '');
+  final part = _numberedFilm.firstMatch(folder);
+  if (part != null &&
+      (work.matchRelease(listing, tagged4K: true) == false ||
+          work.keys.contains(originalNameKey(listing)))) {
+    final numbered = RegExp(
+      r'^(\d{1,2})[ ._-]+(.+?)(?:[ ._-]+(?:\d{2,3}fps|2160p|4k|uhd))*$',
+      caseSensitive: false,
+    ).firstMatch(stem);
+    if (numbered != null &&
+        int.parse(numbered[1]!) == int.parse(part[2]!) &&
+        originalNameKey(part[3]!).length >= 3 &&
+        originalNameKey(numbered[2]!) == originalNameKey(part[3]!)) {
+      return true;
+    }
+  }
+  final compact = RegExp(
+    r'^([A-Z](?:\.[A-Z]){1,6})\.((?:19|20)\d{2})\.(?:2160[pP]|4[Kk]|UHD)(?:\.|$)',
+  ).firstMatch(stem);
+  if (compact == null ||
+      compact[2] != year ||
+      _filmYear.allMatches(stem).length != 1 ||
+      (!work.keys.contains(originalNameKey(listing)) &&
+          work.matchRelease(listing, tagged4K: true) != false)) {
+    return false;
+  }
+  for (final title in work.names) {
+    if (!RegExp(r'^[a-zA-Z :.-]+$').hasMatch(title)) continue;
+    final tokens = title
+        .toUpperCase()
+        .split(RegExp('[ .:-]+'))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (tokens.length < 2) continue;
+    if (tokens.map((s) => s[0]).join('.') == compact[1]) return true;
+    // The title's numbered local name must independently agree with an
+    // abbreviated "Part Two" in the official international name.
+    final ordinal = RegExp(r'\d+$').firstMatch(folder);
+    if (tokens.length >= 3 &&
+        tokens[tokens.length - 2] == 'PART' &&
+        ordinal != null) {
+      final index = int.tryParse(ordinal[0]!) ?? 0;
+      if (index > 0 &&
+          index <= _parts.length &&
+          _parts[index - 1].contains(tokens.last.toLowerCase()) &&
+          tokens.take(tokens.length - 1).map((s) => s[0]).join('.') ==
+              compact[1]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+CloudFolderIdentity _catalogueFeature(
+  OriginalWork work,
+  List<String> parents,
+  String leaf,
+  String listing,
+) {
+  const none = CloudFolderIdentity.none;
+  final year = work.years.singleOrNull;
+  if (work.series ||
+      work.episode != null ||
+      work.episodeCount > 1 ||
+      year == null ||
+      parents.length != 1 ||
+      !originalQualityLabel(leaf) ||
+      cloudNonFeature(listing) ||
+      originalEpisode(listing).episode != null) {
+    return none;
+  }
+  final folder = parents.single;
+  if (cloudNonFeature(folder) || _collection.hasMatch(folder)) return none;
+  final release = _filmYear.allMatches(leaf).toList();
+  if (release.isEmpty || release.any((m) => m[1] != year)) return none;
+
+  final fields = _catalogueFolder.firstMatch(folder);
+  if (fields != null) {
+    if (fields[2] != year ||
+        !leaf.startsWith('$folder.$year.') ||
+        !_han.hasMatch(fields[1]!) ||
+        !_latin.hasMatch(fields[1]!) ||
+        RegExp(r'\d').hasMatch(fields[1]!) ||
+        !(work.keys.contains(originalNameKey(listing)) ||
+            work.matchRelease(listing, tagged4K: true) == false)) {
+      return none;
+    }
+    final actor = originalNameKey(fields[4]!);
+    if (actor.length < 2) return none;
+    final known = work.actors
+        .split(_castDelimiter)
+        .map(originalNameKey)
+        .where((key) => key.length >= 2)
+        .toSet();
+    if (known.isEmpty) return CloudFolderIdentity.manual;
+    // A number of sources supply a whitespace-separated cast. Check only
+    // complete East Asian names; never compare a fragment of a Latin name.
+    if (known.contains(actor)) return CloudFolderIdentity.exact;
+    final word = RegExp(r'^[\u3400-\u9fff]{2,8}$');
+    if (word.hasMatch(actor) &&
+        work.actors.split(_castDelimiter).any((group) {
+          final names = group.trim().split(RegExp(r'\s+'));
+          return names.length > 1 &&
+              names.every(word.hasMatch) &&
+              names.contains(actor);
+        })) {
+      return CloudFolderIdentity.exact;
+    }
+    return none;
+  }
+
+  // A dated local directory may wrap an international title followed by
+  // a secondary title. Reject partial words, numbering and sequel markers.
+  if (release.length != 1 ||
+      work.matchRelease(folder, tagged4K: true) != false ||
+      !_han.hasMatch(folder) ||
+      !_filmYear.hasMatch(folder) ||
+      !work.years.contains(_filmYear.firstMatch(folder)?[1])) {
+    return none;
+  }
+  final stem = leaf
+      .substring(0, release.single.start)
+      .toLowerCase()
+      .replaceAll(RegExp(r'[ ._-]+'), ' ')
+      .trim();
+  for (final name in work.names) {
+    final base = name.toLowerCase().replaceAll(RegExp(r'[ ._-]+'), ' ').trim();
+    if (_han.hasMatch(base) ||
+        originalNameKey(base).length < 4 ||
+        !stem.startsWith('$base ')) {
+      continue;
+    }
+    final extra = stem.substring(base.length + 1);
+    if (RegExp(r'^(?:a|an|the) [a-z]+(?: [a-z]+){1,8}$').hasMatch(extra) &&
+        !_sequelToken.hasMatch(extra)) {
+      return CloudFolderIdentity.exact;
+    }
+  }
+  return none;
+}
 
 CloudFolderIdentity cloudFolderIdentity(
   OriginalWork work,
@@ -563,6 +857,11 @@ CloudFolderIdentity cloudFolderIdentity(
   }
   final leaf = parts.removeLast();
   if (!originalVideoFilename(leaf) || cloudNonFeature(leaf)) return none;
+  if (parts.length == 1 && _shortenedFilm(work, parts.single, leaf, listing)) {
+    return CloudFolderIdentity.exact;
+  }
+  final catalogue = _catalogueFeature(work, parts, leaf, listing);
+  if (catalogue != none) return catalogue;
   var stem = leaf
       .substring(0, leaf.lastIndexOf('.'))
       .trim()
@@ -640,6 +939,24 @@ final _seasonLabel = RegExp(
   caseSensitive: false,
 );
 
+// A Roman numeral can name a season in an international title. It is
+// equivalent only inside a bilingual listing which explicitly repeats
+// that season next to both the original title and the translation.
+bool _translatedSeason(OriginalWork work, String key) {
+  if (work.keys.contains(key)) return true;
+  final season = work.season!;
+  if (season < 2 || season > _parts.length || key.length < 4) return false;
+  final roman = _parts[season - 1][1].toUpperCase();
+  for (final alias in work.names) {
+    final words = alias.trim().split(RegExp(r'\s+'));
+    if (words.length < 2 || words.last.toUpperCase() != roman) continue;
+    if (originalNameKey(words.take(words.length - 1).join(' ')) == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// A bilingual catalogue may repeat the season after each translation.
 /// Both title aliases AND both season values must independently agree.
 bool _bilingualSeason(OriginalWork work, String title) {
@@ -657,7 +974,7 @@ bool _bilingualSeason(OriginalWork work, String title) {
   );
   if (first == other ||
       !work.keys.contains(first) ||
-      !work.keys.contains(other)) {
+      !_translatedSeason(work, other)) {
     return false;
   }
   final suffix = title.substring(labels.last.end).trim();
@@ -799,7 +1116,7 @@ bool cloudListedEpisode(
       path.length > 1600 ||
       _extraEpisode.hasMatch(path) ||
       originalExcludedRelease(path) ||
-      originalLowerResolution(path) ||
+      cloudLowerRendition(path) ||
       _skipListing.hasMatch(path)) {
     return false;
   }
@@ -876,10 +1193,110 @@ bool cloudSeasonDirectory(OriginalWork work, String title) {
       cloudFilmHint(work, {'note': title}, quark: true) == null) {
     return false;
   }
-  return _seasonSpan.hasMatch(title) ||
+  return _containsSeason(work, title, directory: true) ||
+      _seasonSpan.hasMatch(title) ||
       _seasonCollection.hasMatch(title) ||
       _bilingualSeason(work, title) ||
       work.matchRelease(title, tagged4K: true) == true;
+}
+
+// Chinese episode names can place an unprefixed, zero-padded episode
+// number between the season and a chapter name. Require both an exact
+// show name and the season on the file itself. Never infer an episode
+// from a release date, file size, season count or quality label.
+final _namedMember = RegExp(
+  r'^(.{2,100}?)(?:第\s*([一二三四五六七八九十两兩0-9]+)\s*季|s(\d{1,2}))[ ._]+(\d{2,3})[ ._]+([\u3400-\u9fff]{1,48})(?:2160p|4k|uhd)?(?:[ ._-]+(?:2160p|uhd|4k|hdr|国语|中字|中英双字))*\.(?:mp4|mkv|m4v|mov)$',
+  caseSensitive: false,
+);
+
+// SE01 is sometimes used as a local episode number without a season.
+// Accept that convention only for a premiere-year first season with the
+// exact title, a rendition tag and a matching parent. Never guess S1 from
+// a bare SE token, a catalogue description or the number of siblings.
+const _seTag =
+    r'(?:2160p|4k|uhd|netflix|nf|hdr(?:10)?|dv|english|ch[st]|aac|hevc|web|dl|[hx]265|10bit)';
+final _seMember = RegExp(
+  r'^(.{2,110}?)[ ._-]+((?:19|20)\d{2})[ ._-]+('
+  '$_seTag(?:[ ._-]+$_seTag)*'
+  r')[ ._-]+se(\d{2,3})(?:[ ._]+[\u3400-\u9fff]{1,48})?\.(?:mkv|mp4|mov|m4v)$',
+  caseSensitive: false,
+);
+
+int? _datedSE(OriginalWork work, String file) {
+  if (work.season != 1 ||
+      work.show != null ||
+      work.years.length != 1 ||
+      file.length > 240 ||
+      !file.toLowerCase().contains('se') ||
+      !originalQualityLabel(file) ||
+      _extraEpisode.hasMatch(file) ||
+      _skipListing.hasMatch(file) ||
+      originalExcludedRelease(file) ||
+      RegExp(r'第.+[集季]|合集|连播|幕后|彩蛋').hasMatch(file)) {
+    return null;
+  }
+  final match = _seMember.firstMatch(file);
+  if (match == null ||
+      !work.years.contains(match[2]) ||
+      !_sameListingNames(work, match[1]!)) {
+    return null;
+  }
+  final number = int.parse(match[4]!);
+  return number > 0 && (work.episodeCount <= 0 || number <= work.episodeCount)
+      ? number
+      : null;
+}
+
+int? cloudNamedEpisodeNumber(OriginalWork work, String file) {
+  if (work.season == null || work.show != null || file.length > 240) {
+    return null;
+  }
+  final compact = _datedSE(work, file);
+  if (compact != null) return compact;
+  final m = _namedMember.firstMatch(file);
+  if (m == null ||
+      originalNumber(m[2] ?? m[3]) != work.season ||
+      !work.keys.contains(originalNameKey(m[1]!)) ||
+      _extraEpisode.hasMatch(file) ||
+      _skipListing.hasMatch(file) ||
+      originalExcludedRelease(file) ||
+      RegExp(r'^集|全集|集全|合集|彩蛋|解说|第.+[集季]|精华|幕后').hasMatch(m[5]!)) {
+    return null;
+  }
+  final number = int.parse(m[4]!);
+  return number > 0 && (work.episodeCount <= 0 || number <= work.episodeCount)
+      ? number
+      : null;
+}
+
+// A release may spell out the season only on the bilingual directory,
+// then give each video the original title, EP number and release year.
+final _datedMember = RegExp(
+  r'^(.{2,100}?)[ ._-]+ep?(\d{1,3})[ ._]+((?:19|20)\d\d)[ ._]+(.{1,150})\.(?:mkv|mp4|mov|m4v)$',
+  caseSensitive: false,
+);
+final _otherCoordinate = RegExp(
+  r'(?:^|[^a-z0-9])(?:s\d+|ep?\d+|\d{1,3}(?:$|[ ._-]+(?:ep?|集)))|第.+[季集]|合集|合并|连播',
+  caseSensitive: false,
+);
+bool _datedEpisode(OriginalWork work, String file, String parent) {
+  final m = _datedMember.firstMatch(file);
+  if (m == null ||
+      int.parse(m[2]!) != work.episode ||
+      !work.keys.contains(originalNameKey(m[1]!)) ||
+      !work.years.contains(m[3]) ||
+      _extraEpisode.hasMatch(file) ||
+      _otherCoordinate.hasMatch(m[4]!) ||
+      _filmYear.hasMatch(m[4]!) ||
+      !originalQualityLabel(file)) {
+    return false;
+  }
+  if (_bilingualSeason(work, parent)) return true;
+  final scope = originalEpisode(parent);
+  return scope.season == work.season &&
+      scope.episode == null &&
+      !_extraEpisode.hasMatch(parent) &&
+      work.matchRelease(parent, tagged4K: true) == true;
 }
 
 /// Bare filenames are safe only within an explicitly identified season.
@@ -896,7 +1313,7 @@ bool cloudScopedEpisode(
       episode < 1 ||
       (work.episodeCount > 0 && episode > work.episodeCount) ||
       (!tagged && !originalQualityLabel(path)) ||
-      originalLowerResolution(path) ||
+      cloudLowerRendition(path) ||
       originalExcludedRelease(path) ||
       _skipListing.hasMatch(path)) {
     return false;
@@ -904,7 +1321,20 @@ bool cloudScopedEpisode(
   final parts = cinemaIdentityTypography(
     path,
   ).split('/').where((s) => s.isNotEmpty).toList();
+  if (parts.isEmpty) return false;
+  if (_datedSE(work, parts.last) == episode) {
+    return parts.length == 2 && _sameListingNames(work, parts.first);
+  }
+  if (cloudNamedEpisodeNumber(work, parts.last) == episode) {
+    if (parts.length == 1) return true;
+    final parent = parts[parts.length - 2];
+    final scope = originalEpisode(parent).season;
+    return scope == null ||
+        scope == season ||
+        _containsSeason(work, parent, directory: true);
+  }
   if (parts.length < 2) return false;
+  if (_datedEpisode(work, parts.last, parts[parts.length - 2])) return true;
   final file = _numberedMember.firstMatch(parts.removeLast());
   if (file == null ||
       originalNumber(file[2] ?? file[3] ?? file[4] ?? file[5]) != episode ||
@@ -928,6 +1358,10 @@ bool cloudScopedEpisode(
     parent = parts.removeLast().trim();
   }
   if (_bilingualSeason(work, parent)) return true;
+  if ((folder != null || file[1] != null) &&
+      _containsSeason(work, parent, directory: true)) {
+    return true;
+  }
   if (_seasonSpan.hasMatch(parent) || originalEpisode(parent).episode != null) {
     return false;
   }
@@ -1088,6 +1522,106 @@ CloudFilmHint? cloudSupplementalHint(OriginalWork work, Map row) {
   return null;
 }
 
+// These catalogues can prefix the real title with its chart number, or
+// concatenate two titles without a date. Only nominate a directory; the
+// listing alone never authenticates a member, a season or a resolution.
+final _chartVideo = RegExp(r'\.(?:mp4|mkv|mov|m4v)$', caseSensitive: false);
+
+bool _sameListingNames(OriginalWork work, String title) {
+  final key = originalNameKey(title);
+  if (work.keys.contains(key)) return true;
+  for (final first in work.keys) {
+    if (first.length < 2 || !key.startsWith(first)) continue;
+    final other = key.substring(first.length);
+    if (other.length >= 2 && other != first && work.keys.contains(other)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Strip presentation metadata only if an exact title remains. A number
+// such as 2049 or 1900 in a title cannot supply the release year.
+final _displaySize = RegExp(
+  r'\s+\d+(?:\.\d+)?\s*(?:GB|GiB|G)$',
+  caseSensitive: false,
+);
+final _releaseLabels = RegExp(
+  r'(?:[\s.\[\]【】_-]+(?:内嵌|内封|外挂)?(?:中英双字|中英字幕|中文字幕|中字|国英双语|简繁中字|2160p|4k|uhd|hdr|remux|bluray|蓝光|原盘))+\s*$',
+  caseSensitive: false,
+);
+CloudFilmHint? _catalogueMovie(OriginalWork work, String title, bool uhd) {
+  if (work.series ||
+      work.show != null ||
+      work.years.length != 1 ||
+      originalLowerResolution(title) ||
+      originalExcludedRelease(title) ||
+      _skipListing.hasMatch(title) ||
+      _collection.hasMatch(title) ||
+      originalEpisode(title) != (season: null, episode: null)) {
+    return null;
+  }
+  final clean = title
+      .replaceFirst(_chartVideo, '')
+      .replaceFirst(_fileIndex, '')
+      .replaceFirst(_displaySize, '');
+  if ((clean != title || !work.keys.contains(originalNameKey(clean))) &&
+      _sameListingNames(work, clean)) {
+    return CloudFilmHint(clean, 1);
+  }
+  for (final marker in _filmYear.allMatches(clean)) {
+    if (!work.years.contains(marker[1])) continue;
+    final prefix = clean
+        .substring(0, marker.start)
+        .replaceFirst(RegExp(r'[\s(【\[]+$'), '');
+    final name = prefix.replaceFirst(_releaseLabels, '').trim();
+    if (clean == title && prefix == name) continue;
+    if (!_sameListingNames(work, name) ||
+        _filmYear
+            .allMatches(clean.substring(marker.end))
+            .any((m) => !work.years.contains(m[1]))) {
+      continue;
+    }
+    final year = marker[1];
+    return CloudFilmHint(
+      uhd ? '$name ($year) 4K' : '$name ($year)',
+      uhd ? 3 : 2,
+    );
+  }
+  return null;
+}
+
+bool cloudRankedMovie(OriginalWork work, String file, {required bool tagged}) {
+  if (work.series ||
+      work.show != null ||
+      work.years.length != 1 ||
+      !_fileIndex.hasMatch(file) ||
+      !originalVideoFilename(file) ||
+      cloudNonFeature(file) ||
+      originalLowerResolution(file) ||
+      !tagged && !originalQualityLabel(file)) {
+    return false;
+  }
+  final cleaned = file.replaceFirst(_fileIndex, '');
+  return work.matchRelease(cleaned, tagged4K: true) == false &&
+      _catalogueMovie(work, file, originalQualityLabel(file)) != null;
+}
+
+// A catalogue record for a series of films is useful even when no
+// individual titles are listed. Only traverse the matching franchise.
+bool _franchiseCollection(OriginalWork work, String title) {
+  final prefix = title
+      .split(_collection)
+      .first
+      .replaceFirst(RegExp(r'(?:[\s(【\[]*全?[二三四五六七八九十两0-9]{1,2}部)\s*$'), '');
+  final key = originalNameKey(prefix);
+  if (key.length < 2) return false;
+  return work.keys.contains(key) ||
+      work.names
+          .expand(_discoveryParts)
+          .any((part) => key == originalNameKey(part));
+}
+
 CloudFilmHint? cloudFilmHint(
   OriginalWork work,
   Map row, {
@@ -1107,7 +1641,8 @@ CloudFilmHint? cloudFilmHint(
       _collection.hasMatch(title) &&
       !_skipListing.hasMatch(title) &&
       !originalExcludedRelease(title) &&
-      (row['listed'] is String &&
+      (_franchiseCollection(work, title) ||
+          row['listed'] is String &&
               work.keys.contains(originalNameKey(row['listed'] as String)) ||
           title
               .split(RegExp(r'[《》【】+、|/]'))
@@ -1121,6 +1656,20 @@ CloudFilmHint? cloudFilmHint(
     return null;
   }
   final uhd = originalQualityLabel(raw);
+  if (quark && !film && _containsSeason(work, title)) {
+    return CloudFilmHint(title, uhd ? 3 : 2);
+  }
+  if (quark && film) {
+    final candidate = _catalogueMovie(work, title, uhd);
+    if (candidate != null) {
+      // A separate, matching catalogue year must retain its priority even
+      // when the title was normalized from a chart or a bilingual listing.
+      if (candidate.level == 1 && dated && work.years.contains(year)) {
+        return CloudFilmHint(candidate.title, 2);
+      }
+      return candidate;
+    }
+  }
   // A dated alternate title separated by a slash is only a lead. Do not
   // add it as an alias: the independent member check remains mandatory.
   if (film &&
@@ -1250,10 +1799,11 @@ CloudFilmHint? cloudFilmHint(
       if (known &&
           marker != null &&
           work.years.contains(marker[1]) &&
-          RegExp(
-            r'全集|全\s*\d+\s*集|\d+\s*集全|\bcomplete\b',
-            caseSensitive: false,
-          ).hasMatch(title) &&
+          (originalNameKey(title.substring(marker.end)).isEmpty ||
+              RegExp(
+                r'全集|全\s*\d+\s*集|\d+\s*集全|\bcomplete\b',
+                caseSensitive: false,
+              ).hasMatch(title)) &&
           !_seasonLabel.hasMatch(title) &&
           originalEpisode(title).episode == null) {
         return CloudFilmHint(title, uhd ? 3 : 2);
@@ -1381,6 +1931,7 @@ OriginalWork? cloudLocalAliases(
   return OriginalWork(
     names: names.toList(),
     years: work.years,
+    actors: work.actors,
     doubanId: work.doubanId,
     imdbId: work.imdbId,
   );

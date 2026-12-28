@@ -12,6 +12,60 @@ import 'package:kazumi/features/cinema/cinema_rolling_reserve.dart';
 const mib = 1 << 20;
 
 void main() {
+  test(
+    'movie indexes never cross an identity, gap, logout or memory purge',
+    () {
+      final hints = CloudReadHints();
+      addTearDown(hints.clear);
+      final head = Uint8List(12);
+      ByteData.sublistView(head)
+        ..setUint32(0, 20)
+        ..setUint32(4, 0x6d6f6f76);
+      CloudMovieIndex lookup([String key = 'validated']) =>
+          hints.movieIndex(key, 2000, 20, head)!;
+      expect(hints.movieIndex(null, 2000, 20, head), isNull);
+      expect(hints.movieIndex('A', 2000, 19, head), isNull);
+      final huge = Uint8List.fromList(head);
+      ByteData.sublistView(huge).setUint32(0, 33 * mib);
+      expect(hints.movieIndex('A', 2000, 33 * mib, huge), isNull);
+      final wrong = Uint8List.fromList(head)..[5] = 0;
+      expect(hints.movieIndex('A', 2000, 20, wrong), isNull);
+      final index = lookup();
+      expect(hints.bytes, 0);
+      index.append(2016, [8, 7, 6, 5]);
+      expect(hints.bytes, 0);
+      index.append(2012, [1, 2, 3, 4]);
+      expect(index.complete, isNull);
+      expect(lookup().complete, isNull);
+      index.append(2016, [5, 6, 7, 8]);
+      index.detach();
+      expect(lookup().complete!.last, 8);
+      expect(() => lookup().complete![0] = 1, throwsUnsupportedError);
+      expect(lookup('other').complete, isNull);
+      expect(
+        hints
+            .movieIndex(
+              'validated',
+              2000,
+              20,
+              Uint8List.fromList(head)..[10] = 4,
+            )!
+            .complete,
+        isNull,
+      );
+      final second = lookup('another');
+      hints.clear();
+      second.append(2012, Uint8List(8));
+      expect(second.complete, isNull);
+      expect(hints.bytes, 0);
+      final interrupted = lookup();
+      interrupted.append(2012, [1]);
+      interrupted.detach();
+      interrupted.append(2013, Uint8List(7));
+      expect(hints.bytes, 0);
+    },
+  );
+
   test('disk target observes media, global and power budgets', () {
     int target({
       int used = 0,

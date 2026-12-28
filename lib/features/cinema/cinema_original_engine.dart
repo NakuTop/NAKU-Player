@@ -107,6 +107,50 @@ bool originalQuarkQuickStart(OriginalEdition edition) {
       !file.manualOnly && edition.size > 0 && edition.size <= 32 * 1000000000;
 }
 
+/// Allow one more catalogue wave only for a verified, slow, sizeable file.
+/// A normal first choice or a restored / pinned edition never pays this delay.
+Duration originalQuarkChoiceWindow(OriginalSelection choice, {DateTime? now}) {
+  final edition = choice.edition;
+  final media = edition.online?.cloud;
+  if (media == null || media.manualOnly || media.supplemental) {
+    return Duration.zero;
+  }
+  final at = now ?? DateTime.now();
+  if (!media.limitedAt(at)) {
+    return originalQuarkQuickStart(edition)
+        ? Duration.zero
+        : const Duration(milliseconds: 650);
+  }
+  // The slow sample is taken at discovery. Deduct time already spent on
+  // the details screen. Clicking Play must never restart this comparison.
+  final elapsed = max(0, at.difference(media.slowAt!).inMilliseconds);
+  final single = choice.matches.work.series &&
+      choice.matches.work.episode != null && !edition.pack;
+  final gb = edition.size / 1000000000;
+  final window = gb >= 32 || single && gb >= 5
+      ? 2700
+      : gb >= 12
+      ? 1300
+      : 650;
+  return Duration(milliseconds: max(0, window - elapsed));
+}
+
+/// Called only after normal identity, season, compatibility and supply ranking.
+bool originalQuarkReadyInstead(OriginalSelection first, OriginalSelection next) {
+  final before = first.edition;
+  final candidate = next.edition;
+  final media = candidate.online?.cloud;
+  if (first.matches.work.key != next.matches.work.key ||
+      before.hash == candidate.hash ||
+      media == null || media.supplemental ||
+      !originalQuarkQuickStart(candidate)) {
+    return false;
+  }
+  if (!media.limitedAt(DateTime.now())) return true;
+  return !candidate.pack && !before.pack && before.size > 0 &&
+      candidate.size * 4 <= before.size * 3;
+}
+
 /// Reserve is measured in seconds of actual video, not wall-clock time.
 /// A 256 KiB handoff is enough to start decoding but can be shorter than
 /// the normal starvation test. Only use it with independent slow-link evidence.
@@ -1238,11 +1282,21 @@ class CinemaOriginalEngine {
         ).read(start, n);
       }
 
-      Future<Uint8List> readRange(int start, int end) async {
+      Future<Uint8List> readRange(
+        int start,
+        int end, {
+        bool blockingHeader = false,
+      }) async {
         final bytes = BytesBuilder(copy: false);
         // Overlap the first cluster with remote demuxer indexes. The head
         // may already be available from discovery, so consume it only once.
         final source = stream.archive;
+        // Only a declared header on the critical path can borrow the
+        // foreground window. Speculative cue probes stay on the idle budget.
+        final active = blockingHeader && end - start > 256 << 10 &&
+            Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI') &&
+            source is CloudOrigin && source.file.segmented;
+        if (active) client.maxConnectionsPerHost = 24;
         final pieces = source is CloudOrigin &&
                 source.file.segmented &&
                 start > 0 &&
@@ -1251,7 +1305,10 @@ class CinemaOriginalEngine {
                 fetch: range,
                 horizon: () => end,
                 cancelled: () => cancel.isCancelled || stream._closed,
-                playing: () => false,
+                playing: () => active,
+                fastStart: active,
+                adaptiveLead: active,
+                warmCapacity: active ? 24 : 8,
               ).read(start, end)
             : range(start, end);
         await for (final chunk in pieces) {
@@ -1380,7 +1437,7 @@ class CinemaOriginalEngine {
             until <= 5 << 20 &&
             remaining - readClock.elapsed > const Duration(seconds: 4)) {
           try {
-            final bytes = await readRange(used, until);
+            final bytes = await readRange(used, until, blockingHeader: true);
             prefix =
                 (BytesBuilder(copy: false)
                       ..add(prefix)
@@ -1402,11 +1459,33 @@ class CinemaOriginalEngine {
           final box = cinemaMp4Box(prefix, at, stream.file.length - at);
           if (box == null || box.type == 0x6d646174) break;
           at += box.size;
+          final active = !tvStream && Platform.isMacOS &&
+              origin is CloudOrigin && origin.file.segmented;
           if (box.type == 0x6d6f6f76 && at + 16 > prefix.length &&
-              at <= 8 << 20 && !cancel.isCancelled) {
+              at <= (active ? CloudReadHints.movieLimit : 8 << 20) &&
+              !cancel.isCancelled) {
             final end = min(at + (64 << 10), stream.file.length);
-            final more = await readRange(prefix.length, end);
-            prefix = (BytesBuilder(copy: false)..add(prefix)..add(more)).takeBytes();
+            if (active && at - prefix.length > 256 << 10) {
+              // This moov is before mdat. Retain only its missing suffix,
+              // verified against the new grant and the same strong ETag.
+              // Always re-read the following bytes from the current grant.
+              final table = await CloudReadHints.instance.readIndex(
+                origin.indexIdentity,
+                prefix.length,
+                at,
+                (a, b) => readRange(a, b, blockingHeader: true),
+                DateTime.now(),
+                movieTable: true,
+              );
+              final following = await readRange(at, end);
+              prefix = Uint8List(end)
+                ..setAll(0, prefix)
+                ..setAll(prefix.length, table)
+                ..setAll(at, following);
+            } else {
+              final more = await readRange(prefix.length, end);
+              prefix = (BytesBuilder(copy: false)..add(prefix)..add(more)).takeBytes();
+            }
             used = prefix.length;
             break;
           }
@@ -1436,16 +1515,38 @@ class CinemaOriginalEngine {
           try {
             final indexBudget = stream.archive is CloudOrigin
                 ? const Duration(seconds:5) : const Duration(milliseconds:900);
-            index =
-                await _readMp4Index(
-                  afterMedia,
+            Future<(CinemaVideoMetadata?, ({int offset, Uint8List bytes})?)>
+            loadIndex() async {
+              ({int offset, Uint8List bytes})? partial;
+              // Discovery can already verify a complete video sample entry
+              // in a very large moov. Keep the same bounded inspection here.
+              // The local view serves that prefix once, then libavformat can
+              // read the rest at the original byte offsets, with backpressure.
+              if (cloud && stream.file.length - afterMedia > 1 << 20) {
+                final track = await inspectOriginalMp4(
+                  prefix,
                   stream.file.length,
-                  readIndex,
-                  cloud: stream.archive is CloudOrigin,
-                ).timeout(
-                  room < indexBudget ? room : indexBudget,
+                  (a, b) async {
+                    final data = await readIndex(a, b);
+                    partial = (offset: a, bytes: data);
+                    return data;
+                  },
                 );
-            if (index != null) metadata = cinemaVideoMetadata(index.bytes);
+                if (track != null || stream._closed || cancel.isCancelled) {
+                  return (track, partial);
+                }
+              }
+              final full = await _readMp4Index(
+                afterMedia,
+                stream.file.length,
+                readIndex,
+                cloud: cloud,
+              );
+              return (full == null ? null : cinemaVideoMetadata(full.bytes), full);
+            }
+            (metadata, index) = await loadIndex().timeout(
+              room < indexBudget ? room : indexBudget,
+            );
           } on Exception {
             // Leave unconfirmed layouts available to the decoder.
           }
@@ -1465,7 +1566,10 @@ class CinemaOriginalEngine {
       final hint=stream._duration;
       stream._duration = payload?.duration;
       if (stream._duration == null && index != null) {
-        stream._duration = cinemaMp4IndexDuration(index.bytes);
+        stream._duration = cinemaMp4IndexDuration(
+          index.bytes,
+          remaining: stream.file.length - index.offset,
+        );
       }
       if (legacy == 'rmvb') {
         stream._duration = cinemaRealMediaDuration(prefix);

@@ -7,6 +7,8 @@ on:
       - 'test/**'
       - 'pubspec.*'
       - 'macos/**'
+      - 'scripts/*macos*.py'
+      - '.github/workflows/checks.yml'
 permissions:
   contents: read
 jobs:
@@ -21,3 +23,9 @@ jobs:
       - run: flutter pub get
       - run: flutter test --no-pub test/features/cinema test/bangumi_search_request_test.dart
       - run: flutter build macos --release --no-pub
+      - name: Verify Apple silicon package and embedded helpers
+        run: |
+          app="build/macos/Build/Products/Release/NAKUPlayer.app"
+          version="$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")"
+          python3 scripts/package_macos.py --app "$app" --version "$version" --zip-only \
+            --output "$RUNNER_TEMP/naku-apple-silicon"

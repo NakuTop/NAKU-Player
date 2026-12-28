@@ -10,7 +10,7 @@ class CinemaCloudRangeFeedback {
   static const _normal = 192;
   int _upper = CinemaCloudPrefetch.maxConnections;
   (double, double)? _prior;
-  double _baseline = 0;
+  double _readerBaseline = 0, _networkBaseline = 0;
   int _original = 0, _trial = 0, _cooldown = 0;
 
   // A seek must not inherit a trial that has not helped this file yet.
@@ -38,14 +38,17 @@ class CinemaCloudRangeFeedback {
     final rate = min(network, reader);
     if (_trial > 0) {
       final extended = _original >= _normal;
-      if ((!extended || saturated && low > 0) &&
-          (rate >= target || rate >= _baseline * 1.06)) {
+      // A blocked decoder can drain a backlog without receiving data
+      // faster. A wider window is useful only when the wire also improved.
+      final gained = reader >= _readerBaseline * 1.06 &&
+          network >= _networkBaseline * 1.06;
+      if ((!extended || saturated && low > 0) && (rate >= target || gained)) {
         _trial = 0;
       } else {
         if (--_trial > 0 &&
             saturated &&
             low > 0 &&
-            incoming >= _baseline * .7) {
+            incoming >= _networkBaseline * .7) {
           _prior = (delivered, incoming);
           return null;
         }
@@ -64,7 +67,7 @@ class CinemaCloudRangeFeedback {
         low < high * .65) {
       return null;
     }
-    // Only the Mini's active media reader reaches this controller. Near
+    // Only an active media reader reaches this controller. Near
     // realtime, try a small part of the normal host budget still unused by
     // the paced profile. No expansion on a very slow link, idle decoder,
     // large head-of-line gap, or a reader with comfortable headroom.
@@ -84,13 +87,39 @@ class CinemaCloudRangeFeedback {
       return null;
     }
     _original = limit;
-    _baseline = rate;
+    _readerBaseline = reader;
+    _networkBaseline = network;
     _trial = 2;
     _prior = null;
     return min(
       extended ? _upper : _normal,
       min(limit + 32, (limit * target / rate).ceil()),
     );
+  }
+}
+
+/// A paced read can take several seconds to produce even one conventional
+/// throughput sample. Wait for two *contiguous* groups before a small first
+/// step. Neither the number of requests nor the first packet grants capacity.
+class CinemaCloudStartupWindow {
+  int _at = 0, _bytes = 0, _good = 0;
+  bool delivered({
+    required int contiguous,
+    required int elapsedMs,
+    required int outstanding,
+    required int target,
+  }) {
+    final span = contiguous - _bytes;
+    final ms = elapsedMs - _at;
+    if (span < 128 << 10 || ms < 180) return false;
+    _bytes = contiguous;
+    _at = elapsedMs;
+    final rate = span * 1000 / ms;
+    if (rate < 96 << 10 || rate >= target * .75 || outstanding > 1 << 20) {
+      _good = 0;
+      return false;
+    }
+    return ++_good == 2;
   }
 }
 
@@ -109,6 +138,8 @@ class CinemaCloudPrefetch {
     this.warmCapacity = 8,
     this.fastStart = false,
     this.adaptiveLead = false,
+    this.measuredRamp = false,
+    this.verifiedCapacity = 0,
     this.mediaRead = false,
     this.canRepairGap,
     this.gapTimeout = const Duration(milliseconds: 950),
@@ -122,6 +153,18 @@ class CinemaCloudPrefetch {
   final int warmCapacity;
   final bool fastStart;
   final bool adaptiveLead;
+
+  // Direct macOS playback can share a congested connection with discovery.
+  // Start below the socket budget. Let a pair of contiguous media samples
+  // earn each widening instead of multiplying a single slow lane estimate.
+  final bool measuredRamp;
+  bool get _guarded => measuredRamp && adaptiveLead && mediaRead;
+  static const _coldCap = 20;
+  // Carried only by the same immutable object, never across films. A new
+  // request must still receive bytes before growing beyond the initial eight.
+  final int verifiedCapacity;
+  late int _confirmedCap = verifiedCapacity.clamp(_coldCap, 80);
+  final _startWindow = CinemaCloudStartupWindow();
 
   /// Decoder media only. Header and cue probes must retain their own budget.
   final bool mediaRead;
@@ -213,11 +256,13 @@ class CinemaCloudPrefetch {
     _fill();
   }
 
-  int get _ceiling => _pacedWindow > 0
+  int get _ceiling => _guarded ? _confirmedCap : _normalCeiling;
+  int get _normalCeiling => _pacedWindow > 0
       ? max(64, _pacedWindow)
       : fastStart || targetBytesPerSecond >= 3 << 20
       ? maxConnections
       : 64;
+  final _startup = Stopwatch();
   final _period = Stopwatch();
   final _samples = <int>[];
   bool get _stopped => _closed || cancelled();
@@ -246,7 +291,25 @@ class CinemaCloudPrefetch {
     if (!fastStart && !adaptiveLead) _growWindow();
     final elapsed = _period.elapsedMilliseconds;
     _sampleFastSpan(elapsed);
-    if (elapsed < (_limit < 64 ? 2000 : 3500)) return;
+    if (_guarded &&
+        _limit == _coldCap &&
+        _confirmedCap == _coldCap &&
+        !_failed &&
+        !_repairing &&
+        _running * 4 >= _limit * 3 &&
+        _next < min(horizon(), _end) &&
+        _startWindow.delivered(
+          contiguous: _delivered - _from,
+          elapsedMs: _startup.elapsedMilliseconds,
+          outstanding: _next - _delivered,
+          target: targetBytesPerSecond,
+        )) {
+      _limit = _confirmedCap = 40;
+    }
+    final sampleMs = _guarded && _limit < 64
+        ? 1500
+        : _limit < 64 ? 2000 : 3500;
+    if (elapsed < sampleMs) return;
     final goodput = (_delivered - _lastDelivered) * 1000 / elapsed;
     final arrived = _received * 1000 / elapsed;
     final busy =
@@ -272,13 +335,16 @@ class CinemaCloudPrefetch {
     final revised =
         adaptiveLead &&
             mediaRead &&
-            (_pacedWindow > 0 || _limit >= warmCapacity && _limit < 192)
+            (_guarded ||
+                _pacedWindow > 0 ||
+                _limit >= warmCapacity && _limit < 192)
         ? _feedback.step(
             limit: _limit,
             target: targetBytesPerSecond,
             delivered: goodput,
             incoming: arrived,
-            saturated: busy && (_pacedWindow == 0 || _limit >= _ceiling),
+            saturated:
+                busy && (_guarded || _pacedWindow == 0 || _limit >= _ceiling),
           )
         : null;
     final previous = _previous;
@@ -331,6 +397,7 @@ class CinemaCloudPrefetch {
       }
     }
     if (revised != null) {
+      if (_guarded) _confirmedCap = max(_coldCap, revised);
       _pacedWindow = revised;
       _limit = revised;
     }
@@ -407,6 +474,15 @@ class CinemaCloudPrefetch {
         !_shorten &&
         (_previous == null || _previous! >= targetBytesPerSecond)) {
       return offset < 128 << 10 ? 32 << 10 : max(_slice, 64 << 10);
+    }
+    if (_guarded &&
+        playing() &&
+        _previous != null &&
+        _previous! < targetBytesPerSecond &&
+        _slice <= 64 << 10) {
+      // Many tiny requests per second are expensive on long RTTs. Keep
+      // a short leading range but amortize headers after the initial burst.
+      return offset < 512 << 10 ? 16 << 10 : 32 << 10;
     }
     if (fastStart && playing()) {
       if (!mediaRead) {
@@ -496,7 +572,10 @@ class CinemaCloudPrefetch {
       final tail = Uint8List(length);
       var cursor = 0;
       await for (final bytes in fetch(block.start + initial, block.end)) {
-        if (_stopped || _failed || block.done || bytes.length > length - cursor) {
+        if (_stopped ||
+            _failed ||
+            block.done ||
+            bytes.length > length - cursor) {
           return;
         }
         tail.setRange(cursor, cursor + bytes.length, bytes);
@@ -581,6 +660,7 @@ class CinemaCloudPrefetch {
   Stream<List<int>> read(int start, int end) async* {
     _end = end;
     _from = _delivered = _lastDelivered = _next = start;
+    _startup.start();
     _period.start();
     try {
       while (!_stopped && _delivered < end) {

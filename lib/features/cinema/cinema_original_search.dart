@@ -412,6 +412,7 @@ class OriginalLookup extends ChangeNotifier {
     final changed =
         value?.key != _work?.key ||
         value?.doubanId != _work?.doubanId ||
+        value?.actors != _work?.actors ||
         value?.imdbId != _work?.imdbId ||
         value?.names.join('|') != _work?.names.join('|');
     final previous = _work;
@@ -492,25 +493,24 @@ class OriginalLookup extends ChangeNotifier {
     );
   }
 
-  // An early disc image can be several times heavier than another 4K
-  // encode. Only those candidates get a short window to find a lighter
-  // verified version. Small, responsive tracks proceed immediately.
+  // Do not wait for a full catalogue on a healthy link. A slow initial
+  // range can precede a much lighter encode in a later directory.
   Future<OriginalSelection?> firstQuark(
     OriginalSelection? Function(OriginalMatches?) choose, {
-    Duration grace = const Duration(milliseconds: 650),
+    Duration? grace,
+    OriginalSelection? available,
   }) async {
-    final initial = await nextAvailable(choose, playback: true);
+    final initial = available ?? await nextAvailable(choose, playback: true);
     if (initial == null || playbackDone || !cloudBusy) return initial;
-    bool ready(OriginalSelection choice) {
-      final media = choice.edition.online?.cloud;
-      return media != null && !media.limitedAt(DateTime.now()) &&
-          originalQuarkQuickStart(choice.edition);
-    }
-    if (ready(initial)) return initial;
+    final budget = grace ?? originalQuarkChoiceWindow(initial);
+    if (budget <= Duration.zero) return initial;
     await nextAvailable((m) {
       final other = choose(m);
-      return other != null && ready(other) ? other : null;
-    }, playback: true, budget: grace);
+      if (!cloudBusy) return other ?? initial;
+      return other != null && originalQuarkReadyInstead(initial, other)
+          ? other
+          : null;
+    }, playback: true, budget: budget);
     return choose(playbackMatches);
   }
 
@@ -995,6 +995,7 @@ class CinemaOriginalSearch {
     return OriginalWork(
       names: sorted,
       years: years,
+      actors: t.actors.trim().isEmpty ? entry?.actors ?? '' : t.actors,
       imdbId: releaseId,
       episodeCount: entry?.episodeCount ?? 0,
       doubanId: t.doubanId.isNotEmpty

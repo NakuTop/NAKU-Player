@@ -422,8 +422,15 @@ class CinemaCloudIndex {
       client.close(force: true);
     });
     final seen = <String>{};
+    var verified = false;
     final reported = <String>{};
     final shares = <String>{};
+    // Retain cropped 2160p editions without prematurely ending the
+    // full-width search or reducing its directory budget.
+    bool verifiedTarget(QuarkFile file) =>
+        !file.manualOnly && file.verifiedSize.isNotEmpty &&
+        (supplemental || (file.video?.width ?? 0) >= 3840);
+
     void media(
       String label,
       Uri service,
@@ -447,7 +454,9 @@ class CinemaCloudIndex {
                   inspectedFile?.folderBased == true) &&
               !matches(
                 localWork ?? work,
-                supplemental ? inspectedFile!.path : path,
+                // The share hash scopes the route ID only. An artificial
+                // parent changes the identity of numbered season members.
+                inspectedFile?.path ?? path,
                 tagged4K: service == CinemaQuarkDrive.service,
                 supplemental: supplemental,
                 listingTitle: directory?.title ?? '',
@@ -456,6 +465,9 @@ class CinemaCloudIndex {
       }
       final key = _hash(jsonEncode([label, service.toString(), path, size]));
       if (!seen.add(key)) return;
+      if (inspectedFile != null && verifiedTarget(inspectedFile)) {
+        verified = true;
+      }
       final id = Uri(scheme: 'naku-cloud', path: key);
       directory?.mediaIds.add(id);
       found(
@@ -526,6 +538,7 @@ class CinemaCloudIndex {
           hit.link,
           hit.code,
           connected: config.quark,
+          reopening: hit.fromSeasonLibrary,
           supplemental: supplemental,
           requestedWork: hit.localWork ?? work,
           listingTitle: hit.title,
@@ -588,7 +601,7 @@ class CinemaCloudIndex {
             if (!live()) return;
             if (hit.fromSeasonLibrary &&
                 !work.series &&
-                (!CloudSeasonLibrary._singleFilm(file.path) ||
+                (!CloudSeasonLibrary._movieFile(hit.localWork ?? work, file.path) ||
                     file.resolve != null &&
                         (file.manualOnly || file.verifiedSize.isEmpty))) {
               return;
@@ -598,7 +611,7 @@ class CinemaCloudIndex {
             hit.files.add(file);
             updated?.call();
             if (file.resolve case final resolve?) {
-              if (!file.manualOnly && !file.slow && file.verifiedSize.isNotEmpty) responsive++;
+              if (!file.slow && verifiedTarget(file)) responsive++;
               if (useDirectory && config.quark) {
                 final now=DateTime.now();
                 hints.remember(work, hit, now);
@@ -651,7 +664,18 @@ class CinemaCloudIndex {
       }
     }
 
+    var channelsUnreachable = false;
+    bool? catalogueRetry;
+    final discoveryClock = Stopwatch()..start();
     void consume(Map d) {
+      if (d['catalogue_retry_allowed'] case final bool permitted) {
+        catalogueRetry = permitted;
+        return;
+      }
+      if (d['channels_unreachable'] == true) {
+        channelsUnreachable = true;
+        return;
+      }
       final groups = d['merged_by_type'];
       if (groups is! Map) return;
       final previous = shares.length;
@@ -728,7 +752,36 @@ class CinemaCloudIndex {
         }
       }
 
-      await drain();
+      // A slow directory or manual-only file must not consume the whole
+      // opportunity to discover a verified alternative. Existing inspection
+      // slots, deduplication and the original hard deadline apply throughout.
+      if (inspecting.isNotEmpty && !verified && config.quark && builtin) {
+        await Future.wait(inspecting.toList()).then<void>((_) {}).timeout(
+          const Duration(milliseconds: 1100),
+          onTimeout: () {},
+        );
+      }
+      // Aliases mostly fan out to the same channel host. A second full
+      // wave after a transport failure starves inspection of earlier leads.
+      // This flag belongs only to this invocation, never to the next route.
+      if (channelsUnreachable || catalogueRetry != null && shares.isEmpty) {
+        if (live() &&
+            catalogueRetry == true &&
+            (quarkOnly || supplemental) &&
+            config.quark &&
+            !loginExpired &&
+            !verified &&
+            inspected < 24 &&
+            discoveryClock.elapsedMilliseconds < 11500) {
+          final alternate = cloudRetryNames(work, names, supplemental: supplemental);
+          await attempt('PanSou', () => worker.retryCatalogue(alternate, consume, live));
+        }
+        await drain();
+        if (channelsUnreachable && live() && seen.isEmpty && reported.add('PanSou')) {
+          unavailable?.call('PanSou');
+        }
+        return;
+      }
       // An index can return just the disc-size editions on one attempt.
       // Give an alias the widest channel set once, within the same deadline.
       // Keep the existing share IDs, so the same grant is never requested twice.
@@ -736,10 +789,11 @@ class CinemaCloudIndex {
       // search automatically on opening details.
       if (live() &&
           builtin &&
+          catalogueRetry != false &&
           (quarkOnly || supplemental) &&
           config.quark &&
           !loginExpired &&
-          seen.isEmpty &&
+          !verified &&
           inspected < 24 &&
           (supplemental || shares.isNotEmpty || reported.contains('PanSou'))) {
         await attempt(
@@ -750,8 +804,8 @@ class CinemaCloudIndex {
             live,
           ),
         );
-        await drain();
       }
+      await drain();
     }
 
     Future<void> openList(Uri base) async {
@@ -927,6 +981,7 @@ class CinemaCloudIndex {
       return false;
     }
     if (work.matchRelease(file, tagged4K: tagged) == false) return true;
+    if (!supplemental && cloudRankedMovie(work, file, tagged: tagged)) return true;
     if (cloudBilingualPart(work, file, tagged: tagged)) return true;
     if (work.series && cloudScopedEpisode(work, path, tagged: tagged)) {
       return true;

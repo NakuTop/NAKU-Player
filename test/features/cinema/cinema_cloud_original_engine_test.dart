@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_read_hints.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 
@@ -75,6 +76,7 @@ class _Cloud {
   _Cloud(this.bytes);
   final Uint8List bytes;
   final starts = <int>[];
+  final ends = <int>[];
   late Uri base;
   int? cutAt;
   int grants = 0;
@@ -88,6 +90,7 @@ class _Cloud {
       final parts = r.headers.value('range')!.substring(6).split('-');
       final start = int.parse(parts.first), end = int.parse(parts.last) + 1;
       starts.add(start);
+      ends.add(end);
       try {
         final cut = cutAt;
         if (cut != null && start < cut && cut < end) {
@@ -135,15 +138,23 @@ class _Cloud {
 
   Future<OriginalStream> open({
     CloudHead? head,
+    bool segmented = false,
     Duration resumeAt = Duration.zero,
     Duration budget = const Duration(seconds: 7),
     CancelToken? token,
   }) async {
     final id = Uri.parse('naku-cloud:controlled-object');
-    final media = CloudMedia(id, base, bytes.length, (_) async {
-      grants++;
-      return (url: base, length: bytes.length, version: 'movie1');
-    }, head: head);
+    final media = CloudMedia(
+      id,
+      base,
+      bytes.length,
+      (_) async {
+        grants++;
+        return (url: base, length: bytes.length, version: 'movie1');
+      },
+      head: head,
+      segmented: segmented,
+    );
     final edition = OriginalEdition.fromOnline(
       'Fixture.2026.2160p.mkv',
       OriginalOnline(OriginalTransport.cloud, id, cloud: media),
@@ -176,6 +187,27 @@ class _Cloud {
       client.close(force: true);
     }
   }
+}
+
+Uint8List _largeTable(int length) {
+  final table = Uint8List(length);
+  final header = metadataMp4(width: 3840, height: 1600);
+  table.setAll(0, header);
+  ByteData.sublistView(table)
+    ..setUint32(0, table.length)
+    ..setUint32(header.length, table.length - header.length)
+    ..setUint32(header.length + 4, 0x66726565);
+  return table;
+}
+
+(_Cloud, int) largeMovie() {
+  final data = BytesBuilder(copy: false)
+    ..add(metadataBox('ftyp', 'qt  0000'.codeUnits))
+    ..add(metadataBox('mdat', Uint8List(5 << 20)));
+  final offset = data.length;
+  final table = _largeTable(9 << 20);
+  data.add(table);
+  return (_Cloud(data.takeBytes()), offset);
 }
 
 void main() {
@@ -364,6 +396,101 @@ void main() {
     }
     expect(cloud.starts, [0]);
   });
+
+  for (final size in [4, 9]) {
+    test(
+      'opens a ${size}MiB fast-start MP4 with complete media after the table',
+      () async {
+        final hints = CloudReadHints.instance..clear();
+        addTearDown(hints.clear);
+        final bytes = BytesBuilder(copy: false)
+          ..add(metadataBox('ftyp', 'qt  0000'.codeUnits))
+          ..add(_largeTable(size << 20));
+        final media = bytes.length;
+        bytes.add(metadataBox('mdat', Uint8List(5 << 20)));
+        final cloud = _Cloud(bytes.takeBytes());
+        await cloud.serve();
+        final stream = await cloud.open(segmented: true);
+        expect(stream.startup?.confirmed4K, isTrue);
+        expect(stream.startup?.mediaBytes, greaterThanOrEqualTo(64 << 10));
+        await cloud.verify(stream, media - 48);
+        await stream.close();
+        if (size <= 8) {
+          cloud.starts.clear();
+          final second = await cloud.open(segmented: true);
+          expect(cloud.starts, contains(0));
+          expect(
+            cloud.starts.where((v) => v >= (384 << 10) && v < media),
+            isEmpty,
+          );
+          expect(cloud.starts.any((v) => v >= media), isTrue);
+          await cloud.verify(second, media - 48);
+        }
+      },
+      skip: !Platform.isMacOS,
+    );
+  }
+
+  test(
+    'large trailing moov is probed without fetching the full table',
+    () async {
+      final (cloud, offset) = largeMovie();
+      await cloud.serve();
+      final stream = await cloud.open();
+      expect(stream.startup?.confirmed4K, isTrue);
+      expect(stream.startup?.mediaBytes, greaterThanOrEqualTo(64 << 10));
+      expect(
+        cloud.starts.where(
+          (i) => i >= offset + (96 << 10) && i < offset + (8 << 20),
+        ),
+        isEmpty,
+      );
+      await cloud.verify(stream, offset + 16);
+      await cloud.verify(stream, offset + (5 << 20));
+      expect(cloud.starts.where((i) => i == offset), hasLength(1));
+    },
+  );
+
+  test(
+    'reopening a validated movie serves the same table without a second transfer',
+    () async {
+      if (!Platform.isMacOS) return;
+      final hints = CloudReadHints.instance..clear();
+      addTearDown(hints.clear);
+      final (cloud, offset) = largeMovie();
+      await cloud.serve();
+      final client = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => client.close(force: true));
+      Future<void> readMovieIndex() async {
+        final stream = await cloud.open(segmented: true);
+        final req = await client.getUrl(stream.url);
+        req.headers.set('Range', 'bytes=$offset-');
+        final response = await req.close();
+        expect(response.statusCode, HttpStatus.partialContent);
+        final bytes = BytesBuilder(copy: false);
+        await response.forEach(bytes.add);
+        expect(bytes.length, cloud.bytes.length - offset);
+        final received = bytes.takeBytes();
+        for (var i = 0; i < received.length; i++) {
+          if (received[i] != cloud.bytes[offset + i]) fail('wrong table at $i');
+        }
+        await stream.close();
+      }
+
+      await readMovieIndex();
+      expect(hints.bytes, greaterThanOrEqualTo(9 << 20));
+      expect(cloud.starts.any((v) => v >= offset + (96 << 10)), isTrue);
+      cloud.starts.clear();
+      cloud.ends.clear();
+      final grants = cloud.grants;
+      await readMovieIndex();
+      expect(cloud.grants, greaterThan(grants));
+      // Revalidate the grant and ETag at the head, then reuse both the
+      // header hint and the decoder table for this exact version.
+      expect(cloud.starts, contains(0));
+      expect(cloud.ends, everyElement(lessThanOrEqualTo(offset)));
+    },
+  );
 
   test(
     'retries a truncated trailing MP4 index without repeating its prefix',

@@ -374,6 +374,7 @@
 				33CC110E2044A8840003C045 /* Bundle Framework */,
 				3399D490228B24CF009A79C7 /* ShellScript */,
 				C5F63198A3A7374B2E98B292 /* [CP] Embed Pods Frameworks */,
+				E3A110A64B502144AA000019 /* Verify Apple silicon updater */,
 				96BBD844B022D4620E588ACE /* Build NAKU Audio Driver */,
 				8621CA740000000000000004 /* Embed original media engine */,
 			);
@@ -461,6 +462,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		E3A110A64B502144AA000019 /* Verify Apple silicon updater */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/Runner/prepare-sparkle-arm64.sh");
+			name = "Verify Apple silicon updater";
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/Runner/prepare-sparkle-arm64.sh\"\n";
+		};
 		8621CA740000000000000004 /* Embed original media engine */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;

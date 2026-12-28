@@ -23,13 +23,13 @@ flutter build macos --release --no-pub
 
 ```sh
 xcodebuild build -project macos/Pods/Pods.xcodeproj -target Pods-Runner \
-  -configuration Release -sdk macosx -arch arm64 -arch x86_64 \
+  -configuration Release -sdk macosx -arch arm64 \
   ONLY_ACTIVE_ARCH=NO \
   SYMROOT="$PWD/build/macos/Build/Products" \
   OBJROOT="$PWD/build/macos/Build/Intermediates.noindex"
 xcodebuild build -project macos/Runner.xcodeproj -scheme Runner \
   -configuration Release -sdk macosx -destination 'generic/platform=macOS' \
-  -derivedDataPath build/macos ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO \
+  -derivedDataPath build/macos ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
   SYMROOT="$PWD/build/macos/Build/Products" \
   OBJROOT="$PWD/build/macos/Build/Intermediates.noindex"
 ```
@@ -57,7 +57,7 @@ flutter build macos --release --no-pub \
 
 构建完成后，先完成应用及嵌套框架、Sparkle XPC 服务和辅助程序的代码签名。签名时保留应用所需的 App Sandbox、网络和 Sparkle mach-lookup entitlements；不要用 `codesign --deep --sign` 代替逐层签名。正式使用 Developer ID 时，再完成 Apple 公证与 stapling，然后打包。
 
-`package_macos.py` **只校验和打包，不重签应用、不访问钥匙串、不发布文件**。它检查版本与全部 Mach-O 的 Apple Silicon / Intel 架构，包含主程序、App、FlutterMacOS、Sparkle 及其辅助程序；校验原始应用、复制后的应用以及解压 ZIP 后的严格代码签名，并执行 `hdiutil verify`。校验失败即停止，不通过重签掩盖问题。
+`package_macos.py` 校验已签名的成品并打包。主程序、Flutter 框架、Sparkle、XPC、辅助工具及内置声卡安装包中的驱动和代理都必须仅含 arm64。脚本验证原版、暂存副本和 ZIP 解压后的签名，并用 `hdiutil verify` 验证 DMG。打包阶段不重签、不访问钥匙串，也不发布文件。
 
 在仓库根目录执行，输出目录可自行指定：
 
@@ -73,8 +73,8 @@ python3 scripts/package_macos.py \
 
 输出：
 
-- `NAKUPlayer-1.0.0-macOS-universal.zip`：Sparkle 更新归档，同时可手动解压安装。
-- `NAKUPlayer-1.0.0-macOS-universal.dmg`：常规下载安装包。
+- `NAKUPlayer-1.0.0-macOS-arm64.zip`：Sparkle 更新归档，同时可手动解压安装。
+- `NAKUPlayer-1.0.0-macOS-arm64.dmg`：常规下载安装包。
 - `INSTALL-zh-CN.txt`：简短安装和一起看说明。
 - `SHA256SUMS`：上述文件的 SHA-256。
 
@@ -93,7 +93,7 @@ python3 scripts/package_macos.py \
 ```sh
 NAKU_SPARKLE_BIN=/path/to/Sparkle/bin
 "$NAKU_SPARKLE_BIN/sign_update" --account NakuTop.NAKUPlayer \
-  artifacts/1.0.0/NAKUPlayer-1.0.0-macOS-universal.zip
+  artifacts/1.0.0/NAKUPlayer-1.0.0-macOS-arm64.zip
 ```
 
 工具返回可公开的 `sparkle:edSignature` 和 `length`。将其原样填入下列模板，替换占位值；`sparkle:version` 为构建号，`sparkle:shortVersionString` 为用户可见版本号。ZIP URL 必须指向已经存在且可匿名下载的正式 Release 资产。
@@ -109,10 +109,11 @@ NAKU_SPARKLE_BIN=/path/to/Sparkle/bin
       <title>NAKU播放器 1.0.0</title>
       <sparkle:version>7</sparkle:version>
       <sparkle:shortVersionString>1.0.0</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>12.0.0</sparkle:minimumSystemVersion>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
       <description><![CDATA[此处填写本版本更新说明。]]></description>
       <enclosure
-        url="https://github.com/NakuTop/NAKU-Player/releases/download/v1.0.0/NAKUPlayer-1.0.0-macOS-universal.zip"
+        url="https://github.com/NakuTop/NAKU-Player/releases/download/v1.0.0/NAKUPlayer-1.0.0-macOS-arm64.zip"
         length="REPLACE_WITH_EXACT_BYTE_LENGTH"
         type="application/octet-stream"
         sparkle:edSignature="REPLACE_WITH_ARCHIVE_SIGNATURE" />
@@ -125,7 +126,7 @@ NAKU_SPARKLE_BIN=/path/to/Sparkle/bin
 
 ```sh
 "$NAKU_SPARKLE_BIN/sign_update" --account NakuTop.NAKUPlayer --verify \
-  artifacts/1.0.0/NAKUPlayer-1.0.0-macOS-universal.zip 'ARCHIVE_SIGNATURE'
+  artifacts/1.0.0/NAKUPlayer-1.0.0-macOS-arm64.zip 'ARCHIVE_SIGNATURE'
 "$NAKU_SPARKLE_BIN/sign_update" --account NakuTop.NAKUPlayer appcast.xml
 "$NAKU_SPARKLE_BIN/sign_update" --account NakuTop.NAKUPlayer --verify appcast.xml
 ```
@@ -160,6 +161,10 @@ NAKU_SPARKLE_BIN=/path/to/Sparkle/bin
 ## 差分更新（后续 macOS 正式发布必做）
 
 macOS 3.1.1 起默认自动检查并后台下载更新，归档校验完成后弹出安装窗口，播放期间保留重启保护。对已有安装只迁移一次自动下载默认值，此后保留用户在软件更新中的明确选择；不使用强制升级阻断普通使用。无匹配差分时仍使用完整归档。
+
+从 4.4.1 起，macOS 只发布 arm64。每个新版条目均须包含 `<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>`，包括仅发布完整 ZIP 时。保留 4.4.0 通用版的原始条目供 Intel 客户端使用。已验证的通用版基线使用 Sparkle 2.9.6，支持[按硬件筛选更新](https://sparkle-project.org/documentation/publishing/)。
+
+可先在下方命令末尾追加 `--verify-only`，在临时目录从原通用版生成差分、重建并核对新应用的文件、权限、架构和代码签名。此模式不签署差分、不上传、不写更新目录。
 
 保留并发布完整 ZIP。完整归档上传后、启用更新目录前，对上一正式版调用：
 

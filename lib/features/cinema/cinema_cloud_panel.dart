@@ -340,6 +340,11 @@ class _NoMovies extends StatelessWidget {
   }
 }
 
+String _resolutionLabel(String resolution) {
+  final width = int.tryParse(resolution.split('×').first) ?? 0;
+  return '${width >= 3840 ? "4K" : "2160p"} · $resolution';
+}
+
 Future<OriginalEdition?> showCloudMovies(
   BuildContext context,
   OriginalLookup lookup,
@@ -396,7 +401,7 @@ Future<OriginalEdition?> showCloudMovies(
                     title: Text(
                       [
                         if (file.media.verifiedSize.isNotEmpty)
-                          '4K · ${file.media.verifiedSize}${file.media.dvProfile == 5 ? " · 杜比视界 P5" : ""}'
+                          '${_resolutionLabel(file.media.verifiedSize)}${file.media.dvProfile == 5 ? " · 杜比视界 P5" : ""}'
                         else if (file.media.directorySize.isNotEmpty)
                           '目录 ${file.media.directorySize}'
                         else

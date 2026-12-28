@@ -8,6 +8,163 @@ import 'package:kazumi/features/cinema/cinema_cloud_prefetch.dart';
 
 void main() {
   test(
+    'small busy groups earn startup capacity only after consecutive data',
+    () {
+      final window = CinemaCloudStartupWindow();
+      bool group(int block, {int waiting = 512 << 10}) => window.delivered(
+        contiguous: block * (128 << 10),
+        elapsedMs: 500 * block,
+        outstanding: waiting,
+        target: 2 << 20,
+      );
+      expect(group(1), isFalse);
+      expect(group(1), isFalse);
+      expect(group(2, waiting: 2 << 20), isFalse);
+      expect(group(3), isFalse);
+      expect(group(4), isTrue);
+      expect(group(5), isFalse);
+    },
+  );
+
+  test('a fast or idle link cannot trigger extra startup lanes', () {
+    for (final milliseconds in [200, 4000]) {
+      final window = CinemaCloudStartupWindow();
+      for (var i = 1; i <= 3; i++) {
+        expect(
+          window.delivered(
+            contiguous: i * (256 << 10),
+            elapsedMs: milliseconds * i,
+            outstanding: 64 << 10,
+            target: 1 << 20,
+          ),
+          isFalse,
+        );
+      }
+    }
+  });
+
+  test(
+    'an oversized saved capacity is bounded on seeking the same file',
+    () async {
+      final hold = Completer<void>();
+      final ready = Completer<void>();
+      var count = 0;
+      var stopped = false;
+      const end = 24 << 20;
+      final reader = CinemaCloudPrefetch(
+        horizon: () => end,
+        warmCapacity: 192,
+        verifiedCapacity: 192,
+        fastStart: true,
+        adaptiveLead: true,
+        mediaRead: true,
+        measuredRamp: true,
+        playing: () => true,
+        cancelled: () => stopped,
+        fetch: (a, b) async* {
+          if (++count == 80) ready.complete();
+          yield Uint8List(1);
+          await hold.future;
+          yield Uint8List(b - a - 1);
+        },
+      );
+      final task = reader.read(0, end).drain<void>();
+      try {
+        await ready.future.timeout(const Duration(seconds: 2));
+        await Future<void>.delayed(Duration.zero);
+        expect(count, 80);
+      } finally {
+        stopped = true;
+        hold.complete();
+        await task;
+      }
+    },
+  );
+
+  test('unconfirmed packets cannot fan out a direct media reader', () async {
+    final hold = Completer<void>();
+    final ready = Completer<void>();
+    var count = 0;
+    var stopped = false;
+    const end = 16 << 20;
+    final reader = CinemaCloudPrefetch(
+      horizon: () => end,
+      warmCapacity: 192,
+      fastStart: true,
+      adaptiveLead: true,
+      mediaRead: true,
+      measuredRamp: true,
+      playing: () => true,
+      cancelled: () => stopped,
+      fetch: (a, b) async* {
+        if (++count == 20) ready.complete();
+        yield Uint8List(1);
+        await hold.future;
+        yield Uint8List(b - a - 1);
+      },
+    );
+    final task = reader.read(0, end).drain<void>();
+    try {
+      await ready.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(Duration.zero);
+      expect(count, 20);
+    } finally {
+      stopped = true;
+      hold.complete();
+      await task;
+    }
+  });
+
+  test('catch-up behind a stalled segment cannot confirm a wider seek window', () {
+    final feedback = CinemaCloudRangeFeedback();
+    int? sample(int lanes, double read, double wire) => feedback.step(
+      limit: lanes,
+      target: 3000000,
+      delivered: read,
+      incoming: wire,
+      saturated: true,
+    );
+    expect(sample(72, 810000, 900000), isNull);
+    expect(sample(72, 810000, 900000), 104);
+    expect(sample(104, 1500000, 900000), isNull);
+    expect(feedback.confirmed(104), 72);
+    expect(sample(104, 1020000, 910000), 72);
+  });
+
+  test('when both clocks improve a wider window is kept', () {
+    final feedback = CinemaCloudRangeFeedback();
+    int? sample(int lanes, double read, double wire) => feedback.step(
+      limit: lanes,
+      target: 3000000,
+      delivered: read,
+      incoming: wire,
+      saturated: true,
+    );
+    expect(sample(72, 810000, 900000), isNull);
+    expect(sample(72, 810000, 900000), 104);
+    expect(sample(104, 1200000, 1300000), isNull);
+    expect(feedback.confirmed(104), 104);
+  });
+
+  test('contiguous supply permits widening and a failed trial rolls back', () {
+    final feedback = CinemaCloudRangeFeedback();
+    int? sample(int n, double delivered, double arrival) => feedback.step(
+      limit: n,
+      target: 2000000,
+      delivered: delivered,
+      incoming: arrival,
+      saturated: true,
+    );
+    expect(sample(20, 100000, 1000000), isNull);
+    expect(sample(20, 750000, 750000), isNull);
+    final trial = sample(20, 800000, 800000);
+    expect(trial, greaterThan(20));
+    expect(feedback.confirmed(trial!), 20);
+    expect(sample(trial, 300000, 340000), 20);
+    expect(sample(20, 740000, 740000), isNull);
+  });
+
+  test(
     'manual warm-up expands on valid data without waiting for EOF',
     () async {
       const start = 591, end = start + (8 << 20);

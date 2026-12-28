@@ -18,9 +18,13 @@ with tempfile.TemporaryDirectory(prefix="naku-virtual-audio-test-") as temporary
         executable = work / f"contract-{index}"
         subprocess.run(clang + [str(source), *flags, "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True, timeout=20)
-    subprocess.run(clang + ["-arch", "arm64", "-arch", "x86_64",
+    subprocess.run(clang + ["-arch", "arm64",
         str(ROOT / "macos/AudioDriver/Broker/NakuAudioBroker.c"), *frameworks,
         "-framework", "Security", "-framework", "SystemConfiguration", "-o", str(work / "broker")], check=True)
-    subprocess.run(clang + ["-arch", "arm64", "-arch", "x86_64", "-bundle", "-fvisibility=hidden",
+    subprocess.run(clang + ["-arch", "arm64", "-bundle", "-fvisibility=hidden",
         str(ROOT / "macos/AudioDriver/Driver/NakuAudioDriver.c"), *frameworks, "-o", str(work / "driver")], check=True)
-    print("PASS universal macOS 13+ broker and output-only driver compile")
+    for name in ("broker", "driver"):
+        arch = subprocess.check_output(["lipo", "-archs", work / name], text=True).strip()
+        if arch != "arm64":
+            raise ValueError(f"{name} contains unexpected architecture {arch}")
+    print("PASS arm64 macOS 13+ broker and output-only driver compile")

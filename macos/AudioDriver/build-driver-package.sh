@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 022
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 output=${1:?package output path required}
 scratch=${2:?build scratch path required}
@@ -9,11 +10,11 @@ broker="$payload/Library/PrivilegedHelperTools/com.shenminghao.naku.audio-broker
 scripts="$scratch/scripts"
 mkdir -p "$driver/Contents/MacOS" "$(dirname "$broker")" "$payload/Library/LaunchDaemons" \
   "$payload/Library/Application Support/NAKUAudio" "$scripts" "$(dirname "$output")"
-xcrun clang -std=c11 -fblocks -O2 -fvisibility=hidden -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
+xcrun clang -std=c11 -fblocks -O2 -fvisibility=hidden -arch arm64 -mmacosx-version-min=13.0 \
   -bundle "$source_dir/Driver/NakuAudioDriver.c" -framework CoreAudio -framework CoreFoundation \
   -o "$driver/Contents/MacOS/NAKUAudio"
 cp "$source_dir/Driver/Info.plist" "$driver/Contents/Info.plist"
-xcrun clang -std=c11 -fblocks -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=13.0 \
+xcrun clang -std=c11 -fblocks -O2 -arch arm64 -mmacosx-version-min=13.0 \
   "$source_dir/Broker/NakuAudioBroker.c" -framework CoreAudio -framework CoreFoundation \
   -framework Security -framework SystemConfiguration -o "$broker"
 codesign --force --sign - --identifier com.shenminghao.naku.audio-driver "$driver"

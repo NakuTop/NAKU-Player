@@ -63,7 +63,7 @@ Windows x64 安装包由 `scripts/build_windows_installer.ps1` 生成，包含�
 
 ### macOS
 
-macOS 13 或更新版本（2.9.1 起与现有原生依赖的实际要求对齐），通用安装包支持 Apple Silicon / Intel。解压发布页的 ZIP，将 **NAKU播放器.app** 拖入“应用程序”替换旧版。
+当前 macOS 版需要 Apple 芯片和 macOS 13 或更新版本。Intel Mac 可继续使用 4.4.0 通用版。解压发布页的 ZIP，将 **NAKU播放器.app** 拖入“应用程序”替换旧版。
 
 当前版本为本地 ad-hoc 签名，未通过 Apple Developer ID 公证。如果 macOS 阻止首次打开，请核对本仓库发布来源与 SHA-256 后，在“系统设置 → 隐私与安全性”使用“仍要打开”。不需要关闭系统安全功能。
 

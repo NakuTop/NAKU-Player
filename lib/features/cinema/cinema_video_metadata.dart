@@ -486,6 +486,55 @@ int? cinemaMp4AfterMedia(Uint8List head, int fileLength) {
   return null;
 }
 
+/// Read only the video description, not the often multi-MiB seek table.
+/// A complete stsd is mandatory. Ancestor boxes may extend beyond the
+/// fetched prefix, but never past their declared parent or the real file.
+Future<CinemaVideoMetadata?> inspectOriginalMp4(
+  Uint8List prefix,
+  int size,
+  Future<Uint8List> Function(int start, int end) read,
+) async {
+  if (prefix.length < 8 || prefix.length > size ||
+      ByteData.sublistView(prefix).getUint32(4) != 0x66747970) {
+    return null;
+  }
+  const path = [
+    0x6d6f6f76, // moov
+    0x7472616b, // trak
+    0x6d646961, // mdia
+    0x6d696e66, // minf
+    0x7374626c, // stbl
+    0x73747364, // stsd
+  ];
+  var remaining = 512;
+  CinemaVideoMetadata? walk(Uint8List bytes, int at, int end, int level) {
+    while (remaining-- > 0 && at + 8 <= bytes.length && at + 8 <= end) {
+      final box = cinemaMp4Box(bytes, at, end - at);
+      if (box == null) return null;
+      final next = at + box.size;
+      if (box.type == path[level]) {
+        if (level == path.length - 1) {
+          if (next > bytes.length) return null;
+          return _mp4(Uint8List.sublistView(bytes, at, next));
+        }
+        final track = walk(bytes, at + box.header, next, level + 1);
+        if (track != null) return track;
+      }
+      at = next;
+    }
+    return null;
+  }
+
+  final head = walk(prefix, 0, size, 0);
+  if (head != null) return head;
+  final start = cinemaMp4AfterMedia(prefix, size);
+  if (start == null || start < prefix.length) return null;
+  final end = (start + (96 << 10)).clamp(0, size);
+  final tail = await read(start, end);
+  if (tail.length != end - start) return null;
+  return walk(tail, 0, size - start, 0);
+}
+
 typedef CinemaOriginalPayload = ({int offset, Duration? duration, bool mp4});
 
 Duration? _mediaDuration(double seconds) =>
@@ -493,13 +542,15 @@ Duration? _mediaDuration(double seconds) =>
     ? Duration(microseconds: (seconds * 1000000).round())
     : null;
 
-Duration? cinemaMp4IndexDuration(Uint8List index) {
-  final box = cinemaMp4Box(index, 0, index.length);
+/// A retained prefix is enough when the entire mvhd fits in it. The
+/// declared moov must still fit inside the actual remaining file.
+Duration? cinemaMp4IndexDuration(Uint8List index, {int? remaining}) {
+  final box = cinemaMp4Box(index, 0, remaining ?? index.length);
   if (box == null || box.type != 0x6d6f6f76) return null;
   final data = ByteData.sublistView(index);
   for (var at = box.header; at + 8 <= box.size;) {
     final child = cinemaMp4Box(index, at, box.size - at);
-    if (child == null) break;
+    if (child == null || at + child.size > index.length) break;
     if (child.type == 0x6d766864) {
       final begin = at + child.header, end = at + child.size;
       if (begin >= end) break;
@@ -594,8 +645,9 @@ CinemaOriginalPayload? cinemaOriginalPayload(Uint8List prefix, int fileLength) {
 // Read only a structured Dolby Vision decoder configuration record. Profile
 // 5 has no HDR10 base. Never guess from HEVC, HDR or a filename alone.
 int? _dvProfile(Uint8List bytes, int start, int end) {
-  if (end - start < 5 || bytes[start] != 1 || bytes[start + 3] & 1 == 0)
+  if (end - start < 5 || bytes[start] != 1 || bytes[start + 3] & 1 == 0) {
     return null;
+  }
   final profile = bytes[start + 2] >> 1;
   return profile > 0 && profile <= 10 ? profile : null;
 }

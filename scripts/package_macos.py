@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify an already signed universal macOS app and create release archives.
+"""Verify an already signed arm64 macOS app and create release archives.
 
 This script never signs the app, accesses signing keys, or publishes artifacts.
 Only the Python standard library and macOS developer/system tools are used.
@@ -20,7 +20,7 @@ import tempfile
 
 
 DISPLAY_NAME = "NAKU播放器.app"
-ARCHITECTURES = {"arm64", "x86_64"}
+ARCHITECTURES = {"arm64"}
 MACH_O_MAGIC = {
     b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe",
     b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe",
@@ -45,6 +45,23 @@ def minimum_os_versions(load_commands: str) -> list[tuple[int, ...]]:
     values = re.findall(r"\bminos ([0-9.]+)", load_commands)
     values += re.findall(r"cmd LC_VERSION_MIN_MACOSX\s+cmdsize \d+\s+version ([0-9.]+)", load_commands)
     return [tuple(int(part) for part in value.split('.')) + (0,) * (3 - len(value.split('.'))) for value in values]
+
+
+def verify_driver(app: Path) -> None:
+    # pkgutil expands the embedded installer to a private temporary directory.
+    # No scripts are executed and the installed driver is never opened.
+    package = app / "Contents/Resources/NAKUAudio.pkg"
+    with tempfile.TemporaryDirectory(prefix="naku-audio-verify-") as scratch:
+        root = Path(scratch) / "expanded"
+        run("pkgutil", "--expand-full", package, root)
+        for name in ("NAKUAudio", "com.shenminghao.naku.audio-broker"):
+            candidates = [p for p in root.rglob(name) if p.is_file()]
+            if len(candidates) != 1 or not candidates[0].resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Missing or ambiguous audio binary {name}")
+            binary = candidates[0]
+            if set(run("lipo", "-archs", binary).split()) != ARCHITECTURES:
+                raise ValueError(f"Expected only arm64 inside NAKUAudio.pkg: {name}")
+            run("codesign", "--verify", "--strict", binary)
 
 
 def verify_app(app: Path, version: str) -> None:
@@ -105,19 +122,20 @@ def verify_app(app: Path, version: str) -> None:
         if not binary.is_relative_to(app.resolve()):
             raise ValueError("An embedded executable resolves outside the app")
         archs = set(run("lipo", "-archs", binary).split())
-        if not ARCHITECTURES.issubset(archs):
+        if archs != ARCHITECTURES:
             relative = binary.relative_to(app.resolve())
-            raise ValueError(f"Not universal: {relative} contains {sorted(archs)}")
+            raise ValueError(f"Expected only arm64: {relative} contains {sorted(archs)}")
         required_os = minimum_os_versions(run("otool", "-l", binary))
         if any(value > declared_minimum for value in required_os):
             raise ValueError(f"Minimum macOS mismatch: {binary.relative_to(app.resolve())} requires a newer OS than {minimum}")
-    print(f"Verified code signature, both architectures and macOS {minimum} minimum in {len(binaries)} binaries.")
+    verify_driver(app)
+    print(f"Verified code signature, arm64 and macOS {minimum} minimum in {len(binaries)} binaries.")
 
 
 def installation_text(version: str, minimum_macos: str) -> str:
     return f"""NAKU播放器 {version}
 
-安装要求：macOS {minimum_macos} 或更新版本；支持 Apple Silicon 和 Intel。
+适用于搭载 Apple 芯片且运行 macOS {minimum_macos} 或更新版本的 Mac。
 
 1. 解压 ZIP 或打开 DMG，将“NAKU播放器.app”拖入“Applications”（应用程序）文件夹。
 2. 从应用程序中打开 NAKU播放器，不要直接从 DMG 运行。
@@ -224,7 +242,7 @@ def sha256(path: Path) -> str:
 def package(app: Path, output: Path, version: str, *, zip_only: bool = False, source_archive: Path | None = None) -> None:
     if sys.platform != "darwin":
         raise ValueError("Packaging requires macOS")
-    for tool in ("codesign", "lipo", "otool", "ditto", *(() if zip_only else ("hdiutil",))):
+    for tool in ("codesign", "lipo", "otool", "ditto", "pkgutil", *(() if zip_only else ("hdiutil",))):
         if shutil.which(tool) is None:
             raise ValueError(f"Required macOS tool is unavailable: {tool}")
     if not app.is_dir() or app.suffix != ".app":
@@ -233,7 +251,7 @@ def package(app: Path, output: Path, version: str, *, zip_only: bool = False, so
         raise ValueError("--output must be outside the app bundle")
     if source_archive is not None and (not source_archive.is_file() or source_archive.suffix != '.zip'):
         raise ValueError("--source-archive must point to an existing source ZIP")
-    stem = f"NAKUPlayer-{version}-macOS-universal"
+    stem = f"NAKUPlayer-{version}-macOS-arm64"
     filenames = [f"{stem}.zip", f"{stem}.dmg", "INSTALL-zh-CN.txt", "SHA256SUMS"]
     for name in filenames:
         if (output / name).exists():
@@ -246,7 +264,13 @@ def package(app: Path, output: Path, version: str, *, zip_only: bool = False, so
         stage.mkdir()
         staged_app = stage / DISPLAY_NAME
         run("ditto", app, staged_app)
-        # Verify the copied bundle before including it in either archive.
+        # A private build directory may have umask 077. Sparkle's delta
+        # format expects 0755 executables. Normalize only the archive copy,
+        # never symlink targets, the build product or an installed app.
+        for entry in (staged_app, *staged_app.rglob("*")):
+            if entry.is_symlink():
+                continue
+            entry.chmod(0o755 if entry.is_dir() or entry.stat().st_mode & 0o111 else 0o644)
         run("codesign", "--verify", "--deep", "--strict", staged_app)
         (stage / "Applications").symlink_to("/Applications", target_is_directory=True)
         guide = work / "INSTALL-zh-CN.txt"
@@ -295,7 +319,7 @@ def package(app: Path, output: Path, version: str, *, zip_only: bool = False, so
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--app", type=Path, required=True, help="Already signed universal .app bundle")
+    parser.add_argument("--app", type=Path, required=True, help="Already signed arm64-only .app bundle")
     parser.add_argument("--output", type=Path, required=True, help="Release artifact directory")
     parser.add_argument("--version", required=True, help="Exact CFBundleShortVersionString, e.g. 1.0.0")
     parser.add_argument("--zip-only", action="store_true", help="Create the verified Sparkle/install ZIP without a DMG (for hosts without disk-image services)")
