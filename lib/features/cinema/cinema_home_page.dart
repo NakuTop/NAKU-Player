@@ -1,4 +1,5 @@
 import 'mini/mini_client.dart';
+import 'mini/mini_quality_picker.dart';
 import 'cinema_seasons.dart' show cinemaVarietyEdition;
 import 'cinema_variety_episode.dart' show CinemaShowEpisode, CinemaShowSection;
 import 'cinema_source_glow.dart';
@@ -7,6 +8,15 @@ import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_search.dart';
 import 'cinema_archive_media.dart';
+import 'cinema_classic_sources.dart';
+import 'cinema_public_results.dart';
+import 'cinema_bili_login.dart';
+import 'cinema_bili_account.dart';
+import 'cinema_public_video_index.dart';
+import 'cinema_quark_supplement.dart';
+import 'cinema_supplemental_catalog.dart';
+import 'cinema_public_work.dart' show cinemaEnrichPublicWork, cinemaCanListPublicVideos;
+import 'cinema_cloud_panel.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch;
@@ -29,10 +39,13 @@ import 'cinema_featured_wall.dart';
 import 'cinema_navigation_island.dart';
 import 'cinema_navigation_preferences.dart';
 import 'cinema_tv_focus.dart';
+import 'cinema_tv_shelf.dart';
 import 'cinema_tv_comfort.dart';
 import 'cinema_tv_media_policy.dart';
 import 'cinema_tv_startup.dart';
 import 'cinema_tv_web_cast.dart';
+import 'cinema_tv_voice.dart';
+import 'cinema_tv_phone_input.dart';
 import 'cinema_lan_cast.dart';
 import 'cinema_media_routing.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
@@ -98,7 +111,6 @@ import 'cinema_resource_badge.dart';
 import 'douban/douban_page.dart';
 import 'douban/douban_themes.dart';
 import 'douban/douban_repository.dart';
-import 'douban/douban_image_headers.dart';
 import 'naku_update_page.dart';
 import 'naku_update_service.dart';
 import 'cinema_grouping.dart';
@@ -212,6 +224,12 @@ class _BrowseSnapshot {
   }
 }
 
+// Provider categories advertise an edition, not a measured video size.
+String _tvDisplayCategory(String raw) => raw.replaceFirst(
+  RegExp(r'^(?:4K|8K|UHD|2160P)\s*[-·]?\s*(?=电影|電影|剧集|电视剧|影视|动漫|动画|综艺)', caseSensitive: false),
+  '',
+);
+
 class CinemaHomePage extends StatefulWidget {
   const CinemaHomePage({
     super.key,
@@ -231,6 +249,7 @@ class CinemaHomePage extends StatefulWidget {
     this.windowControls,
     this.playerPageBuilder,
     this.detailMediaProbe,
+    this.classicSources,
     this.originalSearch,
     this.originalEngine,
     this.mobileLayout,
@@ -242,6 +261,7 @@ class CinemaHomePage extends StatefulWidget {
   /// Allows embedding the player or inspecting navigation without an engine.
   final Widget Function(CinemaPlayerPage)? playerPageBuilder;
   final CinemaMediaProbe? detailMediaProbe;
+  final CinemaClassicSources Function()? classicSources;
   final CinemaOriginalSearch? originalSearch;
   final CinemaOriginalEngine? originalEngine;
   final CinemaStore? store;
@@ -264,7 +284,12 @@ class CinemaHomePage extends StatefulWidget {
 }
 
 class _CinemaHomePageState extends State<CinemaHomePage>
-    with KazumiDialogOwner {
+    with KazumiDialogOwner, WidgetsBindingObserver {
+  @override
+  void didHaveMemoryPressure() {
+    CinemaOriginalSearch.instance.releaseIdleLookups();
+  }
+
   bool get _usesMobileLayout =>
       !NakuDevice.isTV && (widget.mobileLayout ?? Platform.isAndroid);
   CinemaAnimeLibrary? _animeLibrary;
@@ -317,9 +342,52 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   CinemaTVCastReceiver? _tvCastReceiver;
   String _tvSearchFilter = 'all', _tvSubmittedQuery = '';
   final _tvQuery = TextEditingController();
-  final _tvSearchFocus = FocusNode(debugLabel: 'tv-search-input');
+  final _tvVoiceFocus = FocusNode(debugLabel: 'tv-voice');
+  final _tvSearchTab = FocusNode(debugLabel: 'tv-search-tab');
+  final _tvSubmitFocus = FocusNode(debugLabel: 'tv-search-submit');
+  bool _tvSessionChecking = false;
+  final _tvRecent = <String>[];
+  bool _tvInputOpen = false;
+  int _tvVoiceTicket = 0;
+  String? _tvSoundMatch;
+  late final _tvSearchFocus = FocusNode(
+    debugLabel: 'tv-search-input',
+    onKeyEvent: (_, event) {
+      if (event is KeyUpEvent) return KeyEventResult.ignored;
+      final key = event.logicalKey;
+      if (key == LogicalKeyboardKey.arrowDown ||
+          key == LogicalKeyboardKey.arrowUp) {
+        final next = key == LogicalKeyboardKey.arrowDown
+            ? (_tvSearchResultsNav.context == null
+                  ? _tvSubmitFocus
+                  : _tvSearchResultsNav)
+            : _tvSearchTab;
+        next.requestFocus();
+        return KeyEventResult.handled;
+      }
+      final selection = _tvQuery.selection;
+      if (!selection.isCollapsed || !_tvQuery.value.composing.isCollapsed) {
+        return KeyEventResult.ignored;
+      }
+      if (key == LogicalKeyboardKey.arrowRight &&
+          (_tvQuery.text.isEmpty ||
+              selection.extentOffset == _tvQuery.text.length)) {
+        _tvSubmitFocus.requestFocus();
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft &&
+          (_tvQuery.text.isEmpty || selection.extentOffset == 0)) {
+        _tvVoiceFocus.requestFocus();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    },
+  );
+
   final _tvSearchResultsNav = FocusNode(debugLabel: 'tv-search-results-nav');
   final _tvHomeFocus = FocusNode(debugLabel: 'tv-home-nav');
+  final _tvFavoritesFocus = FocusNode(debugLabel: 'tv-favorites-tab');
+  final _tvHistoryFocus = FocusNode(debugLabel: 'tv-history-tab');
   Map<String, dynamic> _tvSession = {};
   Timer? _tvSessionTimer;
   final _sectionSwipe = ValueNotifier<double>(0);
@@ -332,9 +400,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   final _catalogs = {
     for (final section in _Section.values) section: _CatalogState(),
   };
-  final _doubanSession = DoubanBrowseSession();
+  late final _doubanSession = DoubanBrowseSession()..charts = NakuDevice.isTV;
   final _knownCategories = <String, List<CinemaCategory>>{};
   final _aggregateControllers = <_Section, CinemaAggregateCatalogController>{};
+  List<CinemaSource> _sourceSnapshot = const [];
   String _sourceConfiguration = '';
   final Map<_Section, CinemaCatalogSort> _catalogSort = {
     _Section.movies: CinemaCatalogSort.popular,
@@ -359,7 +428,49 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   CinemaTVStartup? _tvStartup;
   String? _tvFocusTitle;
 
+  OriginalLookup? _focusDrive;
+  String? _focusEpisode;
+  Timer? _focusSettle;
+  VoidCallback? _focusAttach;
+  void _driveCandidate({bool settled = false}) {
+    final lookup = _focusDrive;
+    final selected = lookup?.tvCloudSelection;
+    if (lookup == null || selected == null ||
+        !CinemaMiniClient.canPrepareResume(selected.edition) ||
+        !mounted || _tvFocusTitle == null ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+        ModalRoute.of(context)?.isCurrent != true) return;
+    final at = _focusOffset;
+    if (at == null || CinemaPlayerPreferences.read().privateMode) return;
+    // Match the short race used by firstTVCloud. A historical slow flag
+    // is a ranking hint, not a reason to discard the only verified file.
+    if (!settled && lookup.cloudBusy && selected.edition.online!.miniRank > 0) {
+      _focusSettle ??= Timer(const Duration(milliseconds: 480), () {
+        if (identical(_focusDrive, lookup)) _driveCandidate(settled: true);
+      });
+      return;
+    }
+    _focusSettle?.cancel();
+    lookup.removeListener(_driveCandidate);
+    CinemaMiniClient.instance.prepareResume(selected, Duration(seconds: at));
+  }
+  int? _focusOffset;
+
   void _clearTVFocus() {
+    _focusSettle?.cancel();
+    _focusSettle = null;
+    final attach = _focusAttach;
+    if (attach != null) CinemaMiniClient.instance.removeListener(attach);
+    _focusAttach = null;
+    final pending = _focusDrive;
+    if (pending != null) {
+      pending.removeListener(_driveCandidate);
+      pending.stopUnusedCloudWork();
+      CinemaMiniClient.instance.cancelPreview();
+    }
+    _focusOffset = null;
+    _focusDrive = null;
+    _focusEpisode = null;
     _tvFocusDelay?.cancel();
     _tvStartup?.cancel();
     _tvStartup = null;
@@ -392,11 +503,38 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       final selection = cinemaResumeSelection(scoped, saved);
       if (selection == null) return;
       final road = selection.routeIndex, episode = selection.episodeIndex;
-      if (cinemaResumesOriginal(scoped, saved, road, episode)) return;
       final position = cinemaResumePosition(scoped, saved, road, episode);
       if (position <= 0) return;
       final prefs = CinemaPlayerPreferences.read();
       if (prefs.privateMode || !prefs.resume) return;
+      if (cinemaResumesOriginal(scoped, saved, road, episode)) {
+        if (!NakuDevice.isTV) return;
+        final preference = _store.extras['miniPlaybackMode'];
+        if (preference != null && preference != 'auto') return;
+        final client = CinemaMiniClient.instance;
+        final drive = client.cloud(preference);
+        if (drive == null) {
+          // A cold start can focus the card before the authenticated attach.
+          // Re-read history and preferences instead of trusting the old slot.
+          void attached() {
+            if (client.cloud(preference) == null || !mounted ||
+                _tvFocusTitle != title.key || _focusAttach != attached) return;
+            _focusTVHistory(title, true);
+          }
+          _focusAttach = attached;
+          client.addListener(attached);
+          return;
+        }
+        final item = scoped.routes.elementAtOrNull(road)?.episodes.elementAtOrNull(episode);
+        if (item == null) return;
+        final label = cinemaEpisodeLookupLabel(item, title: scoped);
+        _focusEpisode = label;
+        _focusOffset = position;
+        final search = widget.originalSearch ?? CinemaOriginalSearch.instance;
+        _focusDrive = search.findForMini(scoped, label, drive)..addListener(_driveCandidate);
+        _driveCandidate();
+        return;
+      }
       final anchor = CinemaPlaybackCandidate(title: scoped, source: source,
           routeIndex: road, episodeIndex: episode);
       if (!CinemaTVStartup.eligible(anchor)) return;
@@ -587,6 +725,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   @override
   void initState() {
     super.initState();
+    if (Platform.isMacOS) WidgetsBinding.instance.addObserver(this);
     if (Platform.isAndroid) {
       final cast = CinemaLanCast.instance;
       if (NakuDevice.isTV) {
@@ -764,9 +903,26 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       unawaited(_restoreTVSession());
       _tvSessionTimer = Timer.periodic(
         const Duration(seconds: 15),
-        (_) => unawaited(_refreshTVSession()),
+        (_) {
+          if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+              ModalRoute.of(context)?.isCurrent == true) {
+            unawaited(_refreshTVSession());
+          }
+        },
       );
     }
+  }
+
+  Future<CinemaTitle> _enrichBoardCard(CinemaTitle anchor, {String releaseYear = ''}) async {
+    DoubanSubjectDetails? metadata;
+    try {
+      metadata = await _ratings.loadDoubanDetails(anchor)
+          .timeout(Duration(milliseconds: Platform.isMacOS ? 1500 : 5000));
+    } on Exception {
+      // Ratings, reviews and recommendations can lag the subject response.
+      metadata = _ratings.cachedSubjectForPlayback(anchor.doubanId);
+    }
+    return cinemaEnrichPublicWork(anchor, metadata, releaseYear: releaseYear);
   }
 
   Future<void> _openDouban() async {
@@ -792,24 +948,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               score: title.score,
               identityVerified: true,
             ).metadata;
-            try {
-              final metadata = await _ratings
-                  .loadDoubanDetails(anchor)
-                  .timeout(const Duration(seconds: 5));
-              if (metadata.doubanId == title.id) {
-                anchor = anchor.copyWith(
-                  year: anchor.year.isEmpty ? metadata.year : anchor.year,
-                  aliases: {
-                    anchor.aliases,
-                    metadata.title,
-                    metadata.originalTitle,
-                    ...metadata.aliases,
-                  }.where((name) => name.isNotEmpty).join(' / '),
-                );
-              }
-            } catch (_) {
-              // The official card still supplies a usable search anchor.
+            if (NakuDevice.isTV) {
+              // TV resolves live sources and artwork inside its detail route.
+              // Keep the official card as the identity for cloud lookups.
+              await _openTitle(
+                anchor,
+                keepBrowseRoute: true,
+                resourceCard: anchor,
+              );
+              return;
             }
+            anchor = await _enrichBoardCard(anchor, releaseYear: title.releaseYear);
             if (mounted) await _openTitle(anchor, keepBrowseRoute: true);
           },
         ),
@@ -1137,7 +1286,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     OriginalLookup? initialOriginalLookup,
     CinemaShowPlaylist? showPlaylist,
   }) {
-    final defaultQuality = NakuDevice.isTV &&
+    final defaultQuality = (NakuDevice.isTV ||
+                (widget.originalSearch ?? CinemaOriginalSearch.instance).quarkPlaybackOnly) &&
             offlinePaths == null &&
             (initialPositionSeconds ?? 0) > 0 &&
             cinemaResumesOriginal(detail, resumeHistory, road, episode)
@@ -1170,7 +1320,31 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         debugPrint('NAKU-TV startup press focused=${identical(startup, focused)}');
       }
     }
+    if (NakuDevice.isTV && offlinePaths == null && !manualRouteSelection &&
+        autoSelectBestRoute != false && initialOriginal == null && initialOriginalLookup == null &&
+        (qualityMode ?? defaultQuality) == CinemaPlaybackQuality.ultraHD &&
+        (initialPositionSeconds ?? 0) > 0 && resumeHistory != null &&
+        _focusDrive != null && _tvFocusTitle == detail.key &&
+        _focusOffset == initialPositionSeconds && !CinemaPlayerPreferences.read().privateMode) {
+      final item = detail.routes.elementAtOrNull(road)?.episodes.elementAtOrNull(episode);
+      if (item != null && _focusEpisode == cinemaEpisodeLookupLabel(item, title: detail)) {
+        initialOriginalLookup = _focusDrive;
+        _focusDrive?.removeListener(_driveCandidate);
+        _focusDrive?.handoffTVCloud();
+        _focusDrive = null;
+      }
+    }
     _clearTVFocus();
+    if (NakuDevice.isTV && offlinePaths == null && initialOriginal != null &&
+        initialOriginalLookup?.tvCloudSelection?.edition.online?.miniTicket ==
+            initialOriginal.edition.online?.miniTicket &&
+        initialOriginal.edition.online?.miniTicket != null &&
+        CinemaMiniClient.instance.enabled(_store.extras['miniPlaybackMode']) &&
+        CinemaMiniClient.instance.outputMode(0, _store.extras['miniPlaybackMode']) == 'direct') {
+      CinemaMiniClient.instance.preparePlayback(
+        initialOriginal, Duration(seconds: initialPositionSeconds ?? 0),
+      );
+    }
     unawaited(
       Navigator.of(context)
           .push(
@@ -1338,9 +1512,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   void _onStoreChanged() {
     if (!mounted) return;
-    final configuration = jsonEncode(
-      _store.sources.map((s) => s.toJson()).toList(),
-    );
+    // A progress save does not change source objects. Avoid serialising
+    // every request rule and header on the UI thread for each notification.
+    final sources = _store.sources;
+    final configuration = listEquals(sources, _sourceSnapshot)
+        ? _sourceConfiguration
+        : jsonEncode(sources.map((s) => s.toJson()).toList());
+    _sourceSnapshot = sources;
     final sourcesChanged = configuration != _sourceConfiguration;
     if (sourcesChanged) {
       _sourceConfiguration = configuration;
@@ -1433,8 +1611,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         }
       }
 
+      _sourceSnapshot = _store.sources;
       _sourceConfiguration = jsonEncode(
-        _store.sources.map((s) => s.toJson()).toList(),
+        _sourceSnapshot.map((s) => s.toJson()).toList(),
       );
       if (!mounted) return;
       setState(() {});
@@ -1457,6 +1636,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   @override
   void dispose() {
+    if (Platform.isMacOS) WidgetsBinding.instance.removeObserver(this);
     _previewProbeDelay?.cancel();
     _posterRead?.cancel('已离开片库');
     _clearTVFocus();
@@ -1468,8 +1648,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     _previewTimer?.cancel();
     _tvQuery.dispose();
     _tvSearchFocus.dispose();
+    _tvVoiceFocus.dispose();
+    _tvSearchTab.dispose();
+    _tvSubmitFocus.dispose();
     _tvSearchResultsNav.dispose();
     _tvHomeFocus.dispose();
+    _tvFavoritesFocus.dispose();
+    _tvHistoryFocus.dispose();
     _sectionSwipe.dispose();
     _moyuSession.dispose();
     _resources.dispose();
@@ -1978,16 +2163,22 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         state.sourceStatus[source.name] = '搜索中';
       }
     });
+    final discoveryFuture = !loadMore && widget.enableSearchDiscovery
+        ? _discoverSearch(state, section, keyword, generation, sources)
+        : Future<void>.value();
     if (sources.isEmpty) {
+      await discoveryFuture;
+      if (!mounted || generation != state.generation) return;
       _changed(state, () {
-        state.error = '没有启用的片源，请先添加或启用。';
+        if (state.discovery.titles.isEmpty) {
+          state.error = '没有启用的片源，请先添加或启用。';
+        } else {
+          state.discoveryMessage = '没有启用的片源，当前仅显示作品资料。';
+        }
         state.loading = false;
       });
       return;
     }
-    final discoveryFuture = !loadMore && widget.enableSearchDiscovery
-        ? _discoverSearch(state, section, keyword, generation, sources)
-        : Future<void>.value();
     // Start verified alternate titles with the first useful provider batch.
     // Keep one supplemental request per destination in flight. A slow provider
     // holds neither the primary query nor the aliases on other destinations.
@@ -2197,9 +2388,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         mounted && generation == state.generation && !cancel.isCancelled;
     _changed(state, () => state.discoveryLoading = true);
     try {
-      final result = await _discoveryRepository.search(
+      final result = await _discoveryRepository.searchCatalog(
         keyword,
         cancelToken: cancel,
+        onPreview: (preview) {
+          if (current()) _changed(state, () => state.discovery = preview);
+        },
       );
       if (!current()) return;
       final season = cinemaSeasonName(keyword);
@@ -2224,7 +2418,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             );
             final matches =
                 (season == null
-                        ? candidates
+                        ? discovery.matchingAlternatives(
+                            candidates,
+                            keyword,
+                            query,
+                          )
                         : candidates
                               .map(
                                 (title) => discovery.matchSeasonAlternative(
@@ -2555,17 +2753,17 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   Future<void> _openDoubanRecommendation(
     DoubanRecommendation recommendation,
-  ) => _openTitle(
-    CinemaDiscoveryTitle(
+  ) async {
+    var work = CinemaDiscoveryTitle(
       id: recommendation.doubanId,
       title: recommendation.title,
       year: recommendation.year,
       poster: recommendation.poster,
-      // The recommendation metadata does not declare film versus television.
       kind: '',
-    ).metadata,
-    keepBrowseRoute: true,
-  );
+    ).metadata;
+    if (NakuDevice.unifiedCinema) work = await _enrichBoardCard(work);
+    if (mounted) await _openTitle(work, keepBrowseRoute: true);
+  }
 
   Future<void> _openTitle(
     CinemaTitle title, {
@@ -2657,7 +2855,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         if (url != null) {
           final records = downloads.records.where((r) => r.isCinema).toList();
           // When the same episode is saved twice, continue the original copy first.
-          if (resume.title.originalReference?.hash.isNotEmpty == true) {
+          if (resume.playedOriginal ??
+              (resume.title.originalReference?.hash.isNotEmpty == true)) {
             records.sort(
               (a, b) => (b.sourceLabel == '原画' ? 1 : 0).compareTo(
                 a.sourceLabel == '原画' ? 1 : 0,
@@ -2709,11 +2908,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
     if (title.isDirectMedia) {
       final saved = resume ?? _store.historyFor(title);
+      final resumeAt = saved == null ? null : cinemaResumeSelection(title, saved);
       _playTitle(
         title,
         cinemaDirectSource,
-        saved?.routeIndex ?? 0,
-        saved?.episodeIndex ?? 0,
+        resumeAt?.routeIndex ?? 0,
+        resumeAt?.episodeIndex ?? 0,
         const [],
         manualRouteSelection: true,
         autoSelectBestRoute: false,
@@ -2751,8 +2951,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
     if (resume == null &&
         title.sourceId == originalCatalogSource.id &&
-        parseCinemaDoubanId(title.doubanId).isNotEmpty &&
-        (widget.originalEngine ?? CinemaOriginalEngine.instance).available) {
+        (NakuDevice.unifiedCinema && cinemaIsClassicWork(title) ||
+            parseCinemaDoubanId(title.doubanId).isNotEmpty &&
+            (widget.originalEngine ?? CinemaOriginalEngine.instance).available)) {
       originalOnly = true;
     }
     if (!restoreTVSources &&
@@ -2764,6 +2965,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           : await resolveCinemaDiscoverySources(
               context,
               anchor: title,
+              showDetailWhenEmpty: NakuDevice.unifiedCinema &&
+                  title.sourceId == originalCatalogSource.id &&
+                  (cinemaCanFindArchiveMovie(title) || cinemaCanFindPublicSeries(title)),
               localOriginal:
                   (widget.originalEngine ?? CinemaOriginalEngine.instance)
                       .available
@@ -2897,10 +3101,20 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         detailHistory = record;
       }
     }
-    final saved = detailHistory;
-    final historyEpisode = NakuDevice.isTV && saved != null
-        ? _savedTVEpisode(saved)
+    final previous = NakuDevice.isTV && detailHistory != null
+        ? _savedTVEpisode(detailHistory)
         : null;
+    // The home history tile resumes an explicit selection above. A detail
+    // recommendation must not turn an old bonus clip into its main feature.
+    final mainOnly =
+        NakuDevice.isTV &&
+        source.id != cinemaNASSource.id &&
+        cinemaVarietyCategory(title.category);
+    final saved =
+        mainOnly && previous?.showEpisode.section != CinemaShowSection.main
+        ? null
+        : detailHistory;
+    final historyEpisode = saved == null ? null : previous;
     final detailVariants = restoreTVSources
         ? [
             ...variants,
@@ -2910,6 +3124,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         : variants;
     Widget buildDetails(BuildContext context) => _TitleDetails(
       mediaProbe: widget.detailMediaProbe,
+      classicSources: widget.classicSources,
       originalSearch: widget.originalSearch,
       originalEngine: widget.originalEngine,
       originalIdentity: resourceCard,
@@ -2962,6 +3177,18 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             qualityMode,
             showPlaylist,
           ) {
+            final mainProgress =
+                mainOnly &&
+                    saved == null &&
+                    CinemaPlayerPreferences.read().resume &&
+                    showPlaylist?.section == CinemaShowSection.main
+                ? cinemaResumePosition(
+                    detail,
+                    _store.historyFor(detail),
+                    road,
+                    episode,
+                  )
+                : 0;
             Navigator.pop(context);
             _playTitle(
               detail,
@@ -2982,7 +3209,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               showPlaylist: showPlaylist,
               resumeHistory: restoreTVSources ? resume : null,
               initialPositionSeconds:
-                  historyEpisode != null &&
+                  original?.edition.online?.cloud?.supplementPart != null
+                  ? cinemaResumePosition(detail, saved, road, episode)
+                  : historyEpisode != null &&
                       saved != null &&
                       cinemaMatchPlaybackEpisode(
                             current: historyEpisode,
@@ -2993,6 +3222,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       (saved.durationSeconds <= 0 ||
                           saved.positionSeconds < saved.durationSeconds - 8)
                   ? saved.positionSeconds
+                  : mainProgress > 0
+                  ? mainProgress
                   : null,
             );
           },
@@ -3470,13 +3701,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Future<void> _restoreTVSession() async {
-    // The NAS session is independent of local library migrations. A failed
-    // library load must not disable account access or TV handoff.
-    try {
-      await _store.load();
-    } catch (_) {
-      if (!mounted) return;
-    }
+    // Announce the authenticated TV immediately. Library migrations and sync
+    // are independent of the LAN session and must not delay discovery.
+    final library = _store.load().then<void>((_) {}, onError: (Object _) {});
     try {
       var session = await _nasPageCache.client.call('currentSession');
       if ((session['namespace'] as String? ?? '').isEmpty) {
@@ -3488,7 +3715,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       if (!mounted) return;
       setState(() => _tvSession = session);
       final namespace = session['namespace'] as String? ?? '';
-      if (namespace.isNotEmpty) await _nasSync?.bind(namespace);
+      if (namespace.isNotEmpty) {
+        CinemaLanCast.instance.sessionReady();
+        await library;
+        if (mounted && _tvSession['namespace'] == namespace) {
+          await _nasSync?.bind(namespace);
+        }
+      }
     } catch (_) {
       // Saved credentials and the existing sync document remain intact offline.
       if (mounted) setState(() => _tvSession = {'saved': true});
@@ -3496,11 +3729,15 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Future<void> _refreshTVSession() async {
+    if (_tvSessionChecking) return;
+    _tvSessionChecking = true;
     try {
       final session = await _nasPageCache.client.call('currentSession');
       if (!mounted) return;
       if (jsonEncode(session) != jsonEncode(_tvSession)) {
+        final changed = session['namespace'] != _tvSession['namespace'];
         setState(() => _tvSession = session);
+        if (changed) CinemaLanCast.instance.sessionReady();
       }
       final namespace = session['namespace'] as String? ?? '';
       if (namespace.isNotEmpty &&
@@ -3509,10 +3746,108 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       }
     } catch (_) {
       // A transient network failure is not an account logout.
+    } finally {
+      _tvSessionChecking = false;
     }
   }
 
+  Future<void> _tvInput({bool phone = false}) async {
+    if (_tvInputOpen || !mounted || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    _tvInputOpen = true;
+    _previewTimer?.cancel();
+    _tvSearchFocus.unfocus();
+    try {
+      Object? response = phone
+          ? CinemaTVVoiceExit.phone
+          : await cinemaTVVoicePrompt(context);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      final wasVoice = response is String;
+      if (response == CinemaTVVoiceExit.phone) {
+        response = await showDialog<String>(
+          context: context,
+          builder: (_) => const CinemaTVPhonePrompt(),
+        );
+      }
+      if (!mounted ||
+          response == null ||
+          ModalRoute.of(context)?.isCurrent != true) {
+        return;
+      }
+      if (_tvDestination != _TVDestination.search) {
+        _tvQuery.clear();
+        _tvSubmittedQuery = '';
+        _tvSearchFilter = 'all';
+        await _tvSelect(_TVDestination.search);
+        if (!mounted || _tvDestination != _TVDestination.search) return;
+      }
+      if (response == CinemaTVVoiceExit.keyboard) {
+        _tvSearchFocus.requestFocus();
+      } else if (response is String) {
+        _tvPickQuery(response);
+        if (wasVoice && _tvSearchFilter != 'nas') {
+          unawaited(_tvOfferSpelling(response, _tvVoiceTicket));
+        }
+      }
+    } finally {
+      _tvInputOpen = false;
+    }
+  }
+
+  Future<void> _tvOfferSpelling(String title, int ticket) async {
+    if (!RegExp(r'^[\u3400-\u9fff]{2,16}$').hasMatch(title)) return;
+    // Only compare on the TV. Neither the candidates nor the local history
+    // are passed to a recognition service or included in a network request.
+    final choices = <String>{
+      if (!CinemaPlayerPreferences.read().privateMode)
+        for (final item in _store.history.take(64))
+          cinemaMediaBaseTitle(item.title.title),
+      for (final item in _store.favorites.take(64))
+        cinemaMediaBaseTitle(item.title),
+      for (final item
+          in _catalog.browseSnapshot?.items.take(64) ?? const <CinemaTitle>[])
+        cinemaMediaBaseTitle(item.title),
+    }.where((item) => item.length == title.length).toList();
+    if (choices.isEmpty || choices.contains(title)) return;
+    try {
+      final other = await const MethodChannel('naku/tv_voice')
+          .invokeMethod<String>('similarTitle', {
+            'title': title,
+            'choices': choices,
+          });
+      if (!mounted ||
+          ticket != _tvVoiceTicket ||
+          other == null ||
+          !choices.contains(other) ||
+          _tvDestination != _TVDestination.search ||
+          _tvSubmittedQuery != title ||
+          _tvQuery.text != title) {
+        return;
+      }
+      setState(() => _tvSoundMatch = other);
+    } on PlatformException {
+      // The original search is already in flight.
+    } on MissingPluginException {
+      // Devices without a local transliterator keep the original query.
+    }
+  }
+
+  void _tvPickQuery(String text) {
+    _tvQuery.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    unawaited(_tvRunSearch(fromInput: true));
+  }
+
   Future<void> _tvSelect(_TVDestination destination) async {
+    _previewTimer?.cancel();
+    if (_tvDestination == _TVDestination.search &&
+        destination == _TVDestination.search) {
+      _tvVoiceFocus.requestFocus();
+      return;
+    }
     setState(() {
       _tvDestination = destination;
       if (destination == _TVDestination.nas) _tvNASOpened = true;
@@ -3520,19 +3855,26 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (destination == _TVDestination.nas) return;
     if (destination == _TVDestination.mine) {
       await _selectSection(_tvHistory ? _Section.history : _Section.favorites);
+      if (!mounted || _tvDestination != destination) return;
       unawaited(_refreshTVSession());
       return;
+    }
+    // Keep the software keyboard closed until the input itself is chosen.
+    // A voice search never waits for a cold movie catalogue.
+    final previousQuery = _tvQuery.text;
+    if (destination == _TVDestination.search) {
+      _tvVoiceFocus.requestFocus();
     }
     await _selectSection(switch (destination) {
       _TVDestination.series => _Section.series,
       _TVDestination.variety => _Section.variety,
       _ => _Section.movies,
-    });
+    }, browse: destination != _TVDestination.search);
+    if (!mounted || _tvDestination != destination) return;
     if (destination == _TVDestination.search) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _tvSearchFocus.requestFocus();
-      });
-      if (_tvQuery.text.trim().isNotEmpty) await _tvRunSearch();
+      if (previousQuery == _tvQuery.text && previousQuery.trim().isNotEmpty) {
+        await _tvRunSearch();
+      }
     } else if (_catalog.searching) {
       await _browse();
     }
@@ -3548,12 +3890,16 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     await _exitSearch();
     if (!mounted) return;
     await _tvSelect(_TVDestination.home);
-    _tvHomeFocus.requestFocus();
+    if (mounted && _tvDestination == _TVDestination.home) {
+      _tvHomeFocus.requestFocus();
+    }
   }
 
   Future<void> _tvRunSearch({bool fromInput = false}) async {
     final query = _tvQuery.text.trim();
+    _tvVoiceTicket++;
     setState(() {
+      _tvSoundMatch = null;
       _tvSubmittedQuery = query;
       if (_tvSearchFilter == 'nas' && CinemaHistoryQuery.parse(query) != null) {
         _tvSearchFilter = 'all';
@@ -3563,36 +3909,71 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (fromInput) {
       // Leaving the IME at an editable field traps vertical arrows in its
       // editing shortcuts. Continue from the selected results filter instead.
-      _tvSearchResultsNav.requestFocus();
+      (_tvSearchResultsNav.context == null
+              ? _tvSubmitFocus
+              : _tvSearchResultsNav)
+          .requestFocus();
     } else {
       _tvSearchFocus.unfocus();
     }
+    if (_tvSearchFilter == 'nas') return;
+    if (!CinemaPlayerPreferences.read().privateMode &&
+        CinemaHistoryQuery.parse(query) == null) {
+      _tvRecent.remove(query);
+      _tvRecent.insert(0, query);
+      if (_tvRecent.length > 6) _tvRecent.removeLast();
+    }
     _search.text = query;
-    if (_tvSearchFilter != 'nas') await _runSearch();
+    await _runSearch();
   }
 
+  void _tvScope(String scope) {
+    _previewTimer?.cancel();
+    final wasNAS = _tvSearchFilter == 'nas';
+    setState(() => _tvSearchFilter = scope);
+    // All three online scopes filter the very same query. Do not start a new
+    // network race or drop a partial match on every left/right selection.
+    if (wasNAS &&
+        scope != 'nas' &&
+        _tvSubmittedQuery.isNotEmpty &&
+        (!_searching || _catalog.activeKeyword != _tvSubmittedQuery)) {
+      _tvPickQuery(_tvSubmittedQuery);
+    }
+  }
+
+  static final _tvHiddenCategory = RegExp('动漫|番剧|里番');
   bool _tvTitleVisible(CinemaTitle title) =>
       _ordinaryCategory(title.category) &&
-      !RegExp('动漫|番剧|里番').hasMatch(title.category);
+      !_tvHiddenCategory.hasMatch(title.category);
 
   Future<void> _receiveFromWeb() async {
     final client = _nasPageCache.client;
     final target = await showDialog<WebCastTarget>(
-      context:context,
-      builder:(_) => CinemaTVWebCast(
-        client:client,
-        sources:() => _store.enabledSources,
-        detail:_repository.detail,
-        search: (source, title) => webCastFilmSearch(_repository, source, title),
+      context: context,
+      builder: (_) => CinemaTVWebCast(
+        client: client,
+        sources: () => _store.enabledSources,
+        detail: _repository.detail,
+        search: (source, title) =>
+            webCastFilmSearch(_repository, source, title),
       ),
     );
-    if (!mounted || target == null || ModalRoute.of(context)?.isCurrent != true ||
+    if (!mounted ||
+        target == null ||
+        ModalRoute.of(context)?.isCurrent != true ||
         client.namespace != target.namespace) {
       return;
     }
-    _playTitle(target.title, target.source, target.road, target.episode,
-      [target.title], initialPositionSeconds:target.seconds,
-      autoSelectBestRoute:true, qualityMode:CinemaPlaybackQuality.fullHD);
+    _playTitle(
+      target.title,
+      target.source,
+      target.road,
+      target.episode,
+      [target.title],
+      initialPositionSeconds: target.seconds,
+      autoSelectBestRoute: true,
+      qualityMode: CinemaPlaybackQuality.fullHD,
+    );
   }
 
   Widget _tvNav(
@@ -3602,181 +3983,242 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     Key? key,
     FocusNode? focusNode,
     bool autofocus = false,
-  }) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 4),
-    child: CinemaTVFocus(
-      radius: 28,
-      child: TextButton(
-        key: key,
-        focusNode: focusNode,
-        autofocus: autofocus,
-        onPressed: onPressed,
-        style: ButtonStyle(
-          animationDuration: Duration.zero,
-          foregroundColor: WidgetStateProperty.resolveWith(
-            (states) => states.contains(WidgetState.focused)
-                ? const Color(0xFF111114)
-                : selected
-                ? Colors.white
-                : const Color(0xffd0d2d8),
+  }) {
+    final screen = MediaQuery.sizeOf(context).width;
+    final compact = screen < 910;
+    final size = compact ? 16.0 : (screen < 1120 ? 17.0 : 19.0);
+    final pad = compact ? 8.0 : (screen < 1120 ? 12.0 : 17.0);
+    return Semantics(
+      selected: selected,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: CinemaTVFocus(
+          scale: 1,
+          radius: 24,
+          child: TextButton(
+            key: key,
+            focusNode: focusNode,
+            autofocus: autofocus,
+            onPressed: onPressed,
+            style: CinemaTVButtons.style(chosen: selected).copyWith(
+              backgroundColor: WidgetStateProperty.resolveWith(
+                (states) => states.contains(WidgetState.focused)
+                    ? CinemaTVButtons.focus
+                    : selected
+                    ? CinemaTVButtons.selected
+                    : Colors.transparent,
+              ),
+              foregroundColor: WidgetStateProperty.resolveWith(
+                (states) => states.contains(WidgetState.focused)
+                    ? CinemaTVButtons.ink
+                    : selected
+                    ? Colors.white
+                    : const Color(0xffd1d3d9),
+              ),
+              side: const WidgetStatePropertyAll(BorderSide.none),
+              shape: const WidgetStatePropertyAll(StadiumBorder()),
+              textStyle: WidgetStatePropertyAll(
+                TextStyle(
+                  fontFamily: 'MI_Sans_Regular',
+                  fontSize: size,
+                  fontWeight: FontWeight.w600,
+                  height: 1.25,
+                ),
+              ),
+              minimumSize: const WidgetStatePropertyAll(Size(48, 42)),
+              padding: WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: pad, vertical: 9),
+              ),
+            ),
+            child: key == const ValueKey('tv-nav-search') && !compact
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.search_rounded, size: 20),
+                      const SizedBox(width: 5),
+                      Text(label),
+                    ],
+                  )
+                : Text(label),
           ),
-          backgroundColor: WidgetStateProperty.resolveWith(
-            (states) => states.contains(WidgetState.focused)
-                ? const Color(0xFFF5F5F7)
-                : selected
-                ? CinemaTVButtons.selected
-                : Colors.transparent,
-          ),
-          textStyle: const WidgetStatePropertyAll(
-            TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
-          ),
-          padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 18, vertical: 13),
-          ),
-          shape: const WidgetStatePropertyAll(StadiumBorder()),
         ),
-        child: Text(label),
       ),
-    ),
-  );
+    );
+  }
 
-  Widget _tvScaffold() => PopScope<void>(
-    canPop: _tvDestination == _TVDestination.home,
-    onPopInvokedWithResult: (didPop, _) {
-      if (!didPop) {
-        unawaited(_tvSelect(_TVDestination.home));
-        _tvHomeFocus.requestFocus();
-      }
+  Widget _tvScaffold() => CallbackShortcuts(
+    bindings: {
+      const SingleActivator(
+        LogicalKeyboardKey.contextMenu,
+        includeRepeats: false,
+      ): () =>
+          unawaited(showCinemaTVComfort(context, _store)),
+      for (final key in [
+        LogicalKeyboardKey.browserSearch,
+        LogicalKeyboardKey.voiceDial,
+      ])
+        SingleActivator(key, includeRepeats: false): () =>
+            unawaited(_tvInput()),
     },
-    child: Scaffold(
-      backgroundColor: CinemaTheme.background,
-      body: SafeArea(
-        child: Column(
-          children: [
-            Container(
-              color: CinemaTheme.background,
-              padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 10),
-              child: Row(
-                children: [
-                  const Text(
-                    'NAKU',
-                    style: TextStyle(
-                      fontSize: 25,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: -1,
+    child: PopScope<void>(
+      canPop: _tvDestination == _TVDestination.home,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) {
+          if (_tvDestination == _TVDestination.search) {
+            unawaited(_tvReturnHome());
+          } else {
+            unawaited(_tvSelect(_TVDestination.home));
+            _tvHomeFocus.requestFocus();
+          }
+        }
+      },
+      child: Scaffold(
+        backgroundColor: CinemaTheme.background,
+        body: SafeArea(
+          child: Column(
+            children: [
+              Container(
+                color: CinemaTheme.background,
+                padding: EdgeInsets.symmetric(
+                  horizontal: _tvGutter,
+                  vertical: 10,
+                ),
+                child: Row(
+                  children: [
+                    const Text(
+                      'NAKU',
+                      style: TextStyle(
+                        fontSize: 25,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -1,
+                      ),
                     ),
-                  ),
-                  const SizedBox(width: 5),
-                  const Text(
-                    'TV',
-                    style: TextStyle(color: CinemaTheme.copper, fontSize: 11),
-                  ),
-                  const SizedBox(width: 24),
-                  Expanded(
-                    child: FocusTraversalGroup(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _tvNav(
-                              '搜索',
-                              () => unawaited(_tvSelect(_TVDestination.search)),
-                              selected: _tvDestination == _TVDestination.search,
-                              key: const ValueKey('tv-nav-search'),
-                            ),
-                            _tvNav(
-                              '首页',
-                              () => unawaited(_tvSelect(_TVDestination.home)),
-                              selected: _tvDestination == _TVDestination.home,
-                              focusNode: _tvHomeFocus,
-                              autofocus: true,
-                              key: const ValueKey('tv-nav-home'),
-                            ),
-                            _tvNav(
-                              '电影',
-                              () => unawaited(_tvSelect(_TVDestination.movies)),
-                              selected: _tvDestination == _TVDestination.movies,
-                              key: const ValueKey('tv-nav-movies'),
-                            ),
-                            _tvNav(
-                              '剧集',
-                              () => unawaited(_tvSelect(_TVDestination.series)),
-                              selected: _tvDestination == _TVDestination.series,
-                              key: const ValueKey('tv-nav-series'),
-                            ),
-                            _tvNav(
-                              '综艺',
-                              () =>
-                                  unawaited(_tvSelect(_TVDestination.variety)),
-                              selected:
-                                  _tvDestination == _TVDestination.variety,
-                              key: const ValueKey('tv-nav-variety'),
-                            ),
-                            _tvNav(
-                              'NAS',
-                              () => unawaited(_tvSelect(_TVDestination.nas)),
-                              selected: _tvDestination == _TVDestination.nas,
-                              key: const ValueKey('tv-nav-nas'),
-                            ),
-                            _tvNav(
-                              '投屏',
-                              () => unawaited(_receiveFromWeb()),
-                              key: const ValueKey('tv-nav-webcast'),
-                            ),
-                            _tvNav(
-                              '我的',
-                              () => unawaited(_tvSelect(_TVDestination.mine)),
-                              selected: _tvDestination == _TVDestination.mine,
-                              key: const ValueKey('tv-nav-mine'),
-                            ),
-                            _tvNav(
-                              '屏保',
-                              () => unawaited(
-                                CinemaTVApplication.maybeOf(
-                                      context,
-                                    )?.showScreensaver() ??
-                                    Future<void>.value(),
+                    const SizedBox(width: 5),
+                    const Text(
+                      'TV',
+                      style: TextStyle(color: CinemaTheme.copper, fontSize: 11),
+                    ),
+                    SizedBox(
+                      width: MediaQuery.sizeOf(context).width >= 1120 ? 28 : 12,
+                    ),
+                    Expanded(
+                      child: FocusTraversalGroup(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: [
+                              _tvNav(
+                                '搜索',
+                                () =>
+                                    unawaited(_tvSelect(_TVDestination.search)),
+                                selected:
+                                    _tvDestination == _TVDestination.search,
+                                focusNode: _tvSearchTab,
+                                key: const ValueKey('tv-nav-search'),
                               ),
-                              key: const ValueKey('tv-nav-screensaver'),
-                            ),
-                          ],
+                              _tvNav(
+                                '首页',
+                                () => unawaited(_tvSelect(_TVDestination.home)),
+                                selected: _tvDestination == _TVDestination.home,
+                                focusNode: _tvHomeFocus,
+                                autofocus: true,
+                                key: const ValueKey('tv-nav-home'),
+                              ),
+                              _tvNav(
+                                '电影',
+                                () =>
+                                    unawaited(_tvSelect(_TVDestination.movies)),
+                                selected:
+                                    _tvDestination == _TVDestination.movies,
+                                key: const ValueKey('tv-nav-movies'),
+                              ),
+                              _tvNav(
+                                '剧集',
+                                () =>
+                                    unawaited(_tvSelect(_TVDestination.series)),
+                                selected:
+                                    _tvDestination == _TVDestination.series,
+                                key: const ValueKey('tv-nav-series'),
+                              ),
+                              _tvNav(
+                                '综艺',
+                                () => unawaited(
+                                  _tvSelect(_TVDestination.variety),
+                                ),
+                                selected:
+                                    _tvDestination == _TVDestination.variety,
+                                key: const ValueKey('tv-nav-variety'),
+                              ),
+                              _tvNav(
+                                '豆瓣榜单',
+                                () => unawaited(_openDouban()),
+                                key: const ValueKey('tv-nav-douban'),
+                              ),
+                              _tvNav(
+                                'NAS',
+                                () => unawaited(_tvSelect(_TVDestination.nas)),
+                                selected: _tvDestination == _TVDestination.nas,
+                                key: const ValueKey('tv-nav-nas'),
+                              ),
+                              _tvNav(
+                                '投屏',
+                                () => unawaited(_receiveFromWeb()),
+                                key: const ValueKey('tv-nav-webcast'),
+                              ),
+                              _tvNav(
+                                '我的',
+                                () => unawaited(_tvSelect(_TVDestination.mine)),
+                                selected: _tvDestination == _TVDestination.mine,
+                                key: const ValueKey('tv-nav-mine'),
+                              ),
+                              _tvNav(
+                                '屏保',
+                                () => unawaited(
+                                  CinemaTVApplication.maybeOf(context)
+                                          ?.showScreensaver() ??
+                                      Future<void>.value(),
+                                ),
+                                key: const ValueKey('tv-nav-screensaver'),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-            Expanded(
-              child: IndexedStack(
-                index: _tvDestination == _TVDestination.nas ? 1 : 0,
-                children: [
-                  TickerMode(
-                    enabled: _tvDestination != _TVDestination.nas,
-                    child: CinemaScrollNotifications(
-                      activity: _scrollActivity,
-                      child: _tvBody(),
-                    ),
-                  ),
-                  if (_tvNASOpened)
+              Expanded(
+                child: IndexedStack(
+                  index: _tvDestination == _TVDestination.nas ? 1 : 0,
+                  children: [
                     TickerMode(
-                      enabled: _tvDestination == _TVDestination.nas,
-                      child: CinemaNASPage(
-                        key: const ValueKey('tv-nas-library'),
-                        embedded: true,
-                        active: _tvDestination == _TVDestination.nas,
-                        cache: _nasPageCache,
-                        store: _store,
-                        sync: _nasSync,
-                        onTitleSelected: _openTVNASTitle,
+                      enabled: _tvDestination != _TVDestination.nas,
+                      child: CinemaScrollNotifications(
+                        activity: _scrollActivity,
+                        child: _tvBody(),
                       ),
-                    )
-                  else
-                    const SizedBox.shrink(),
-                ],
+                    ),
+                    if (_tvNASOpened)
+                      TickerMode(
+                        enabled: _tvDestination == _TVDestination.nas,
+                        child: CinemaNASPage(
+                          key: const ValueKey('tv-nas-library'),
+                          embedded: true,
+                          active: _tvDestination == _TVDestination.nas,
+                          cache: _nasPageCache,
+                          store: _store,
+                          sync: _nasSync,
+                          onTitleSelected: _openTVNASTitle,
+                        ),
+                      )
+                    else
+                      const SizedBox.shrink(),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     ),
@@ -3796,78 +4238,163 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   double get _tvGutter =>
       (MediaQuery.sizeOf(context).width * .04).clamp(32, 64);
   int get _tvColumns => MediaQuery.sizeOf(context).width >= 1100 ? 4 : 3;
-  double get _tvPosterWidth =>
-      (MediaQuery.sizeOf(context).width -
-          _tvGutter * 2 -
-          24 * (_tvColumns - 1)) /
-      _tvColumns;
+  // Leave space for the title and rating line above the bottom safe area
+  // on a 960×540 logical TV. The dedicated catalogue keeps its larger grid.
+  int get _tvRailColumns {
+    final screen = MediaQuery.sizeOf(context).width;
+    return (screen / 224).floor().clamp(3, 7);
+  }
 
-  SliverPadding _tvPosterSliver(List<CinemaTitle> titles) => SliverPadding(
-    padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 40),
-    sliver: SliverGrid.builder(
-      findChildIndexCallback: (key) {
-        final index = titles.indexWhere((title) => ValueKey(title.key) == key);
-        return index < 0 ? null : index;
-      },
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: _tvColumns,
-        childAspectRatio: .61,
-        crossAxisSpacing: 24,
-        mainAxisSpacing: 28,
-      ),
-      itemCount: titles.length,
-      itemBuilder: (_, i) => KeyedSubtree(
-        key: ValueKey(titles[i].key),
-        child: _titleCard(
-          titles[i],
-          variants: _catalogView.variants[titles[i].key] ?? const [],
+  double get _tvPosterWidth =>
+      (MediaQuery.sizeOf(context).width - _tvGutter * 2 + 24) / _tvRailColumns -
+      24;
+
+  SliverPadding _tvPosterSliver(List<CinemaTitle> titles) {
+    final variants = _catalogView.variants;
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 40),
+      sliver: SliverGrid.builder(
+        findChildIndexCallback: _tvIndices(titles),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: _tvColumns,
+          childAspectRatio: .61,
+          crossAxisSpacing: 24,
+          mainAxisSpacing: 28,
+        ),
+        itemCount: titles.length,
+        itemBuilder: (_, i) => KeyedSubtree(
+          key: ValueKey(titles[i].key),
+          child: _titleCard(
+            titles[i],
+            variants: variants[titles[i].key] ?? const [],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
+
+  int? Function(Key) _tvIndices(List<CinemaTitle> titles) {
+    final indices = {
+      for (final (i, title) in titles.indexed) ValueKey(title.key): i,
+    };
+    return (key) => indices[key];
+  }
+
+  void _tvLibraryShortcut({required bool history}) {
+    _tvHistory = history;
+    _tvAccount = false;
+    unawaited(_tvSelect(_TVDestination.mine));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _tvDestination != _TVDestination.mine ||
+          _tvHistory != history ||
+          _tvAccount) {
+        return;
+      }
+      (history ? _tvHistoryFocus : _tvFavoritesFocus).requestFocus();
+    });
+  }
+
+  Widget _tvRailHeading(String heading, {bool shortcuts = false}) {
+    final text = Text(
+      heading,
+      style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w600),
+    );
+    return Padding(
+      padding: EdgeInsets.fromLTRB(_tvGutter, shortcuts ? 8 : 18, _tvGutter, 10),
+      child: !shortcuts
+          ? text
+          : Row(
+              children: [
+                text,
+                const SizedBox(width: 16),
+                Expanded(
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    reverse: true,
+                    child: Row(
+                      children: [
+                        for (final item in [
+                          ('voice', Icons.mic_rounded, '语音搜索',
+                            () => unawaited(_tvInput())),
+                          ('favorites', Icons.bookmark_border_rounded, '我的收藏',
+                            () => _tvLibraryShortcut(history: false)),
+                          ('history', Icons.history_rounded, '观看历史',
+                            () => _tvLibraryShortcut(history: true)),
+                          ('remote', Icons.tune_rounded, '播放设置',
+                            () => unawaited(showCinemaTVComfort(context, _store))),
+                        ])
+                          Padding(
+                            padding: const EdgeInsets.only(left: 10),
+                            child: TextButton.icon(
+                              key: ValueKey('tv-quick-${item.$1}'),
+                              onPressed: item.$4,
+                              style: CinemaTVButtons.style(chosen: item.$1 == 'voice').copyWith(
+                                side: const WidgetStatePropertyAll(BorderSide.none),
+                                shape: const WidgetStatePropertyAll(StadiumBorder()),
+                                padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 14, vertical: 9)),
+                                textStyle: const WidgetStatePropertyAll(
+                                  TextStyle(
+                                    fontFamily: 'MI_Sans_Regular',
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              icon: Icon(item.$2, size: 19),
+                              label: Text(item.$3),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
 
   Widget _tvRail(
     String heading,
     List<CinemaTitle> titles, {
-    bool history = false,
+    bool shortcuts = false,
+    List<CinemaHistory>? history,
   }) {
-    final width = _tvPosterWidth;
+    final screen = MediaQuery.sizeOf(context).width;
+    final width = history == null
+        ? _tvPosterWidth
+        : ((screen - 2 * _tvGutter + 24) / (screen >= 1220 ? 3 : 2) - 24)
+            .clamp(326.0, 500.0);
+    final height = history == null
+        ? width * 1.4 + MediaQuery.textScalerOf(context).scale(82)
+        : math.max(144.0, MediaQuery.textScalerOf(context).scale(104) + 40);
+    final variants = _catalogView.variants;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          padding: EdgeInsets.fromLTRB(_tvGutter, 24, _tvGutter, 12),
-          child: Text(
-            heading,
-            style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w600),
-          ),
-        ),
+        _tvRailHeading(heading, shortcuts: shortcuts),
         SizedBox(
-          height: width / .61 + 24,
+          height: height + 16,
           child: ListView.separated(
             key: PageStorageKey('tv-rail-$heading'),
-            padding: EdgeInsets.fromLTRB(_tvGutter, 6, _tvGutter, 18),
+            padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 8),
             scrollDirection: Axis.horizontal,
             itemCount: titles.length,
-            findItemIndexCallback: (key) {
-              final index = titles.indexWhere(
-                (title) => ValueKey(title.key) == key,
-              );
-              return index < 0 ? null : index;
-            },
+            findItemIndexCallback: _tvIndices(titles),
             separatorBuilder: (_, _) => const SizedBox(width: 24),
             itemBuilder: (_, i) => SizedBox(
               key: ValueKey(titles[i].key),
               width: width,
               child: _titleCard(
                 titles[i],
-                variants: _catalogView.variants[titles[i].key] ?? const [],
-                onOpen: history
-                    ? () => _openTitle(
+                variants: variants[titles[i].key] ?? const [],
+                tvResumeCard: history?[i],
+                onOpen: history == null
+                    ? null
+                    : () => _openTitle(
                         titles[i],
                         resume: _store.historyFor(titles[i]),
-                      )
-                    : null,
+                      ),
               ),
             ),
           ),
@@ -3890,15 +4417,25 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   h.positionSeconds < h.durationSeconds * .95),
         )
         .take(12)
-        .map((h) => h.title)
         .toList();
     return CustomScrollView(
       key: const PageStorageKey('tv-home-content'),
       slivers: [
         if (history.isNotEmpty)
-          SliverToBoxAdapter(child: _tvRail('继续观看', history, history: true)),
+          SliverToBoxAdapter(
+            child: _tvRail(
+              '继续观看',
+              history.map((h) => h.title).toList(),
+              history: history,
+              shortcuts: true,
+            ),
+          ),
         if (titles.isNotEmpty)
-          SliverToBoxAdapter(child: _tvRail('为你推荐', titles)),
+          SliverToBoxAdapter(
+            child: _tvRail('为你推荐', titles, shortcuts: history.isEmpty),
+          ),
+        if (history.isEmpty && titles.isEmpty)
+          SliverToBoxAdapter(child: _tvRailHeading('为你推荐', shortcuts: true)),
         if (_loading && titles.isEmpty)
           SliverToBoxAdapter(
             child: Semantics(
@@ -3910,17 +4447,16 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text(
-                        '为你推荐',
-                        style: TextStyle(
-                          fontSize: 25,
-                          fontWeight: FontWeight.w600,
+                      if (history.isNotEmpty) ...[
+                        const Text(
+                          '为你推荐',
+                          style: TextStyle(fontSize: 25, fontWeight: FontWeight.w600),
                         ),
-                      ),
-                      const SizedBox(height: 18),
+                        const SizedBox(height: 18),
+                      ],
                       Row(
                         children: [
-                          for (var i = 0; i < _tvColumns; i++) ...[
+                          for (var i = 0; i < _tvRailColumns; i++) ...[
                             if (i > 0) const SizedBox(width: 24),
                             Expanded(
                               child: AspectRatio(
@@ -3968,15 +4504,6 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     return CustomScrollView(
       key: PageStorageKey('tv-catalogue-${_tvDestination.name}'),
       slivers: [
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.fromLTRB(_tvGutter, 28, _tvGutter, 20),
-            child: Text(
-              _heading,
-              style: const TextStyle(fontSize: 34, fontWeight: FontWeight.w600),
-            ),
-          ),
-        ),
         if (titles.isNotEmpty) _tvPosterSliver(titles),
         if (_loading)
           const SliverToBoxAdapter(
@@ -4017,6 +4544,73 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     );
   }
 
+  Widget _tvSuggestions() {
+    final recent =
+        _tvSearchFilter == 'nas' ||
+            _tvRecent.isEmpty ||
+            CinemaPlayerPreferences.read().privateMode
+        ? const <String>[]
+        : _tvRecent;
+    final suggestions =
+        _tvSearchFilter == 'nas' || recent.isNotEmpty || _searching
+        ? const <String>[]
+        : _catalogView.visible
+              .where(_tvTitleVisible)
+              .map((t) => t.title)
+              .where((title) => title.trim().isNotEmpty)
+              .take(8)
+              .toSet()
+              .take(6)
+              .toList();
+    final candidates = recent.isNotEmpty ? recent : suggestions;
+    if (candidates.isEmpty) return const SizedBox.shrink();
+    return ListView(
+      padding: EdgeInsets.symmetric(horizontal: _tvGutter, vertical: 12),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                recent.isNotEmpty ? '本次搜索' : '大家在看',
+                style: const TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+            if (recent.isNotEmpty)
+              TextButton.icon(
+                style: CinemaTVButtons.style(),
+                onPressed: () {
+                  setState(_tvRecent.clear);
+                  _tvVoiceFocus.requestFocus();
+                },
+                icon: const Icon(Icons.close_rounded, size: 20),
+                label: const Text('清空'),
+              ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            for (final title in candidates)
+              TextButton(
+                style: CinemaTVButtons.style(),
+                onPressed: () => _tvPickQuery(title),
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _tvSearchBody() {
     final scope = switch (_tvSearchFilter) {
       'movie' => _Section.movies,
@@ -4024,100 +4618,202 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       'variety' => _Section.variety,
       _ => null,
     };
-    final visible = _catalogView.visible
-        .where(
-          (title) =>
-              _ordinaryCategory(title.category) &&
-              (scope == null || _matchesCategory(title.category, scope)),
-        )
-        .toList();
+    final online = _tvSubmittedQuery.isNotEmpty && _tvSearchFilter != 'nas';
+    final visible = !online
+        ? const <CinemaTitle>[]
+        : _catalogView.visible
+              .where(
+                (title) =>
+                    _ordinaryCategory(title.category) &&
+                    (scope == null || _matchesCategory(title.category, scope)),
+              )
+              .toList();
+    final compact =
+        MediaQuery.sizeOf(context).width < 860 ||
+        MediaQuery.textScalerOf(context).scale(18) > 21;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final actions = CinemaTVButtons.style().copyWith(
+      minimumSize: const WidgetStatePropertyAll(Size(50, 54)),
+      padding: const WidgetStatePropertyAll(
+        EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      ),
+    );
     return Column(
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(32, 24, 32, 12),
-          child: TextField(
-            key: const ValueKey('tv-search-field'),
-            controller: _tvQuery,
-            onChanged: (_) {
-              if (_tvSearchFilter != 'nas') _previewSearch(_tvQuery);
-            },
-            focusNode: _tvSearchFocus,
-            textInputAction: TextInputAction.search,
-            onSubmitted: (_) => _tvRunSearch(fromInput: true),
-            style: const TextStyle(fontSize: 20),
-            decoration: InputDecoration(
-              hintText: '搜索电影、剧集、综艺与 NAS',
-              prefixIcon: _tvSubmittedQuery.isNotEmpty
-                  ? IconButton(
-                      key: const ValueKey('tv-exit-search'),
-                      tooltip: '返回主页',
-                      onPressed: _tvReturnHome,
-                      icon: const Icon(Icons.arrow_back_rounded),
-                    )
-                  : const Icon(Icons.search),
-            ),
+          padding: EdgeInsets.fromLTRB(
+            _tvGutter,
+            keyboard ? 2 : 12,
+            _tvGutter,
+            10,
           ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(26, 0, 26, 12),
           child: Row(
             children: [
-              for (final option in [
-                ('all', '全部'),
-                ('movie', '电影'),
-                ('series', '剧集'),
-                ('variety', '综艺'),
-                if (CinemaHistoryQuery.parse(_tvSubmittedQuery) == null)
-                  ('nas', 'NAS'),
-              ])
-                _tvNav(
-                  option.$2,
-                  () {
-                    setState(() => _tvSearchFilter = option.$1);
-                    if (option.$1 != 'nas' && _tvSubmittedQuery.isNotEmpty) {
-                      unawaited(_tvRunSearch());
+              TextButton.icon(
+                key: const ValueKey('tv-search-voice'),
+                focusNode: _tvVoiceFocus,
+                style: actions,
+                onPressed: () => unawaited(_tvInput()),
+                icon: const Icon(Icons.mic_rounded, size: 25),
+                label: Text(compact ? '语音' : '语音搜索'),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: TextField(
+                  key: const ValueKey('tv-search-field'),
+                  controller: _tvQuery,
+                  // Editing shouldn't replace a submitted set of results or
+                  // cancel discovery while the IME is composing another title.
+                  onChanged: (text) {
+                    if (text.isEmpty && _tvSubmittedQuery.isNotEmpty) {
+                      setState(() => _tvSubmittedQuery = '');
                     }
                   },
-                  selected: _tvSearchFilter == option.$1,
-                  focusNode: _tvSearchFilter == option.$1
-                      ? _tvSearchResultsNav
-                      : null,
+                  focusNode: _tvSearchFocus,
+                  textInputAction: TextInputAction.search,
+                  onSubmitted: (_) => _tvRunSearch(fromInput: true),
+                  style: const TextStyle(fontSize: 20),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    filled: true,
+                    fillColor: const Color(0xff202126),
+                    contentPadding: const EdgeInsets.symmetric(
+                      vertical: 15,
+                      horizontal: 15,
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(color: CinemaTVButtons.line),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: const BorderSide(
+                        color: Colors.white,
+                        width: 3,
+                      ),
+                    ),
+                    hintText: compact ? '输入片名' : '搜索电影、剧集、综艺与 NAS',
+                    prefixIcon: _tvSubmittedQuery.isNotEmpty
+                        ? IconButton(
+                            key: const ValueKey('tv-exit-search'),
+                            tooltip: '返回主页',
+                            onPressed: _tvReturnHome,
+                            icon: const Icon(Icons.arrow_back_rounded),
+                          )
+                        : const Icon(Icons.search_rounded),
+                  ),
                 ),
+              ),
+              const SizedBox(width: 12),
+              TextButton(
+                key: const ValueKey('tv-search-submit'),
+                focusNode: _tvSubmitFocus,
+                style: actions,
+                onPressed: () {
+                  if (_tvQuery.text.trim().isEmpty) {
+                    _tvSearchFocus.requestFocus();
+                  } else {
+                    unawaited(_tvRunSearch(fromInput: true));
+                  }
+                },
+                child: const Text('搜索'),
+              ),
+              const SizedBox(width: 12),
+              TextButton.icon(
+                key: const ValueKey('tv-search-phone'),
+                style: actions,
+                onPressed: () => unawaited(_tvInput(phone: true)),
+                icon: const Icon(Icons.qr_code_rounded, size: 22),
+                label: Text(compact ? '手机' : '手机输入'),
+              ),
             ],
           ),
         ),
-        Expanded(
-          child: _tvSubmittedQuery.isEmpty
-              ? _empty('想看什么？', '输入片名后按确定；支持电视系统键盘。')
-              : _tvSearchFilter == 'nas'
-              ? CinemaNASPage(
-                  key: ValueKey('tv-nas-search:$_tvSubmittedQuery'),
-                  embedded: true,
-                  initialKeyword: _tvSubmittedQuery,
-                  client: _nasPageCache.client,
-                  store: _store,
-                  sync: _nasSync,
-                  onTitleSelected: _openTVNASTitle,
-                )
-              : Column(
-                  children: [
-                    if (_loading) const LinearProgressIndicator(minHeight: 2),
-                    Expanded(
-                      child: visible.isEmpty && !_loading
-                          ? _catalog.recalling
-                              ? _empty('观看记录里没有找到', '试试片名、演员或剧情关键词。')
-                              : _empty('没有找到在线结果', '可换个片名，或切换 NAS 搜索自己的片库。')
-                          : _tvGrid(visible, history: _catalog.recalling),
-                    ),
-                    if (_searchMore.isNotEmpty)
-                      TextButton(
-                        onPressed: _loading
-                            ? null
-                            : () => _runSearch(loadMore: true),
-                        child: const Text('加载更多'),
+        Flexible(
+          fit: FlexFit.tight,
+          child: LayoutBuilder(
+            builder: (context, box) {
+              if (box.maxHeight < 64) return const SizedBox.shrink();
+              return Column(
+                children: [
+                  Padding(
+                    padding: EdgeInsets.symmetric(horizontal: _tvGutter - 2),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            if (_tvSoundMatch case final String other
+                                when online)
+                              Padding(
+                                padding: const EdgeInsets.only(right: 10),
+                                child: TextButton.icon(
+                                  key: const ValueKey('tv-sound-match'),
+                                  style: CinemaTVButtons.style(),
+                                  icon: const Icon(
+                                    Icons.hearing_rounded,
+                                    size: 18,
+                                  ),
+                                  label: Text('你想找《$other》？'),
+                                  onPressed: () => _tvPickQuery(other),
+                                ),
+                              ),
+                            for (final option in [
+                              ('all', '全部'),
+                              ('movie', '电影'),
+                              ('series', '剧集'),
+                              ('variety', '综艺'),
+                              if (CinemaHistoryQuery.parse(_tvSubmittedQuery) ==
+                                  null)
+                                ('nas', 'NAS'),
+                            ])
+                              _tvNav(
+                                option.$2,
+                                () => _tvScope(option.$1),
+                                selected: _tvSearchFilter == option.$1,
+                                focusNode: _tvSearchFilter == option.$1
+                                    ? _tvSearchResultsNav
+                                    : null,
+                              ),
+                          ],
+                        ),
                       ),
-                  ],
-                ),
+                    ),
+                  ),
+                  SizedBox(
+                    height: 6,
+                    child: online && _loading
+                        ? const Center(
+                            child: LinearProgressIndicator(minHeight: 2),
+                          )
+                        : null,
+                  ),
+                  Expanded(
+                    child: _tvSubmittedQuery.isEmpty
+                        ? _tvSuggestions()
+                        : _tvSearchFilter == 'nas'
+                        ? CinemaNASPage(
+                            key: ValueKey('tv-nas-search:$_tvSubmittedQuery'),
+                            embedded: true,
+                            initialKeyword: _tvSubmittedQuery,
+                            client: _nasPageCache.client,
+                            store: _store,
+                            sync: _nasSync,
+                            onTitleSelected: _openTVNASTitle,
+                          )
+                        : visible.isEmpty && !_loading
+                        ? SingleChildScrollView(
+                            child: _catalog.recalling
+                                ? _empty('观看记录里没有找到', '试试片名、演员或剧情关键词。')
+                                : _empty('没有找到在线结果', '可换个片名，或切换 NAS 搜索自己的片库。'),
+                          )
+                        : _tvGrid(visible, history: _catalog.recalling),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
       ],
     );
@@ -4131,30 +4827,74 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       for (final (i, t) in titles.indexed)
         ValueKey('poster-slot:${slot(t)}'): i,
     };
-    return GridView.builder(
-      findChildIndexCallback: (key) => indices[key],
-      key: PageStorageKey(
-        'tv-library-${_tvDestination.name}-$_tvHistory-$_tvSearchFilter-$_tvSubmittedQuery',
-      ),
-      padding: EdgeInsets.fromLTRB(_tvGutter, 8, _tvGutter, 32),
-      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: _tvColumns,
-        childAspectRatio: .61,
-        crossAxisSpacing: 24,
-        mainAxisSpacing: 28,
-      ),
-      itemCount: titles.length,
-      itemBuilder: (_, i) => KeyedSubtree(
-        key: ValueKey('poster-slot:${slot(titles[i])}'),
-        child: _titleCard(
-          titles[i],
-          variants: view.variants[titles[i].key] ?? const [],
-          onOpen: history
-              ? () =>
-                    _openTitle(titles[i], resume: _store.historyFor(titles[i]))
-              : null,
-        ),
-      ),
+    final search = _tvDestination == _TVDestination.search;
+    final more = search && _searchMore.isNotEmpty;
+    return LayoutBuilder(
+      builder: (context, box) {
+        // Reserve caption and rating space first. A focused row needs to fit
+        // between the pinned search tools and the bottom of a 540p TV canvas.
+        final usable = box.maxWidth - 2 * _tvGutter;
+        final caption = MediaQuery.textScalerOf(context).scale(82);
+        const gap = 18.0;
+        final room = math.max(caption + 84, box.maxHeight - 24);
+        final idealWidth = ((room - caption) / 1.40).clamp(140.0, 295.0);
+        final count = ((usable + gap) / (idealWidth + gap)).round().clamp(3, 8);
+        final width = (usable + gap) / count - gap;
+        final height = math.min(room, width * 1.42 + caption);
+        return CustomScrollView(
+          key: PageStorageKey(
+            'tv-library-${_tvDestination.name}-$_tvHistory-$_tvSearchFilter-$_tvSubmittedQuery',
+          ),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(
+                _tvGutter,
+                10,
+                _tvGutter,
+                more ? 16 : 28,
+              ),
+              sliver: SliverGrid.builder(
+                findChildIndexCallback: (key) => indices[key],
+                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: count,
+                  mainAxisExtent: height,
+                  crossAxisSpacing: gap,
+                  mainAxisSpacing: gap,
+                ),
+                itemCount: titles.length,
+                itemBuilder: (_, i) => KeyedSubtree(
+                  key: ValueKey('poster-slot:${slot(titles[i])}'),
+                  child: _titleCard(
+                    titles[i],
+                    variants: view.variants[titles[i].key] ?? const [],
+                    onOpen: history
+                        ? () => _openTitle(
+                            titles[i],
+                            resume: _store.historyFor(titles[i]),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+            ),
+            if (more)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 28),
+                  child: Center(
+                    child: TextButton(
+                      style: CinemaTVButtons.style(),
+                      onPressed: _loading
+                          ? null
+                          : () => _runSearch(loadMore: true),
+                      child: const Text('加载更多'),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -4171,6 +4911,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 _tvHistory = false;
                 _section = _Section.favorites;
               }),
+              focusNode: _tvFavoritesFocus,
               selected: !_tvAccount && !_tvHistory,
             ),
             _tvNav(
@@ -4180,6 +4921,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                 _tvHistory = true;
                 _section = _Section.history;
               }),
+              focusNode: _tvHistoryFocus,
               selected: !_tvAccount && _tvHistory,
             ),
             _tvNav('账号与连接', () {
@@ -4292,6 +5034,37 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                           icon: const Icon(Icons.source_outlined),
                           label: const Text('片源订阅'),
                         ),
+                      ),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: ListenableBuilder(
+                          listenable: CinemaBiliAccount.shared,
+                          builder: (_, _) => TextButton.icon(
+                            key: const ValueKey('tv-bili-login'),
+                            style: CinemaTVButtons.style(),
+                            onPressed: () => showBiliLogin(context),
+                            icon: const Icon(Icons.live_tv_outlined),
+                            label: Text('B 站 · ${CinemaBiliAccount.shared.label}'),
+                          ),
+                        ),
+                      ),
+                      ListenableBuilder(
+                        listenable: CinemaMiniClient.instance,
+                        builder: (_, _) {
+                          final server = CinemaMiniClient.instance;
+                          final other = server.otherServerAddress;
+                          if (other == null || !server.connected) return const SizedBox.shrink();
+                          return Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                              key: const ValueKey('tv-mini-switch'),
+                              style: CinemaTVButtons.style(),
+                              onPressed: server.canSwitchServer ? () => server.switchServer() : null,
+                              icon: const Icon(Icons.swap_horiz_rounded),
+                              label: Text('当前 ${server.serverAddress} · 切换到 $other'),
+                            ),
+                          );
+                        },
                       ),
                       Align(
                         alignment: Alignment.centerLeft,
@@ -4707,6 +5480,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                                     ),
                                     child: const Text('查看 Kazumi 开源项目'),
                                   ),
+                                  if (Platform.isMacOS) _tvMazeAttribution(),
                                 ],
                               );
                           }
@@ -4796,6 +5570,11 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  Widget _tvMazeAttribution() => TextButton(
+    onPressed: () => launchUrl(Uri.parse('https://www.tvmaze.com/api#licensing')),
+    child: const Text('剧集目录 · TVmaze（CC BY-SA）'),
+  );
+
   void _showDesktopAbout() => showAboutDialog(
     context: context,
     applicationName: 'NAKU播放器',
@@ -4811,6 +5590,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             launchUrl(Uri.parse('https://github.com/Predidit/Kazumi')),
         child: const Text('查看 Kazumi 开源项目'),
       ),
+      if (Platform.isMacOS) _tvMazeAttribution(),
     ],
   );
 
@@ -5999,6 +6779,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     CinemaTitle title, {
     List<CinemaTitle> variants = const [],
     VoidCallback? onOpen,
+    CinemaHistory? tvResumeCard,
   }) {
     if (NakuDevice.isTV && !_catalog.recalling && title.sourceId == cinemaNASSource.id) {
       return CinemaTVNASCard(
@@ -6012,10 +6793,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           variants: variants,
           onOpen: onOpen,
           nasPoster: poster,
+          tvResumeCard: tvResumeCard,
         ),
       );
     }
-    return _resolvedTitleCard(title, variants: variants, onOpen: onOpen);
+    return _resolvedTitleCard(
+      title, variants: variants, onOpen: onOpen, tvResumeCard: tvResumeCard,
+    );
   }
 
   Widget _resolvedTitleCard(
@@ -6023,7 +6807,32 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     List<CinemaTitle> variants = const [],
     VoidCallback? onOpen,
     Widget? nasPoster,
+    CinemaHistory? tvResumeCard,
   }) {
+    if (tvResumeCard != null && onOpen != null) {
+      return CinemaTVFocus(
+        child: _CinemaPosterLink(
+          work: title.key,
+          linkKey: ValueKey('title-card:${title.key}'),
+          quietHover: false,
+          onActive: (selected) => _focusTVHistory(title, selected),
+          onOpen: (_) => onOpen(),
+          child: CinemaTVResumeTile(
+            history: tvResumeCard,
+            title: cinemaMediaBaseTitle(title.title),
+            poster: nasPoster ?? _poster(title, null, null, variants),
+            ratings: title.isDirectMedia || _catalog.recalling
+                ? null
+                : CinemaCardRatings(
+                    title: title,
+                    onlyAvailable: _tvDestination == _TVDestination.home,
+                    repository: _ratings,
+                    resolveTitle: _resolveTVRatingTitle,
+                  ),
+          ),
+        ),
+      );
+    }
     final desktop = Platform.isMacOS && !NakuDevice.isTV;
     final watchProgramme = !_catalog.recalling && CinemaProgramme.instance.accepts(title);
     Widget badge(String text) => text.isEmpty
@@ -6044,7 +6853,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               ),
             ),
           );
-    final sourceCount = variants
+    final sourceCount = NakuDevice.isTV ? 0 : variants
         .where(
           (v) =>
               v.sourceId != 'douban-discovery' &&
@@ -6056,7 +6865,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     final metadata = [
       title.year,
       if (NakuDevice.isTV)
-        title.category
+        _tvDisplayCategory(title.category)
       else if (sourceCount > 1 && (!desktop || _searching))
         '$sourceCount 个片源'
       else if (desktop)
@@ -6064,6 +6873,60 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       else if (title.sourceId != 'douban-discovery')
         _findSource(title.sourceId)?.name ?? title.category,
     ].where((s) => s.isNotEmpty).join(' · ');
+    // Keep type and scores clear of the TV focus stroke.
+    final labels = <Widget>[
+      const SizedBox(height: 10),
+      Text(
+        cinemaMediaBaseTitle(title.title),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: NakuDevice.isTV ? 18 : 13,
+          fontWeight: FontWeight.w600,
+        ),
+      ),
+      if (metadata.isNotEmpty || desktop) ...[
+        const SizedBox(height: 4),
+        if (metadata.isEmpty)
+          SizedBox(
+            height: MediaQuery.textScalerOf(context).scale(11) * 1.32,
+          )
+        else
+          Text(
+            metadata,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: NakuDevice.isTV ? 14 : 11,
+              height: desktop ? 1.32 : null,
+              color: CinemaTheme.muted,
+            ),
+          ),
+      ],
+      const SizedBox(height: 5),
+      if (!title.isDirectMedia && !_catalog.recalling)
+        CinemaCardRatings(
+          title: title,
+          onlyAvailable: desktop ||
+              (NakuDevice.isTV && _tvDestination == _TVDestination.home),
+          repository: _ratings,
+          resolveTitle: NakuDevice.isTV
+              ? _resolveTVRatingTitle
+              : _ratingTitles.resolve,
+        ),
+    ];
+    final captions = NakuDevice.isTV
+        ? <Widget>[
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: labels,
+              ),
+            ),
+          ]
+        : labels;
     return CinemaTVFocus(
       child: _CinemaPosterLink(
         work: title.key,
@@ -6141,45 +7004,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       ),
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  Text(
-                    cinemaMediaBaseTitle(title.title),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: NakuDevice.isTV ? 18 : 13,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  if (metadata.isNotEmpty || desktop) ...[
-                    const SizedBox(height: 4),
-                    if (metadata.isEmpty)
-                      SizedBox(
-                        height:
-                            MediaQuery.textScalerOf(context).scale(11) * 1.32,
-                      )
-                    else
-                      Text(
-                        metadata,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: NakuDevice.isTV ? 14 : 11,
-                          height: desktop ? 1.32 : null,
-                          color: CinemaTheme.muted,
-                        ),
-                      ),
-                  ],
-                  const SizedBox(height: 5),
-                  if (!title.isDirectMedia && !_catalog.recalling)
-                    CinemaCardRatings(
-                      title: title,
-                      onlyAvailable: desktop,
-                      repository: _ratings,
-                      resolveTitle: NakuDevice.isTV
-                          ? _resolveTVRatingTitle
-                          : _ratingTitles.resolve,
-                    ),
+                  ...captions,
                 ],
               ),
             ),
@@ -6768,6 +7593,11 @@ class _CinemaPosterLinkState extends State<_CinemaPosterLink> {
     onTapCancel: Platform.isAndroid && !NakuDevice.isTV
         ? () => widget.onActive?.call(false) : null,
     onFocusChange: NakuDevice.isTV ? widget.onActive : null,
+    // The nearest Material belongs to the whole scaffold. Its ink paints
+    // outside the viewport during scroll. The TV focus ring is local.
+    overlayColor: NakuDevice.isTV
+        ? const WidgetStatePropertyAll(Colors.transparent)
+        : null,
     hoverColor: widget.quietHover ? Colors.transparent : null,
     onTap: () {
       // Commit the route's last focused child before a pointer tap pushes it.
@@ -6785,7 +7615,7 @@ class _CinemaPosterLinkState extends State<_CinemaPosterLink> {
         ? (pressed) => setState(() => _pressed = pressed)
         : null,
     borderRadius: BorderRadius.circular(10),
-    child: AnimatedScale(
+    child: NakuDevice.isTV ? widget.child : AnimatedScale(
       scale:
           _pressed &&
               !MediaQuery.disableAnimationsOf(context) &&
@@ -6816,6 +7646,7 @@ class _TitleDetails extends StatefulWidget {
     this.historyEpisode,
     this.tvPoster,
     this.mediaProbe,
+    this.classicSources,
     this.onQualityConfirmed,
     this.originalSearch,
     this.originalEngine,
@@ -6825,6 +7656,7 @@ class _TitleDetails extends StatefulWidget {
   final CinemaOriginalSearch? originalSearch;
   final CinemaTitle? originalIdentity;
   final CinemaMediaProbe? mediaProbe;
+  final CinemaClassicSources Function()? classicSources;
   final ValueChanged<int>? onQualityConfirmed;
   final Widget? tvPoster;
   final CinemaTitle title;
@@ -6859,6 +7691,26 @@ class _TitleDetails extends StatefulWidget {
 }
 
 class _TitleDetailsState extends State<_TitleDetails> {
+  // A discovery card may lack an ID or year. Only take a source-level
+  // resume after that exact provider, media and main cut are confirmed.
+  CinemaPlaybackCandidate? _resumeMain(CinemaTitle title) {
+    final saved = widget.store.historyFor(title);
+    if (saved == null ||
+        saved.positionSeconds <= 0 ||
+        (saved.durationSeconds > 0 &&
+            saved.positionSeconds >= saved.durationSeconds - 8) ||
+        !CinemaPlayerPreferences.read().resume)
+      return null;
+    final point = cinemaResumeSelection(title, saved);
+    if (point == null) return null;
+    return CinemaPlaybackCandidate(
+      title: title,
+      source: _comparison.catalogue.sourceFor(title),
+      routeIndex: point.routeIndex,
+      episodeIndex: point.episodeIndex,
+    );
+  }
+
   late final _initialResume = widget.resume == null
       ? null
       : cinemaResumeSelection(
@@ -6880,6 +7732,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     initialRoute: _initialResume?.routeIndex ?? 0,
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
+    mainResumeFor: NakuDevice.isTV ? _resumeMain : null,
     positionFor: (candidate) {
       if (!CinemaPlayerPreferences.read().resume) return 0;
       final saved = widget.resume ?? widget.store.historyFor(candidate.title);
@@ -6919,8 +7772,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
           if (_cutTokens.length >= 2) return;
           if (_cutReads.contains(episode.url) ||
               !episode.url.toLowerCase().contains('.m3u8') ||
-              !CinemaShowEpisode.forRoute(title, route, episode).needsDuration)
+              !CinemaShowEpisode.forRoute(title, route, episode).needsDuration) {
             continue;
+          }
           _cutReads.add(episode.url);
           final token = CancelToken();
           _cutTokens.add(token);
@@ -6944,8 +7798,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   Widget _programmeStatus() {
-    if (!CinemaProgramme.instance.accepts(widget.title))
+    if (!CinemaProgramme.instance.accepts(widget.title)) {
       return const SizedBox.shrink();
+    }
     final rows = _availableShowChoices(allRoutes: true);
     final available = cinemaLatestSourceMain(rows);
     final official = _officialMain;
@@ -6991,13 +7846,46 @@ class _TitleDetailsState extends State<_TitleDetails> {
   int _originalRoad = 0, _originalEpisode = 0;
 
   void _retryOriginalOnNetworkChange() {
-    if (mounted && !_disposing && _originalLookup?.playbackMatches == null) {
+    if (!mounted || _disposing) return;
+    if (_canSupplement && (_publicLookup != null || !_hasMeasuredRegular)) {
+      unawaited(_discoverPublic(retry: true));
+    }
+    if (_originalLookup?.playbackMatches == null) {
       _matchOriginal();
     }
   }
 
+  void _retryTVOriginal() {
+    final lookup = _originalLookup, subject = _originalSubject;
+    if (lookup == null || subject == null || _disposing || !mounted) return;
+    final drive = CinemaMiniClient.instance.cloud(widget.store.extras['miniPlaybackMode']);
+    debugPrint('NAKU-TV retry original work=${lookup.work != null} '
+        'paired=${drive != null} busy=${lookup.cloudBusy}');
+    if (lookup.cloudBusy) return;
+    if (lookup.work == null || drive == null) {
+      // A missing or ambiguous identity never even reached the server.
+      // Resolve the current catalogue title again instead of refreshing null.
+      _originalSearch.invalidate(subject, _originalLabel);
+      _matchOriginal();
+      return;
+    }
+    lookup.attachTVCloud(drive);
+    if (!lookup.cloudBusy && lookup.tvCloudSelection == null) {
+      lookup.refreshCloud(explicit: true);
+    }
+  }
+
+  void _miniPairingChanged() {
+    if (!mounted || _disposing) return;
+    _originalLookup?.attachTVCloud(
+      CinemaMiniClient.instance.cloud(widget.store.extras['miniPlaybackMode']),
+    );
+    _originalChanged();
+  }
+
   void _matchOriginal() {
-    if (widget.source.id == cinemaNASSource.id || !_originalEngine.available) {
+    if (widget.source.id == cinemaNASSource.id ||
+        !_originalEngine.available && !Platform.isMacOS) {
       return;
     }
     final detail = _detail;
@@ -7020,10 +7908,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _originalRoad = road;
       _originalEpisode = index;
       final selected = widget.historyEpisode?.episode ?? episode;
-      _originalLabel = selected == null
-          ? '第1集'
-          : cinemaEpisodeLookupLabel(selected, title: t);
-      final identity = widget.originalIdentity ?? widget.title;
+      final base = widget.originalIdentity ?? widget.title;
+      final identity = NakuDevice.isTV && !CinemaPlayerPreferences.read().privateMode
+          ? cinemaMiniMovieIdentity(
+              base, (widget.resume ?? widget.store.historyFor(base))?.title)
+          : base;
       final subject = _originalSubject = identity.copyWith(
         aliases: {
           identity.aliases,
@@ -7032,15 +7921,31 @@ class _TitleDetailsState extends State<_TitleDetails> {
         }.where((s) => s.isNotEmpty && s != identity.title).join(' / '),
         year: identity.year.isNotEmpty ? identity.year : t.year,
         category: identity.category.isNotEmpty ? identity.category : t.category,
+        actors: identity.actors.isNotEmpty ? identity.actors : t.actors,
+        director: identity.director.isNotEmpty ? identity.director : t.director,
+        durationText: identity.durationText.isNotEmpty ? identity.durationText : t.durationText,
+        imdbId: identity.imdbId.isNotEmpty ? identity.imdbId : t.imdbId,
         doubanId: identity.doubanId.isNotEmpty ? identity.doubanId : t.doubanId,
       );
-      final lookup = _originalSearch.findForPlayback(
-        subject,
-        _originalLabel,
-        includeArchive: Platform.isMacOS || NakuDevice.isTV,
-      );
+      _originalLabel = selected != null
+          ? cinemaEpisodeLookupLabel(selected, title: t)
+          : NakuDevice.isTV
+          ? CinemaOriginalSearch.tvPlaceholderLabel(subject)
+          : '第1集';
+      if (_supplementKey != null && !_hasMeasuredRegular) {
+        unawaited(_findQuarkSupplement());
+      }
+      final drive = NakuDevice.isTV
+          ? CinemaMiniClient.instance.cloud(widget.store.extras['miniPlaybackMode'])
+          : null;
+      final lookup = drive != null
+          ? _originalSearch.findForMini(subject, _originalLabel, drive)
+          : _originalSearch.findForPlayback(
+              subject, _originalLabel, includeArchive: Platform.isMacOS || NakuDevice.isTV,
+            );
       if (!identical(lookup, _originalLookup)) {
         _originalLookup?.removeListener(_originalChanged);
+        _originalLookup?.stopUnusedCloudWork();
         _originalLookup = lookup..addListener(_originalChanged);
       }
       _originalChanged();
@@ -7050,8 +7955,57 @@ class _TitleDetailsState extends State<_TitleDetails> {
     unawaited(detail.then(attach, onError: (Object _, StackTrace _) {}));
   }
 
+  FocusNode? _originalFocus;
+  Timer? _miniDwell;
+  final _previewOwner = Object();
+  Object? _warmingTicket;
+
+  void _stopMiniDwell() {
+    _miniDwell?.cancel();
+    _miniDwell = null;
+    if (_warmingTicket == null) return;
+    _warmingTicket = null;
+    CinemaMiniClient.instance.cancelPreview(owner: _previewOwner);
+  }
+
+  void _scheduleMiniDwell() {
+    final selected = _originalLookup?.tvCloudSelection;
+    if (_disposing || _originalFocus?.hasFocus != true || selected == null ||
+        !CinemaMiniClient.canPrepareResume(selected.edition)) {
+      _stopMiniDwell();
+      return;
+    }
+    final ticket = selected.edition.online!.miniTicket;
+    if (_warmingTicket == ticket) return;
+    _stopMiniDwell();
+    _warmingTicket = ticket;
+    _miniDwell = Timer(const Duration(milliseconds: 320), () {
+      if (!mounted || _disposing || _originalFocus?.hasFocus != true ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+          _originalLookup?.tvCloudSelection?.edition.online?.miniTicket != ticket ||
+          CinemaMiniClient.instance.outputMode(0, widget.store.extras['miniPlaybackMode']) != 'direct') {
+        return;
+      }
+      final prefs = CinemaPlayerPreferences.read();
+      if (prefs.privateMode) return;
+      final saved = widget.resume ?? widget.store.historyFor(widget.title);
+      final history = widget.historyEpisode;
+      final resume = prefs.resume && history != null && saved != null &&
+          saved.positionSeconds > 0 && (saved.durationSeconds <= 0 ||
+          saved.positionSeconds < saved.durationSeconds - 8) &&
+          selected.matches.acceptsEpisode(cinemaEpisodeLookupLabel(
+              history.episode, title: history.title));
+      CinemaMiniClient.instance.preparePlayback(
+        selected, Duration(seconds: resume ? saved.positionSeconds : 0),
+        owner: _previewOwner,
+      );
+    });
+  }
+
   void _originalChanged() {
     if (!mounted || _disposing) return;
+    if (_originalFocus != null) _scheduleMiniDwell();
     final matches = _originalLookup?.playbackMatches;
     final anchor = _originalAnchor;
     if (matches != null &&
@@ -7073,7 +8027,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       widget.source.id != cinemaNASSource.id;
 
   CinemaPlaybackCandidate? _recommended, _streaming4K;
-  OriginalSelection? get _supportedOriginal => _originalEngine.preferred(
+  OriginalSelection? get _supportedOriginal => (NakuDevice.isTV
+      ? _originalLookup?.tvCloudSelection : null) ?? _originalEngine.preferred(
     _originalLookup?.playbackMatches,
     compatibility: NakuDevice.isTV
         ? (e) => CinemaMiniClient.instance.rank(
@@ -7084,8 +8039,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
         ? CinemaTVMediaEnvironment.instance.supportsOriginalVideo
         : null,
   );
-  // The TV's primary action and remote focus always belong to the
-  // ordinary route. Only the dedicated 4K chip can request an original.
+  // An unpaired TV keeps its ordinary default. A paired TV can open
+  // a valid Mini ticket even before the regular comparison finishes.
   bool get _onlyOriginalPlayable =>
       !NakuDevice.isTV &&
       !_variantChosen &&
@@ -7102,8 +8057,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
   void _comparisonChanged() {
     if (!mounted || _disposing) return;
     if (widget.source.id == cinemaNASSource.id) return;
-    if (_compactQuality || NakuDevice.isTV)
+    if (_compactQuality || NakuDevice.isTV) {
       _streaming4K = _comparison.streaming4K;
+    }
     final measured = _comparison.measuredRecommendation;
     final tier = _comparison.candidates.fold<int>(
       0,
@@ -7114,10 +8070,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
     widget.onQualityConfirmed?.call(tier);
     final best = measured ?? _comparison.recommended;
+    _checkPublicFallback();
     if (!_variantChosen && !_routeChosen) {
       _recommended = best;
       final scoped = _comparison.catalogue.loaded(_selectedTitle);
-      if (_originalEngine.available &&
+      if ((_originalSearch.quarkPlaybackOnly || _originalEngine.available) &&
           scoped != null &&
           !identical(scoped, _originalScopeInput)) {
         _matchOriginal();
@@ -7143,6 +8100,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaPlaybackQuality? qualityMode,
     CinemaShowPlaylist? showPlaylist,
   }) {
+    if (title.isDirectMedia) {
+      _comparison.pause();
+      widget.onPlay(title, source, route, episode, const [], true,
+          null, null, null, null, null, null);
+      return;
+    }
     source = title.sourceId == originalCatalogSource.id
         ? originalCatalogSource
         : widget.store.sources
@@ -7159,7 +8122,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             recommendation?.episodeIndex == episode
         ? _comparison.results[recommendation!.key]
         : null;
-    final matches = _originalLookup?.playbackMatches;
+    final matches = original?.matches ?? _originalLookup?.playbackMatches;
     final label = cinemaEpisodeLookupLabel(
       title.routes[route].episodes[episode],
       title: title,
@@ -7168,6 +8131,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final sameEpisode =
         matches?.acceptsEpisode(label) ??
         (label == _originalLabel ||
+            NakuDevice.isTV && !manual &&
+                _originalLookup?.samePendingTVMovie(_originalLabel, label) == true ||
             coordinate.episode != null &&
                 coordinate == originalEpisode(_originalLabel));
     if (!_compactQuality &&
@@ -7201,6 +8166,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
       handoff = _comparison.handoff();
     } else {
       _comparison.pause();
+    }
+    if (NakuDevice.isTV && sameEpisode && !manual) {
+      _originalLookup?.handoffTVCloud();
     }
     widget.onPlay(
       originalLibraryTitle(
@@ -7247,6 +8215,214 @@ class _TitleDetailsState extends State<_TitleDetails> {
     widget.title,
     ...widget.variants.where((v) => v.key != widget.title.key),
   ];
+  CinemaClassicSources? _publicLookup;
+  CinemaSupplementalCatalog? _extraCatalogue;
+  final _extraVariants = <String, CinemaTitle>{};
+  bool _checkingPublic = false, _checkingCatalogue = false;
+  List<CinemaPlaybackCandidate> _publicRoutes = const [];
+  CinemaPlaybackCandidate? _publicEpisodes;
+
+  late final _privateVideoIndex = CinemaPublicVideoIndex.private();
+  CinemaClassicSources _newPublicLibrary() =>
+      widget.classicSources?.call() ?? CinemaClassicSources(
+        videoIndex: CinemaPlayerPreferences.read().privateMode ? _privateVideoIndex : null,
+      );
+
+  bool _samePublicRoute(CinemaPlaybackCandidate? a, CinemaPlaybackCandidate b) =>
+      a != null && a.title.key == b.title.key && a.routeIndex == b.routeIndex;
+
+  Timer? _publicRetry, _boardDwell;
+  OriginalMatches? _quarkSupplement;
+  String? _supplementKey;
+  bool _checkingQuark = false;
+  int _supplementGeneration = 0;
+
+  OriginalSelection? get _supplementSelection {
+    final matches = _quarkSupplement;
+    if (matches == null || matches.work.key != _supplementKey) return null;
+    final edition = matches.editions.where(cinemaQuarkSupplementCandidate).firstOrNull;
+    return edition == null ? null : (matches: matches, edition: edition);
+  }
+
+  Future<void> _findQuarkSupplement({bool refresh = false}) async {
+    if (!_canSupplement || _disposing || !mounted ||
+        widget.classicSources != null || !_originalSearch.quarkPlaybackOnly) return;
+    final work = cinemaQuarkSupplementWork(_publicWork, episodeLabel: _originalLabel);
+    if (!refresh && _supplementKey == work?.key) return;
+    final ticket = ++_supplementGeneration;
+    bool current() => mounted && !_disposing && ticket == _supplementGeneration;
+    if (_supplementKey != work?.key) _quarkSupplement = null;
+    _supplementKey = work?.key;
+    _checkingQuark = work != null;
+    if (work == null) return;
+    // Respect the opt-in and the user's existing file-size limit. This is
+    // independent of the UHD chooser and never supplies its ranking pool.
+    try {
+      await cinemaQuarkSupplements(
+        work,
+        current: current,
+        index: _originalSearch.cloudIndex,
+        onResults: (matches) {
+          if (current()) setState(() => _quarkSupplement = matches);
+        },
+      );
+    } on Exception {
+      // Bilibili and the catalogue continue independently.
+    } finally {
+      if (current()) setState(() => _checkingQuark = false);
+    }
+  }
+
+  void _playQuarkSupplement(OriginalSelection selection) {
+    if (!cinemaQuarkSupplementCandidate(selection.edition)) return;
+    final media = originalPlaybackTarget(_publicWork, selection);
+    _playCompared(
+      media.title, media.source, media.road, media.episode, _variants, true,
+      original: selection, qualityMode: cinemaQuarkSupplementUhd(selection.edition)
+          ? CinemaPlaybackQuality.ultraHD : CinemaPlaybackQuality.fullHD,
+    );
+  }
+
+  CinemaTitle? _updatedPublicCard;
+  CinemaTitle get _publicWork =>
+      _updatedPublicCard ?? _originalSubject ?? widget.originalIdentity ?? widget.title;
+
+  // Slow chart metadata must not permanently skip discovery. This reuses
+  // the subject request started by the chart, even when ratings arrive late.
+  Future<void> _completePublicCard(CinemaTitle card) async {
+    if (!NakuDevice.unifiedCinema || card.sourceId != originalCatalogSource.id ||
+        card.doubanId.isEmpty ||
+        card.year.isNotEmpty && card.durationText.isNotEmpty &&
+            card.category.isNotEmpty) return;
+    try {
+      final subject = await _artworkRatings.loadDoubanDetails(card);
+      if (!mounted || _disposing || card.doubanId != subject.doubanId ||
+          _publicWork.doubanId != card.doubanId) return;
+      final before = _publicWork;
+      final after = cinemaEnrichPublicWork(before, subject);
+      if (after.year == before.year && after.category == before.category &&
+          after.aliases == before.aliases && after.durationText == before.durationText &&
+          after.actors == before.actors && after.director == before.director) return;
+      final identityChanged = after.year != before.year || after.category != before.category;
+      if (!identityChanged && _publicRoutes.isNotEmpty) return;
+      setState(() {
+        _updatedPublicCard = after;
+        if (identityChanged) {
+          _publicRoutes = const [];
+          _publicEpisodes = null;
+        }
+      });
+      if (_canSupplement && _boardDwell?.isActive != true &&
+          (!_hasMeasuredRegular || _publicLookup != null)) {
+        unawaited(_discoverPublic(retry: true));
+      }
+    } on Exception {
+      // The partial chart card and other catalogues remain usable.
+    }
+  }
+  bool get _canSupplement =>
+      NakuDevice.unifiedCinema &&
+      (widget.source.id == originalCatalogSource.id ||
+          widget.source.kind == CinemaSourceKind.maccms) &&
+      (cinemaCanFindArchiveMovie(_publicWork) || cinemaCanFindPublicSeries(_publicWork));
+
+  bool get _hasMeasuredRegular => _comparison.candidates.any(
+      (c) => (_comparison.results[c.key]?.confirmedQualityTier ?? 0) > 0);
+
+  void _checkPublicFallback() {
+    if (_disposing || !mounted || !_canSupplement || _boardDwell?.isActive == true ||
+        _discovering || _comparison.running || _hasMeasuredRegular) return;
+    if (_publicLookup == null) unawaited(_discoverPublic());
+    if (_extraCatalogue == null) unawaited(_searchExtraCatalogue());
+    unawaited(_findQuarkSupplement());
+  }
+
+  Future<void> _searchExtraCatalogue() async {
+    if (!_canSupplement || _disposing || !mounted) return;
+    _extraCatalogue?.close();
+    final catalogue = _extraCatalogue = CinemaSupplementalCatalog(
+      sources: widget.store.enabledSources,
+      repository: widget.repository,
+    );
+    bool current() => mounted && !_disposing && _extraCatalogue == catalogue;
+    _checkingCatalogue = true;
+    try {
+      await catalogue.search(
+        _publicWork, known: _variants, cancelled: () => !current(),
+        onBatch: (items) {
+          if (!current()) return;
+          final enabled = widget.store.enabledSources.map((s) => s.id).toList();
+          final fresh = [
+            for (final item in items)
+              if (enabled.contains(item.sourceId) &&
+                  !_variants.any((v) => v.key == item.key)) item,
+          ];
+          if (fresh.isEmpty) return;
+          for (final item in fresh) {
+            _extraVariants[item.key] = item;
+          }
+          setState(() => _variants = orderCinemaVariants([..._variants, ...fresh], enabled));
+          _comparison.addVariants(fresh);
+        },
+      );
+    } on Exception {
+      // Independent of the primary catalogue and public streams.
+    } finally {
+      catalogue.close();
+      if (current()) setState(() => _checkingCatalogue = false);
+    }
+  }
+
+  Future<void> _discoverPublic({bool retry = false, bool afterPause = false}) async {
+    if (!mounted || _disposing || !_canSupplement ||
+        (_publicLookup != null && !retry)) return;
+    _publicRetry?.cancel();
+    _publicLookup?.close();
+    final lookup = _publicLookup = _newPublicLibrary();
+    bool current() => mounted && !_disposing && lookup == _publicLookup;
+    void publish(List<CinemaPlaybackCandidate> routes) {
+      if (!current()) return;
+      setState(() {
+        // A late, partial reply or a cooldown should not remove a working
+        // choice already on screen. A changed identity clears this list above.
+        if (routes.isEmpty && (lookup.limited || lookup.unavailable)) return;
+        _publicRoutes = routes;
+        // Do not keep a stale episode picker when a refresh replaces an upload.
+        if (_publicEpisodes != null) {
+          _publicEpisodes = _publicRoutes.where((r) => _samePublicRoute(_publicEpisodes, r)).firstOrNull;
+        }
+      });
+    }
+    _checkingPublic = true;
+    if (retry) {
+      setState(() {});
+      if (!afterPause && !_hasMeasuredRegular) {
+        unawaited(_searchExtraCatalogue());
+        unawaited(_findQuarkSupplement(refresh: true));
+      }
+    }
+    lookup.onFirst = publish;
+    try {
+      publish(await lookup.search(_publicWork));
+    } on Exception {
+      // A supplementary library must not invalidate an ordinary provider.
+      publish(const []);
+    } finally {
+      lookup.close();
+      if (current()) {
+        setState(() => _checkingPublic = false);
+        if (!afterPause && lookup.limited && _publicRoutes.isEmpty) {
+          _publicRetry = Timer(lookup.retryIn + const Duration(seconds: 1), () {
+            if (current() && !_hasMeasuredRegular &&
+                ModalRoute.of(context)?.isCurrent == true) {
+              unawaited(_discoverPublic(retry: true, afterPause: true));
+            }
+          });
+        }
+      }
+    }
+  }
+
   bool _discovering = true, _discoveryFailed = false;
   bool _variantChosen = false;
   bool _routeChosen = false;
@@ -7269,6 +8445,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   void initState() {
     super.initState();
     _comparison.addListener(_comparisonChanged);
+    if (NakuDevice.isTV) CinemaMiniClient.instance.addListener(_miniPairingChanged);
     if (CinemaProgramme.instance.accepts(widget.title)) {
       _officialMain = CinemaProgramme.instance.restore(widget.title);
       _readProgramme(2);
@@ -7286,10 +8463,27 @@ class _TitleDetailsState extends State<_TitleDetails> {
     } else if (widget.resume == null && _variants.isNotEmpty) {
       _selectVariant(_variants.first, automatic: true);
     }
+    // Install the dwell timer before resuming comparisons: a synchronous
+    // cache hit or an empty catalogue may notify listeners immediately.
+    final classic = widget.source.id != cinemaNASSource.id &&
+        (_publicWork.sourceId == originalCatalogSource.id || cinemaIsClassicWork(_publicWork));
+    if (classic && NakuDevice.unifiedCinema && widget.classicSources == null) {
+      _boardDwell = Timer(const Duration(milliseconds: 650), () {
+        if (!mounted || _disposing || _hasMeasuredRegular) return;
+        unawaited(_discoverPublic());
+        unawaited(_findQuarkSupplement());
+        _checkPublicFallback();
+      });
+    }
     _matchOriginal();
     if (widget.source.id != cinemaNASSource.id) {
       if (_discovering) _discover();
       _comparison.resume();
+      if (!_discovering) _checkPublicFallback();
+      if (classic) {
+        unawaited(_completePublicCard(_publicWork));
+        if (widget.classicSources != null) unawaited(_discoverPublic());
+      }
     }
   }
 
@@ -7316,7 +8510,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
             final priority = widget.store.enabledSources
                 .map((s) => s.id)
                 .toList();
-            setState(() => _variants = orderCinemaVariants(variants, priority));
+            final arrivals = {for (final v in [..._extraVariants.values, ...variants]) v.key: v};
+            setState(() => _variants = orderCinemaVariants(arrivals.values.toList(), priority));
             if (NakuDevice.isTV) debugPrint('NAKU-TV catalogue variants=${variants.length}');
             _comparison.addVariants(variants);
             if (!_variantChosen &&
@@ -7337,6 +8532,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           onDone: () {
             if (!mounted || _disposing) return;
             setState(() => _discovering = false);
+            _checkPublicFallback();
           },
           onError: (Object error, StackTrace stack) {
             if (mounted && !_disposing) {
@@ -7344,6 +8540,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 _discovering = false;
                 _discoveryFailed = true;
               });
+              _checkPublicFallback();
             }
           },
         );
@@ -7522,12 +8719,27 @@ class _TitleDetailsState extends State<_TitleDetails> {
   @override
   void dispose() {
     _disposing = true;
+    _stopMiniDwell();
+    _originalFocus?.dispose();
+    _tvEpisodesFocus?.dispose();
+    _tvSourcesFocus?.dispose();
+    _tvPlayFocus?.dispose();
+    _tvGuideFocus?.dispose();
+    for (final node in _tvVariantFocus.values) {
+      node.dispose();
+    }
     for (final token in _cutTokens) {
       token.cancel();
     }
     _programmeRetry?.cancel();
     MacOSSystemProxy.changes.removeListener(_retryOriginalOnNetworkChange);
+    CinemaMiniClient.instance.removeListener(_miniPairingChanged);
     _originalLookup?.removeListener(_originalChanged);
+    _originalLookup?.stopUnusedCloudWork();
+    _publicRetry?.cancel();
+    _boardDwell?.cancel();
+    _publicLookup?.close();
+    _extraCatalogue?.close();
     _comparison.removeListener(_comparisonChanged);
     _comparison.dispose();
     _artworkRatings.changes.removeListener(_onArtworkIdentityChanged);
@@ -7619,6 +8831,22 @@ class _TitleDetailsState extends State<_TitleDetails> {
           }
         }
         KazumiDialog.showToast(context: context, message: '此片源暂未找到该集');
+      } else if (cinemaVarietyCategory(title.category)) {
+        final rows = _availableShowChoices();
+        final first = rows
+            .where((row) => row.info.section == CinemaShowSection.main)
+            .firstOrNull;
+        if (first == null) {
+          KazumiDialog.showToast(context: context, message: '此片源暂无正片');
+          return;
+        }
+        final target = measured && first.contains(best)
+            ? best
+            : first.candidate;
+        _playQuality(
+          target,
+          showPlaylist: CinemaShowPlaylist.select(rows, first),
+        );
       } else if (road >= 0) {
         final episode = measured
             ? best.episodeIndex
@@ -7674,7 +8902,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             ).section ==
             CinemaShowSection.main;
     final selection = originalMatchesSection ? _supportedOriginal : null;
-    final catalogue4K = _compactQuality || NakuDevice.isTV
+    final catalogue4K = !_originalSearch.quarkPlaybackOnly && (_compactQuality || NakuDevice.isTV)
         ? _streaming4K
         : null;
     final streaming = catalogue4K == null
@@ -7722,12 +8950,26 @@ class _TitleDetailsState extends State<_TitleDetails> {
           .where((c) => !_comparison.isUltraHD(c))
           .firstOrNull;
     }
+    if (!_variantChosen && !_routeChosen && _publicRoutes.isNotEmpty &&
+        (regular == null || _comparison.results[regular.key]?.ok == false ||
+            !_hasMeasuredRegular && _catalogueSettled(snapshot))) {
+      regular = _publicRoutes.first;
+      final saved = widget.resume ?? widget.store.historyFor(regular.title);
+      final resume = saved == null ? null : cinemaResumeSelection(regular.title, saved);
+      if (resume != null && resume.routeIndex == regular.routeIndex) {
+        regular = CinemaPlaybackCandidate(
+          title: regular.title, source: regular.source,
+          routeIndex: regular.routeIndex, episodeIndex: resume.episodeIndex,
+        );
+      }
+    }
     if (selection == null ||
-        !originalRequested && !_compactQuality && !_onlyOriginalPlayable) {
+        !originalRequested && !_compactQuality && !_onlyOriginalPlayable &&
+            !(NakuDevice.isTV && selection.edition.online?.miniTicket != null)) {
       return (regular: regular, ultraHD: streaming);
     }
     if (!_compactQuality && _onlyOriginalPlayable) regular = null;
-    if (regular != null &&
+    if (regular != null && !regular.title.isDirectMedia &&
         selection.matches.acceptsEpisode(regular.episode.name)) {
       return (
         regular: regular,
@@ -7769,6 +9011,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final options = _qualityOptions(title, snapshot);
     final waitingForRegular =
         options.regular == null &&
+        options.ultraHD?.selection?.edition.online?.miniTicket == null &&
         widget.source.id != cinemaNASSource.id &&
         widget.store.enabledSources.any(
           (s) => s.kind == CinemaSourceKind.maccms,
@@ -7777,7 +9020,37 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final original = options.regular == null && !waitingForRegular
         ? options.ultraHD
         : null;
-    final target = options.regular ?? original?.route;
+    final suggested = options.regular ?? original?.route;
+    final mainOnly =
+        NakuDevice.isTV &&
+        widget.source.id != cinemaNASSource.id &&
+        (cinemaVarietyCategory(widget.title.category) ||
+            cinemaVarietyCategory(title.category) ||
+            suggested != null &&
+                cinemaVarietyCategory(suggested.title.category));
+    final rows = mainOnly
+        ? _availableShowChoices()
+        : const <CinemaShowChoice>[];
+    // A manual episode click has its own play action. The primary button
+    // always follows the main programme, even on a bonus-first route.
+    final requested = widget.historyEpisode ?? _comparison.mainResume;
+    var picked = suggested;
+    CinemaShowPlaylist? opening;
+    if (mainOnly) {
+      if (picked?.showEpisode.section != CinemaShowSection.main) {
+        final main = requested == null
+            ? rows.where((row) => row.info.section == CinemaShowSection.main).firstOrNull
+            : cinemaPlayingShowRow(rows, requested);
+        picked = main?.info.section == CinemaShowSection.main ? main?.candidate : null;
+      }
+      if (picked != null) opening = CinemaShowPlaylist.forPlayback(picked, rows);
+    }
+    final target = picked;
+    final useOriginal = identical(target,suggested) ? original : null;
+    final cloudFallback = !mainOnly && !_variantChosen && !_routeChosen &&
+            (target == null || original == null && !target.title.isDirectMedia &&
+                _comparison.results[target.key]?.ok == false)
+        ? _supplementSelection : null;
     final playable = target != null;
     final retryTV = NakuDevice.isTV &&
         !playable &&
@@ -7788,15 +9061,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final source = target?.source ?? _selectedSource;
     final route = target?.routeIndex ?? 0;
     final saved = widget.resume ?? widget.store.historyFor(title);
-    final tvResume = NakuDevice.isTV && saved != null && playable
+    final tvResume = NakuDevice.isTV && !mainOnly && saved != null && playable
         ? cinemaResumeSelection(title, saved)
         : null;
-    final savedMedia = widget.historyEpisode;
-    final continueOnTarget = NakuDevice.isTV && savedMedia != null &&
+    final savedMedia = mainOnly ? requested : widget.historyEpisode;
+    final continueOnTarget =
+        NakuDevice.isTV &&
+        savedMedia != null &&
         (target == null ||
             cinemaMatchPlaybackEpisode(
-              current: savedMedia, target: title, routeIndex: target.routeIndex,
-            ) == target.episodeIndex);
+                  current: savedMedia,
+                  target: title,
+                  routeIndex: target.routeIndex,
+                ) ==
+                target.episodeIndex);
     final actions = Wrap(
       spacing: 10,
       runSpacing: 10,
@@ -7805,6 +9083,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
         FilledButton.icon(
           key: const ValueKey('cinema-detail-primary-play'),
           autofocus: NakuDevice.isTV,
+          focusNode: NakuDevice.isTV
+              ? _tvPlayFocus ??= FocusNode(debugLabel: 'TV play')
+              : null,
           style: NakuDevice.isTV
               ? CinemaTVButtons.style(primary: true).copyWith(
                   padding: const WidgetStatePropertyAll(
@@ -7816,7 +9097,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   foregroundColor: const Color(0xFF111114),
                   padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
                 ),
-          onPressed: playable
+          onPressed: cloudFallback != null
+              ? () => _playQuarkSupplement(cloudFallback)
+              : playable
               ? () => _playCompared(
                   title,
                   source,
@@ -7824,23 +9107,29 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   tvResume?.episodeIndex ?? target.episodeIndex,
                   _variants,
                   _variantChosen || _routeChosen,
-                  original: original?.selection,
-                  qualityMode: _compactQuality && original != null
+                  showPlaylist: opening,
+                  original: useOriginal?.selection,
+                  qualityMode: _compactQuality && useOriginal != null
                       ? CinemaPlaybackQuality.ultraHD
                       : null,
                 )
               : retryTV ? _retryQualityOptions : null,
           icon: Icon(retryTV ? Icons.refresh_rounded : Icons.play_arrow_rounded, size: 25),
           label: Text(
-            retryTV ? '重试常规线路' : tvResume != null || continueOnTarget ||
-                    saved != null && !NakuDevice.isTV && widget.historyEpisode != null
+            retryTV
+                ? (mainOnly ? '重试正片' : '重试常规线路')
+                : tvResume != null ||
+                      continueOnTarget ||
+                      saved != null &&
+                          !NakuDevice.isTV &&
+                          widget.historyEpisode != null
                 ? '继续观看'
                 : _compactQuality && original != null
                 ? '播放 4K'
                 : '开始观看',
           ),
         ),
-        if (NakuDevice.canDownload && playable)
+        if (NakuDevice.canDownload && playable && !title.isDirectMedia)
           IconButton(
             tooltip: '下载',
             onPressed: () async {
@@ -7884,8 +9173,11 @@ class _TitleDetailsState extends State<_TitleDetails> {
           ),
         if (NakuDevice.isTV)
           TextButton.icon(
-            style: TextButton.styleFrom(
-              textStyle: const TextStyle(fontSize: 18),
+            key: const ValueKey('tv-detail-favorite'),
+            style: CinemaTVButtons.style().copyWith(
+              padding: const WidgetStatePropertyAll(
+                EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+              ),
             ),
             onPressed: () async {
               await widget.store.toggleFavorite(
@@ -7974,6 +9266,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         snapshot.hasError ||
         _comparison.catalogue.errors.isNotEmpty;
     final status = switch ((target, original, waitingForRegular)) {
+      _ when cloudFallback != null => '夸克 · ${cloudFallback.edition.online!.cloud!.verifiedSize}',
       (_, final original?, _) when original.selection != null => '原画线路',
       (_, _?, _) when tier <= 0 => '超高清线路',
       (final route?, _, _) => [
@@ -7981,6 +9274,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
       ].join(' · '),
       (_, _, true) => '正在查找常规线路…',
+      _ when _checkingPublic || _checkingCatalogue || _checkingQuark => '正在查找其他片源…',
       _ when retryTV && _supportedOriginal != null =>
         '暂无常规线路，可手动选择 4K 原画',
       _ when !_uhdReady(snapshot) => '正在匹配原画…',
@@ -7995,6 +9289,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     };
     final canRetry =
         !retryTV &&
+        cloudFallback == null && !_checkingQuark && !_checkingPublic && !_checkingCatalogue &&
         !waitingForRegular &&
         _catalogueSettled(snapshot) &&
         (target == null && _uhdReady(snapshot) ||
@@ -8066,6 +9361,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
     required String hint,
     required bool highlighted,
     required VoidCallback? onPlay,
+    VoidCallback? onPick,
+    String pickHint = '选择夸克原画版本',
   }) {
     final tint = _posterPalette.firstOrNull ?? const Color(0xFFB5C9D0);
     return CinemaSourceGlow(
@@ -8082,45 +9379,57 @@ class _TitleDetailsState extends State<_TitleDetails> {
       child: CinemaGlass(
         radius: 22,
         interactive: onPlay != null,
-        child: Tooltip(
-          message: hint,
-          child: Semantics(
-            selected: highlighted,
-            child: TextButton(
-              onPressed: onPlay,
-              style: TextButton.styleFrom(
-                minimumSize: const Size(92, 40),
-                padding: const EdgeInsets.symmetric(horizontal: 14),
-                tapTargetSize: Platform.isAndroid
-                    ? MaterialTapTargetSize.padded
-                    : MaterialTapTargetSize.shrinkWrap,
-                foregroundColor: highlighted ? Colors.white : CinemaTheme.text,
-                disabledForegroundColor: CinemaTheme.muted.withValues(
-                  alpha: .62,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Tooltip(
+              message: hint,
+              child: Semantics(
+                selected: highlighted,
+                child: TextButton(
+                  onPressed: onPlay,
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(92, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    tapTargetSize: Platform.isAndroid
+                        ? MaterialTapTargetSize.padded
+                        : MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: highlighted ? Colors.white : CinemaTheme.text,
+                    disabledForegroundColor: CinemaTheme.muted.withValues(
+                      alpha: .62,
+                    ),
+                    shape: const StadiumBorder(),
+                    side: highlighted
+                        ? BorderSide(
+                            color: Color.lerp(
+                              Colors.white,
+                              tint,
+                              .38,
+                            )!.withValues(alpha: .5),
+                          )
+                        : null,
+                    textStyle: CinemaTheme.of(
+                      context,
+                    ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
+                  ),
+                  // Keep the optical material and its silhouette out of the
+                  // sampling pass. Only the label decodes with the source row.
+                  child: CinemaNeonRegion(
+                    ready: false,
+                    intensity: .25,
+                    child: Text(label),
+                  ),
                 ),
-                shape: const StadiumBorder(),
-                side: highlighted
-                    ? BorderSide(
-                        color: Color.lerp(
-                          Colors.white,
-                          tint,
-                          .38,
-                        )!.withValues(alpha: .5),
-                      )
-                    : null,
-                textStyle: CinemaTheme.of(
-                  context,
-                ).textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              // Keep the optical material and its silhouette out of the
-              // sampling pass. Only the label decodes with the source row.
-              child: CinemaNeonRegion(
-                ready: false,
-                intensity: .25,
-                child: Text(label),
               ),
             ),
-          ),
+            if (onPick != null)
+              IconButton(
+                key: const ValueKey('detail-cloud-files'),
+                tooltip: pickHint,
+                onPressed: onPick,
+                icon: const Icon(Icons.expand_more_rounded, size: 19),
+              ),
+          ],
         ),
       ),
     );
@@ -8128,6 +9437,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _retryQualityOptions() {
     if (_discovering || _comparison.running) return;
+    unawaited(_discoverPublic(retry: true));
     setState(() {
       _discovering = true;
       _discoveryFailed = false;
@@ -8143,7 +9453,83 @@ class _TitleDetailsState extends State<_TitleDetails> {
     unawaited(_comparison.start(refresh: true));
   }
 
+  bool _tvRefreshingSources = false;
+
+  Future<void> _recheckTVSources() async {
+    if (_tvRefreshingSources || _comparison.running || _disposing) return;
+    setState(() => _tvRefreshingSources = true);
+    try {
+      // Keep the existing title, episode and manual selection. Recheck only
+      // conventional routes, including failed detail reads, not 4K discovery.
+      _comparison.catalogue.retryFailedDetails();
+      await _comparison.start(refresh: true);
+    } finally {
+      if (mounted && !_disposing) setState(() => _tvRefreshingSources = false);
+    }
+  }
+
   bool _episodesExpanded = false;
+  bool _tvSourcesExpanded = false;
+  FocusNode? _tvEpisodesFocus, _tvSourcesFocus, _tvPlayFocus, _tvGuideFocus;
+  final _tvVariantFocus = <String, FocusNode>{};
+  ({CinemaTitle title, CinemaSource source, int road})? _tvSeason;
+
+  void _focusTVControl(FocusNode? target) {
+    if (target == null || target.context?.mounted != true) return;
+    target.requestFocus();
+    final box = target.context?.findRenderObject();
+    if (box is RenderBox && box.attached && box.hasSize) {
+      box.showOnScreen(rect: box.paintBounds.inflate(10));
+    }
+  }
+
+  void _enterTVPicker({String? source}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (source != null && _tvSourcesExpanded) {
+        _focusTVControl(_tvVariantFocus[source]);
+      } else if (_episodesExpanded) {
+        // Skip the search keyboard and land directly on a programme.
+        final choices = _tvGuideFocus?.traversalDescendants.where(
+          (node) =>
+              node.context?.findAncestorWidgetOfExactType<ListTile>() != null,
+        );
+        _focusTVControl(choices?.firstOrNull);
+      }
+    });
+  }
+
+  KeyEventResult _tvDetailKey(FocusNode _, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowDown &&
+        _tvPlayFocus?.hasFocus == true &&
+        _tvEpisodesFocus?.context?.mounted == true) {
+      _focusTVControl(_tvEpisodesFocus);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp &&
+        _tvEpisodesFocus?.hasFocus == true) {
+      _focusTVControl(_tvPlayFocus);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _closeTVPicker() {
+    final origin = _episodesExpanded ? _tvEpisodesFocus : _tvSourcesFocus;
+    setState(() {
+      if (_tvSourcesExpanded) _playSelectionTicket++;
+      _episodesExpanded = _tvSourcesExpanded = false;
+      _downloadSection = null;
+      _tvSeason = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      _focusTVControl(origin?.context?.mounted == true ? origin : _tvPlayFocus);
+    });
+  }
+
   CinemaShowSection? _downloadSection;
   final _showGuide = CinemaShowGuide();
   void _toggleEpisodes() => setState(() {
@@ -8223,17 +9609,86 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
+  Future<void> _openQuark(
+    CinemaTitle title,
+    AsyncSnapshot<CinemaTitle> snapshot, {
+    required bool pick,
+  }) async {
+    final lookup = _originalLookup;
+    if (lookup == null) return;
+    if (!pick) {
+      final config = await _originalSearch.cloudIndex?.configuration;
+      if (!mounted || _disposing || lookup != _originalLookup) return;
+      final current = _qualityOptions(title, snapshot, originalRequested: true);
+      final anchor = current.regular ?? current.ultraHD?.route;
+      if (config?.quark == true && anchor != null) {
+        // Enter the player immediately. Let it subscribe to the matching
+        // episode and retain an ordinary route if the grant fails.
+        _playCompared(
+          anchor.title, anchor.source, anchor.routeIndex, anchor.episodeIndex,
+          _variants, false, qualityMode: CinemaPlaybackQuality.ultraHD,
+        );
+        return;
+      }
+    }
+    final file = NakuDevice.isTV
+        ? await showMiniQualities(context, lookup)
+        : await showCloudMovies(context, lookup);
+    if (!mounted || _disposing || file == null) return;
+    final selection = lookup.selectCloudEdition(file);
+    if (lookup != _originalLookup || selection == null) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(content: Text('选集或片源已更新，请重新选择')),
+      );
+      return;
+    }
+    final current = _qualityOptions(title, snapshot, originalRequested: true);
+    final route = current.regular ?? current.ultraHD?.route;
+    if (selection.edition.online?.miniPart == null &&
+        route != null && selection.matches.acceptsEpisode(
+      cinemaEpisodeLookupLabel(route.episode, title: route.title),
+    )) {
+      _playCompared(
+        route.title, route.source, route.routeIndex, route.episodeIndex,
+        _variants, true, original: selection,
+        qualityMode: CinemaPlaybackQuality.ultraHD,
+      );
+      return;
+    }
+    // A grant can arrive before the catalogue. Never substitute another episode.
+    final target = originalPlaybackTarget(_originalSubject ?? title, selection);
+    _playCompared(
+      target.title, target.source, target.road, target.episode,
+      _variants, true, original: selection,
+      qualityMode: CinemaPlaybackQuality.ultraHD,
+    );
+  }
+
   Widget _qualityControls(
     CinemaTitle title,
     AsyncSnapshot<CinemaTitle> snapshot,
   ) {
     final options = _qualityOptions(title, snapshot);
     final regular = options.regular, original = options.ultraHD;
+    final supplemental = _supplementSelection;
+    final parts = <OriginalSelection>[
+      if (supplemental != null) supplemental,
+      if (supplemental != null && supplemental.edition.online!.cloud!.supplementPart == 1)
+        for (final next in supplemental.matches.editions.where((e) =>
+            cinemaQuarkSupplementCandidate(e) && e.online!.cloud!.supplementPart == 2).take(1))
+          (matches: supplemental.matches, edition: next),
+    ];
     final sample = regular == null ? null : _comparison.results[regular.key];
     final showChoices = _availableShowChoices();
-    final episodes = showChoices.isEmpty
-        ? _comparison.episodeChoices(original: original?.route)
-        : const <CinemaPlaybackCandidate>[];
+    final direct = _publicEpisodes ??
+        (regular?.title.isDirectMedia == true ? regular : null);
+    final episodes = direct != null && direct.route.episodes.length > 1
+        ? [for (var i = 0; i < direct.route.episodes.length; i++)
+            CinemaPlaybackCandidate(title: direct.title, source: direct.source,
+                routeIndex: direct.routeIndex, episodeIndex: i)]
+        : showChoices.isEmpty
+            ? _comparison.episodeChoices(original: original?.route)
+            : const <CinemaPlaybackCandidate>[];
     final hdReady = _hdReady(snapshot), uhdReady = _uhdReady(snapshot);
     return Wrap(
       key: const ValueKey('cinema-detail-qualities'),
@@ -8241,7 +9696,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       runSpacing: 10,
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
-        _qualityChip(
+        if (regular?.title.isDirectMedia != true && (regular != null || supplemental == null))
+          _qualityChip(
           (sample?.confirmedQualityTier ?? 0) > 0
               ? _qualityLabel(sample!.confirmedQualityTier, sample)
               : '常规',
@@ -8254,33 +9710,87 @@ class _TitleDetailsState extends State<_TitleDetails> {
               : '优先播放 1080p',
           onPlay: regular == null ? null : () => _playQuality(regular),
         ),
-        _qualityChip(
-          '4K',
-          key: const ValueKey('source-original'),
-          highlighted: regular == null && original != null,
-          hint: original == null
-              ? (_originalLookup?.incomplete == true
-                    ? '部分原画索引待重试'
-                    : uhdReady
-                    ? '暂无匹配的 4K 资源'
-                    : '正在查找 4K 资源')
-              : original.selection?.edition.chineseSubtitles == true
-              ? '播放 4K · 中文字幕'
-              : '播放 4K',
-          onPlay: original == null
-              ? (_originalLookup?.incomplete == true
-                    ? _retryQualityOptions
-                    : null)
-              : () => _playQuality(
-                  original.route,
-                  original: original.selection,
-                  qualityMode: CinemaPlaybackQuality.ultraHD,
-                ),
-        ),
+        for (final (i, part) in parts.indexed)
+          _qualityChip(
+            '夸克 · ${part.edition.online!.cloud!.verifiedSize}'
+            '${parts.length > 1 ? (i == 0 ? ' 上' : ' 下') : ''}',
+            key: ValueKey('detail-quark-supplement-$i'),
+            highlighted: i == 0 && regular == null && original == null,
+            hint: '播放夸克补充片源',
+            onPlay: () => _playQuarkSupplement(part),
+          ),
+        if (_canSupplement && _publicRoutes.isEmpty && supplemental == null)
+          TextButton.icon(
+            key: const ValueKey('detail-supplement'),
+            onPressed: _checkingPublic || _checkingCatalogue || _checkingQuark
+                ? null
+                : () => unawaited(_discoverPublic(retry: true)),
+            icon: Icon(_publicLookup == null ? Icons.travel_explore_rounded : Icons.refresh_rounded, size: 18),
+            label: Text(_checkingPublic || _checkingCatalogue || _checkingQuark
+                ? '补搜中…'
+                : _publicLookup == null ? '补充片源'
+                : _publicLookup!.limited ? 'B站暂限 · 重查其他片源'
+                : _publicLookup!.unavailable ? '连接失败 · 重查补充片源'
+                : '重查补充片源'),
+          ),
+        for (final (i, route) in _publicRoutes.indexed)
+          _qualityChip(
+            _publicRoutes.where((other) => other.source.name == route.source.name).length == 1
+                ? route.source.name
+                : '${route.source.name} ${_publicRoutes.take(i).where((other) => other.source.name == route.source.name).length + 1}',
+            key: ValueKey(route.routeIndex == 0 ? 'detail-public-${route.title.id}'
+                : 'detail-public-${route.title.id}-${route.routeIndex}'),
+            highlighted: _samePublicRoute(regular, route),
+            hint: '播放 ${route.source.name}',
+            onPlay: () => _playQuality(_samePublicRoute(regular, route) ? regular! : route),
+            pickHint: '选择${route.source.name}集数',
+            onPick: route.route.episodes.length < 2 || _samePublicRoute(regular, route) ? null : () {
+              setState(() {
+                _publicEpisodes = route;
+                _episodesExpanded = true;
+              });
+            },
+          ),
+        if (_originalSearch.quarkPlaybackOnly && _originalLookup != null)
+          _qualityChip(
+            '4K 原画',
+            key: const ValueKey('source-original'),
+            highlighted: regular == null && original != null,
+            hint: '用夸克免转存播放原画',
+            onPlay: () => _openQuark(title, snapshot, pick: false),
+            onPick: () => _openQuark(title, snapshot, pick: true),
+          )
+        else
+          _qualityChip(
+            '4K',
+            key: const ValueKey('source-original'),
+            highlighted: regular == null && original != null,
+            hint: original == null
+                ? (_originalLookup?.incomplete == true
+                      ? '部分原画索引待重试'
+                      : uhdReady
+                      ? '暂无匹配的 4K 资源'
+                      : '正在查找 4K 资源')
+                : original.selection?.edition.chineseSubtitles == true
+                ? '播放 4K · 中文字幕'
+                : '播放 4K',
+            onPlay: original == null
+                ? (_originalLookup?.incomplete == true
+                      ? _retryQualityOptions
+                      : null)
+                : () => _playQuality(
+                    original.route,
+                    original: original.selection,
+                    qualityMode: CinemaPlaybackQuality.ultraHD,
+                  ),
+          ),
         if (episodes.isNotEmpty || showChoices.isNotEmpty)
           TextButton.icon(
             key: const ValueKey('detail-quality-episodes'),
-            onPressed: _toggleEpisodes,
+            onPressed: () {
+              if (_episodesExpanded) _publicEpisodes = null;
+              _toggleEpisodes();
+            },
             icon: const Icon(Icons.playlist_play_rounded, size: 19),
             label: Text(_episodesExpanded ? '收起选集' : '选集'),
           ),
@@ -8300,7 +9810,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
           _episodeList(
             episodes.length,
             (i) => episodes[i].episode.name,
-            (i) => _playChosenEpisode(episodes[i]),
+            (i) => episodes[i].title.isDirectMedia
+                ? _playQuality(episodes[i])
+                : _playChosenEpisode(episodes[i]),
           ),
       ],
     );
@@ -8339,6 +9851,15 @@ class _TitleDetailsState extends State<_TitleDetails> {
         _recommended?.title.key == variant.key &&
         !_variantChosen &&
         !_routeChosen;
+    final nameLabel = Text(
+      cinemaVarietyCategory(variant.category) &&
+              cinemaVarietyEdition.hasMatch(variant.title)
+          ? '$name · 加更'
+          : name,
+      maxLines: NakuDevice.isTV ? 1 : null,
+      overflow: NakuDevice.isTV ? TextOverflow.ellipsis : null,
+      style: TextStyle(fontSize: NakuDevice.isTV ? 16 : 12),
+    );
     return Tooltip(
       message: detail,
       child: Column(
@@ -8348,13 +9869,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(
-                cinemaVarietyCategory(variant.category) &&
-                        cinemaVarietyEdition.hasMatch(variant.title)
-                    ? '$name · 加更'
-                    : name,
-                style: TextStyle(fontSize: NakuDevice.isTV ? 16 : 12),
-              ),
+              if (NakuDevice.isTV) Flexible(child: nameLabel) else nameLabel,
               if (recommended) ...[
                 const SizedBox(width: 6),
                 const Tooltip(
@@ -8428,101 +9943,6 @@ class _TitleDetailsState extends State<_TitleDetails> {
             .where((source) => source.id == title.sourceId)
             .firstOrNull ??
         _selectedSource;
-    if (NakuDevice.isTV) {
-      final road = _preferredRoad(title);
-      final showChoices = _availableShowChoices();
-      final lookup = _originalLookup;
-      final original = lookup == null
-          ? null
-          : _qualityOptions(title, snapshot, originalRequested: true).ultraHD;
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (showChoices.isNotEmpty ||
-              road >= 0 &&
-                  road < title.routes.length &&
-                  title.routes[road].episodes.length > 1)
-            TextButton.icon(
-              key: const ValueKey('tv-detail-episodes'),
-              style: TextButton.styleFrom(
-                textStyle: const TextStyle(fontSize: 18),
-              ),
-              onPressed: _toggleEpisodes,
-              icon: const Icon(Icons.video_library_outlined),
-              label: Text(
-                '${_episodesExpanded ? '收起选集' : '选集'} · ${(showChoices.isNotEmpty ? showChoices.length : title.routes[road].episodes.length)} 集',
-              ),
-            ),
-          if (_episodesExpanded && showChoices.isNotEmpty)
-            CinemaShowPicker(
-              choices: showChoices,
-              onSectionChanged: (section) => _downloadSection = section,
-              select: (playlist) {
-                setState(() => _episodesExpanded = false);
-                _playChosenEpisode(playlist.current, showPlaylist: playlist);
-              },
-            )
-          else if (_episodesExpanded && road >= 0 && road < title.routes.length)
-            _episodeList(
-              title.routes[road].episodes.length,
-              (i) => title.routes[road].episodes[i].name,
-              (i) => _playCompared(
-                title,
-                selectedSource,
-                road,
-                i,
-                _variants,
-                _variantChosen || _routeChosen,
-              ),
-            ),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (_originalEngine.available && lookup != null)
-                ActionChip(
-                  key: const ValueKey('tv-detail-original'),
-                  label: Text(
-                    original != null
-                        ? '4K 原画'
-                        : !lookup.playbackDone
-                        ? '正在匹配原画'
-                        : lookup.incomplete
-                        ? '重试原画'
-                        : _originalEngine.preferred(lookup.playbackMatches) != null &&
-                              _supportedOriginal == null
-                        ? '原画格式不兼容'
-                        : '暂无原画',
-                  ),
-                  onPressed: original != null
-                      ? () => _playQuality(
-                          original.route,
-                          original: original.selection,
-                          qualityMode: CinemaPlaybackQuality.ultraHD,
-                        )
-                      : lookup.playbackDone && lookup.incomplete
-                      ? () {
-                          _originalSearch.invalidate(
-                            _originalSubject!,
-                            _originalLabel,
-                          );
-                          _matchOriginal();
-                        }
-                      : null,
-                ),
-              for (final variant in _variants)
-                if (widget.store.sourceById(variant.sourceId)?.enabled == true)
-                  ChoiceChip(
-                    key: ValueKey('source-variant:${variant.key}'),
-                    label: _variantLabel(variant),
-                    selected: variant.key == title.key,
-                    onSelected: (_) => _selectAndPlayVariant(variant),
-                  ),
-            ],
-          ),
-        ],
-      );
-    }
     final road = title.routes.isEmpty
         ? 0
         : (_routeChosen ? _road : _preferredRoad(title)).clamp(
@@ -9003,6 +10423,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
                       !_discovering,
               child: _sourceControls(title, snapshot),
             ),
+          if (NakuDevice.unifiedCinema && _compactQuality &&
+              (widget.source.id == originalCatalogSource.id ||
+                  widget.source.kind == CinemaSourceKind.maccms) &&
+              cinemaCanListPublicVideos(_publicWork))
+            CinemaPublicResults(
+              key: ValueKey((_publicWork.key, _publicWork.title, _publicWork.doubanId)),
+              work: _publicWork,
+              create: _newPublicLibrary,
+              matches: _publicRoutes,
+              onPlay: _playQuality,
+            ),
         ],
       );
       final right = CinemaNeonRegion(
@@ -9061,10 +10492,345 @@ class _TitleDetailsState extends State<_TitleDetails> {
     },
   );
 
+  Future<void> _tvMoreVideos() async {
+    final chosen = await showDialog<CinemaPlaybackCandidate>(
+      context: context,
+      builder: (dialog) => Dialog(
+        backgroundColor: const Color(0xff191b21),
+        child: SizedBox(width: 640, child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 14, 22, 14),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Row(children: [
+              Expanded(child: Text(cinemaCleanWorkTitle(_publicWork.title, _publicWork.year), maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 22,fontWeight: FontWeight.w600))),
+              IconButton(autofocus: true, tooltip:'返回详情', icon:const Icon(Icons.close), onPressed:()=>Navigator.pop(dialog)),
+            ]),
+            Flexible(child: SingleChildScrollView(child: Column(children:[
+              for (final route in _publicRoutes)
+                ListTile(
+                  title: Text(route.source.name),
+                  subtitle: Text(route.route.episodes.length > 1
+                      ? '选集 · ${route.route.episodes.length}'
+                      : route.episode.name),
+                  leading: Icon(route.route.episodes.length > 1
+                      ? Icons.video_library_outlined
+                      : Icons.play_circle_outline_rounded),
+                  focusColor: const Color(0xff344962),
+                  onTap: () async {
+                    final chosen = await cinemaTVPublicRoute(dialog, route);
+                    if (chosen != null && dialog.mounted &&
+                        ModalRoute.isCurrentOf(dialog) == true) {
+                      Navigator.pop(dialog, chosen);
+                    }
+                  },
+                ),
+              CinemaPublicResults(
+                work:_publicWork,create:_newPublicLibrary,matches:_publicRoutes,
+                onPlay:(route)=>Navigator.pop(dialog,route),
+              ),
+            ]))),
+          ]),
+        )),
+      ),
+    );
+    if (mounted && chosen != null) _playQuality(chosen);
+  }
+
+  ({Widget controls, Widget? picker}) _tvControls(
+    CinemaTitle title,
+    AsyncSnapshot<CinemaTitle> snapshot,
+  ) {
+    // Don't replace the list under the cursor when a late probe wins.
+    final season = _tvSeason;
+    if (!_variantChosen && !_routeChosen && _recommended != null) {
+      title = _recommended!.title;
+    }
+    title = season?.title ?? title;
+    final selectedSource =
+        season?.source ??
+        widget.store.sourceById(title.sourceId) ??
+        _selectedSource;
+    final road = season?.road ?? _preferredRoad(title);
+    final showChoices = season == null
+        ? _availableShowChoices()
+        : const <CinemaShowChoice>[];
+    final lookup = _originalLookup;
+    final options = lookup == null
+        ? null
+        : _qualityOptions(title, snapshot, originalRequested: true);
+    final original = options?.ultraHD;
+    final hasMiniDrive =
+        CinemaMiniClient.instance.cloud(
+          widget.store.extras['miniPlaybackMode'],
+        ) !=
+        null;
+    final pendingDrive = lookup?.cloudBusy == true && hasMiniDrive
+        ? options?.regular
+        : null;
+    final retryDrive =
+        hasMiniDrive &&
+        lookup?.playbackDone == true &&
+        lookup?.tvCloudSelection == null &&
+        original == null &&
+        _originalSubject != null;
+    final episodes = road >= 0 && road < title.routes.length
+        ? title.routes[road].episodes
+        : const <CinemaEpisode>[];
+    final canPick = showChoices.isNotEmpty || episodes.length > 1;
+    final saved = widget.resume ?? widget.store.historyFor(title);
+    final current = saved == null ? null : cinemaResumeSelection(title, saved);
+    final variants = [
+      for (final variant in _variants)
+        if (widget.store.sourceById(variant.sourceId)?.enabled == true) variant,
+    ];
+    final active =
+        variants.where((v) => v.key == title.key).firstOrNull ??
+        variants.firstOrNull;
+    Widget variantButton(CinemaTitle variant) => CinemaTVFocus(
+      radius: 12,
+      scale: 1,
+      key: ValueKey('tv-source-control:${variant.key}'),
+      child: ChoiceChip(
+        key: ValueKey('source-variant:${variant.key}'),
+        focusNode: _tvVariantFocus.putIfAbsent(
+          variant.key,
+          () => FocusNode(debugLabel: 'TV source ${variant.key}'),
+        ),
+        labelStyle: const TextStyle(fontFamily: 'MI_Sans_Regular'),
+        label: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 216),
+          child: _variantLabel(variant),
+        ),
+        selected: variant.key == title.key,
+        onSelected: (_) => _selectAndPlayVariant(variant),
+      ),
+    );
+    final controls = Wrap(
+      spacing: 10,
+      runSpacing: 10,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        if (canPick)
+          TextButton.icon(
+            key: const ValueKey('tv-detail-episodes'),
+            focusNode: _tvEpisodesFocus ??= FocusNode(
+              debugLabel: 'TV episodes',
+            ),
+            style: CinemaTVButtons.style(chosen: _episodesExpanded),
+            onPressed: () {
+              if (_episodesExpanded) return _closeTVPicker();
+              if (_tvSourcesExpanded) _playSelectionTicket++;
+              _tvSourcesExpanded = false;
+              if (showChoices.isEmpty) {
+                _tvSeason = (title: title, source: selectedSource, road: road);
+              } else {
+                _enterTVPicker();
+              }
+              _toggleEpisodes();
+            },
+            icon: Icon(
+              _episodesExpanded
+                  ? Icons.expand_less
+                  : Icons.video_library_outlined,
+            ),
+            label: Text(
+              '选集 · ${showChoices.isNotEmpty ? showChoices.length : episodes.length} 集',
+            ),
+          ),
+        if (variants.length > 1)
+          TextButton.icon(
+            key: const ValueKey('tv-detail-sources'),
+            focusNode: _tvSourcesFocus ??= FocusNode(debugLabel: 'TV sources'),
+            style: CinemaTVButtons.style(chosen: _tvSourcesExpanded),
+            onPressed: () {
+              if (_tvSourcesExpanded) return _closeTVPicker();
+              setState(() {
+                _episodesExpanded = false;
+                _tvSeason = null;
+                _downloadSection = null;
+                _tvSourcesExpanded = true;
+              });
+              _enterTVPicker(source: active?.key);
+            },
+            icon: Icon(
+              _tvSourcesExpanded ? Icons.expand_less : Icons.swap_horiz_rounded,
+            ),
+            label: Text('换源 · ${variants.length}'),
+          ),
+        if (_originalEngine.available && lookup != null)
+          CinemaTVFocus(
+            radius: 12,
+            scale: 1,
+            child: ActionChip(
+              key: const ValueKey('tv-detail-original'),
+              focusNode: _originalFocus ??= (FocusNode(debugLabel: 'TV original')
+                ..addListener(_scheduleMiniDwell)),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+              labelStyle: TextStyle(
+                fontFamily: 'MI_Sans_Regular',
+                fontSize: 17,
+                color: original == null ? null : const Color(0xffffc16a),
+              ),
+              label: Text(
+                original?.selection?.edition.online?.miniVerified == true
+                    ? '夸克 4K 原画'
+                    : original != null
+                    ? (_comparison.results[original.route.key]?.confirmedQualityTier ?? 0) >= 2160
+                        ? '4K 原画'
+                        : '查找原画'
+                    : pendingDrive != null
+                    ? '查找原画'
+                    : !lookup.playbackDone
+                    ? '正在匹配原画'
+                    : retryDrive && lookup.cloudErrors.contains('夸克登录已失效')
+                    ? '请在 Mini 登录夸克'
+                    : retryDrive && lookup.cloudErrors.contains('没有兼容当前屏幕的原画')
+                    ? '重试兼容原画'
+                    : retryDrive && lookup.cloudErrors.contains('夸克未允许读取')
+                    ? '读取受限 · 重试'
+                    : lookup.hasLowerDirectory
+                    ? '重试 4K'
+                    : lookup.incomplete || retryDrive
+                    ? '重试原画'
+                    : _originalEngine.preferred(lookup.playbackMatches) !=
+                              null &&
+                          _supportedOriginal == null
+                    ? '原画格式不兼容'
+                    : '暂无原画',
+              ),
+              onPressed: original != null
+                  ? () => _playQuality(
+                      original.route,
+                      original: original.selection,
+                      qualityMode: CinemaPlaybackQuality.ultraHD,
+                    )
+                  : pendingDrive != null
+                  ? () => _playQuality(
+                      pendingDrive,
+                      qualityMode: CinemaPlaybackQuality.ultraHD,
+                    )
+                  : retryDrive
+                  ? _retryTVOriginal
+                  : lookup.playbackDone && lookup.incomplete
+                  ? _retryTVOriginal
+                  : null,
+            ),
+          ),
+        if (hasMiniDrive && lookup != null && lookup.canBroadenCloud)
+          TextButton.icon(
+            key: const ValueKey('tv-detail-mini-qualities'),
+            style: CinemaTVButtons.style(),
+            onPressed: () => _openQuark(title, snapshot, pick: true),
+            icon: const Icon(Icons.video_settings_rounded, size: 20),
+            label: const Text('查看其他清晰度'),
+          ),
+        if ((widget.source.id == originalCatalogSource.id ||
+                widget.source.kind == CinemaSourceKind.maccms) &&
+            cinemaCanListPublicVideos(_publicWork))
+          TextButton.icon(
+            key: const ValueKey('tv-public-videos'),
+            style: CinemaTVButtons.style(),
+            onPressed: _tvMoreVideos,
+            icon: const Icon(Icons.live_tv_outlined, size: 20),
+            label: const Text('B 站及更多'),
+          ),
+        if (active != null && (!_tvSourcesExpanded || variants.length == 1))
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 196),
+            child: TextButton.icon(
+              key: ValueKey('source-variant:${active.key}'),
+              style: CinemaTVButtons.style(),
+              icon: const Icon(Icons.play_circle_outline_rounded, size: 20),
+              label: Text(
+                widget.store.sourceById(active.sourceId)!.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onPressed: () => _selectAndPlayVariant(active),
+            ),
+          ),
+        if (active != null &&
+            (_tvSourcesExpanded || variants.length == 1) &&
+            widget.source.id != cinemaNASSource.id &&
+            !title.isDirectMedia)
+          IconButton(
+            key: const ValueKey('tv-recheck-sources'),
+            tooltip: _tvRefreshingSources || _comparison.running
+                ? '检测中…'
+                : '重新检测',
+            style: CinemaTVButtons.style().copyWith(
+              minimumSize: const WidgetStatePropertyAll(Size.square(48)),
+              padding: const WidgetStatePropertyAll(EdgeInsets.all(10)),
+            ),
+            onPressed: _recheckTVSources,
+            icon: Icon(
+              _tvRefreshingSources || _comparison.running
+                  ? Icons.hourglass_top_rounded
+                  : Icons.refresh_rounded,
+            ),
+          ),
+      ],
+    );
+    Widget? picker;
+    if (_tvSourcesExpanded && variants.length > 1) {
+      picker = Wrap(
+        spacing: 12,
+        runSpacing: 10,
+        children: [for (final variant in variants) variantButton(variant)],
+      );
+    } else if (_episodesExpanded && showChoices.isNotEmpty) {
+      picker = Focus(
+        focusNode: _tvGuideFocus ??= FocusNode(
+          debugLabel: 'TV programme guide',
+        ),
+        canRequestFocus: false,
+        skipTraversal: true,
+        child: CinemaShowPicker(
+          choices: showChoices,
+          onSectionChanged: (section) => _downloadSection = section,
+          select: (playlist) {
+            _closeTVPicker();
+            _playChosenEpisode(playlist.current, showPlaylist: playlist);
+          },
+        ),
+      );
+    } else if (_episodesExpanded && episodes.length > 1) {
+      final history = widget.historyEpisode;
+      final index = current?.routeIndex == road
+          ? current!.episodeIndex
+          : history == null
+          ? -1
+          : cinemaMatchPlaybackEpisode(
+                  current: history,
+                  target: title,
+                  routeIndex: road,
+                ) ??
+                -1;
+      picker = CinemaTVEpisodeShelf(
+        episodes: episodes,
+        current: index,
+        onExit: _closeTVPicker,
+        select: (i) {
+          _closeTVPicker();
+          _playCompared(
+            title,
+            selectedSource,
+            road,
+            i,
+            _variants,
+            _variantChosen || _routeChosen,
+          );
+        },
+      );
+    }
+    return (controls: controls, picker: picker);
+  }
+
   Widget _tvDetail(CinemaTitle title, AsyncSnapshot<CinemaTitle> snapshot) {
     final viewport = MediaQuery.sizeOf(context);
-    final gutter = (viewport.width * .045).clamp(32.0, 72.0);
-    final posterWidth = (viewport.width * .16).clamp(144.0, 200.0);
+    final compact = viewport.height < 600;
+    final gutter = (viewport.width * .045).clamp(28.0, 96.0);
+    final posterWidth = (viewport.width * .225).clamp(144.0, 340.0);
     const fallback = ColoredBox(
       color: Color(0xFF161618),
       child: Center(
@@ -9075,124 +10841,165 @@ class _TitleDetailsState extends State<_TitleDetails> {
         ),
       ),
     );
-    final poster =
-        widget.tvPoster ??
-        (title.poster.isEmpty
-            ? fallback
-            : CachedNetworkImage(
-                imageUrl: title.poster,
-                cacheManager: ProxyAwareImageCacheManager.cinemaInstance,
-                httpHeaders: title.sourceId == 'douban-discovery'
-                    ? doubanImageHeaders
-                    : null,
-                memCacheWidth: cinemaTVPosterDecodeWidth(
-                  posterWidth,
-                  MediaQuery.devicePixelRatioOf(context),
-                ),
-                fit: BoxFit.cover,
-                fadeInDuration: Duration.zero,
-                fadeOutDuration: Duration.zero,
-                placeholder: (_, _) => fallback,
-                errorWidget: (_, _, _) => fallback,
-              ));
-    return ColoredBox(
+    // A successful source comparison changes sourceId, not the image host.
+    // Keep the chart artwork stable and use the supplier's image as backup.
+    final card = widget.originalIdentity;
+    final posters = {
+      if (card?.sourceId == 'douban-discovery') card!.poster,
+      title.poster,
+      widget.title.poster,
+    }.where((url) => url.isNotEmpty).toList();
+    Widget image(int index) {
+      if (index >= posters.length) return fallback;
+      final url = posters[index];
+      return CachedNetworkImage(
+        imageUrl: url,
+        cacheManager: ProxyAwareImageCacheManager.cinemaInstance,
+        httpHeaders: CinemaDetailArtwork(url: url).headers,
+        memCacheWidth: cinemaTVPosterDecodeWidth(
+          posterWidth,
+          MediaQuery.devicePixelRatioOf(context),
+        ),
+        fit: BoxFit.cover,
+        fadeInDuration: Duration.zero,
+        fadeOutDuration: Duration.zero,
+        placeholder: (_, _) => fallback,
+        errorWidget: (_, _, _) => image(index + 1),
+      );
+    }
+
+    final poster = widget.tvPoster ?? image(0);
+    final controls = _tvControls(title, snapshot);
+    final saved = widget.resume;
+    final metadata = {
+      title.year,
+      title.area,
+      _tvDisplayCategory(title.category),
+      title.durationText,
+    }.where((s) => s.isNotEmpty).join('   ·   ');
+    final detail = DecoratedBox(
       key: const ValueKey('tv-static-detail'),
-      color: CinemaTheme.background,
-      child: ListView(
-        key: const ValueKey('cinema-title-detail-layout'),
-        padding: EdgeInsets.fromLTRB(gutter, 36, gutter, 40),
-        children: [
-          Row(
+      decoration: const BoxDecoration(
+        gradient: RadialGradient(
+          center: Alignment(-.7, -.55),
+          radius: 1.18,
+          colors: [Color(0xff302820), Color(0xff171719), Color(0xff0b0b0d)],
+        ),
+      ),
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: _tvDetailKey,
+        child: SingleChildScrollView(
+          key: const ValueKey('cinema-title-detail-layout'),
+          padding: EdgeInsets.fromLTRB(gutter, compact ? 22 : 42, gutter, 36),
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              SizedBox(
-                key: const ValueKey('tv-detail-poster'),
-                width: posterWidth,
-                height: posterWidth * 1.5,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(9),
-                  child: poster,
-                ),
-              ),
-              const SizedBox(width: 28),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      cinemaMediaBaseTitle(title.title),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: viewport.height < 600 ? 30 : 38,
-                        height: 1.12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    Text(
-                      [
-                        title.year,
-                        title.category,
-                        title.durationText,
-                      ].where((s) => s.isNotEmpty).join(' · '),
-                      style: const TextStyle(
-                        fontSize: 16,
-                        color: CinemaTheme.muted,
-                      ),
-                    ),
-                    _programmeStatus(),
-                    const SizedBox(height: 20),
-                    Column(
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: posterWidth,
+                    child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        // Keep the play slot focused while its route resolves.
-                        // OK remains inert while disabled. Once available it
-                        // activates in place without stealing focus from 收藏.
+                        SizedBox(
+                          key: const ValueKey('tv-detail-poster'),
+                          width: posterWidth,
+                          height: posterWidth * 1.5,
+                          child: RepaintBoundary(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(12),
+                              child: poster,
+                            ),
+                          ),
+                        ),
+                        if (saved != null && saved.positionSeconds > 0)
+                          CinemaTVDetailProgress(history: saved),
+                      ],
+                    ),
+                  ),
+                  SizedBox(width: compact ? 24 : 40),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          cinemaMediaBaseTitle(title.title),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: compact
+                                ? 34
+                                : viewport.width > 1500
+                                ? 56
+                                : 46,
+                            height: 1.12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        SizedBox(height: compact ? 8 : 12),
+                        Text(
+                          metadata,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: compact ? 16 : 18,
+                            color: const Color(0xffd5d1c9),
+                          ),
+                        ),
+                        SizedBox(height: compact ? 14 : 24),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          child: CinemaTVRatings(
+                            title: title,
+                            repository: widget.ratingsRepository,
+                            resolveTitle: widget.resolveRatingsTitle,
+                          ),
+                        ),
+                        SizedBox(height: compact ? 16 : 26),
+                        // Keep a disabled play slot focused while a route resolves.
                         MediaQuery(
                           data: MediaQuery.of(context).copyWith(
                             navigationMode: NavigationMode.directional,
                           ),
                           child: _actions(title, snapshot),
                         ),
-                        const SizedBox(height: 10),
-                        _sourceControls(title, snapshot),
+                        SizedBox(height: compact ? 10 : 16),
+                        controls.controls,
+                        _programmeStatus(),
+                        if (snapshot.hasError && title.routes.isEmpty) ...[
+                          const SizedBox(height: 12),
+                          const Text('暂时未能读取影片，请返回后重试。'),
+                        ],
                       ],
                     ),
-                    const SizedBox(height: 22),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 760),
-                      child: CinemaTVRatings(
-                        title: title,
-                        repository: widget.ratingsRepository,
-                        resolveTitle: widget.resolveRatingsTitle,
-                      ),
-                    ),
-                    if (title.description.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 1050),
-                        child: Text(
-                          title.description,
-                          style: const TextStyle(
-                            fontSize: 18,
-                            height: 1.6,
-                            color: CinemaTheme.muted,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (snapshot.hasError && title.routes.isEmpty) ...[
-                      const SizedBox(height: 20),
-                      const Text('暂时未能读取影片，请返回后重试。'),
-                    ],
-                  ],
-                ),
+                  ),
+                ],
               ),
+              if (controls.picker case final picker?) ...[
+                SizedBox(height: compact ? 16 : 24),
+                picker,
+              ] else if (title.description.isNotEmpty ||
+                  title.director.isNotEmpty ||
+                  title.actors.isNotEmpty) ...[
+                SizedBox(height: compact ? 18 : 28),
+                CinemaTVSynopsis(title: title),
+              ],
             ],
           ),
-        ],
+        ),
       ),
+    );
+    return PopScope<void>(
+      canPop: !_episodesExpanded && !_tvSourcesExpanded,
+      onPopInvokedWithResult: (popped, _) {
+        if (!popped && mounted && (_episodesExpanded || _tvSourcesExpanded)) {
+          _closeTVPicker();
+        }
+      },
+      child: detail,
     );
   }
 

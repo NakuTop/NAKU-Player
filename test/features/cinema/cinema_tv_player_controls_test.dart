@@ -1,9 +1,56 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_tv_player_controls.dart';
 
 void main() {
+  testWidgets('paused Mini reserve changes without extending the local seek bar',
+      (tester) async {
+    final updates = StreamController<int>();
+    final preview = CinemaTVSeekPreview(), focus = FocusNode();
+    addTearDown(updates.close);
+    addTearDown(preview.dispose);
+    addTearDown(focus.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 690,
+          child: CinemaTVTimeline(
+            position: const Duration(seconds: 60),
+            duration: const Duration(hours: 2),
+            buffered: const Duration(seconds: 72),
+            miniAhead: updates.stream,
+            preview: preview,
+            focusNode: focus,
+            onCommit: (_) {},
+            onActivity: () {},
+            compact: true,
+          ),
+        ),
+      ),
+    ));
+    for (final n in [32, 1024, 0]) {
+      updates.add(n);
+      await tester.pump();
+      await tester.pump();
+      expect(find.textContaining('Mini 预读'), n > 0 ? findsOneWidget : findsNothing);
+      if (n > 0) expect(find.text('Mini 预读 $n MiB'), findsOneWidget);
+      expect(find.text('已缓冲至 1:12'), findsOneWidget);
+      expect(find.text('总时长 2:00:00'), findsOneWidget);
+      final rail = tester.widget<FractionallySizedBox>(find.byKey(const ValueKey('tv-buffered')));
+      expect(rail.widthFactor, closeTo(.01, .00001));
+    }
+    updates.add(60);
+    await tester.pumpAndSettle();
+    focus.requestFocus();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Mini 预读'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    expect(updates.hasListener, isFalse);
+  });
+
   testWidgets(
     'unknown, estimated, and exact lengths update independently while paused',
     (tester) async {
@@ -99,6 +146,73 @@ void main() {
       expect(find.text('已缓冲至 4:46'), findsOneWidget);
     },
   );
+  testWidgets(
+    'preview leaves played and buffered progress intact while duration settles',
+    (tester) async {
+      final preview = CinemaTVSeekPreview(), focus = FocusNode();
+      addTearDown(preview.dispose);
+      addTearDown(focus.dispose);
+      final commits = <Duration>[];
+      Future<void> draw(int seconds) async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 584,
+                child: MediaQuery(
+                  data: const MediaQueryData(
+                    textScaler: TextScaler.linear(1.8),
+                  ),
+                  child: CinemaTVTimeline(
+                    position: const Duration(seconds: 80),
+                    duration: Duration(seconds: seconds),
+                    buffered: const Duration(seconds: 90),
+                    estimated: seconds == 200,
+                    step: 15,
+                    preview: preview,
+                    focusNode: focus,
+                    onActivity: () {},
+                    onCommit: commits.add,
+                    compact: true,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      await draw(200);
+      focus.requestFocus();
+      await tester.pump();
+      final bar = find.byType(CinemaTVTimeline);
+      final before = tester.getSize(bar);
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(tester.getSize(bar), before);
+      expect(find.text('跳至 2:20'), findsOneWidget);
+      expect(find.text('已缓冲至 1:30'), findsOneWidget);
+      expect(find.text('总时长 约 3:20'), findsOneWidget);
+      final played = tester.widget<FractionallySizedBox>(
+        find.byKey(const ValueKey('tv-played')),
+      );
+      expect(played.widthFactor, .4);
+      expect(commits, isEmpty);
+      await draw(110);
+      expect(find.text('跳至 1:50'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.pump();
+      expect(find.text('跳至 1:35'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pump();
+      expect(commits, [const Duration(seconds: 95)]);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets(
     'native TV row keeps all eight actions visible with enlarged text',
     (tester) async {

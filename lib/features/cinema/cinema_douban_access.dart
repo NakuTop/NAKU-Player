@@ -88,6 +88,20 @@ class CinemaDoubanAccess {
     return cached;
   }
 
+  /// Reuse only recent records accepted by the public catalogue parser. A
+  /// suggestion service outage should not hide a series just seen on a chart.
+  static Iterable<Map<String, dynamic>> recentSeries({DateTime? now}) sync* {
+    final time = now ?? DateTime.now();
+    for (final (saved, data) in _feedSubjects.values) {
+      final age = time.difference(saved);
+      if (data['type'] == 'tv' &&
+          !age.isNegative &&
+          age <= const Duration(minutes: 15)) {
+        yield Map<String, dynamic>.from(data);
+      }
+    }
+  }
+
   static void noteResponse(int? status, Object? data, {DateTime? now}) {
     Object? body = data;
     if (body is String) {

@@ -241,16 +241,15 @@ class CinemaShowPlaylist {
   CinemaShowSection get section => _rows[_index].info.section;
 
   CinemaShowChoice? mainReplacement(List<CinemaShowChoice> guide) {
-    final wanted = _rows[_index].info;
-    if (wanted.section != CinemaShowSection.main ||
+    final wanted = _rows[_index];
+    if (wanted.info.section != CinemaShowSection.main ||
         wanted.issue.isEmpty && wanted.day.isEmpty)
       return null;
     return guide.where((row) {
-      final cut = row.info;
-      return cut.section == CinemaShowSection.main &&
-          cut.part == wanted.part &&
-          (wanted.issue.isEmpty || cut.issue == wanted.issue) &&
-          (wanted.day.isEmpty || cut.day == wanted.day);
+      return row.info.section == CinemaShowSection.main &&
+          row.part == wanted.part &&
+          (wanted.issue.isEmpty || row.issue == wanted.issue) &&
+          (wanted.day.isEmpty || row.day == wanted.day);
     }).singleOrNull;
   }
 
@@ -421,7 +420,7 @@ class CinemaShowGuide {
         final seen = <String>{};
         guides.add([
           for (final (i, e) in route.episodes.indexed)
-            if (e.url.isNotEmpty && seen.add(e.url))
+            if (e.url.trim().isNotEmpty && seen.add(e.url))
               CinemaShowChoice(
                 CinemaPlaybackCandidate(
                   title: t,

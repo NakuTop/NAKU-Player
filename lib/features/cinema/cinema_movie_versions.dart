@@ -16,21 +16,79 @@ int cinemaVersionQuality(String label) {
   return 0;
 }
 
+// Some providers number alternative dubs as episodes even on a single film.
+// Only relabel when the film's own language summary accounts for every entry.
+// Keep the URLs, ordering and indices intact for playback, history and downloads.
+final _filmLanguages = RegExp(
+  r'^(?:(?:UHD|FHD|HD|BD|DVD|4K|1080P|2160P)\s*)?(中字|中英双字|国语|普通话|粤语|英语|日语|韩语|原声)(?:版)?$',
+  caseSensitive: false,
+);
+final _numberedEdition = RegExp(r'^(?:第\s*0*(\d+)\s*集|正片\s*0*(\d+)|0*(\d+))$');
+
+CinemaTitle cinemaNormalizeMovieDubs(CinemaTitle title) {
+  if (title.routes.isEmpty ||
+      !title.remarks.contains(RegExp(r'[|｜/、]')) ||
+      !RegExp(
+        r'电影|電影|^(?:动画|動畫|动作|喜剧|科幻|爱情|恐怖|剧情)片$',
+      ).hasMatch(title.category) ||
+      RegExp(
+        r'第\s*[0-9一二三四五六七八九十]+\s*[季集期话話]|上集|下集|[上中下]篇',
+      ).hasMatch(title.title)) {
+    return title;
+  }
+  final labels = title.remarks
+      .split(RegExp(r'[|｜/、]'))
+      .map((e) => e.trim())
+      .toList();
+  if (labels.length < 2 || labels.length > 6) return title;
+  final languages = labels
+      .map((s) => _filmLanguages.firstMatch(s)?.group(1))
+      .toSet();
+  if (languages.contains(null) || languages.length != labels.length)
+    return title;
+  bool changed = false;
+  final routes = title.routes.map((r) {
+    if (r.episodes.length != labels.length) return r;
+    for (final (i, e) in r.episodes.indexed) {
+      final m = _numberedEdition.firstMatch(e.name.trim());
+      if (e.seasonEpisode != null ||
+          m == null ||
+          int.tryParse(m[1] ?? m[2] ?? m[3]!) != i + 1)
+        return r;
+    }
+    changed = true;
+    return CinemaRoute(
+      name: r.name,
+      episodes: [
+        for (final (i, e) in r.episodes.indexed)
+          CinemaEpisode(name: labels[i], url: e.url),
+      ],
+    );
+  }).toList();
+  return changed ? title.copyWith(routes: routes) : title;
+}
+
 bool cinemaHasMovieVersions(CinemaTitle title, int route) {
   if (route < 0 || route >= title.routes.length) return false;
-  if (RegExp(
-    '连续剧|电视剧|国产剧|欧美剧|香港剧|韩国剧|日本剧|台湾剧|泰国剧|海外剧|动漫|综艺|解说|影评',
-  ).hasMatch(title.category)) {
+  if (!title.category.contains('动漫电影') &&
+      RegExp(
+        '连续剧|电视剧|国产剧|欧美剧|香港剧|韩国剧|日本剧|台湾剧|泰国剧|海外剧|动漫|综艺|解说|影评',
+      ).hasMatch(title.category)) {
     return false;
   }
   final episodes = title.routes[route].episodes;
   // Only explicit full-film edition labels; never numbered episodes or parts.
   return episodes.isNotEmpty &&
       episodes.every(
-        (episode) => RegExp(
-          r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
-          caseSensitive: false,
-        ).hasMatch(episode.name.trim()),
+        (episode) =>
+            _filmLanguages.hasMatch(episode.name.trim()) &&
+                RegExp(
+                  r'电影|電影|^(?:动画|動畫|动作|喜剧|科幻|爱情|恐怖|剧情)片$',
+                ).hasMatch(title.category) ||
+            RegExp(
+              r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
+              caseSensitive: false,
+            ).hasMatch(episode.name.trim()),
       );
 }
 

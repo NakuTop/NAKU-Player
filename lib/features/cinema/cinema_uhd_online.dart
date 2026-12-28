@@ -122,6 +122,19 @@ OriginalStartupEvidence cinemaUhdEvidence(
   );
 }
 
+class CinemaUhdProbeFailure extends FormatException {
+  CinemaUhdProbeFailure(this.sample) : super('未实测到 4K');
+  final CinemaMediaProbeResult sample;
+
+  String? get resolution => sample.confirmedQualityTier > 0 &&
+          sample.width != null && sample.height != null
+      ? '${sample.width}×${sample.height}' : null;
+
+  String get diagnostic => resolution == null
+      ? 'reason=no-track stage=${sample.stage?.name ?? 'unknown'}'
+      : 'reason=resolution measured=$resolution';
+}
+
 Future<OriginalStream> prepareCinemaUhdOnline(
   OriginalSelection selection,
   CancelToken cancel,
@@ -147,9 +160,8 @@ Future<OriginalStream> prepareCinemaUhdOnline(
       timeout: const Duration(seconds: 8),
       positionSeconds: seconds,
     );
-    if (cancel.isCancelled || result.confirmedQualityTier < 2160) {
-      throw const FormatException('未实测到 4K');
-    }
+    if (cancel.isCancelled) throw const FormatException('已停止检测');
+    if (result.confirmedQualityTier < 2160) throw CinemaUhdProbeFailure(result);
     final track = CinemaVideoMetadata(
       result.width!,
       result.height!,

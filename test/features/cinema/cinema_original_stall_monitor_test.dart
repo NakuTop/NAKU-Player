@@ -1,11 +1,67 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_original_stall_monitor.dart';
 
+
 void main() {
+
+  test('a slow but growing first Mini fill can reach the start gate', () {
+    final monitor = CinemaOriginalStallMonitor();
+    for (var s = 0; s <= 18; s += 2) {
+      expect(monitor.sample(
+        television: true, expectedPlaying: true, readingMini: true, buffering: true,
+        bufferedAhead: Duration(milliseconds: 2500 + 45 * s),
+        now: DateTime.utc(2026).add(Duration(seconds:s)),
+        position: const Duration(seconds:72), renderedFrames: 1,
+      ), isNull, reason: 'still growing at $s s');
+    }
+    expect(monitor.sample(
+      television: true, expectedPlaying: true, readingMini: true, buffering: false,
+      bufferedAhead: const Duration(milliseconds: 3600),
+      now: DateTime.utc(2026).add(const Duration(seconds:20)),
+      position: const Duration(seconds:73), renderedFrames: 23,
+    ), isNull);
+  });
+  test('a few packets cannot excuse a frozen Mini start', () {
+    final monitor = CinemaOriginalStallMonitor();
+    OriginalStallReason? result;
+    for (var s = 0; s <= 26 && result == null; s += 2) {
+      result = monitor.sample(
+        television: true, expectedPlaying: true, readingMini: true, buffering: true,
+        bufferedAhead: const Duration(milliseconds: 3001),
+        now: DateTime.utc(2026).add(Duration(seconds:s)),
+        position: const Duration(seconds:72), renderedFrames: 1,
+      );
+    }
+    expect(result, OriginalStallReason.starvation);
+  });
+
   late CinemaOriginalStallMonitor monitor;
   final epoch = DateTime.utc(2026);
 
   setUp(() => monitor = CinemaOriginalStallMonitor());
+
+  test('Mini waits for native recovery and byte progress but not forever', () {
+    for (int s = 0; s <= 38; s += 2) {
+      final waiting = s >= 4 && s < 12 || s >= 20;
+      final pos = s < 4 ? s : s < 12 ? 3 : s < 20 ? s - 9 : 9;
+      final result = monitor.sample(
+        now: epoch.add(Duration(seconds: s)),
+        television: true,
+        expectedPlaying: true,
+        buffering: waiting,
+        position: Duration(seconds: pos),
+        bufferedAhead: Duration(milliseconds: s < 12 ? 731 : 2419),
+        awaitingRefill: s >= 20 && s <= 28,
+        readingMini: s >= 30,
+      );
+      if (s < 36) {
+        expect(result, isNull, reason: 'still recovering at $s');
+      } else {
+        expect(result, OriginalStallReason.starvation);
+        break;
+      }
+    }
+  });
 
   OriginalStallReason? sample(
     int second, {

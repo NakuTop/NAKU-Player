@@ -127,6 +127,177 @@ void main() {
   );
 
   test(
+    'only progressing nonzero seeks may finish after the initial segment deadline',
+    () async {
+      final helper = await script('''
+/bin/sleep 0.38
+printf data > init.mp4
+printf data > seg-000000.m4s
+printf 'seg-000000.m4s' > index.m3u8
+''');
+      var checked = 0;
+      session = await MiniHlsSession.start(
+        origin: local,
+        directory: root,
+        mode: 'hevc',
+        executable: helper,
+        position: const Duration(minutes: 84),
+        startupTimeout: const Duration(milliseconds: 100),
+        seekProgressing: () {
+          checked++;
+          return true;
+        },
+      );
+      expect(checked, greaterThan(0));
+      await session.close();
+      for (final scenario in ['idle', 'standby', 'beginning']) {
+        await expectLater(
+          MiniHlsSession.start(
+            origin: local,
+            directory: root,
+            mode: 'hevc',
+            executable: helper,
+            standby: scenario == 'standby',
+            position: scenario == 'beginning'
+                ? Duration.zero
+                : const Duration(minutes: 84),
+            startupTimeout: const Duration(milliseconds: 100),
+            seekProgressing: () => scenario != 'idle',
+          ),
+          throwsA(isA<TimeoutException>()),
+        );
+      }
+      expect(await root.list().where((f) => f is Directory).toList(), isEmpty);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'a stalled seek retries the same origin once and buffers through the target',
+    () async {
+      final executable = await script(r'''
+case " $* " in
+  *" -ss 5067.000 "*) exec /bin/sleep 5 ;;
+  *" -ss 5057.000 "*) ;;
+  *) exit 1 ;;
+esac
+printf a >init.mp4
+printf a >seg-000000.m4s
+printf '#EXTM3U\n#EXTINF:10,\nseg-000000.m4s\n' >index.m3u8
+/bin/sleep 0.3
+printf b >seg-000001.m4s
+printf '#EXTINF:2,\nseg-000001.m4s\n#EXT-X-ENDLIST\n' >>index.m3u8
+''');
+      session = await MiniHlsSession.start(
+        origin: local,
+        directory: root,
+        mode: 'hevc',
+        executable: executable,
+        position: const Duration(seconds: 5067),
+        startupTimeout: const Duration(milliseconds: 160),
+        seekBudget: const Duration(seconds: 12),
+      );
+      addTearDown(session.close);
+      expect(session.windowStart, const Duration(seconds: 5057));
+      expect(
+        utf8.decode((await get('index.m3u8')).data),
+        contains('seg-000001.m4s'),
+      );
+      expect(await root.list().where((f) => f is Directory).length, 1);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'remux reports the first copied video PTS and waits for the target segment',
+    () async {
+      final executable = await script(r'''
+printf '%s\n' "$@" | grep -qx -- '-debug_ts'
+echo 'Input #0, matroska,webm, from local source:' >&2
+echo '  Duration: 02:58:32.00, start: -0.005000, bitrate: 6789 kb/s' >&2
+echo 'Output #0, hls, to index.m3u8:' >&2
+echo '[aost#0:1/aac @ 0xa1] muxer <- pts:-1024 pts_time:-0.0213333 dts:-1024' >&2
+echo '[vost#0:0/copy @ 0xb2] muxer <- pts:-43920 pts_time:-2.745 dts:-46000' >&2
+echo '[vost#0:0/copy @ 0xb2] muxer <- pts:-43200 pts_time:-2.700 dts:-45000' >&2
+test "$(/bin/cat)" = '-'
+printf 'init' >init.mp4
+printf 'first' >seg-000000.m4s
+echo '#EXTM3U
+#EXTINF:2.000000,
+seg-000000.m4s' >index.m3u8
+/bin/sleep 0.25
+printf 'second' >seg-000001.m4s
+echo '#EXTINF:2.000000,
+seg-000001.m4s' >>index.m3u8
+''');
+      session = await MiniHlsSession.start(
+        origin: local,
+        directory: root,
+        mode: 'remux',
+        position: const Duration(minutes: 90, seconds: 3),
+        executable: executable,
+      );
+      addTearDown(session.close);
+      expect(
+        session.windowStart,
+        const Duration(minutes: 90, milliseconds: 255),
+      );
+      expect(
+        session.inputDuration,
+        const Duration(hours: 2, minutes: 58, seconds: 32),
+      );
+      expect((await get('seg-000001.m4s')).status, 200);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
+    'remux accepts subframe skew but rejects invalid or uncovered starts',
+    () async {
+      const cases = <String, int?>{
+        '0.005': 2005,
+        '-2.005': 0,
+        '': null,
+        'N/A': null,
+        'NaN': null,
+        '-15': null,
+        '0.042': null,
+        '-2.042': null,
+        '-2': null, // This playlist ends exactly at the target.
+      };
+      for (final MapEntry(key: time, value: expected) in cases.entries) {
+        final executable = await script('''
+echo 'Output #0, hls, to index.m3u8:' >&2
+echo '[vost#0:0/copy @ 0xb2] muxer <- pts:0 pts_time:$time dts:0 duration_time:0.041' >&2
+echo '[vost#0:0/copy @ 0xb2] muxer <- pts:0 pts_time:0 dts:0' >&2
+printf 'init' >init.mp4
+printf 'first' >seg-000000.m4s
+echo '#EXTM3U
+#EXTINF:${time == '-2' ? 2 : 3},
+seg-000000.m4s
+#EXT-X-ENDLIST' >index.m3u8
+''');
+        final pending = MiniHlsSession.start(
+          origin: local,
+          directory: root,
+          mode: 'remux',
+          position: const Duration(seconds: 2),
+          executable: executable,
+        );
+        if (expected == null) {
+          await expectLater(pending, throwsFormatException);
+        } else {
+          final measured = await pending;
+          expect(measured.windowStart.inMilliseconds, expected);
+          await measured.close();
+        }
+      }
+      expect(await root.list().where((f) => f is Directory).toList(), isEmpty);
+    },
+    skip: Platform.isWindows,
+  );
+
+  test(
     'serves only owned fragments, supports ranges, and preserves the event timeline on eviction',
     () async {
       final executable = await script(r'''
@@ -327,12 +498,20 @@ done
         expect(playlist, isNot(contains('http:')));
         expect(playlist, isNot(contains(root.path)));
         expect(playlist, contains('seg-000003.m4s'));
+        // The TV subtracts the actual window origin from movie time. With
+        // E-AC-3 priming, a 2.000s seek can precede the 2.005s keyframe.
+        final skip = session.position - session.windowStart;
+        if (mode != 'remux') expect(skip, Duration.zero);
         final decoded = await Process.run(_decoder, [
           '-nostdin',
           '-hide_banner',
           '-xerror',
           '-i',
           url('index.m3u8').toString(),
+          if (skip > Duration.zero) ...[
+            '-ss',
+            (skip.inMilliseconds / 1000).toStringAsFixed(3),
+          ],
           '-map',
           '0:v:0',
           '-map',

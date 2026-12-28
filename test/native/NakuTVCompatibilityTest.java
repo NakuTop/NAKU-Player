@@ -39,6 +39,8 @@ public final class NakuTVCompatibilityTest {
         check(mode("video/dolby-vision","dvh1.08.04",7,2,false,false,true)==4,"HLG compatible layer retained");
         check(mode("video/dolby-vision","dvav.09.06",3,2,false,false,false)==4,"SDR AVC compatible layer retained");
         check(mode("video/dolby-vision","dav1.10.06",6,1,false,true,true)==-1,"AV1 DV ICtCp rejected");
+        for(String codecs:new String[]{"dvhe", "dvh1", "DVHE.5.06", "mp4a.40.2, dvh1.5", "dva1.00.01"})
+            check(mode("video/hevc",codecs,6,2,false,true,true)==-1,"unusable DV with HEVC MIME");
         for(String codecs:new String[]{"", "dvhe.04.06", "not-a-codec"})
             check(mode("video/dolby-vision",codecs,6,2,false,true,true)==-1,"unknown/deprecated DV has no invented fallback");
         check(mode("video/hevc","hvc1.2.4.L153",6,2,false,true,true)==1,"plain HDR10 preserved");

@@ -113,8 +113,10 @@ List<CinemaSubtitleCue> cinemaSubtitleCues(String source) {
   return cues;
 }
 
-String cinemaSubtitleSrt(String source) {
-  final cues = cinemaSubtitleCues(source);
+String cinemaSubtitleSrt(String source) =>
+    cinemaCuesToSrt(cinemaSubtitleCues(source));
+
+String cinemaCuesToSrt(List<CinemaSubtitleCue> cues) {
   if (cues.isEmpty) throw const FormatException('字幕中没有可显示的时间轴与对白');
   final merged = <String, CinemaSubtitleCue>{};
   for (final cue in cues) {
@@ -150,7 +152,21 @@ Future<void> closeCinemaExternalSubtitles(Player player) async =>
 class CinemaExternalSubtitleState {
   CinemaExternalSubtitleState(this.player) {
     if (player.platform is NativePlayer) {
-      (player.platform as NativePlayer).release.add(close);
+      final native = player.platform as NativePlayer;
+      native.release.add(close);
+      if (Platform.isMacOS && native.configuration.libass) {
+        // The app draws timed external cues, including calibrated offsets.
+        // Only native streams (e.g. PGS) need mpv to draw subtitles too.
+        active.addListener(() {
+          if (!_closed) {
+            unawaited(
+              native
+                  .setProperty('sub-visibility', active.value ? 'no' : 'yes')
+                  .catchError((Object _) {}),
+            );
+          }
+        });
+      }
     }
     if (player.platform is NativePlayer ||
         player is CinemaSubtitlePlaybackClock) {

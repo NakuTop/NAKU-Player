@@ -1089,6 +1089,7 @@ abstract class _DownloadController with Store {
       );
       final route = title.routes[metadata['routeIndex'] as int];
       final resolved = await resolveCinemaMedia(
+        forDownload: true,
         source: source,
         route: route,
         episode: CinemaEpisode(

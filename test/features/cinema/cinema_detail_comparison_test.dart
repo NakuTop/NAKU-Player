@@ -98,6 +98,49 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  test(
+    'automatic show launch uses a playable opening, even from a reversed feed',
+    () async {
+      final title = CinemaTitle(
+        id: 'test-main',
+        sourceId: first.id,
+        title: '山海的餐桌',
+        category: '大陆综艺',
+        year: '2026',
+        routes: [
+          CinemaRoute(
+            name: 'HLS',
+            episodes: [
+              for (final (i, name) in [
+                '花絮',
+                '第4期上',
+                '第叁期加更',
+                '第3期【下】',
+                '第3期（上）',
+              ].indexed)
+                CinemaEpisode(name: name, url: 'https://first.example/$i.m3u8'),
+            ],
+          ),
+        ],
+      );
+      final probe = Probe();
+      final comparison = CinemaDetailComparison(
+        title: title,
+        source: first,
+        variants: [],
+        sources: [first],
+        repository: Repository(),
+        probe: probe,
+        preferFullHD: true,
+      );
+      addTearDown(comparison.dispose);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await comparison.start();
+      expect(comparison.measuredRecommendation?.episodeIndex, 4);
+      expect(probe.calls, ['https://first.example/4.m3u8']);
+    },
+  );
+
   test('TV keeps probing after a fast cropped stream in the same source', () async {
     NakuDevice.isTV = true;
     addTearDown(() => NakuDevice.isTV = false);

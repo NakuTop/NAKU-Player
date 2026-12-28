@@ -12,11 +12,20 @@ abstract final class CinemaTVButtons {
   static const line = Color(0x44ffffff);
   static const selected = Color(0xff424754);
 
+  // Long episode/source menus rebuild on selection. Share their immutable
+  // base styles so equivalent rows also compare equal to ThemeData.
+  static final _styles = [
+    for (final active in [false, true])
+      for (final centered in [false, true]) _style(active, centered),
+  ];
+
   static ButtonStyle style({
     bool primary = false,
     bool chosen = false,
     bool centered = true,
-  }) => ButtonStyle(
+  }) => _styles[(primary || chosen ? 2 : 0) + (centered ? 1 : 0)];
+
+  static ButtonStyle _style(bool active, bool centered) => ButtonStyle(
     animationDuration: Duration.zero,
     alignment: centered ? Alignment.center : Alignment.centerLeft,
     foregroundColor: WidgetStateProperty.resolveWith((states) {
@@ -27,7 +36,7 @@ abstract final class CinemaTVButtons {
     backgroundColor: WidgetStateProperty.resolveWith((states) {
       if (states.contains(WidgetState.disabled)) return const Color(0xff24252a);
       if (states.contains(WidgetState.focused)) return focus;
-      if (primary || chosen) return selected;
+      if (active) return selected;
       return surface;
     }),
     overlayColor: const WidgetStatePropertyAll(Colors.transparent),
@@ -38,7 +47,11 @@ abstract final class CinemaTVButtons {
       ),
     ),
     textStyle: const WidgetStatePropertyAll(
-      TextStyle(fontSize: 18, fontWeight: FontWeight.w600),
+      TextStyle(
+        fontFamily: 'MI_Sans_Regular',
+        fontSize: 18,
+        fontWeight: FontWeight.w600,
+      ),
     ),
     minimumSize: const WidgetStatePropertyAll(Size(72, 46)),
     padding: const WidgetStatePropertyAll(
@@ -64,39 +77,74 @@ class CinemaTVFocus extends StatefulWidget {
   State<CinemaTVFocus> createState() => _CinemaTVFocusState();
 }
 
-class _CinemaTVFocusState extends State<CinemaTVFocus> {
+class _CinemaTVFocusState extends State<CinemaTVFocus>
+    with SingleTickerProviderStateMixin {
   bool _focused = false;
+  bool _reduced = false;
+  AnimationController? _lift;
+
+  void _changeFocus(bool focused) {
+    if (focused == _focused) return;
+    setState(() => _focused = focused);
+    // Never keep a chain of partly raised posters animating behind a held
+    // D-pad key. Unvisited cards have no ticker at all.
+    if (!focused) {
+      _lift?.stop();
+      return;
+    }
+    if (!_reduced && widget.scale != 1) {
+      (_lift ??= AnimationController(
+        vsync: this,
+        duration: CinemaTVMotion.focus,
+      )).forward(from: 0);
+    }
+    if (Scrollable.maybeOf(context) == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_focused) return;
+      final box = context.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) return;
+      // A restored focus can lie before the leading edge, including in
+      // horizontal rails nested inside the home page's vertical scroller.
+      final scale = _reduced ? 1.0 : widget.scale;
+      box.showOnScreen(
+        rect: Rect.fromCenter(
+          center: box.size.center(Offset.zero),
+          width: box.size.width * scale,
+          height: box.size.height * scale,
+        ),
+        duration: _reduced ? Duration.zero : CinemaTVMotion.focus,
+        curve: CinemaTVMotion.curve,
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _lift?.dispose();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!NakuDevice.isTV) return widget.child;
+    _reduced = MediaQuery.disableAnimationsOf(context);
+    final lift = _lift;
     return Focus(
       canRequestFocus: false,
       skipTraversal: true,
-      onFocusChange: (v) {
-        setState(() => _focused = v);
-        if (v) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _focused) {
-              Scrollable.ensureVisible(
-                context,
-                duration: CinemaTVMotion.duration(
-                  context,
-                  CinemaTVMotion.focus,
-                ),
-                alignmentPolicy: ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
-              );
-            }
-          });
-        }
-      },
-      child: AnimatedScale(
-        scale: _focused ? widget.scale : 1,
-        duration: CinemaTVMotion.duration(context, CinemaTVMotion.focus),
-        curve: CinemaTVMotion.curve,
+      onFocusChange: _changeFocus,
+      child: ScaleTransition(
+        scale: !_focused || _reduced || lift == null
+            ? const AlwaysStoppedAnimation(1.0)
+            : lift
+                  .drive(CurveTween(curve: CinemaTVMotion.curve))
+                  .drive(Tween<double>(begin: 1, end: widget.scale)),
         child: Stack(
           clipBehavior: Clip.none,
           children: [
-            widget.child,
+            // Reuse the artwork and text display list while the outer
+            // transform and focus ring change.
+            RepaintBoundary(child: widget.child),
             if (_focused)
               Positioned.fill(
                 child: IgnorePointer(

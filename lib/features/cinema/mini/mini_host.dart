@@ -11,6 +11,10 @@ import '../cinema_original_engine.dart';
 import '../cinema_original_match.dart';
 import '../cinema_original_stream_view.dart' show OriginalSupplyTooSlow;
 import 'mini_hls.dart';
+import '../cinema_cloud_index.dart';
+import '../cinema_cloud_quark.dart' show QuarkFile;
+import 'mini_cloud_directory.dart';
+import '../cinema_caption_translation.dart';
 import 'mini_output.dart';
 import 'mini_wire.dart';
 
@@ -21,6 +25,13 @@ typedef MiniOpener =
       ValueChanged<OriginalStartupPhase>,
     );
 
+// Match desktop handoff for verified, ordinary-size Quark encodes. Keep
+// sustained sampling for unverified or disc-size automatic candidates.
+bool miniAllowSlowStart(OriginalEdition edition, {required bool pinned}) =>
+    pinned ||
+    (edition.transport == OriginalTransport.cloud &&
+        originalQuarkQuickStart(edition));
+
 class _Peer {
   _Peer(this.id, this.address);
   final String id;
@@ -28,6 +39,12 @@ class _Peer {
   MiniAuth? auth;
   int expires = 0, seen = 0, retry = 0;
   bool busy = false, advertised = true;
+  Timer? pendingRetry;
+  int discoveryRetries = 0;
+  void cancelRetry() {
+    pendingRetry?.cancel();
+    pendingRetry = null;
+  }
   bool get live => auth != null && seen > miniNow - 45000 && expires > miniNow;
 }
 
@@ -50,7 +67,9 @@ class _Lease {
     this.position,
     this.pinned,
     this.policy,
+    this.releaseGrant,
   );
+  final void Function()? releaseGrant;
   final MiniOutputPolicy policy;
   final bool pinned;
   final Duration position;
@@ -65,11 +84,30 @@ class _Lease {
   MiniHlsSession? hls;
   int touched = miniNow;
   bool ready = false;
+  bool confirmedRange = false;
+  int sentBytes = 0;
+  int? firstMediaRequestMs, firstMediaReplyMs;
+  final started = Stopwatch()..start();
   MiniMap? failure;
   bool get failed => failure != null;
+  // Coalesce observers of this lease. Ready, phase change, failure and
+  // cancellation all wake a pending check without polling the media reader.
+  Completer<void>? _changed;
+  void signal() {
+    _changed?.complete();
+    _changed = null;
+  }
+
+  Future<void> waitForChange(int observed) async {
+    if (ready || failed || cancel.isCancelled || stage.index != observed) return;
+    final wait = _changed ??= Completer<void>();
+    await wait.future.timeout(const Duration(milliseconds: 750), onTimeout: () {});
+  }
   Future<void> close() async {
     if (cancel.isCancelled) return;
     cancel.cancel();
+    signal();
+    releaseGrant?.call();
     client.close(force: true);
     try {
       await hls?.close();
@@ -102,7 +140,7 @@ MiniMap _readFailure(Object error) => switch (error) {
       _ => 'unknown',
     },
   },
-  TimeoutException() => {'reason': 'timeout'},
+  OriginalReadDeadline() || TimeoutException() => {'reason': 'timeout'},
   SocketException() => {'reason': 'socket'},
   HttpException() => {'reason': 'stream-response'},
   _ => {'reason': 'payload'},
@@ -111,15 +149,54 @@ MiniMap _readFailure(Object error) => switch (error) {
 class MiniHostController extends ChangeNotifier {
   MiniHostController({
     CinemaNASClient? nas,
+    CinemaCloudIndex? cloudIndex,
     @visibleForTesting MiniOpener? openMedia,
     @visibleForTesting String? ffmpeg,
     @visibleForTesting bool loopback = false,
   }) : _nas = nas ?? CinemaNASClient(),
+       _cloud = MiniCloudDirectory(
+         cloudIndex ?? CinemaCloudIndex.instance,
+         report: debugPrint,
+         translateBatch: _translateCaptions,
+       ),
        _openMedia = openMedia,
        _loopback = loopback,
        _ffmpeg = ffmpeg;
+  // On a cold launch the installed model can report ready before its
+  // first session can dispatch a batch. Retry once only for this channel's
+  // translation error and only if the model is still installed.
+  static Future<List<String>?> _translateCaptions(List<String> lines) async {
+    try {
+      return await CinemaCaptionTranslation.translateBatch(lines);
+    } on PlatformException catch (error) {
+      if (error.code != 'translation' || !await CinemaCaptionTranslation.available()) {
+        return null;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      return CinemaCaptionTranslation.translateBatch(lines);
+    }
+  }
+
   static const _channel = MethodChannel('naku/mini-discovery');
   final CinemaNASClient _nas;
+  final MiniCloudDirectory _cloud;
+  int _cloudGeneration = 0;
+  void refreshCloudAccess({bool revoke = true}) {
+    final revision = ++_cloudGeneration;
+    _cloud.clear();
+    for (final entry in _leases.entries.toList()) {
+      if (revoke && entry.value.selection.edition.transport == OriginalTransport.cloud) {
+        unawaited(_drop(entry.key));
+      }
+    }
+    if (!running) return;
+    unawaited(_cloud.configure().then((_) {
+      if (!running || revision != _cloudGeneration) return;
+      for (final peer in _peers.values) {
+        unawaited(_attach(peer));
+      }
+    }));
+  }
   final MiniOpener? _openMedia;
   final String? _ffmpeg;
   final bool _loopback;
@@ -154,7 +231,7 @@ class MiniHostController extends ChangeNotifier {
     }
     if (_leases.values.any((s) => !s.failed)) return '正在准备影片';
     if (televisionCount > 0) return '电视已连接';
-    if (_peers.values.any((p) => p.retry > miniNow && p.auth == null)) {
+    if (_peers.values.any((p) => p.retry > miniNow && p.auth == null && p.pendingRetry == null)) {
       return '请确认电视登录了同一 NAS 账号';
     }
     if (_peers.isNotEmpty) return '正在核对电视的 NAS 账号';
@@ -174,6 +251,10 @@ class MiniHostController extends ChangeNotifier {
     final gen = _generation;
     await cleanup;
     if (_disposed || gen != _generation) return;
+    if (!_loopback || !identical(_cloud.index, CinemaCloudIndex.instance)) {
+      await _cloud.configure();
+      if (_disposed || gen != _generation) return;
+    }
     final http = await HttpServer.bind(
       _loopback ? InternetAddress.loopbackIPv4 : InternetAddress.anyIPv4,
       0,
@@ -195,6 +276,7 @@ class MiniHostController extends ChangeNotifier {
         final p = _peers[data['id']];
         if (p != null) {
           p.advertised = false;
+          p.cancelRetry();
           if (!p.live) _peers.remove(p.id);
         }
       }
@@ -227,12 +309,41 @@ class MiniHostController extends ChangeNotifier {
       if (current.address == address) current.advertised = true;
       return;
     }
+    current?.cancelRetry();
     final p = _peers[id] = _Peer(id, address);
     unawaited(_attach(p));
   }
 
+  // Only initial discovery gets two early attempts. A generic NAS error
+  // may represent a rejected credential, so never classify it by message.
+  static const _discoveryDelays = [
+    Duration(milliseconds: 700),
+    Duration(seconds: 2),
+  ];
+
+  void _retryDiscovery(_Peer p, Object error) {
+    if (!p.advertised || p.auth != null || p.seen != 0 ||
+        p.discoveryRetries >= _discoveryDelays.length ||
+        !(error is TimeoutException || error is SocketException ||
+          (error is PlatformException && error.code == 'nas_transient'))) {
+      return;
+    }
+    final delay = _discoveryDelays[p.discoveryRetries++];
+    p.pendingRetry = Timer(delay, () {
+      p.pendingRetry = null;
+      if (!running || !p.advertised || !identical(_peers[p.id], p) ||
+          p.auth != null || p.busy) {
+        return;
+      }
+      p.retry = 0;
+      unawaited(_attach(p));
+    });
+  }
+
   Future<void> _attach(_Peer p) async {
-    if (p.busy || !running || p.retry > miniNow) return;
+    if (p.busy || !running || p.pendingRetry != null || p.retry > miniNow) {
+      return;
+    }
     p.busy = true;
     final client = miniHttp();
     bool valid() => running && identical(_peers[p.id], p);
@@ -248,20 +359,30 @@ class MiniHostController extends ChangeNotifier {
           throw const FormatException();
         }
         p.auth = MiniAuth(p.id, _namespace, row['secret']);
+        p.cancelRetry();
         p.expires = row['expires'];
       }
       final ack = await p.auth!
           .send(client, p.address, '/mini/attach', {
             'epoch': _epoch,
             'port': _server!.port,
+            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '1.1.12'),
+            if (_cloud.enabled) 'quark': _cloudGeneration,
+            if (_cloud.enabled) 'quarkQualities': 1,
           })
           .timeout(const Duration(seconds: 5));
       if (valid() && ack['ok'] == true) {
         p.seen = miniNow;
         _changed();
       }
-    } catch (_) {
-      if (valid()) p.retry = miniNow + (p.auth == null ? 30000 : 5000);
+    } catch (error) {
+      if (valid()) {
+        if (p.seen > 0) debugPrint('Mini attach failure=${error.runtimeType} '
+            'contactMs=${miniNow - p.seen}');
+        p.retry = miniNow + (p.auth == null ? 30000 : 5000);
+        _retryDiscovery(p, error);
+        _changed();
+      }
     } finally {
       p.busy = false;
       client.close(force: true);
@@ -269,6 +390,7 @@ class MiniHostController extends ChangeNotifier {
   }
 
   void _tick() {
+    _cloud.prune();
     _peers.removeWhere((_, p) => !p.advertised && !p.live);
     for (final p in _peers.values) {
       unawaited(_attach(p));
@@ -276,6 +398,10 @@ class MiniHostController extends ChangeNotifier {
     for (final entry in _leases.entries.toList()) {
       final s = entry.value;
       if (!s.peer.live || s.touched < miniNow - 60000) {
+        final why = s.peer.expires <= miniNow ? 'expired'
+            : !s.peer.live ? 'attach' : 'idle';
+        debugPrint('Mini lease close=$why ready=${s.ready} '
+            'contactMs=${miniNow - s.peer.seen} idleMs=${miniNow - s.touched}');
         unawaited(_drop(entry.key));
       }
     }
@@ -301,6 +427,20 @@ class MiniHostController extends ChangeNotifier {
           !p.live) {
         throw const FormatException();
       }
+      if (path == '/mini/caption' || path == '/mini/translate') {
+        final result = path == '/mini/caption'
+            ? await _cloud.caption(p, msg)
+            : await _cloud.translate(p, msg);
+        if (!p.live || gen != _generation) throw const FormatException();
+        auth.reply(request, msg, result);
+        return;
+      }
+      if (path == '/mini/quark') {
+        final result = await _cloud.query(p, msg);
+        if (!p.live || gen != _generation) throw const FormatException();
+        auth.reply(request, msg, result);
+        return;
+      }
       if (path == '/mini/open') {
         if (_leases.length >= 4 ||
             _leases.containsKey(id) ||
@@ -315,16 +455,25 @@ class MiniHostController extends ChangeNotifier {
         if (offset is! int || offset < 0 || offset > 86400000) {
           throw const FormatException();
         }
+        final selection = msg.containsKey('ticket')
+            ? _cloud.resolve(p, msg['ticket'], msg['hash'])
+            : miniReadSelection(msg['selection']);
+        if (selection == null) {
+          debugPrint('Mini Quark open result=expired');
+          auth.reply(request, msg, {'ok':false, 'expired':true});
+          return;
+        }
         final s = _leases[id] = _Lease(
           p,
-          miniReadSelection(msg['selection']),
+          selection,
           mode,
           Duration(milliseconds: offset),
-          msg['pinned'] == true,
+          msg['pinned'] == true || selection.edition.online?.supplemental == true,
           MiniOutputPolicy(msg['limits']),
+          _cloud.retain(p, msg['ticket'], selection),
         );
         unawaited(_prepare(s, sharedOnly: msg['sharedOnly'] == true));
-        auth.reply(request, msg, {'ok': true});
+        auth.reply(request, msg, {'ok': true, 'stageWait': true});
         _changed();
         return;
       }
@@ -336,6 +485,21 @@ class MiniHostController extends ChangeNotifier {
         return;
       }
       if (path != '/mini/check') throw const FormatException();
+      if (msg['waitStage'] case final int observed) {
+        await lease.waitForChange(observed);
+        if (gen != _generation || !p.live || !identical(p.auth, auth) ||
+            !identical(_peers[p.id], p) || !identical(_leases[id], lease)) {
+          throw const FormatException();
+        }
+      }
+      // An active TV can keep its session alive when the reverse LAN
+      // callback is unreliable. It checks the local NAS account again
+      // before signing this heartbeat. Neither a media GET nor an invalid
+      // control packet extends liveness or the absolute NAS grant.
+      if (msg['present'] == true && lease.ready && !lease.failed &&
+          identical(_peers[p.id], p) && identical(auth, p.auth)) {
+        p.seen = miniNow;
+      }
       lease.touched = miniNow;
       final stream = lease.stream, sample = stream?.startup;
       auth.reply(request, msg, {
@@ -348,10 +512,25 @@ class MiniHostController extends ChangeNotifier {
           if (lease.mode == 'direct') ...{
             'slowIndex': stream.slowDecoderIndex,
             'sharedInput': true,
+            if (lease.selection.edition.transport == OriginalTransport.cloud)
+              'aheadBytes': stream.miniAheadBytes,
+            if (msg['present'] == true) if (stream.readActivity case final read?) ...{
+              'ageMs': lease.started.elapsedMilliseconds,
+              'readBytes': read.bytes,
+              'sentBytes': lease.sentBytes,
+              'reserveBytes': stream.miniDiskBytes,
+              'readLanes': stream.miniReadLanes,
+              if (stream.firstPayloadMs != null) 'firstReadMs': stream.firstPayloadMs,
+              if (lease.firstMediaReplyMs != null) 'firstServeMs': lease.firstMediaReplyMs,
+              'idleMs': read.idle.inMilliseconds,
+              'inFlight': read.pending,
+            },
           },
           'id': stream.file.id,
           'length': stream.file.length,
-          'file': stream.file.path,
+          'file': lease.selection.edition.transport == OriginalTransport.cloud
+              ? 'Quark-${lease.selection.edition.online?.supplemental == true ? 'Original' : '4K'}.${const {'mp4','mkv','mov','m4v'}.contains(stream.file.path.split('.').last.toLowerCase()) ? stream.file.path.split('.').last.toLowerCase() : 'mkv'}'
+              : stream.file.path,
           'uhd': sample?.confirmed4K == true,
           'bytes': sample?.mediaBytes ?? 0,
           'rate': sample?.mediaMbps,
@@ -361,7 +540,7 @@ class MiniHostController extends ChangeNotifier {
                       ? stream.containerDuration
                       : lease.hls?.inputDuration)
                   ?.inMilliseconds,
-          'offset': lease.position.inMilliseconds,
+          'offset': (lease.hls?.windowStart ?? lease.position).inMilliseconds,
           'elapsedMs': sample?.readyTime.inMilliseconds ?? 0,
         },
       });
@@ -389,14 +568,53 @@ class MiniHostController extends ChangeNotifier {
       await lease.hls!.serve(request, parts.last);
     } else {
       if (parts.last != 'source') throw const FormatException();
+      final range = miniRange(request);
+      final start = RegExp(r'^bytes=(\d+)-').firstMatch(range)?.group(1);
+      final uri = lease.stream!.url;
+      // Only retry the same verified loopback object while this ticket and
+      // the authenticated peer still own the stream. Never retry an HLS asset.
+      final drive = lease.selection.edition.transport == OriginalTransport.cloud;
+      if (drive && request.method == 'GET') {
+        // Never start a disk reader for discovery, idle candidates or HLS.
+        // The stream view also waits for the actual long media range.
+        lease.stream!.enableMiniReserve(() async =>
+            await _channel.invokeMethod<int>('reserveSpace') ?? -1);
+        lease.firstMediaRequestMs ??= lease.started.elapsedMilliseconds;
+      }
       await miniPipe(
         request,
-        await lease.client.openUrl(request.method, lease.stream!.url),
+        await lease.client.openUrl(request.method, uri),
+        reopen: !drive || request.method != 'GET' ? null : () {
+          if (!p.live || lease.cancel.isCancelled ||
+              !identical(_leases[parts[1]], lease) || lease.stream?.url != uri) {
+            throw const FormatException();
+          }
+          debugPrint('Mini Quark media result=resume');
+          return lease.client.getUrl(uri);
+        },
+        onBytes: (count) {
+                lease.sentBytes += count;
+                if (count > 0 && request.method == 'GET' && lease.firstMediaRequestMs != null) {
+                  lease.firstMediaReplyMs ??= lease.started.elapsedMilliseconds - lease.firstMediaRequestMs!;
+                }
+                if (start == null || request.method != 'GET') return;
+                // Content-Length alone does not establish random access.
+                if (count <= 0 ||
+                    lease.confirmedRange ||
+                    request.response.statusCode != HttpStatus.partialContent) {
+                  return;
+                }
+                final reply = request.response.headers.value('content-range');
+                lease.confirmedRange =
+                    reply != null &&
+                    reply.startsWith('bytes $start-') &&
+                    reply.endsWith('/${lease.stream!.file.length}');
+              },
       );
     }
   }
 
-  _MiniInput? _reuseDirectInput(_Lease next) {
+  _MiniInput? _reuseDirectInput(_Lease next, {required bool sharedOnly}) {
     if (next.mode == 'direct') return null;
     // A torrent hash can represent a full season. Bind the entire selection,
     // including episode and broadcast identity, and the authenticated TV.
@@ -409,9 +627,13 @@ class MiniHostController extends ChangeNotifier {
           // A speculative companion must open at exactly the original offset.
           // Recovery can also resume a different offset on a seekable input.
           (active.position != next.position &&
-              (next.position <= Duration.zero ||
-                  active.stream?.slowDecoderIndex == true ||
-                  active.stream?.file.length == 0)) ||
+              (sharedOnly ||
+                  !active.confirmedRange ||
+                  next.position <= Duration.zero ||
+                  active.stream?.slowDecoderIndex != false ||
+                  (active.stream?.file.length ?? 0) <= 0 ||
+                  (active.stream?.containerDuration != null &&
+                      next.position >= active.stream!.containerDuration!))) ||
           identity != jsonEncode(miniSelection(active.selection))) {
         continue;
       }
@@ -424,15 +646,46 @@ class MiniHostController extends ChangeNotifier {
     return null;
   }
 
+  Future<OriginalStream?> _forkCloudSeek(_Lease next) async {
+    if (next.position <= Duration.zero || next.mode == 'direct' ||
+        next.releaseGrant == null ||
+        next.selection.edition.transport != OriginalTransport.cloud) return null;
+    // Matching the grant object is stricter than matching a file name,
+    // torrent hash or title. Never cross a login or an episode boundary.
+    for (final active in _leases.values.toList()) {
+      if (!active.ready || active.cancel.isCancelled || active.hls == null ||
+          !identical(active.peer, next.peer) ||
+          !identical(active.selection.matches, next.selection.matches) ||
+          !identical(active.selection.edition, next.selection.edition) ||
+          active.position == next.position) continue;
+      final stream = active.stream!;
+      final duration = stream.containerDuration ?? active.hls?.inputDuration;
+      if (duration != null && next.position >= duration) continue;
+      final progress = stream.readActivity;
+      if (progress != null && progress.pending > 0 &&
+          progress.idle > const Duration(seconds: 4)) continue;
+      try {
+        final fork = await stream.forkCloudSeek();
+        if (fork != null) return fork;
+      } on IOException {
+        // Keep the independent cold-open path available.
+      }
+    }
+    return null;
+  }
+
   Future<void> _prepare(_Lease s, {required bool sharedOnly}) async {
     final engine = CinemaOriginalEngine.instance;
+    final timer = Stopwatch()..start();
     void stage(OriginalStartupPhase phase) {
+      if (s.stage == phase) return;
       s.stage = phase;
+      s.signal();
     }
 
     try {
       var selection = s.selection;
-      final shared = s.input = _reuseDirectInput(s);
+      final shared = s.input = _reuseDirectInput(s, sharedOnly: sharedOnly);
       if (sharedOnly && shared == null) throw const FormatException();
       if (shared == null &&
           selection.edition.transport == OriginalTransport.archive) {
@@ -452,8 +705,18 @@ class MiniHostController extends ChangeNotifier {
         if (media == null) throw const FormatException('公开文件与选集不匹配');
         selection = (matches: OriginalMatches(scope, [media]), edition: media);
       }
+      final fork = shared == null && !sharedOnly
+          ? await _forkCloudSeek(s) : null;
+      if (s.cancel.isCancelled) {
+        await fork?.close();
+        return;
+      }
+      if (fork != null) {
+        stage(OriginalStartupPhase.openingVideo);
+        debugPrint('Mini Quark seek reused verified metadata');
+      }
       final stream =
-          shared?.stream ??
+          shared?.stream ?? fork ??
           (_openMedia != null
               ? await _openMedia(selection, s.cancel, stage)
               : (await engine.openPlayable(
@@ -464,8 +727,15 @@ class MiniHostController extends ChangeNotifier {
                   minimumReadBudget: const Duration(seconds: 14),
                   progressGrace: const Duration(seconds: 8),
                   measurePayload: true,
-                  allowSlow: s.pinned,
-                  acceptsVideo: (v) => v.width >= 3840 || v.height >= 2160,
+                  allowSlow: miniAllowSlowStart(
+                    selection.edition,
+                    pinned: s.pinned,
+                  ),
+                  acceptsVideo: (v) => s.policy.acceptsColor(v.dvProfile) && (selection.edition.transport == OriginalTransport.cloud
+                      ? selection.edition.online?.supplemental == true
+                          ? cinemaVerifiedQuarkSupplement(selection.edition.online?.cloud, v.width, v.height)
+                          : QuarkFile.isOriginalFrame(v.width, v.height)
+                      : v.width >= 3840 || v.height >= 2160),
                   onStage: stage,
                 )).stream);
       if (s.cancel.isCancelled) {
@@ -479,18 +749,47 @@ class MiniHostController extends ChangeNotifier {
           !stream.url.hasPort) {
         throw const FormatException();
       }
-      s.mode = s.policy.decide(
-        s.mode,
-        engine.measured(selection.matches, selection.edition),
-      );
+      final metadata = engine.measured(selection.matches, selection.edition);
+      final discovered = selection.edition.online?.cloud?.dvProfile;
+      final measured = metadata?.dvProfile;
+      // Contradictory container and lookup records are not permission to
+      // strip the DV layer during remux. Move on to a compatible file.
+      final profile = discovered != null && measured != null && discovered != measured
+          ? 0 : measured ?? discovered;
+      if (!s.policy.acceptsColor(profile)) {
+        if (metadata != null) throw OriginalVideoRejected(metadata);
+        throw const FormatException('当前设备不支持此色彩格式');
+      }
+      s.mode = s.policy.decide(s.mode, metadata);
+      // P5 has no compatible base. Never discard the Dolby configuration
+      // by sending it through the generic remux or VideoToolbox path.
+      if (profile == 5 && s.mode != 'direct') {
+        if (metadata != null) throw OriginalVideoRejected(metadata);
+        throw const FormatException('此色彩格式需要原画直送');
+      }
       if (s.mode != 'direct') {
         final hls = await MiniHlsSession.start(
+          standby: sharedOnly,
           origin: stream.url,
           directory: Directory.systemTemp,
           mode: s.mode,
           position: s.position,
           executable: _ffmpeg,
           isCancelled: () => s.cancel.isCancelled,
+          // Leave time for the TV's 56s polling deadline. Only count
+          // reads by this decoder, never a concurrent direct player.
+          seekBudget: selection.edition.transport == OriginalTransport.cloud
+              ? const Duration(seconds: 51) - timer.elapsed
+              : null,
+          seekProgressing: shared == null &&
+                  selection.edition.transport == OriginalTransport.cloud
+              ? () {
+                  final read = stream.readActivity;
+                  return timer.elapsed < const Duration(seconds: 51) &&
+                      read != null && read.bytes > 0 &&
+                      read.idle < const Duration(seconds: 3);
+                }
+              : null,
         );
         if (s.cancel.isCancelled) {
           await hls.close();
@@ -499,10 +798,30 @@ class MiniHostController extends ChangeNotifier {
         s.hls = hls;
       }
       s.ready = true;
+      s.signal();
     } catch (error) {
+      if (s.stream != null && !s.cancel.isCancelled) {
+        final read = s.stream!.readActivity;
+        debugPrint('Mini output failed mode=${s.mode} type=${error.runtimeType} '
+            'at=${s.position.inSeconds} bytes=${read?.bytes} '
+            'idleMs=${read?.idle.inMilliseconds} pending=${read?.pending}');
+      }
+      if (!s.cancel.isCancelled && s.selection.edition.online?.cloud != null &&
+          (s.stream == null || error is OriginalVideoRejected)) {
+        _cloud.forgetFailed(s.peer, s.selection);
+      }
       s.failure = s.stream == null ? _readFailure(error) : {'reason': 'output'};
       await s.close();
     } finally {
+      if (s.selection.edition.transport == OriginalTransport.cloud) {
+        final reason = s.ready ? 'ready' : s.failure?['reason'] ?? 'cancelled';
+        debugPrint(
+          'Mini Quark open result=$reason stage=${s.stage.name} mode=${s.mode} '
+          'ms=${timer.elapsedMilliseconds} pinned=${s.pinned} '
+          'quick=${originalQuarkQuickStart(s.selection.edition)} '
+          'bytes=${s.stream?.startup?.mediaBytes ?? 0}',
+        );
+      }
       _changed();
     }
   }
@@ -517,6 +836,8 @@ class MiniHostController extends ChangeNotifier {
 
   Future<void> stop() async {
     _generation++;
+    _cloudGeneration++;
+    _cloud.clear();
     _timer?.cancel();
     _timer = null;
     final server = _server;
@@ -524,6 +845,9 @@ class MiniHostController extends ChangeNotifier {
     final leases = _leases.values.toList();
     _leases.clear();
     _namespace = _epoch = '';
+    for (final peer in _peers.values) {
+      peer.cancelRetry();
+    }
     _peers.clear();
     if (server != null) {
       _channel.setMethodCallHandler(null);

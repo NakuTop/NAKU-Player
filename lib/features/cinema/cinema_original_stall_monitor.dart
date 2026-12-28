@@ -66,6 +66,8 @@ class CinemaOriginalStallMonitor {
     double playbackRate = 1,
     double? videoFrameRate,
     bool television = false,
+    bool awaitingRefill = false,
+    bool readingMini = false,
   }) {
     if (!expectedPlaying) {
       reset();
@@ -137,7 +139,7 @@ class CinemaOriginalStallMonitor {
       _healthySince = null;
     }
     if (_sampleStarvation(now, starving, last?.time) &&
-        (!television || !_allowTVRefill(now))) {
+        (!television || !_allowTVRefill(now, awaitingRefill, readingMini))) {
       reset();
       return OriginalStallReason.starvation;
     }
@@ -181,8 +183,12 @@ class CinemaOriginalStallMonitor {
     return null;
   }
 
-  bool _allowTVRefill(DateTime now) {
+  bool _allowTVRefill(DateTime now, bool awaiting, bool reading) {
     final stalled = now.difference(_starvingSince!);
+    // Respect the native refill gate, even during the second stall. A missing
+    // callback or a trickle of packets must not suppress recovery indefinitely.
+    if (awaiting && stalled < const Duration(seconds: 11)) return true;
+    if (reading && stalled < const Duration(seconds: 15)) return true;
     if (stalled < (_tvAdvanced ? _tvRebufferGrace : _tvStartupGrace)) {
       return true;
     }
@@ -190,6 +196,17 @@ class CinemaOriginalStallMonitor {
     final last = _tvBuffer.last;
     final gain = last.ahead - first.ahead;
     final elapsed = last.time.difference(first.time);
+    // A Mini can deliver a preview before Media3's paced opening gate.
+    // Keep that data instead of reopening the same remote file from scratch.
+    // Credit only measurable playout growth and only during the first fill.
+    if (!_tvAdvanced &&
+        reading &&
+        stalled < const Duration(seconds: 24) &&
+        elapsed >= const Duration(seconds: 3) &&
+        last.ahead >= _tvResumeBuffer &&
+        gain >= const Duration(milliseconds: 125)) {
+      return true;
+    }
     // Ignore timestamp noise. Require a recent burst, or enough sustained
     // growth to reach the gate within one more short allowance. A plateau
     // loses the allowance without resetting the accumulated waiting time.
@@ -316,5 +333,70 @@ class CinemaOriginalStallMonitor {
     }
     final dropSince = _dropSince ??= baseline.time;
     return now.difference(dropSince) >= _sustainedDecoderPressure;
+  }
+}
+
+/// A bitrate alone cannot distinguish backpressure from a drying buffer.
+/// Use the change in *playable time* (position + buffered duration) instead.
+/// This works for HTTP, HLS, swarm and cloud even without a declared bitrate.
+class CinemaSupplyForecast {
+  final _samples = ListQueue<({Duration t, Duration pos, Duration ahead})>();
+  Duration? _emptySince;
+  double? secondsToEmpty;
+  bool get atRisk => secondsToEmpty != null && secondsToEmpty! <= 10;
+  void reset() {
+    _samples.clear();
+    _emptySince = null;
+    secondsToEmpty = null;
+  }
+
+  bool sample({
+    required Duration elapsed,
+    required Duration position,
+    required Duration ahead,
+    required bool playing,
+    required bool buffering,
+    required double rate,
+  }) {
+    if (!playing ||
+        rate <= 0 ||
+        !rate.isFinite ||
+        ahead.isNegative ||
+        ahead > const Duration(seconds: 30)) {
+      reset();
+      return false;
+    }
+    if (_samples.isNotEmpty) {
+      final last = _samples.last;
+      final dt = (elapsed - last.t).inMilliseconds;
+      final delta = (position - last.pos).inMilliseconds;
+      if (dt < 0 || dt > 3000 || delta < -300 || delta > rate * dt + 1200) {
+        reset();
+      } else if (dt < 240) {
+        return false;
+      }
+    }
+    _samples.add((t: elapsed, pos: position, ahead: ahead));
+    while (elapsed - _samples.first.t > const Duration(seconds: 8)) {
+      _samples.removeFirst();
+    }
+    final base = _samples.first;
+    final ms = (elapsed - base.t).inMilliseconds;
+    final gained = (position + ahead - base.pos - base.ahead).inMilliseconds;
+    secondsToEmpty = null;
+    if (ms >= 4500 &&
+        ahead < const Duration(seconds: 9) &&
+        base.ahead - ahead > const Duration(milliseconds: 1600)) {
+      final drain = rate - (gained / ms).clamp(0, rate);
+      if (drain > 0.25) secondsToEmpty = ahead.inMilliseconds / (1000 * drain);
+    }
+    if (!buffering || ahead > const Duration(milliseconds: 600)) {
+      _emptySince = null;
+      return false;
+    }
+    _emptySince ??= elapsed;
+    // Never interrupt healthy video based on a projection alone.
+    return atRisk &&
+        elapsed - _emptySince! >= const Duration(milliseconds: 1300);
   }
 }

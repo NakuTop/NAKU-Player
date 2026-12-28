@@ -162,7 +162,7 @@ class _CinemaTVRatingsState extends State<CinemaTVRatings> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
-              '${tomato ? '🍅 ' : ''}$provider${scope.isEmpty ? '' : ' · $scope'}',
+              '$provider${scope.isEmpty ? '' : ' · $scope'}',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(

@@ -262,6 +262,85 @@ class DoubanRepository {
     }
   }
 
+  // The chart HTML contains a rotating Top 250 teaser, not ranks 1–12.
+  Future<List<DoubanTitle>> rankedMovies(
+    DoubanRanking ranking, {
+    required int start,
+    required CancelToken cancelToken,
+  }) async {
+    if (start < 0 ||
+        start >= 250 ||
+        start % ranking.count != 0 ||
+        (ranking == DoubanRanking.weekly && start != 0)) {
+      throw const DoubanException('无效的榜单范围');
+    }
+    final data = await _request(
+      DoubanKind.movie,
+      '/subject_collection/${ranking.slug}/items',
+      {'start': start, 'count': ranking.count},
+      cancelToken,
+    );
+    final rows = data['subject_collection_items'];
+    if (rows is! List) throw const DoubanException('榜单未返回影片');
+    final result = <DoubanTitle>[];
+    for (final row in rows) {
+      if (row is! Map) throw const DoubanException('榜单条目不完整');
+      final item = _movieCard(row);
+      if (item == null) throw const DoubanException('榜单条目不完整');
+      result.add(item);
+    }
+    return result;
+  }
+
+  static DoubanTitle? _movieCard(Map row) {
+    final subtitle = row['card_subtitle']?.toString() ?? '';
+    final item = DoubanTitle.fromJson({
+      ...Map<String, dynamic>.from(row),
+      'card': row['card'] ?? 'subject',
+      'year': row['year'] ?? RegExp(r'^\d{4}\b').stringMatch(subtitle),
+      if (row['pic'] == null) 'pic': {'large': row['cover_url']},
+    }, DoubanKind.movie);
+    if (item == null) return null;
+    final poster = Uri.tryParse(item.poster);
+    if (item.poster.isNotEmpty &&
+        (poster == null || !poster.host.endsWith('.doubanio.com'))) {
+      return null;
+    }
+    return item;
+  }
+
+  /// Some chart rows only contain an ID and title. Fetch a missing cover
+  /// independently so the original row stays actionable during the request.
+  Future<DoubanTitle> chartMovie(DoubanTitle row, CancelToken token) async {
+    if (row.kind != DoubanKind.movie ||
+        row.poster.isNotEmpty ||
+        !RegExp(r'^[1-9]\d{1,11}$').hasMatch(row.id)) {
+      return row;
+    }
+    final cached = CinemaDoubanAccess.feedSubject(row.id)?.$2;
+    final card = cached == null ? null : _movieCard(cached);
+    if (card != null && card.id == row.id && card.poster.isNotEmpty) {
+      return card;
+    }
+    if (!CinemaDoubanAccess.canRequestSubject() || token.isCancelled) {
+      return row;
+    }
+    try {
+      final data = await _request(
+        DoubanKind.movie,
+        '/movie/${row.id}',
+        {},
+        token,
+      );
+      if (data['id']?.toString() != row.id) return row;
+      final result = _movieCard(data);
+      if (result == null || result.poster.isEmpty) return row;
+      return result;
+    } on Exception {
+      return row;
+    }
+  }
+
   Future<DoubanCharts> charts({required CancelToken cancelToken}) async {
     final doc = html.parse(await _web('/chart', cancelToken));
     final items = <String, DoubanTitle>{};
@@ -307,9 +386,17 @@ class DoubanRepository {
 
     final sections = [
       DoubanChartSection('豆瓣新片榜', read('.article tr.item')),
-      DoubanChartSection('一周口碑榜', read('#listCont2 li')),
+      DoubanChartSection(
+        '一周口碑榜',
+        read('#listCont2 li'),
+        collection: DoubanRanking.weekly,
+      ),
       DoubanChartSection('北美票房榜', read('#listCont1 li')),
-      DoubanChartSection('豆瓣电影TOP250', read('#douban-top250 dl')),
+      DoubanChartSection(
+        '豆瓣电影TOP250',
+        read('#douban-top250 dl'),
+        collection: DoubanRanking.top250,
+      ),
     ].where((section) => section.items.isNotEmpty).toList();
     if (sections.isEmpty) throw const DoubanException('豆瓣未返回排行榜，请稍后刷新');
     final genres = <String, String>{};
@@ -350,6 +437,11 @@ class DoubanRepository {
         if (DoubanTitle.fromJson({
               'id': row['id'],
               'title': row['title'],
+              'year': row['year'],
+              'release_date': row['release_date'],
+              'actors': row['actors'],
+              'original_title': row['original_title'],
+              'aka': row['aka'] ?? row['alias'],
               'type': 'movie',
               'card': 'subject',
               'pic': {'large': row['cover_url']},
@@ -401,6 +493,9 @@ class DoubanRepository {
             },
           );
       final status = response.statusCode ?? 0;
+      if (RegExp(r'^/movie/[1-9]\d{1,11}$').hasMatch(path)) {
+        CinemaDoubanAccess.noteResponse(status, response.data);
+      }
       if (status == 403 ||
           status == 401 ||
           status == 429 ||

@@ -45,6 +45,27 @@ ResponseBody jsonResponse(Object body, [int status = 200]) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('null result array needs explicit successful zero count', () async {
+    for (final entry in <(Map<String, Object?>, bool)>[
+      ({'code': 1, 'total': 0, 'pagecount': 0, 'list': null}, true),
+      ({'code': '1', 'total': '0', 'list': null}, true),
+      ({'code': 0, 'total': 0, 'list': null}, false),
+      ({'code': 1, 'total': 1, 'list': null}, false),
+      ({'code': 1, 'total': 0, 'pagecount': 3, 'list': null}, false),
+      ({'code': 1, 'total': 0}, false),
+      ({'code': 1, 'list': null}, false),
+    ]) {
+      final dio = Dio()..httpClientAdapter = FixtureAdapter((_) => jsonResponse(entry.$1));
+      final page = CinemaRepository(dio: dio).probeCatalogue(source, CancelToken());
+      if (entry.$2) {
+        expect((await page).items, isEmpty);
+      } else {
+        await expectLater(page, throwsA(isA<CinemaSourceException>()));
+      }
+      dio.close(force: true);
+    }
+  });
+
   test('plain and marked-up provider text retain the same cleanup', () {
     expect(cleanCinemaText('  流人\t第 1 季\r\n> 正片  '), '流人 第 1 季 > 正片');
     expect(

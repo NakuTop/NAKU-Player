@@ -7,6 +7,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:kazumi/services/network/proxy_aware_image_cache_manager.dart';
+import 'package:kazumi/services/platform/naku_device.dart';
+import '../cinema_tv_focus.dart';
 import '../cinema_theme.dart';
 import '../cinema_poster_lift.dart';
 import '../cinema_navigation_island.dart';
@@ -15,6 +17,8 @@ import 'douban_models.dart';
 import 'douban_repository.dart';
 import 'douban_image_headers.dart';
 import 'douban_themes.dart';
+
+part 'douban_tv_board.dart';
 
 class DoubanPage extends StatefulWidget {
   const DoubanPage({
@@ -161,6 +165,11 @@ class _DoubanPageState extends State<DoubanPage> {
   static const _boardLabels = ['选电影', '选剧集', '排行榜'];
   int get _boardIndex => _showCharts ? 2 : _kind.index;
   final _chartPosters = <String, Future<String>>{};
+  final _rankPages = <(DoubanRanking, int), Future<List<DoubanTitle>>>{};
+  int _topStart = 0;
+  final _movieCards = <String, Future<DoubanTitle>>{};
+  final _coverSlots = List.generate(2, (_) => Future<void>.value());
+  int _coverIndex = 0;
 
   VoidCallback? _swipeBoard(int direction) {
     final target = _boardIndex + direction;
@@ -174,6 +183,8 @@ class _DoubanPageState extends State<DoubanPage> {
     _genreToken?.cancel();
     _chartGenre = null;
     _chartPosters.clear();
+    _rankPages.clear();
+    _movieCards.clear();
     _genre = null;
     _charts = _repository.charts(cancelToken: _chartToken = CancelToken());
   }
@@ -535,7 +546,7 @@ class _DoubanPageState extends State<DoubanPage> {
         }
         state.loading = false;
       });
-      if (!state.themesInitialized) {
+      if (!NakuDevice.isTV && !state.themesInitialized) {
         state.themesInitialized = true;
         unawaited(_loadThemes(kind, rounds: 2));
       }
@@ -1027,7 +1038,10 @@ class _DoubanPageState extends State<DoubanPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Theme(
+  Widget build(BuildContext context) =>
+      NakuDevice.isTV ? _tvBoard(context) : _standardBoard(context);
+
+  Widget _standardBoard(BuildContext context) => Theme(
     data: CinemaTheme.of(context),
     child: Scaffold(
       key: const ValueKey('douban-board'),

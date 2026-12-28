@@ -6,7 +6,9 @@ import java.util.regex.Pattern;
 
 /** Output compatibility, independent of codec size support. Never re-label DV5 as HDR10. */
 public final class NakuTVColorPolicy {
-    private static final Pattern DV = Pattern.compile("(?:^|[, ])(?:dvhe|dvh1|dvav|dva1|dav1)\\.(\\d{2})\\.", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DV = Pattern.compile(
+            "(?:^|[,\\s])(?:dvhe|dvh1|dvav|dva1|dav1)(?:\\.(\\d{1,2}))?(?=[.,\\s]|$)",
+            Pattern.CASE_INSENSITIVE);
     public static final int SDR = 0, HDR10 = 1, HLG = 2, DOLBY_VISION = 3,
             BASE_LAYER = 4, UNSUPPORTED = -1;
     private NakuTVColorPolicy() {}
@@ -46,7 +48,10 @@ public final class NakuTVColorPolicy {
 
     public static int dolbyProfile(String codecs) {
         Matcher match = DV.matcher(codecs == null ? "" : codecs);
-        return match.find() ? Integer.parseInt(match.group(1)) : -1;
+        if (!match.find()) return -1;
+        // A Dolby sample entry without a usable profile must not be
+        // treated as ordinary HEVC by a non-DV decoder.
+        return match.group(1) == null ? 0 : Integer.parseInt(match.group(1));
     }
 
     public static boolean allowDecoder(String mime, boolean hardware, boolean softwareOnly,

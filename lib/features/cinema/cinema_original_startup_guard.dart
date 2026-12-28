@@ -30,6 +30,24 @@ class CinemaOriginalStartupGuard {
       (_lastProgress == null || _foregroundSeconds - _lastProgress! >= 3) &&
       (_trackAt == null || _foregroundSeconds - _trackAt! >= _trackGrace);
 
+  /// Only diagnose a byte bottleneck while the decoder is still requesting
+  /// data and received no new packet during the last observation window.
+  /// A single packet from the container header is not sustained input.
+  bool miniUnderfed({required bool pending, required double? neededMbps}) {
+    if (!pending ||
+        _inputWindow.length < 5 ||
+        _lastDecoderInput != null && _foregroundSeconds - _lastDecoderInput! < 8) {
+      return false;
+    }
+    final dt = _inputWindow.last.second - _inputWindow.first.second;
+    final bytes = _inputWindow.last.bytes - _inputWindow.first.bytes;
+    if (dt < 4 || bytes < 0) return false;
+    final floorMbps = neededMbps != null && neededMbps.isFinite && neededMbps > 0
+        ? (neededMbps * .25).clamp(.25, 4.0)
+        : .25;
+    return bytes * 8 < floorMbps * dt * 1e6;
+  }
+
   bool get hasRecentProgress =>
       _lastProgress != null &&
       _foregroundSeconds - _lastProgress! < _quietLimit;

@@ -252,6 +252,7 @@ void main() {
   late _Client http;
   late CinemaAndroidNAS nas;
   String? saved;
+  Completer<void>? blockRead;
   setUp(() {
     http = _Client();
     saved = null;
@@ -279,6 +280,7 @@ void main() {
               saved = a['value'];
               return null;
             case 'read':
+              await blockRead?.future;
               return saved;
             case 'delete':
               saved = null;
@@ -294,6 +296,24 @@ void main() {
             'password': 'pass',
           })
           as Map;
+  test('Mini account check is immediate under NAS queue pressure and closes at logout request', () async {
+    final ns = (await login())['namespace'] as String;
+    expect(nas.hasCastAccount(''), isFalse);
+    expect(nas.hasCastAccount('${ns}other'), isFalse);
+    final held = blockRead = Completer<void>();
+    final reading = nas.invoke('savedLogin');
+    await Future<void>.delayed(Duration.zero);
+    expect(nas.hasCastAccount(ns), isTrue);
+    final leaving = nas.invoke('logout');
+    expect(nas.hasCastAccount(ns), isFalse);
+    held.complete();
+    await reading;
+    await leaving;
+    blockRead = null;
+    expect(nas.hasCastAccount(ns), isFalse);
+    await login();
+    expect(nas.hasCastAccount(ns), isTrue);
+  });
   test(
     'Windows NAS client uses shared protocol and native secure bridge',
     () async {

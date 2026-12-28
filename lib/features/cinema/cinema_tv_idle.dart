@@ -15,6 +15,19 @@ class CinemaTVIdleController {
     _notWatchingSince = now;
   }
 
+  // Input may defer the deadline but can never bring it forward. One timer
+  // checks the previous deadline and sleeps again if the viewer used the D-pad.
+  Duration? remaining(Duration now) {
+    if (!_foreground || active || _wasWatching || _notWatchingSince == null) {
+      return null;
+    }
+    final since = _lastInput > _notWatchingSince!
+        ? _lastInput
+        : _notWatchingSince!;
+    final delay = timeout - (now - since);
+    return delay.isNegative ? Duration.zero : delay;
+  }
+
   bool poll(Duration now, {required bool watching, bool foreground = true}) {
     if (!foreground || !_foreground) {
       _foreground = foreground;
@@ -32,10 +45,7 @@ class CinemaTVIdleController {
       _wasWatching = false;
       _notWatchingSince = now;
     }
-    final since = _lastInput > _notWatchingSince!
-        ? _lastInput
-        : _notWatchingSince!;
-    if (active || now - since < timeout) return false;
+    if (remaining(now) != Duration.zero) return false;
     active = true;
     return true;
   }

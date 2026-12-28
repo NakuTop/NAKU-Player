@@ -295,7 +295,9 @@ class _InitPageState extends State<InitPage> {
   Future<void> _pluginInit() async {
     try {
       await pluginsController.init();
-      unawaited(_pluginUpdate());
+      // The TV shell has no anime rule manager. Keep the local invitation
+      // resolver, but avoid its unrelated update request and blocking toast.
+      if (!NakuDevice.isTV) unawaited(_pluginUpdate());
     } catch (error, stackTrace) {
       KazumiLogger().e(
         'Plugin: failed to initialize rules',

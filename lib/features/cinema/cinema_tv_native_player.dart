@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'cinema_public_stream.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -16,6 +17,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     implements Player, CinemaSubtitlePlaybackClock {
   CinemaTVNativePlayer({
     super.configuration = const PlayerConfiguration(),
+    double? miniDirectMbps,
     @visibleForTesting MethodChannel? channel,
     @visibleForTesting Stream<dynamic>? events,
   }) : id = _nextId++,
@@ -26,7 +28,11 @@ class CinemaTVNativePlayer extends PlatformPlayer
         if (!_disposed) errorController.add('Android TV 视频桥接连接中断');
       },
     );
-    _creation = _channel.invokeMethod<void>('create', {'id': id}).then((_) {
+    _creation = _channel.invokeMethod<void>('create', {
+      'id': id,
+      if (miniDirectMbps != null && miniDirectMbps.isFinite && miniDirectMbps > 0)
+        'miniDirectMbps': miniDirectMbps,
+    }).then((_) {
       if (!completer.isCompleted) completer.complete();
     });
   }
@@ -39,6 +45,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
   final diagnostics = CinemaTVDiagnostics();
   String? mediaMimeType;
   bool originalPlayback = false;
+  bool miniDirect = false;
+  bool measuredSlowMini = false;
 
   /// Set before open for a server HLS window. Public clocks stay on the
   /// original film timeline while Media3 sees time since the first segment.
@@ -47,7 +55,22 @@ class CinemaTVNativePlayer extends PlatformPlayer
   Duration _windowStart = Duration.zero;
   Duration? _filmLength;
   bool _miniWindow = false;
+  bool _indexedOriginal = false;
   Duration _windowEnd = Duration.zero;
+  Duration? _originalStart;
+
+  // duration is the entire film. Only a buffered range is safe to seek
+  // inside a growing playlist, whose old segments may have been evicted.
+  bool canSeekMiniLocally(Duration target) {
+    if (target < _windowStart) return false;
+    if (miniDirect && !_miniWindow && _indexedOriginal && originalPlayback &&
+        _firstFrame.isCompleted && target < state.duration) return true;
+    if (target == state.position) return true;
+    if (target < state.position) {
+      return !_miniWindow && state.position - target <= const Duration(seconds: 15);
+    }
+    return target + const Duration(milliseconds: 500) <= state.buffer;
+  }
 
   /// A growing playlist can be used for positioning, never for completion.
   Duration get seekableEnd => _miniWindow && _filmLength == null
@@ -145,6 +168,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   void _event(dynamic raw) {
     if (_disposed || _stopped || raw is! Map || raw['id'] != id) return;
     if (raw['mediaEpoch'] != null && raw['mediaEpoch'] != _mediaEpoch) return;
+    if (raw['indexedOriginal'] case final bool indexed) _indexedOriginal = indexed;
     if (raw['tvDiagnostics'] case final Map sample) diagnostics.sample(sample);
     if (raw['firstFrame'] == true && !_firstFrame.isCompleted) {
       _firstFrame.complete();
@@ -162,7 +186,20 @@ class CinemaTVNativePlayer extends PlatformPlayer
           : Duration(milliseconds: ms);
     }
 
-    final position = durationValue('positionMs', before.position);
+    var position = durationValue('positionMs', before.position);
+    final requested = _originalStart;
+    if (requested != null && raw['positionMs'] is num) {
+      // A placeholder at file start must not replace the resume point used
+      // for history and a subsequent index/decoder compatibility retry.
+      if (position == _windowStart ||
+          position + const Duration(seconds: 2) < requested) {
+        position = before.position;
+      } else if (_firstFrame.isCompleted) {
+        // A seek acknowledgement before rendering can still be followed
+        // by a failed index lookup and a reset to the beginning.
+        _originalStart = null;
+      }
+    }
     if (_miniWindow) {
       _windowEnd = durationValue('durationMs', _windowEnd);
       // A finished HLS playlist has an ENDLIST. Until then durationMs
@@ -208,7 +245,14 @@ class CinemaTVNativePlayer extends PlatformPlayer
           SubtitleTrack.auto(),
           SubtitleTrack.no(),
         ];
-        var selected = before.track.copyWith(audio: AudioTrack.auto());
+        // Media3 sends a *complete* snapshot. No selected text row means
+        // the old group was lost, even when its numeric id will be reused.
+        final old = before.track.subtitle;
+        final outside = old.data || old.uri || old.id == 'no';
+        var selected = before.track.copyWith(
+          audio: AudioTrack.auto(),
+          subtitle: outside ? old : SubtitleTrack.auto(),
+        );
         final unsupportedAudio = <String>{};
         for (final row in rows.whereType<Map>()) {
           final trackId = '${row['id']}';
@@ -242,9 +286,10 @@ class CinemaTVNativePlayer extends PlatformPlayer
                 selected = selected.copyWith(audio: track);
               }
             case 'subtitle':
-              final track = SubtitleTrack(trackId, label, language);
+              final track = SubtitleTrack(trackId, label, language,
+                  codec: row['codec']?.toString());
               subtitle.add(track);
-              if (row['selected'] == true && !before.track.subtitle.data) {
+              if (row['selected'] == true && !outside) {
                 selected = selected.copyWith(subtitle: track);
               }
           }
@@ -325,19 +370,29 @@ class CinemaTVNativePlayer extends PlatformPlayer
     if (_mediaEpoch > 0) _firstFrame = Completer<void>();
     _mediaEpoch++;
     _stopped = false;
+    _lastTrackRows = null;
+    _unsupportedAudioIds = const {};
+    _captionChange++;
     final index = queue.index.clamp(0, queue.medias.length - 1);
     final media = queue.medias[index];
     // Capture the mapping per media epoch, so preparing a retry cannot
     // reinterpret still-in-flight packets from the previous stream.
     _windowStart = miniOffset ?? Duration.zero;
     _miniWindow = miniOffset != null;
+    _indexedOriginal = false;
     _windowEnd = _windowStart;
     _filmLength = _miniWindow && (miniDuration ?? Duration.zero) > _windowStart
         ? miniDuration
         : null;
     final nativeStart = _nativeTime(media.start ?? Duration.zero);
+    _originalStart = originalPlayback && nativeStart > 0
+        ? _windowStart + Duration(milliseconds: nativeStart)
+        : null;
     state = state.copyWith(
       playlist: queue,
+      tracks: const Tracks(),
+      track: const Track(),
+      subtitle: const [],
       width: 0,
       height: 0,
       duration: _filmLength ?? Duration.zero,
@@ -363,13 +418,21 @@ class CinemaTVNativePlayer extends PlatformPlayer
     final url = media.uri.startsWith('/')
         ? Uri.file(media.uri).toString()
         : media.uri;
-    final uri = Uri.parse(url);
+    final handle = Uri.parse(url);
+    final stream = CinemaPublicStream.consumeAndroid(handle);
+    if (handle.host == '127.0.0.1' && handle.port == 0 && stream == null) {
+      throw const FormatException('播放信息已过期，请重试');
+    }
+    final uri = stream?.video.first.url ?? handle;
     await _call('open', {
+      if (stream != null) 'biliParts': stream.androidParts,
       'mediaEpoch': _mediaEpoch,
       'originalPlayback': originalPlayback &&
           uri.scheme == 'http' &&
           uri.host == '127.0.0.1',
-      'url': url,
+      if (miniDirect && !_miniWindow) 'indexedMini': true,
+      if (miniDirect && !_miniWindow && measuredSlowMini) 'measuredSlowMini': true,
+      'url': uri.toString(),
       'mimeType': mediaMimeType,
       'audioLanguage': preferredAudioLanguage,
       'proxy': cinemaTVNativeProxyArguments(uri, httpProxy),
@@ -400,8 +463,10 @@ class CinemaTVNativePlayer extends PlatformPlayer
       (time - _windowStart).inMilliseconds.clamp(0, 1 << 53);
 
   @override
-  Future<void> seek(Duration duration) =>
-      _call('seek', {'positionMs': _nativeTime(duration)});
+  Future<void> seek(Duration duration) {
+    _originalStart = null;
+    return _call('seek', {'positionMs': _nativeTime(duration)});
+  }
   @override
   Future<void> setVolume(double volume) async {
     final value = volume.clamp(0, 100).toDouble();
@@ -418,15 +483,18 @@ class CinemaTVNativePlayer extends PlatformPlayer
     await _call('rate', {'value': value});
   }
 
+  int _captionChange = 0;
+
   @override
   Future<void> setSubtitleTrack(SubtitleTrack track) async {
+    final change = ++_captionChange;
     // External text is drawn above the SurfaceView. Announce the new track
     // only after the native selector accepts it.
     await _call('track', {
       'type': 'subtitle',
       'track': track.data || track.uri ? 'no' : track.id,
     });
-    if (_disposed) return;
+    if (_disposed || change != _captionChange || _stopped) return;
     final selected = state.track.copyWith(subtitle: track);
     state = state.copyWith(track: selected);
     trackController.add(selected);

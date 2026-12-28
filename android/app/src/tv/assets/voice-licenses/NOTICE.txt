@@ -1,0 +1,7 @@
+NAKU TV · Chinese voice search
+Vosk Android 0.3.75 and vosk-model-small-cn-0.22 © Alpha Cephei Inc.
+https://github.com/alphacep/vosk-api
+https://alphacephei.com/vosk/models
+JNA 5.18.1 © Timothy Wall and contributors
+https://github.com/java-native-access/jna
+Distributed under the Apache License 2.0. See Apache-2.0.txt.

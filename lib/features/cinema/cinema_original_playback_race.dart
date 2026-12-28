@@ -4,7 +4,9 @@ import 'dart:collection';
 import 'package:dio/dio.dart' show CancelToken;
 import 'package:kazumi/services/platform/naku_device.dart';
 
+import 'cinema_cloud_origin.dart';
 import 'cinema_original_engine.dart';
+import 'cinema_original_stream_view.dart' show OriginalReadActivity;
 import 'cinema_original_match.dart';
 
 typedef PreparedOriginal = ({
@@ -66,6 +68,98 @@ bool preferOriginalStartup(
   return rate > currentRate;
 }
 
+/// A cloud reader can deliver a header and still be unable to feed one
+/// second of playback. mpv may stay paused with 1–2s of nominal runway.
+/// Count demand, contiguous bytes and actual movement, including after seeks.
+class CloudPlaybackWatch {
+  ({Duration at, Duration position, int bytes})? _base;
+  ({Duration at, int bytes})? _last;
+  bool _confirming = false;
+
+  void reset() {
+    _base = null;
+    _last = null;
+    _confirming = false;
+  }
+
+  bool stalled({
+    required Duration now,
+    required Duration position,
+    required bool waiting,
+    required OriginalReadActivity? read,
+    required double? requiredMbps,
+    required bool firstFrame,
+  }) {
+    if (!waiting ||
+        read == null ||
+        read.pending == 0 ||
+        requiredMbps == null ||
+        !requiredMbps.isFinite ||
+        requiredMbps <= 0) {
+      reset();
+      return false;
+    }
+    final base = _base, last = _last;
+    _last = (at: now, bytes: read.bytes);
+    if (base == null ||
+        last == null ||
+        now < last.at ||
+        now - last.at > const Duration(seconds: 5) ||
+        read.bytes < last.bytes ||
+        // A delayed request can start flowing just before the deadline.
+        (now > last.at &&
+            (read.bytes - last.bytes) * 8 >=
+                requiredMbps * (now - last.at).inMicroseconds * .75) ||
+        position < base.position ||
+        position - base.position >= const Duration(milliseconds: 250)) {
+      _base = (at: now, position: position, bytes: read.bytes);
+      _confirming = false;
+      return false;
+    }
+    final duration = now - base.at;
+    if (duration < Duration(seconds: firstFrame ? 8 : 12)) return false;
+    if ((read.bytes - base.bytes) * 8 <
+        requiredMbps * duration.inMicroseconds * .25) {
+      // A presentation event can be queued in the same turn as this tick.
+      if (!firstFrame && !_confirming) {
+        _confirming = true;
+        return false;
+      }
+      reset();
+      return true;
+    }
+    _confirming = false;
+    _base = (at: now, position: position, bytes: read.bytes);
+    return false;
+  }
+}
+
+/// A share may have several IDs. Skip duplicate *slow* routes only within
+/// this episode, never a fast mirror or an explicit retry.
+class CloudPlaybackMirrors {
+  final _dry = <CloudMedia>{};
+
+  void clear() => _dry.clear();
+
+  void remember(OriginalEdition edition) {
+    final file = edition.online?.cloud;
+    if (file?.head != null) _dry.add(file!);
+  }
+
+  Iterable<String> skipped(OriginalMatches? matches) sync* {
+    if (_dry.isEmpty || matches == null) return;
+    final now = DateTime.now();
+    for (final edition in matches.editions) {
+      final file = edition.online?.cloud;
+      if (file != null &&
+          file.limitedAt(now) &&
+          _dry.any(file.likelySamePayload)) {
+        yield edition.hash;
+      }
+    }
+  }
+}
+
 /// Keeps one alternate stream warm alongside the stream handed to the player.
 class OriginalPlaybackRace {
   OriginalPlaybackRace({
@@ -79,6 +173,8 @@ class OriginalPlaybackRace {
     Duration hedgeDelay = const Duration(seconds: 2),
     Duration comparisonWindow = Duration.zero,
     bool firstExclusive = false,
+    this.deferStandby = false,
+    this.fallbackWindow,
     void Function()? onBackupReady,
     void Function(OriginalSelection, Object)? onFailure,
   }) : _first = first,
@@ -107,6 +203,30 @@ class OriginalPlaybackRace {
   _prepare;
   final Duration _hedgeDelay, _comparisonWindow;
   final bool _firstExclusive;
+
+  /// Keep mirrors eligible, without competing with a decoder using the same
+  /// cloud account. A failed selection can take the next file immediately.
+  final bool deferStandby;
+
+  /// Only bound the wait for replacements once the primary has failed.
+  /// A healthy lease handed to the decoder never has a wait timer.
+  final Duration? fallbackWindow;
+  Timer? _fallback;
+  bool get closed => _closed;
+
+  void _waitForReplacement() {
+    final limit = fallbackWindow;
+    if (limit == null || _taker == null || _closed) return;
+    _fallback ??= Timer(limit, () {
+      if (_closed || _taker == null) return;
+      if (_ready.isNotEmpty) {
+        _advance(comparisonExpired: true);
+      } else {
+        close();
+      }
+    });
+  }
+
   final void Function()? _onBackupReady;
   final void Function(OriginalSelection, Object)? _onFailure;
 
@@ -118,6 +238,16 @@ class OriginalPlaybackRace {
   bool _started = false;
   bool _closed = false;
   bool _hasSelection = false;
+  bool _forecastOnly = false;
+
+  /// The decoder already owns a playing primary. Prepare exactly one
+  /// alternate, without opening a second decoder or preempting healthy video.
+  void prepareStandby() {
+    if (_started || _closed) return;
+    _started = _forecastOnly = true;
+    _start(_first);
+  }
+
   bool _allowsHedge = false;
   bool _reportedBackup = false;
   Object? _lastFailure;
@@ -147,11 +277,16 @@ class OriginalPlaybackRace {
   Future<PreparedOriginal?> take() {
     if (_closed) return Future.value();
     if (_taker != null) throw StateError('Original selection already pending');
+    if (_forecastOnly) {
+      _forecastOnly = false;
+      _allowsHedge = true;
+    }
     if (_hasSelection) {
       _hasSelection = false;
       _allowsHedge = true;
     }
     final request = _taker = Completer<PreparedOriginal?>();
+    if (_started) _waitForReplacement();
     if (!_started) {
       _started = true;
       if (!_firstExclusive) {
@@ -180,6 +315,7 @@ class OriginalPlaybackRace {
   void close() {
     if (_closed) return;
     _closed = true;
+    _fallback?.cancel();
     _hedge?.cancel();
     _miniHedge?.cancel();
     _comparison?.cancel();
@@ -230,7 +366,7 @@ class OriginalPlaybackRace {
   }
 
   void _advance({bool comparisonExpired = false}) {
-    if (_closed) return;
+    if (_closed || _forecastOnly) return;
     if (_ready.isNotEmpty && _taker != null) {
       // The manual first remains alone until success or failure. From then
       // on, each take can compare the pair already in flight. A prepared
@@ -245,6 +381,8 @@ class OriginalPlaybackRace {
         );
         return;
       }
+      _fallback?.cancel();
+      _fallback = null;
       _comparison?.cancel();
       _comparison = null;
       final request = _taker!;
@@ -265,6 +403,7 @@ class OriginalPlaybackRace {
       request.complete(choice);
       if (_firstExclusive) _allowsHedge = true;
     }
+    if (deferStandby && _hasSelection) return;
     if (_ready.isEmpty && _taker != null && _retry != null) {
       final retry = _retry!;
       _retry = null;
@@ -288,7 +427,7 @@ class OriginalPlaybackRace {
         _start(extra);
       }
     }
-    final limit = _allowsHedge ? 2 : 1;
+    final limit = _allowsHedge && !deferStandby ? 2 : 1;
     // After exhaustion, let the caller observe newly matched versions before
     // claiming them. The next take starts their preparation.
     while (!_closed &&
@@ -318,6 +457,8 @@ class OriginalPlaybackRace {
       _miniHedge ??= Timer(const Duration(seconds: 7), _tryMiniHedge);
     }
     if (_pending.isEmpty && _taker != null) {
+      _fallback?.cancel();
+      _fallback = null;
       final request = _taker!;
       _taker = null;
       request.complete(null);
@@ -351,6 +492,7 @@ class OriginalPlaybackRace {
       if (_firstExclusive && selection.edition.hash == _first.edition.hash) {
         _allowsHedge = true;
       }
+      if (selection.edition.hash == _first.edition.hash) _waitForReplacement();
       _onFailure?.call(selection, error);
       _advance();
       return;

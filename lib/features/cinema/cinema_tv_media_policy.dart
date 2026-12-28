@@ -176,7 +176,41 @@ class CinemaTVMediaEnvironment {
         result.height! <= size.height;
   }
 
+  bool get supportsDolbyVision {
+    final display = _snapshot['displayCapabilities'];
+    return display is Map && display['known'] == true && display['dolbyVision'] == true;
+  }
+
+  bool get preferServerDemux {
+    final display = _snapshot['displayCapabilities'];
+    return display is Map && display['legacyHuawei'] == true;
+  }
+
+  bool supportsPublicVideo(Map<String, dynamic> row) {
+    if (!available) return true;
+    final description = (row['codecs'] ?? '').toString().toLowerCase();
+    final kind = row['codecid'];
+    if (description.startsWith('dv') || row['id'] == 126) {
+      return supportsDolbyVision;
+    }
+    final codec = switch (description) {
+      String s when s.startsWith('av01') || kind == 13 => 'AV1',
+      String s when s.startsWith('hev') || s.startsWith('hvc') || kind == 12 => 'HEVC',
+      String s when s.startsWith('avc') || kind == 7 => 'AVC',
+      _ => '',
+    };
+    if (codec == 'AV1' && preferServerDemux) return false;
+    final caps = _snapshot['decoderCapabilities'];
+    if (codec.isEmpty || caps is! List || caps.isEmpty) return true;
+    final size = sizeFor(codec);
+    final w = int.tryParse('${row['width']}') ?? 0;
+    final h = int.tryParse('${row['height']}') ?? 0;
+    return size == null ? codec == 'AVC' && w <= 1920 && h <= 1088
+        : w <= size.width && h <= size.height;
+  }
+
   bool supportsOriginalVideo(CinemaVideoMetadata video) {
+    if (video.dvProfile == 5 && !supportsDolbyVision) return false;
     final codecs = _snapshot['decoderCapabilities'];
     if (!available ||
         codecs is! List ||

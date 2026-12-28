@@ -14,6 +14,7 @@ import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/cinema_startup_preferences.dart';
 import 'package:kazumi/features/cinema/douban/douban_models.dart';
 import 'package:kazumi/features/cinema/douban/douban_repository.dart';
+import 'empty_public_library.dart';
 
 const _sources = [
   CinemaSource(
@@ -236,6 +237,7 @@ void main() {
           child: child!,
         ),
         home: CinemaHomePage(
+          classicSources: EmptyPublicLibrary.new,
           store: store,
           repository: repository,
           ratingsRepository: _Ratings(),

@@ -1,14 +1,18 @@
 import 'dart:async';
+import 'dart:io' show Platform;
+import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:flutter/foundation.dart';
 import 'cinema_subtitle_auto_sync.dart';
 import 'package:media_kit/media_kit.dart';
 import 'cinema_external_subtitles.dart';
+import 'cinema_caption_translation.dart';
 import 'cinema_online_subtitles.dart';
 import 'cinema_season_subtitle_preferences.dart';
 import 'cinema_store.dart';
 import 'cinema_subtitle_sync_preferences.dart';
 import 'cinema_subtitle_timing.dart';
 import 'cinema_media_identity.dart';
+import 'cinema_macos_subtitles.dart';
 import 'cinema_tv_native_player.dart' show CinemaTVNativePlayer;
 import 'cinema_saved_subtitle.dart';
 import 'cinema_season_subtitle_prefetch.dart';
@@ -34,6 +38,8 @@ class CinemaSeasonSubtitleController {
     String imdbId = '',
     this.originalNames = const [],
     this.onMovieRuntime,
+    this.localChineseSubtitle,
+    this.miniTranslation,
     this.year = '',
     this.mediaRelease = '',
     this.canResume,
@@ -78,6 +84,12 @@ class CinemaSeasonSubtitleController {
   final String seriesIdentity, _initialImdbId, mediaRelease, year;
   final List<String> originalNames;
   final ValueChanged<Duration>? onMovieRuntime;
+  final Future<({String name, String text})?> Function()? localChineseSubtitle;
+  final Future<List<String>?> Function(List<String>)? miniTranslation;
+
+  CinemaSubtitlePlayback? get searchPlayback => cinemaMacSubtitles
+      ? (query: query, names: originalNames, release: mediaRelease)
+      : null;
   String? _resolvedImdbId;
   String get imdbId => _resolvedImdbId ?? _initialImdbId;
   Future<String>? _identity;
@@ -114,6 +126,99 @@ class CinemaSeasonSubtitleController {
   Future<void>? _attempt;
   Future<void> Function()? _resumeAfterSearch;
   final _tried = <String>{};
+  void Function(String)? _watchTracks;
+  String? _embeddedId;
+  bool _checkingTracks = false, _checkAgain = false;
+  Future<void>? _loading;
+
+  CinemaSeasonSubtitleProfile? _seasonProfile() {
+    if (query.type != 'series') return null;
+    final value = preferences.read(seriesIdentity, query.season);
+    // A previous automatic English fallback is not a language preference.
+    if (cinemaMacSubtitles &&
+        originalPlayback &&
+        value != null &&
+        !cinemaSubtitleLanguageMatches(value.language, 'zh') &&
+        (!value.manual || !value.appliesTo(query.episode))) {
+      return null;
+    }
+    return value;
+  }
+
+  // Track indices are valid only for one Media3 group. Keep the user's
+  // explicit choice only while this exact file is open, including re-seeks.
+  ({SubtitleTrack track, String? role})? _pinned;
+  String? _recovering;
+
+  void pinNativeSelection(SubtitleTrack track) {
+    final native = player;
+    if (native is! CinemaTVNativePlayer || !originalPlayback ||
+        track.data || track.uri || const {'auto', 'no'}.contains(track.id)) {
+      return;
+    }
+    _pinned = (track: track, role: native.trackRole('subtitle', track.id));
+  }
+
+  Future<void> _restorePinned(CinemaTVNativePlayer native) async {
+    final pin = _pinned;
+    if (pin == null || _closed || _recovering != null) return;
+    final previous = pin.track;
+    final selected = native.state.track.subtitle;
+    if (selected.data || selected.uri || selected.id == 'no') return;
+    final matching = native.state.tracks.subtitle.where((track) =>
+        !track.data && !track.uri && !const {'no', 'auto'}.contains(track.id) &&
+        native.supportsSubtitleTrack(track) &&
+        native.trackRole('subtitle', track.id) == pin.role &&
+        track.title == previous.title && track.language == previous.language &&
+        track.codec == previous.codec).toList();
+    final named = (previous.title ?? '').isNotEmpty ||
+        (previous.language ?? '').isNotEmpty;
+    final target = matching.where((t) => t.id == previous.id).firstOrNull ??
+        (named && matching.length == 1 ? matching.single : null);
+    if (target == null || selected.id == target.id) return;
+    _recovering = target.id;
+    try {
+      await native.setSubtitleTrack(target);
+    } catch (_) {
+      // Wait for the next Media3 group, never retry on each clock tick.
+    } finally {
+      _recovering = null;
+    }
+  }
+
+  // mpv may publish the video track before enumerating the subtitle tracks.
+  // Install the observer only after honoring off/manual selections.
+  Future<void> onEmbeddedTracksChanged() async {
+    if (_pinned != null && player is CinemaTVNativePlayer) {
+      await _restorePinned(player as CinemaTVNativePlayer);
+      return;
+    }
+    if (_watchTracks == null || _manual || _closed) return;
+    if (_checkingTracks) {
+      _checkAgain = true;
+      return;
+    }
+    _checkingTracks = true;
+    try {
+      do {
+        _checkAgain = false;
+        final notice = _watchTracks;
+        if (notice == null || _closed || _manual) return;
+        final revision = _revision;
+        final before = _embeddedId;
+        if (await _selectEmbeddedChinese(revision, notice) &&
+            _current(revision) &&
+            before != _embeddedId) {
+          // Invalidate a still-running OCR pass, sidecar read or web request.
+          _revision++;
+          _trackedFingerprint = null;
+          autoSync?.cancel();
+        }
+      } while (_checkAgain);
+    } finally {
+      _checkingTracks = false;
+    }
+  }
 
   Future<void> disable() async {
     automaticEnabled = false;
@@ -125,12 +230,17 @@ class CinemaSeasonSubtitleController {
   }
 
   Future<void> rememberNativeSelection(SubtitleTrack track) async {
+    if (track.id == 'auto' && originalPlayback && player is CinemaTVNativePlayer) {
+      await setAutomaticEnabled(true);
+      return;
+    }
     if (track.id == 'no') {
       await disable();
       return;
     }
     beginManualSelection();
     automaticEnabled = false;
+    pinNativeSelection(track);
     status.value = '已记住手动选择的片源字幕';
     await _saved.save(
       CinemaSavedSubtitle(
@@ -150,6 +260,8 @@ class CinemaSeasonSubtitleController {
     }
     _manual = false;
     _loaded = false;
+    _pinned = null;
+    _embeddedId = null;
     automaticEnabled = true;
     _client = null;
     _tried.clear();
@@ -195,6 +307,7 @@ class CinemaSeasonSubtitleController {
         fromEpisode: query.episode,
         queryTitle: query.title,
         imdbId: imdbId,
+        manual: session.origin == 'manual',
         row: {
           'verified': true,
           'subtitleFileName': session.title,
@@ -220,6 +333,10 @@ class CinemaSeasonSubtitleController {
   void beginManualSelection() {
     autoSync?.cancel();
     _manual = true;
+    _pinned = null;
+    _watchTracks = null;
+    _embeddedId = null;
+    _loading = null;
     _revision++;
     _inheritedTiming = null;
     _client?.close();
@@ -273,6 +390,7 @@ class CinemaSeasonSubtitleController {
       queryTitle: selected.title,
       imdbId: selection.imdbId,
       row: selection.row,
+      manual: true,
       timing: session.timing.value,
     );
     _trackedFingerprint = session.fingerprint;
@@ -297,7 +415,11 @@ class CinemaSeasonSubtitleController {
             profile: profile,
             episodes: seasonEpisodes,
             currentEpisode: query.episode,
-            clientFactory: prefetchClientFactory,
+            clientFactory: cinemaMacSubtitles && originalNames.isNotEmpty
+                ? () =>
+                      (prefetchClientFactory?.call() ?? CinemaOnlineSubtitles())
+                        ..useOriginalTitles(originalNames)
+                : prefetchClientFactory,
             retry: retry,
           )
           .catchError((Object _) {}),
@@ -331,13 +453,28 @@ class CinemaSeasonSubtitleController {
     }
   }
 
-  Future<void> load({void Function(String message)? onNotice}) async {
+  Future<void> load({void Function(String message)? onNotice}) {
+    final active = _loading;
+    if (active != null) return active;
+    late final Future<void> task;
+    task = _load(onNotice: onNotice).whenComplete(() {
+      if (identical(task, _loading)) _loading = null;
+    });
+    return _loading = task;
+  }
+
+  Future<void> _load({void Function(String message)? onNotice}) async {
     if (!_closed && onMovieRuntime != null && query.type == 'movie') {
       unawaited(_fetchRuntime());
     }
     if (_closed || _manual || _loaded) return;
     final revision = _revision;
     void notice(String message) {
+      if (!_closed && NakuDevice.isTV && originalPlayback) {
+        debugPrint('NAKU-TV captions active=$_loaded embedded=${_embeddedId != null} '
+            'companion=${localChineseSubtitle != null} translator=${miniTranslation != null} '
+            'tracks=${player.state.tracks.subtitle.length}');
+      }
       if (!_closed) status.value = message;
       onNotice?.call(message);
     }
@@ -345,9 +482,7 @@ class CinemaSeasonSubtitleController {
     await preferences.flush();
     await flushCinemaSubtitleTiming(preferences.store);
     if (!_current(revision)) return;
-    final cachedProfile = query.type == 'series'
-        ? preferences.read(seriesIdentity, query.season)
-        : null;
+    final cachedProfile = _seasonProfile();
     try {
       var saved = await _saved.read();
       if (saved != null &&
@@ -369,6 +504,12 @@ class CinemaSeasonSubtitleController {
         _loaded = true;
         return;
       }
+      // Older TV builds persisted "auto" as a fixed track and disabled
+      // Chinese discovery. Reinterpret only that sentinel, never "off".
+      if (saved?.nativeTrack == 'auto' && originalPlayback &&
+          player is CinemaTVNativePlayer) {
+        saved = null;
+      }
       if (saved?.nativeTrack != null) {
         final candidates = player.state.tracks.subtitle.where(
           (track) => !['no', 'auto'].contains(track.id),
@@ -376,8 +517,9 @@ class CinemaSeasonSubtitleController {
         final matches = candidates
             .where(
               (track) =>
-                  track.title == saved!.title &&
-                  track.language == saved.language,
+                  (track.title ?? '') == saved!.title &&
+                  (track.language ?? '') == saved.language &&
+                  (saved.title.isNotEmpty || saved.language.isNotEmpty),
             )
             .toList();
         final track = saved!.nativeTrack == 'auto'
@@ -394,6 +536,7 @@ class CinemaSeasonSubtitleController {
           if (!_current(revision)) return;
           _loaded = true;
           automaticEnabled = false;
+          pinNativeSelection(track);
           notice('已恢复手动选择的片源字幕');
           return;
         }
@@ -405,9 +548,9 @@ class CinemaSeasonSubtitleController {
       if (originalPlayback &&
           !manualFile &&
           (cachedProfile == null ||
-              cinemaSubtitleLanguageMatches(cachedProfile.language, 'zh')) &&
-          await _selectEmbeddedChinese(revision, notice)) {
-        return;
+              cinemaSubtitleLanguageMatches(cachedProfile.language, 'zh'))) {
+        if (cinemaMacSubtitles) _watchTracks = notice;
+        if (await _selectEmbeddedChinese(revision, notice)) return;
       }
       if (!_current(revision)) return;
       if (saved != null &&
@@ -464,6 +607,23 @@ class CinemaSeasonSubtitleController {
       notice('已保存字幕未能恢复，可手动搜索或导入');
     }
     if (!_current(revision)) return;
+    // OCR and the companion-file read are independent and used to cost
+    // up to two consecutive timeouts. Neither may delay the first frame.
+    Future<bool>? burned;
+    if (cinemaMacSubtitles && originalPlayback && cachedProfile == null) {
+      burned = cinemaHasBurnedChinese(
+        player,
+        isCurrent: () => _current(revision) && !_loaded,
+      );
+    }
+    if (cinemaMacSubtitles &&
+        originalPlayback &&
+        localChineseSubtitle != null &&
+        (cachedProfile == null ||
+            cinemaSubtitleLanguageMatches(cachedProfile.language, 'zh'))) {
+      await _loadLocalChinese(revision, notice);
+      if (_loaded || !_current(revision)) return;
+    }
     if (query.type == 'series' && cachedProfile != null) {
       prefetchSeason();
       notice('正在读取本季字幕缓存，未完成时优先下载本集…');
@@ -473,7 +633,12 @@ class CinemaSeasonSubtitleController {
         query.episode,
       );
       if (!_current(revision)) return;
-      if (cached != null) {
+      if (cached != null &&
+          (!originalPlayback ||
+              !cinemaMacSubtitles ||
+              cachedProfile.manual ||
+              await _hasChineseDialogue(cached.text))) {
+        if (!_current(revision)) return;
         _inheritedTiming = cached.timing;
         try {
           await _apply(
@@ -538,10 +703,11 @@ class CinemaSeasonSubtitleController {
       }
       if (cachedProfile == null) {
         notice('正在检查画面字幕…');
-        if (await cinemaHasBurnedChinese(
-          player,
-          isCurrent: () => _current(revision),
-        )) {
+        if (await (burned ??
+            cinemaHasBurnedChinese(
+              player,
+              isCurrent: () => _current(revision),
+            ))) {
           if (!_current(revision)) return;
           _loaded = true;
           notice('画面疑似已有中文字幕，已避免叠加；需要时可手动搜索');
@@ -552,9 +718,7 @@ class CinemaSeasonSubtitleController {
     if (!_current(revision)) return;
     await preferences.flush();
     if (!_current(revision)) return;
-    final profile = query.type == 'series'
-        ? preferences.read(seriesIdentity, query.season)
-        : null;
+    final profile = _seasonProfile();
     if (profile == null || !profile.appliesTo(query.episode)) {
       if (automateMissing) {
         await _loadMissing(revision, notice);
@@ -581,6 +745,7 @@ class CinemaSeasonSubtitleController {
 
     _resumeAfterSearch = resume;
     final client = _client ??= CinemaOnlineSubtitles();
+    if (cinemaMacSubtitles) client.useOriginalTitles(originalNames);
     Future<void> tryRows(List<Map<String, dynamic>> rows) {
       final previous = _attempt ?? Future<void>.value();
       late Future<void> pending;
@@ -642,14 +807,26 @@ class CinemaSeasonSubtitleController {
     int revision,
     void Function(String) notice,
   ) async {
+    final session = cinemaExternalSubtitleState(player);
     final chinese = player.state.tracks.subtitle.where((track) {
+      if (session.ownsTrack(track)) return false;
       if (track.uri || track.data || const {'no', 'auto'}.contains(track.id)) {
         return false;
       }
       final backend = player;
       if (backend is CinemaTVNativePlayer &&
-          !backend.supportsSubtitleTrack(track)) {
+          (!backend.supportsSubtitleTrack(track) ||
+              const {'forced', 'commentary'}.contains(
+                backend.trackRole('subtitle', track.id),
+              ))) {
         return false;
+      }
+      if (cinemaMacSubtitles) {
+        return cinemaMacChineseTrackRank(
+              track.language ?? '',
+              track.title ?? '',
+            ) >
+            0;
       }
       return cinemaSubtitleLanguageMatches(track.language ?? '', 'zh') ||
           RegExp(
@@ -657,23 +834,114 @@ class CinemaSeasonSubtitleController {
             caseSensitive: false,
           ).hasMatch(track.title ?? '');
     }).toList();
+    if (cinemaMacSubtitles) {
+      int rank(SubtitleTrack track) =>
+          cinemaMacChineseTrackRank(track.language ?? '', track.title ?? '');
+      chinese.sort((a, b) => rank(b).compareTo(rank(a)));
+    }
     final partial = RegExp(
       r'forced|signs(?: and songs)?|commentary|强制|強制|仅标识|僅標識|评论|評論',
       caseSensitive: false,
     );
-    final complete = chinese
-        .where((track) => !partial.hasMatch(track.title ?? ''))
-        .firstOrNull;
-    if (complete == null) return false;
-    try {
-      await player.setSubtitleTrack(complete);
-    } catch (_) {
-      return false;
+    if (chinese.isEmpty) return false;
+    final excluded = await _nonDialogueIds();
+    for (final track in chinese) {
+      if (!_current(revision)) return false;
+      if (excluded.contains(track.id) || partial.hasMatch(track.title ?? '')) {
+        continue;
+      }
+      if (_embeddedId == track.id &&
+          (player is! CinemaTVNativePlayer || player.state.track.subtitle.id == track.id)) {
+        return true;
+      }
+      try {
+        await player.setSubtitleTrack(track);
+        if (!_current(revision)) return false;
+        final backend = player.platform;
+        if (cinemaMacSubtitles &&
+            backend is NativePlayer &&
+            await backend.getProperty('sid') != track.id) {
+          continue;
+        }
+      } catch (_) {
+        continue;
+      }
+      if (!_current(revision)) return false;
+      _embeddedId = track.id;
+      _loaded = true;
+      notice('已选用片源内置中文字幕');
+      return true;
     }
-    if (!_current(revision)) return false;
-    _loaded = true;
-    notice('已选用片源内置中文字幕');
-    return true;
+    return false;
+  }
+
+  // media_kit does not expose the Matroska forced-disposition flag. Read
+  // mpv's track metadata, including its external flag on re-enumeration.
+  Future<Set<String>> _nonDialogueIds() async {
+    final backend = player.platform;
+    final excluded = <String>{};
+    if (!cinemaMacSubtitles || backend is! NativePlayer) return excluded;
+    try {
+      final count =
+          int.tryParse(await backend.getProperty('track-list/count')) ?? 0;
+      for (var i = 0; i < count && i < 128 && !_closed && !_manual; i++) {
+        final key = 'track-list/$i';
+        if (await backend.getProperty('$key/type') != 'sub') continue;
+        if (await backend.getProperty('$key/forced') == 'yes' ||
+            await backend.getProperty('$key/external') == 'yes') {
+          excluded.add(await backend.getProperty('$key/id'));
+        }
+      }
+    } catch (_) {
+      // During track replacement, the next list event supplies fresh metadata.
+    }
+    return excluded;
+  }
+
+  Future<void> _loadLocalChinese(
+    int revision,
+    void Function(String) notice,
+  ) async {
+    try {
+      final file = await localChineseSubtitle!().timeout(
+        const Duration(seconds: 8),
+      );
+      if (!_current(revision) || file == null) return;
+      final name = file.name.split(RegExp(r'[/\\]')).last;
+      if (query.type == 'series'
+          ? !cinemaSubtitleEpisodeMatches(name, query.season, query.episode)
+          : cinemaExplicitSubtitleEpisode(name)) {
+        return;
+      }
+      if (!await compute(cinemaVerifiedChineseDialogue, file.text) ||
+          !_current(revision)) {
+        return;
+      }
+      // Track metadata may arrive while the matching sidecar is being read.
+      if (await _selectEmbeddedChinese(revision, notice) ||
+          !_current(revision)) {
+        return;
+      }
+      final session = cinemaExternalSubtitleState(player);
+      if (session.active.value) return;
+      await _apply(
+        player,
+        file.text,
+        title: name,
+        language: 'zh',
+        isCurrent: () => _current(revision),
+      );
+      if (!_current(revision)) return;
+      session.origin = 'automatic';
+      session.sourceLabel.value = '同目录中文字幕';
+      _loaded = true;
+      notice('已加载同目录中文字幕');
+      _alignFresh();
+      // Do not seed public searches with a private sidecar filename.
+      await _rememberFile(inheritToSeason: false, seasonPrefetch: false);
+    } catch (_) {
+      // An absent, malformed or unavailable file should not stop the search.
+    }
   }
 
   Future<void> _loadMissing(int revision, void Function(String) notice) async {
@@ -684,11 +952,13 @@ class CinemaSeasonSubtitleController {
     final client = _client ??= CinemaOnlineSubtitles();
     notice(originalPlayback ? '正在匹配中文字幕' : '未检测到字幕，正在搜索中文优先字幕…');
     try {
-      if (originalPlayback && originalNames.isNotEmpty) {
+      if ((originalPlayback || cinemaMacSubtitles) &&
+          originalNames.isNotEmpty) {
         client.useOriginalTitles(originalNames);
         await _originalIdentity();
         if (!_current(revision)) return;
       }
+      var failedToAttach = false;
       final attempted = <(Object?, Object?)>{};
       Future<void> applyCandidates(
         List<Map<String, dynamic>> candidates,
@@ -721,6 +991,7 @@ class CinemaSeasonSubtitleController {
             if (!_current(revision)) return;
             final session = cinemaExternalSubtitleState(player);
             if (session.active.value) return;
+            failedToAttach = true;
             await _apply(
               player,
               text,
@@ -771,6 +1042,14 @@ class CinemaSeasonSubtitleController {
         }
       }
 
+      // The Media3 backend never hosts Apple's translation channel. On an
+      // older Mini, skip the native lookup and go straight to Chinese files.
+      final useTranslation = originalPlayback &&
+          (miniTranslation != null ||
+              (Platform.isMacOS && !NakuDevice.isTV &&
+                  await CinemaCaptionTranslation.available()));
+      if (!_current(revision)) return;
+      List<Map<String, dynamic>> fallback = const [];
       var pending = Future<void>.value();
       void enqueue(List<Map<String, dynamic>> rows) {
         if (!_current(revision) || _loaded || rows.isEmpty) return;
@@ -785,31 +1064,100 @@ class CinemaSeasonSubtitleController {
           year: year,
           season: query.season,
           episode: query.episode,
-          language: originalPlayback ? 'zh' : 'zh-eng',
+          language: originalPlayback && !useTranslation ? 'zh' : 'zh-eng',
           mediaRelease: mediaRelease,
           onVerified: originalPlayback ? enqueue : null,
         );
+        if (useTranslation) fallback = result.rows;
         enqueue(result.rows);
       } finally {
         await pending;
       }
-      if (_loaded) return;
+      if (_loaded || !_current(revision)) return;
+      if (fallback.isNotEmpty) {
+        final english = chooseCinemaAutomaticSubtitles(
+          fallback
+              .where(
+                (row) =>
+                    cinemaSubtitleLanguageMatches('${row['lang']}', 'eng') &&
+                    !cinemaSubtitleLanguageMatches('${row['lang']}', 'zh'),
+              )
+              .toList(),
+          query: query,
+          mediaRelease: mediaRelease,
+          workNames: originalNames,
+        );
+        final session = cinemaExternalSubtitleState(player);
+        bool current() =>
+            _current(revision) && !_loaded && !session.active.value;
+        for (final row in english.take(2)) {
+          if (!current()) return;
+          String source;
+          try {
+            source = await client.download(
+              '${row['url']}',
+              archiveEntry: row['archiveEntry'] as String?,
+            );
+          } catch (_) {
+            continue;
+          }
+          if (!current()) return;
+          final translator = miniTranslation == null ? '本机翻译' : '影音服务器翻译';
+          notice('正在用${translator}中文字幕');
+          final text = await CinemaCaptionTranslation.chineseSrt(
+            source,
+            pairedBatch: miniTranslation,
+            current: current,
+            progress: (percent) {
+              if (current()) status.value = '${translator}中文字幕 · $percent%';
+            },
+          );
+          if (!current()) return;
+          if (text == null || !await _hasChineseDialogue(text)) break;
+          if (!current()) return;
+          try {
+            await _apply(
+              player,
+              text,
+              title: '简体中文 · $translator.srt',
+              language: 'zh',
+              isCurrent: () => _current(revision),
+            );
+          } catch (_) {
+            failedToAttach = true;
+            break;
+          }
+          if (!_current(revision)) return;
+          session.origin = 'automatic';
+          session.sourceLabel.value = '$translator · ${row['provider'] ?? '英文字幕'}';
+          _loaded = true;
+          await _rememberFile(inheritToSeason: false, seasonPrefetch: false);
+          if (!_current(revision)) return;
+          notice('已加载中文字幕 · $translator');
+          if (session.delay == 0 && session.timing.value.scale == 1) {
+            unawaited(autoSync?.run() ?? Future<void>.value());
+          }
+          return;
+        }
+      }
       if (_current(revision)) {
-        notice(originalPlayback ? '暂无匹配的中文字幕' : '暂无可用的匹配字幕，可手动搜索或导入');
+        notice(
+          failedToAttach
+              ? '字幕已匹配，加载失败，可在「在线字幕」中重试'
+              : originalPlayback
+              ? '暂无匹配的中文字幕'
+              : '暂无可用的匹配字幕，可手动搜索或导入',
+        );
       }
     } catch (_) {
       if (_current(revision) && !_loaded) notice('自动字幕连接失败，可手动搜索重试');
     }
   }
 
-  static final _han = RegExp(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]');
-  static bool _containsChineseCue(String text) =>
-      _han.hasMatch(text) &&
-      cinemaSubtitleCues(text).any((cue) => _han.hasMatch(cue.text));
   static Future<bool> _hasChineseDialogue(String text) async =>
       text.length > 32768
-      ? compute(_containsChineseCue, text)
-      : _containsChineseCue(text);
+      ? compute(cinemaVerifiedChineseDialogue, text)
+      : cinemaVerifiedChineseDialogue(text);
 
   Future<void> _loadRows(
     List<Map<String, dynamic>> rows,
@@ -913,6 +1261,7 @@ class CinemaSeasonSubtitleController {
   void close() {
     if (_closed) return;
     _closed = true;
+    _watchTracks = null;
     autoSync?.cancel();
     _revision++;
     _client?.close();

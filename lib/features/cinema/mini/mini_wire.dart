@@ -27,6 +27,11 @@ HttpClient miniHttp() => HttpClient()
   ..connectionTimeout = const Duration(seconds: 3)
   ..idleTimeout = const Duration(seconds: 12);
 
+class MiniReplyError extends HttpException {
+  const MiniReplyError(this.status) : super('设备暂时无法连接');
+  final int status;
+}
+
 /// Derive a separate key from the NAS ticket. No account name or ticket in NSD.
 class MiniAuth {
   MiniAuth(this.id, this.namespace, String secret) {
@@ -104,7 +109,13 @@ class MiniAuth {
     req.headers.set('X-Naku-TV', id);
     req.write(seal(path, {...message, 'nonce': nonce}));
     final res = await req.close();
-    if (res.statusCode != 200) throw const HttpException('设备暂时无法连接');
+    if (res.statusCode != 200) {
+      // Drain a small error so a refused lease cannot block later probes on
+      // this HTTP client. Never follow redirects or use the body as a reply.
+      try { await miniText(res).timeout(const Duration(milliseconds: 250)); }
+      catch (_) {}
+      throw MiniReplyError(res.statusCode);
+    }
     final reply = read('$path/ack', await miniText(res));
     if (reply['nonce'] != nonce) throw const FormatException();
     return reply;
@@ -126,14 +137,16 @@ Future<String> miniText(Stream<List<int>> stream) async {
   return ascii.decode(bytes.takeBytes());
 }
 
-MiniMap miniSelection(OriginalSelection selection) {
-  final w = selection.matches.work, e = selection.edition;
+MiniMap miniWork(OriginalWork w) {
   return {
     'names': w.names
         .where((n) => n.isNotEmpty && n.length <= 256)
         .take(16)
         .toList(),
     'years': w.years.toList(),
+    if (w.actors.isNotEmpty && w.actors.length <= 512 &&
+        !w.actors.contains('://') && !RegExp(r'[\x00-\x1f]').hasMatch(w.actors))
+      'actors': w.actors,
     'season': w.season,
     'episode': w.episode,
     'count': w.episodeCount,
@@ -149,6 +162,13 @@ MiniMap miniSelection(OriginalSelection selection) {
           ],
     'imdb': w.imdbId,
     'douban': w.doubanId,
+  };
+}
+
+MiniMap miniSelection(OriginalSelection selection) {
+  final e = selection.edition;
+  return {
+    ...miniWork(selection.matches.work),
     if (e.transport == OriginalTransport.archive)
       'archiveId': e.online!.uri.pathSegments[1],
     'hash': e.hash,
@@ -161,13 +181,16 @@ MiniMap miniSelection(OriginalSelection selection) {
 
 /// Only identity fields cross the wire. The TV cannot supply an endpoint,
 /// path, arbitrary tracker or ffmpeg arguments.
-OriginalSelection miniReadSelection(MiniMap v) {
+OriginalWork miniReadWork(MiniMap v) {
   final names = (v['names'] as List).cast<String>(),
       years = (v['years'] as List).cast<String>();
   if (names.isEmpty ||
       names.length > 16 ||
       names.any((n) => n.trim().isEmpty || n.length > 256) ||
       years.length > 24 ||
+      v['actors'] != null && (v['actors'] is! String ||
+          (v['actors'] as String).length > 512 ||
+          RegExp(r'://|[\x00-\x1f]').hasMatch(v['actors'])) ||
       years.any((s) => !RegExp(r'^[0-9]{4}$').hasMatch(s)) ||
       v['show'] != null && (v['show'] as String).length > 512) {
     throw const FormatException();
@@ -184,9 +207,10 @@ OriginalSelection miniReadSelection(MiniMap v) {
           jsonEncode(v['broadcast'])) {
     throw const FormatException();
   }
-  final work = OriginalWork(
+  return OriginalWork(
     names: names,
     years: years.toSet(),
+    actors: v['actors'] ?? '',
     season: v['season'],
     episode: v['episode'],
     episodeCount: v['count'],
@@ -194,6 +218,10 @@ OriginalSelection miniReadSelection(MiniMap v) {
     imdbId: v['imdb'],
     doubanId: v['douban'],
   );
+}
+
+OriginalSelection miniReadSelection(MiniMap v) {
+  final work = miniReadWork(v);
   final id = v['archiveId'];
   if (id != null) {
     final hash = v['hash'], size = v['size'];
@@ -248,6 +276,8 @@ Future<void> miniPipe(
   HttpRequest request,
   HttpClientRequest upstream, {
   void Function(int)? onBytes,
+  Future<HttpClientRequest> Function()? reopen,
+  Duration idle = const Duration(seconds: 24),
 }) async {
   upstream.followRedirects = false;
   final range = miniRange(request);
@@ -256,10 +286,11 @@ Future<void> miniPipe(
   // A seek can supersede the old range before it has received headers.
   // Abort only that request, never the client's other concurrent ranges.
   // Once headers arrive, addStream forwards socket pause and cancel itself.
-  const idle = Duration(seconds: 24);
-  var awaitingHeaders = true;
+  HttpClientRequest? pending;
+  var closed = false;
   void abortPending() {
-    if (awaitingHeaders) upstream.abort();
+    closed = true;
+    pending?.abort();
   }
 
   unawaited(
@@ -268,19 +299,35 @@ Future<void> miniPipe(
       onError: (Object _, StackTrace _) => abortPending(),
     ),
   );
-  final HttpClientResponse result;
-  try {
-    result = await upstream.close().timeout(
-      idle,
-      onTimeout: () {
-        final error = TimeoutException('影音服务器响应超时', idle);
-        upstream.abort(error);
-        throw error;
-      },
-    );
-  } finally {
-    awaitingHeaders = false;
+  Future<HttpClientResponse> send(HttpClientRequest next) async {
+    if (closed) {
+      next.abort();
+      throw const HttpException('播放器已断开');
+    }
+    pending = next;
+    try {
+      return await next.close().timeout(
+        idle,
+        onTimeout: () {
+          final error = TimeoutException('影音服务器响应超时', idle);
+          next.abort(error);
+          throw error;
+        },
+      );
+    } finally {
+      pending = null;
+    }
   }
+
+  final uri = upstream.uri;
+  final resumable =
+      reopen != null &&
+      request.method == 'GET' &&
+      upstream.method == 'GET' &&
+      uri.scheme == 'http' &&
+      uri.host == '127.0.0.1' &&
+      uri.hasPort;
+  final result = await send(upstream);
   target.statusCode = result.statusCode;
   for (final header in [
     'content-type',
@@ -291,24 +338,201 @@ Future<void> miniPipe(
     final value = result.headers.value(header);
     if (value != null) target.headers.set(header, value);
   }
+  if (result.statusCode == 429 || result.statusCode == 503) {
+    // The cloud reader sends a bounded delay, never forward arbitrary
+    // provider metadata, signed links or cookie headers to the television.
+    final seconds = int.tryParse(
+      result.headers.value(HttpHeaders.retryAfterHeader) ?? '',
+    );
+    if (seconds != null && seconds > 0 && seconds <= 86400) {
+      target.headers.set(HttpHeaders.retryAfterHeader, seconds);
+    }
+  }
   target.headers.set('Cache-Control', 'no-store');
-  final body = result.timeout(idle);
-  await target.addStream(
-    onBytes == null
-        ? body
-        : body.map((data) {
-            onBytes(data.length);
-            return data;
-          }),
-  );
+  final span = resumable ? _mediaSpan(result, range) : null;
+  if (span == null || reopen == null) {
+    await target.addStream(_mediaBody(result, idle, onBytes));
+    return;
+  }
+
+  // Recovery is confined to this lease's immutable local object. Never retry
+  // the TV's signed request, forward a credential or follow a redirect.
+  Stream<List<int>> body() async* {
+    var source = result;
+    var offset = span.start;
+    final tag = result.headers.value('etag');
+    for (var attempt = 0; ; attempt++) {
+      final before = offset;
+      try {
+        await for (final part in _mediaBody(source, idle, null)) {
+          if (closed) return;
+          if (offset + part.length > span.end) throw const _MiniReadFailure();
+          offset += part.length;
+          onBytes?.call(part.length);
+          yield part;
+        }
+      } on IOException {
+        // A truncated fixed-length response can arrive as an IO error or EOF.
+      } on TimeoutException {
+        // The same idle deadline applies independently to each resumed body.
+      }
+      if (closed || offset == span.end) return;
+      if (attempt >= 2 || offset == before) throw const _MiniReadFailure();
+      final next = await reopen();
+      if (next.method != 'GET' || next.uri != uri || closed) {
+        next.abort();
+        throw const _MiniReadFailure();
+      }
+      next.followRedirects = false;
+      final remaining = 'bytes=$offset-${span.end - 1}';
+      next.headers.set('Range', remaining);
+      source = await send(next);
+      if (source.statusCode != HttpStatus.partialContent ||
+          _mediaSpan(source, remaining) !=
+              (start: offset, end: span.end, total: span.total) ||
+          (tag != null && source.headers.value('etag') != tag)) {
+        await source.listen((_) {}).cancel();
+        throw const _MiniReadFailure();
+      }
+    }
+  }
+
+  // addStream commits the response even when its very first event is an
+  // error. Hold back headers until one valid byte arrives, so an empty read
+  // can still be reported as 502 instead of an unexplained socket reset.
+  final packets = StreamIterator(body());
+  Stream<List<int>> rest() async* {
+    while (await packets.moveNext()) {
+      yield packets.current;
+    }
+  }
+
+  try {
+    if (!await packets.moveNext()) return;
+    target.add(packets.current);
+    await target.addStream(rest());
+  } finally {
+    await packets.cancel();
+  }
+}
+
+class _MiniReadFailure implements Exception {
+  const _MiniReadFailure();
+}
+
+// end is exclusive. The original request and the response must agree on
+// the complete object size and the precise interval, including suffix reads.
+({int start, int end, int total})? _mediaSpan(
+  HttpClientResponse response,
+  String range,
+) {
+  final size = response.contentLength;
+  if (size <= 0 ||
+      (response.headers.value('content-encoding') ?? 'identity') != 'identity') {
+    return null;
+  }
+  final content = response.headers.value('content-range');
+  if (range.isEmpty &&
+      response.statusCode == HttpStatus.ok &&
+      content == null) {
+    return (start: 0, end: size, total: size);
+  }
+  if (range.isEmpty || response.statusCode != HttpStatus.partialContent) {
+    return null;
+  }
+  final match = RegExp(
+    r'^bytes (\d{1,17})-(\d{1,17})/(\d{1,17})$',
+  ).firstMatch(content ?? '');
+  if (match == null) return null;
+  final total = int.parse(match[3]!);
+  final parts = range.substring(6).split('-');
+  final start = parts.first.isEmpty
+      ? max(0, total - int.parse(parts.last))
+      : int.parse(parts.first);
+  final end = parts.first.isEmpty || parts.last.isEmpty
+      ? total
+      : min(total, int.parse(parts.last) + 1);
+  if (end - start != size ||
+      int.parse(match[1]!) != start ||
+      int.parse(match[2]!) != end - 1) {
+    return null;
+  }
+  return (start: start, end: end, total: total);
+}
+
+// A long 4K stream passes through this relay twice. Stream.timeout allocates
+// a new timer for every packet and every socket resume. Keep one deadline per
+// response instead. Pauses are downstream backpressure, not upstream stalls.
+Stream<List<int>> _mediaBody(
+  HttpClientResponse result,
+  Duration idle,
+  void Function(int)? onBytes,
+) {
+  final out = StreamController<List<int>>(sync: true);
+  final watch = Stopwatch();
+  late final StreamSubscription<List<int>> reader;
+  Timer? deadline;
+  void check() {
+    deadline = null;
+    if (out.isPaused || !out.hasListener || out.isClosed) return;
+    final remaining = idle - watch.elapsed;
+    if (remaining > Duration.zero) {
+      deadline = Timer(remaining, check);
+      return;
+    }
+    out.addError(TimeoutException('影音服务器读取超时', idle));
+    unawaited(out.close());
+  }
+
+  out.onListen = () {
+    watch.start();
+    deadline = Timer(idle, check);
+    reader = result.listen(
+      (bytes) {
+        watch.reset();
+        onBytes?.call(bytes.length);
+        out.add(bytes);
+      },
+      onError: out.addError,
+      onDone: () {
+        deadline?.cancel();
+        unawaited(out.close());
+      },
+      cancelOnError: true,
+    );
+  };
+  out.onPause = () => reader.pause();
+  out.onResume = () {
+    watch.reset();
+    deadline ??= Timer(idle, check);
+    reader.resume();
+  };
+  out.onCancel = () {
+    deadline?.cancel();
+    return reader.cancel();
+  };
+  return out.stream;
 }
 
 Future<void> miniServe(HttpRequest request, Future<void> Function() f) async {
   try {
     await f();
-  } catch (_) {
+  } catch (error) {
     try {
-      request.response.statusCode = 403;
+      // Authentication rejects invalid proofs with FormatException. A dead
+      // media socket on either relay is a gateway failure, never a bad proof.
+      final transport =
+          error is _MiniReadFailure ||
+          ((request.method == 'GET' || request.method == 'HEAD') &&
+              (error is IOException || error is TimeoutException));
+      final output = request.response;
+      output.statusCode = transport
+          ? HttpStatus.badGateway
+          : HttpStatus.forbidden;
+      if (transport) {
+        output.headers.removeAll(HttpHeaders.contentRangeHeader);
+        output.contentLength = 0;
+      }
     } catch (_) {
       try {
         (await request.response.detachSocket(writeHeaders: false)).destroy();

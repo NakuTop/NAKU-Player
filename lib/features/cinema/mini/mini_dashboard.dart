@@ -5,6 +5,11 @@ import 'package:flutter/cupertino.dart' show CupertinoActivityIndicator;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
+import 'package:kazumi/services/network/macos_system_proxy.dart';
+
+import '../cinema_cloud_quark.dart';
+import 'mini_quark_login.dart';
+import 'mini_quark_settings.dart';
 
 import '../cinema_nas_page.dart' show CinemaNASClient, CinemaNASQRDialog;
 import 'mini_host.dart';
@@ -12,7 +17,9 @@ import 'mini_host.dart';
 /// The dashboard owns its host for the lifetime of the server process. It
 /// deliberately does not bind the player's library, sync or playback state.
 class MiniDashboard extends StatefulWidget {
-  const MiniDashboard({super.key, this.client, this.host});
+  const MiniDashboard({super.key, this.client, this.host, this.quark});
+
+  final MiniQuarkSettings? quark;
 
   final CinemaNASClient? client;
   final MiniHostController? host;
@@ -34,13 +41,20 @@ class _MiniDashboardState extends State<MiniDashboard> {
   String? _error;
   bool _busy = false, _restoring = true, _retry = false, _closed = false;
   bool _checking = false, _keepAwake = false;
+  bool _editingCloud = false;
+  bool? _verified;
+  int _accountEpoch = 0;
+  MaterialPageRoute<bool>? _loginPage;
 
   @override
   void initState() {
     super.initState();
     _host.addListener(_refreshPower);
     _lifecycle = AppLifecycleListener(
-      onResume: _checkSession,
+      onResume: () {
+        unawaited(_checkSession());
+        if (widget.quark != null) unawaited(MacOSSystemProxy.initialize());
+      },
       onExitRequested: () async {
         _closed = true;
         _watch.cancel();
@@ -164,7 +178,77 @@ class _MiniDashboardState extends State<MiniDashboard> {
     _username.text = session['username']?.toString() ?? '';
     _name = session['name']?.toString() ?? 'NAS';
     _address.text = session['address']?.toString() ?? _address.text;
+    final epoch = ++_accountEpoch;
+    final cloud = widget.quark;
+    await cloud?.activate(id);
+    if (_closed || epoch != _accountEpoch) return;
+    // The membership request runs in parallel with pairing, never on its path.
+    if (cloud != null && cloud.linked) unawaited(_verifyLogin(cloud, epoch));
     await _start();
+  }
+
+  Future<void> _verifyLogin(MiniQuarkSettings cloud, int epoch) async {
+    var ok = false;
+    try {
+      ok = await cloud.verify();
+    } catch (_) {
+      // A transient network failure does not revoke the local opt-in.
+    }
+    if (!_closed &&
+        epoch == _accountEpoch &&
+        cloud.linked &&
+        _verified == null) {
+      setState(() => _verified = ok);
+    }
+  }
+
+  Future<void> _changeCloud({bool? link, int? limit}) async {
+    final cloud = widget.quark;
+    if (cloud == null || _busy || _editingCloud || _closed) return;
+    final current = _identity;
+    final epoch = _accountEpoch;
+    bool active() => !_closed && epoch == _accountEpoch && current == _identity;
+    setState(() {
+      _editingCloud = true;
+      _error = null;
+    });
+    try {
+      if (link == true) {
+        if (!await _stillSignedIn(current)) {
+          if (active()) await _run(_lostSession);
+          return;
+        }
+        if (!active() ||
+            !await cloud.prepareLogin(current) ||
+            !active() ||
+            !mounted) {
+          return;
+        }
+        final page = MaterialPageRoute<bool>(
+          builder: (_) => MiniQuarkLogin(verify: cloud.verify),
+        );
+        _loginPage = page;
+        final ok = await Navigator.of(context).push(page);
+        _loginPage = null;
+        if (ok != true || !active()) return;
+      }
+      final valid = await _stillSignedIn(current);
+      if (!active()) return;
+      if (!valid) {
+        await _run(_lostSession);
+        return;
+      }
+      if (!await cloud.update(current, enabled: link, limitGB: limit) ||
+          !active()) {
+        return;
+      }
+      if (link != null) _verified = link;
+      _host.refreshCloudAccess(revoke: link != null);
+    } catch (_) {
+      if (active()) _error = '夸克设置未保存，请重试。';
+    } finally {
+      if (active()) setState(() => _editingCloud = false);
+    }
   }
 
   Future<bool> _stillSignedIn(String expected) async {
@@ -207,6 +291,13 @@ class _MiniDashboardState extends State<MiniDashboard> {
   }
 
   void _clearAccount() {
+    _accountEpoch++;
+    _editingCloud = false;
+    _verified = null;
+    widget.quark?.suspend();
+    final page = _loginPage;
+    if (page != null && page.isActive) Navigator.of(context).removeRoute(page);
+    _loginPage = null;
     _identity = _nas.namespace = _name = '';
     _retry = false;
     _username.clear();
@@ -395,6 +486,15 @@ class _MiniDashboardState extends State<MiniDashboard> {
                 color: Color(0x18ffffff),
               ),
               _row(Icons.tv_rounded, '已连接电视', '${_host.televisionCount} 台'),
+              if (widget.quark case final cloud?) ...[
+                const Divider(
+                  height: 1,
+                  indent: 50,
+                  endIndent: 16,
+                  color: Color(0x18ffffff),
+                ),
+                _quarkRow(cloud),
+              ],
               const Divider(
                 height: 1,
                 indent: 50,
@@ -417,16 +517,98 @@ class _MiniDashboardState extends State<MiniDashboard> {
         ),
         const SizedBox(height: 22),
         FilledButton.tonal(
-          onPressed: _busy ? null : () => _run(running ? _host.stop : _start),
+          onPressed: _busy || _editingCloud
+              ? null
+              : () => _run(running ? _host.stop : _start),
           child: _busy
               ? const CupertinoActivityIndicator()
               : Text(running ? '暂停服务' : '恢复服务'),
         ),
         TextButton(
-          onPressed: _busy ? null : () => _run(_logout),
+          onPressed: _busy || _editingCloud ? null : () => _run(_logout),
           child: const Text('退出 NAS 账号'),
         ),
       ],
+    );
+  }
+
+  Widget _quarkRow(MiniQuarkSettings cloud) {
+    final busy = _busy || _editingCloud;
+    final state = !cloud.available
+        ? '缺少搜索组件'
+        : !cloud.linked
+        ? '未关联'
+        : switch (_verified) {
+            true => '已登录',
+            false => '待确认',
+            null => '验证中…',
+          };
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 10, 8),
+      child: Row(
+        children: [
+          const Icon(Icons.cloud_outlined, size: 18, color: Color(0xffadc2cb)),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('夸克原画', style: _muted),
+                Text(state, style: const TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+          if (cloud.available && !cloud.linked)
+            FilledButton.tonal(
+              onPressed: busy ? null : () => _changeCloud(link: true),
+              child: const Text('登录夸克'),
+            ),
+          if (cloud.linked) ...[
+            PopupMenuButton<int>(
+              key: const ValueKey('mini-quark-limit'),
+              tooltip: '单片或单集大小上限。较大的原画需要更高的持续网速。',
+              enabled: !busy,
+              initialValue: cloud.limit,
+              onSelected: (value) {
+                if (value != cloud.limit) unawaited(_changeCloud(limit: value));
+              },
+              itemBuilder: (_) => [
+                const PopupMenuItem<int>(
+                  enabled: false,
+                  child: Text('单片或单集上限'),
+                ),
+                for (final gb in CinemaQuarkDrive.limitsGB)
+                  PopupMenuItem<int>(
+                    value: gb,
+                    child: Text(
+                      gb == CinemaQuarkDrive.defaultLimitGB
+                          ? '$gb GB（默认）'
+                          : '$gb GB',
+                    ),
+                  ),
+              ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Row(
+                  children: [
+                    Text('${cloud.limit} GB'),
+                    const Icon(Icons.expand_more_rounded, size: 18),
+                  ],
+                ),
+              ),
+            ),
+            if (_verified == false)
+              TextButton(
+                onPressed: busy ? null : () => _changeCloud(link: true),
+                child: const Text('重新登录'),
+              ),
+            TextButton(
+              onPressed: busy ? null : () => _changeCloud(link: false),
+              child: const Text('断开'),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

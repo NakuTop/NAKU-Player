@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'dart:io';
+import 'package:kazumi/features/cinema/cinema_store.dart';
+import 'package:kazumi/features/cinema/cinema_season_subtitle_controller.dart';
+import 'package:kazumi/features/cinema/cinema_online_subtitles.dart';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -27,6 +31,131 @@ void main() {
     await events.close();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
+  });
+
+  Future<CinemaSeasonSubtitleController> captions() async {
+    final dir = await Directory.systemTemp.createTemp('naku-embedded-');
+    final store = CinemaStore(file: File('${dir.path}/library.json'), defaults: const []);
+    await store.load();
+    final controller = CinemaSeasonSubtitleController(
+      player: player,
+      store: store,
+      seriesIdentity: 'same movie',
+      mediaIdentity: 'same edition',
+      query: const CinemaSubtitleQuery('Fixture', 'movie', 1, 1),
+      originalPlayback: true,
+    );
+    addTearDown(() async {
+      controller.close();
+      await store.flush();
+      await dir.delete(recursive: true);
+    });
+    return controller;
+  }
+
+  Future<void> tracks({bool selected = false, String id = '2:0', bool clear = false}) async {
+    events.add({
+      'id': player.id,
+      'tracks': [
+        if (!clear) ...[
+          {'type': 'subtitle', 'id': '1:0', 'language': 'zh', 'label': '标识', 'role': 'forced'},
+          {'type': 'subtitle', 'id': id, 'language': 'zh', 'label': '简体中文',
+            'codec': 'application/x-subrip', 'selected': selected},
+        ],
+      ],
+    });
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  test('TV caption menu drops stale track and restores after group loss', () async {
+    final auto = await captions();
+    await tracks(selected: true);
+    await auto.load();
+    calls.clear();
+    await tracks(clear: true);
+    expect(player.state.track.subtitle.id, 'auto');
+    await auto.onEmbeddedTracksChanged();
+    await tracks();
+    await auto.onEmbeddedTracksChanged();
+    expect(calls.where((c) => c.method == 'track').single.arguments['track'], '2:0');
+    await tracks(selected: true);
+    await auto.onEmbeddedTracksChanged();
+    expect(calls.where((c) => c.method == 'track').length, 1);
+    expect(player.state.track.subtitle.codec, 'application/x-subrip');
+  });
+
+  test('TV caption automatic selection re-enables Chinese even after off', () async {
+    final auto = await captions();
+    await tracks();
+    await auto.setAutomaticEnabled(false);
+    await player.setSubtitleTrack(SubtitleTrack.auto());
+    await auto.rememberNativeSelection(SubtitleTrack.auto());
+    expect(auto.automaticEnabled, isTrue);
+    expect(player.state.track.subtitle.id, '2:0');
+    await auto.setAutomaticEnabled(false);
+    await tracks(clear: true);
+    await tracks(id: '4:0');
+    await auto.onEmbeddedTracksChanged();
+    expect(player.state.track.subtitle.id, 'no');
+  });
+
+  test('TV caption manual language survives re-index, never replaces external selection', () async {
+    final auto = await captions();
+    await tracks(selected: true);
+    await auto.rememberNativeSelection(player.state.track.subtitle);
+    await tracks(id: '4:0');
+    await auto.onEmbeddedTracksChanged();
+    expect(player.state.track.subtitle.id, '4:0');
+    auto.beginManualSelection();
+    await player.setSubtitleTrack(SubtitleTrack.data('local'));
+    await tracks(id: '3:0', selected: true);
+    await auto.onEmbeddedTracksChanged();
+    expect(player.state.track.subtitle.data, isTrue);
+  });
+
+  test('only a known positive Mini media rate requests look-behind at creation', () async {
+    await Future<void>.delayed(Duration.zero);
+    expect(calls.first.arguments.containsKey('miniDirectMbps'), isFalse);
+    for (final rate in [16.5, 0.0, -1.0, double.nan, double.infinity]) {
+      final next = CinemaTVNativePlayer(channel: channel, events: events.stream, miniDirectMbps: rate);
+      await Future<void>.delayed(Duration.zero);
+      final args = calls.lastWhere((c) => c.method == 'create').arguments;
+      expect(args['miniDirectMbps'], rate == 16.5 ? 16.5 : null);
+      await next.dispose();
+    }
+  });
+
+  test('only direct files confirmed seekable in this media epoch can jump beyond the buffer', () async {
+    player.originalPlayback = true;
+    player.miniDirect = true;
+    player.measuredSlowMini = true;
+    const target = Duration(minutes: 5);
+    const url = 'http://127.0.0.1:9834/sample.mkv';
+    await player.open(Media(url));
+    expect(calls.last.arguments['indexedMini'], true);
+    expect(calls.last.arguments['measuredSlowMini'], true);
+    Future<void> snapshot(int epoch, {bool first = true, bool indexed = true}) async {
+      events.add({'id': player.id, 'mediaEpoch': epoch, 'indexedOriginal': indexed,
+        'durationMs': 600000, 'bufferMs': 3000, 'firstFrame': first});
+      await Future<void>.delayed(Duration.zero);
+    }
+    await snapshot(1, first: false);
+    expect(player.canSeekMiniLocally(target), isFalse);
+    await snapshot(1);
+    expect(player.canSeekMiniLocally(target), isTrue);
+    expect(player.canSeekMiniLocally(const Duration(minutes: 12)), isFalse);
+    await player.open(Media(url));
+    await snapshot(1);
+    expect(player.canSeekMiniLocally(target), isFalse);
+    await snapshot(2, indexed: false);
+    expect(player.canSeekMiniLocally(target), isFalse);
+    player.miniOffset = Duration.zero;
+    player.miniDuration = const Duration(minutes: 20);
+    await player.open(Media('http://127.0.0.1:9834/index.m3u8'));
+    expect(calls.last.arguments['indexedMini'], isNull);
+    expect(calls.last.arguments['measuredSlowMini'], isNull);
+    await snapshot(3);
+    expect(player.canSeekMiniLocally(target), isFalse);
   });
 
   test(
@@ -59,6 +188,41 @@ void main() {
       await sub.cancel();
     },
   );
+
+  test('a provisional seek ack cannot erase the original resume clock', () async {
+    player.originalPlayback = true;
+    const target = Duration(minutes: 37, seconds: 17);
+    await player.open(
+      Media('http://127.0.0.1:5862/t/video.mkv', start: target),
+    );
+    events.add({'id': player.id, 'positionMs': target.inMilliseconds});
+    events.add({'id': player.id, 'firstFrame': true, 'positionMs': 0});
+    events.add({'id': player.id, 'positionMs': 1600});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.position, target);
+    await player.seek(Duration.zero);
+    events.add({'id': player.id, 'positionMs': 0});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.position, Duration.zero);
+  });
+
+  test('a Mini keyframe offset and the full seek bar use different clocks', () async {
+    player.originalPlayback = true;
+    player.miniOffset = const Duration(milliseconds: 6299148);
+    player.miniDuration = const Duration(hours: 3);
+    const target = Duration(minutes: 105);
+    await player.open(Media('http://127.0.0.1:5862/t/index.m3u8', start: target));
+    expect(calls.last.arguments['positionMs'], 852);
+    events.add({'id': player.id, 'positionMs': 852, 'firstFrame': true,
+        'durationMs': 18000, 'bufferMs': 12000});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.position, target);
+    expect(player.state.duration, const Duration(hours: 3));
+    expect(player.canSeekMiniLocally(target + const Duration(seconds: 10)), isTrue);
+    expect(player.canSeekMiniLocally(target + const Duration(seconds: 15)), isFalse);
+    expect(player.canSeekMiniLocally(const Duration(minutes: 15)), isFalse);
+    expect(player.canSeekMiniLocally(const Duration(minutes: 140)), isFalse);
+  });
 
   test(
     'growing Mini HLS must not count the transcoded prefix as film length',

@@ -488,8 +488,10 @@ class CinemaPlaybackCatalogue {
 
   void _updateEpisodeWindow() {
     _episodeRevision++;
-    if (cinemaVarietyCategory(_anchor.category))
+    if (cinemaVarietyCategory(_anchor.category)) {
+      _matchedAnchor = null;
       CinemaShowEpisode.classifyUnclearUploads(_loaded.values);
+    }
     final next = cinemaEpisodeWindow(_anchor, [
       for (final variant in variants)
         if (_loaded[variant.key] case final title?)
@@ -690,8 +692,7 @@ class CinemaPlaybackCatalogue {
               )
             : [
                 ?matched,
-                if (clip?.official == true &&
-                    clip!.section == CinemaShowSection.main &&
+                if (clip?.plainBroadcast == true &&
                     cinemaSamePlaybackWork(current.title, title))
                   for (final (i, e) in title.routes[route].episodes.indexed)
                     if (i != matched)
@@ -701,9 +702,8 @@ class CinemaPlaybackCatalogue {
                             e,
                           )
                           case final other
-                          when other.official &&
-                              other.section == clip.section &&
-                              other.issue == clip.issue &&
+                          when other.plainBroadcast &&
+                              other.issue == clip!.issue &&
                               other.day == clip.day &&
                               other.part == clip.part)
                         i,

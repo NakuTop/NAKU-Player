@@ -9,7 +9,6 @@ import 'package:kazumi/modules/collect/collect_module.dart';
 import 'package:kazumi/modules/history/history_sync.dart';
 import 'package:kazumi/services/storage/history_storage_coordinator.dart';
 import 'package:kazumi/services/storage/storage.dart';
-import 'cinema_models.dart';
 import 'cinema_nas_media.dart';
 import 'cinema_nas_sync_model.dart';
 import 'cinema_store.dart';
@@ -33,6 +32,11 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   bool _recoveryPull = false, _recoveryRebase = false;
   String? _boundNamespace;
   Timer? _timer, _debounce;
+  // A generation represents the last successful, fully observed sync. Store
+  // and Hive notifications invalidate it even while debounced or in flight.
+  int _localGeneration = 0;
+  int? _cleanGeneration;
+  bool _watchingBothBoxes = false;
   String? _pullRevision;
   List<String> _pullSnapshots = const [];
   DateTime? _retryPollAfter;
@@ -86,12 +90,19 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       if (!_observing) {
         store.addListener(_changed);
         try {
-          _subscriptions.add(
-            GStorage.histories.watch().listen((_) => _changed()),
-          );
-          _subscriptions.add(
-            GStorage.collectibles.watch().listen((_) => _changed()),
-          );
+          for (final events in [
+            GStorage.histories.watch(),
+            GStorage.collectibles.watch(),
+          ]) {
+            _subscriptions.add(
+              events.listen(
+                (_) => _changed(),
+                onError: (Object _) => _watchingBothBoxes = false,
+                onDone: () => _watchingBothBoxes = false,
+              ),
+            );
+          }
+          _watchingBothBoxes = true;
         } catch (_) {
           /* Standalone cinema builds may not initialize anime boxes. */
         }
@@ -358,6 +369,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> bind(String namespace) async {
     if (_closed || !RegExp(r'^[a-f0-9]{64}$').hasMatch(namespace)) return;
     _boundNamespace = namespace;
+    _cleanGeneration = null;
     await start();
     if (_closed || _boundNamespace != namespace || _readFailed) return;
     if (_state != null && _state!.account != namespace) {
@@ -405,6 +417,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _changed() {
+    _localGeneration++;
     if (_closed ||
         !_enabled ||
         _paused ||
@@ -423,14 +436,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<Map<String, dynamic>> _capture() async {
-    final cinema = await store.exportLibrary();
-    final result = <String, dynamic>{
-      for (final m
-          in (cinema['favorites'] as List).cast<Map<String, dynamic>>())
-        'cf:${CinemaTitle.fromJson(m).key}': m,
-      for (final m in (cinema['history'] as List).cast<Map<String, dynamic>>())
-        'ch:${CinemaHistory.fromJson(m).title.key}': m,
-    };
+    final result = await store.accountSyncRecords();
     // Initialization is all-or-nothing for the app's anime storage.
     for (final h in GStorage.histories.values) {
       result['ah:${h.key}'] = HistorySyncCodec.historyToJson(h);
@@ -534,9 +540,28 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         identical(state, _state);
     var succeeded = false;
     var stage = '读取本机记录';
+    final generation = _localGeneration;
+    final clean =
+        !manual &&
+        generation == _cleanGeneration &&
+        _watchingBothBoxes &&
+        _pullRevision != null &&
+        _pending == null &&
+        !_captureNeedsSave &&
+        !_recoveryPull &&
+        state.initialized;
+    // Failures, interrupted writes and recovery always require a new capture.
+    _cleanGeneration = null;
     try {
       final initialized = state.initialized;
-      final localChanged = state.observe(await _capture());
+      if (clean) await store.settleForAccountSync();
+      final reuse =
+          clean &&
+          _localGeneration == generation &&
+          _watchingBothBoxes &&
+          GStorage.histories.isOpen &&
+          GStorage.collectibles.isOpen;
+      final localChanged = !reuse && state.observe(await _capture());
       _captureNeedsSave |= localChanged || !initialized;
       if (_captureNeedsSave || _pending != null) {
         await _save(); // Durable local mutations precede any network request.
@@ -548,8 +573,11 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         await _pushPending(state);
       }
       if (!active()) return;
+      // A clean poll still pulls every time. If the NAS has changes, the
+      // merge below re-captures local edits before applying anything.
+      final beforePull = reuse ? _published : state.encode();
       var needsPublication =
-          state.entries.isNotEmpty && state.encode() != _published;
+          state.entries.isNotEmpty && beforePull != _published;
       stage = '读取 NAS 同步文件';
       final remote = await client.call('syncPull', {
         'namespace': state.account,
@@ -661,7 +689,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
         await _pushPending(state);
         if (!active()) return;
       }
-      final document = state.encode();
+      final document = unchanged ? beforePull : state.encode();
       final needsPush = document != _published;
       if (needsPush) {
         stage = '上传本机记录';
@@ -697,6 +725,7 @@ class CinemaNASSync extends ChangeNotifier with WidgetsBindingObserver {
       path = remote['path'] as String?;
       status = '全部历史和收藏已同步至 NAS';
       _retryPollAfter = null;
+      if (generation == _localGeneration) _cleanGeneration = generation;
       succeeded = true;
     } catch (error) {
       if (active()) {

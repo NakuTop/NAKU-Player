@@ -1,7 +1,35 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_original_startup_guard.dart';
 
+
 void main() {
+
+  test('slow Mini bytes before the first decoder input are not a codec error', () {
+    final guard = CinemaOriginalStartupGuard();
+    for (var s = 0; s <= 48; s++) {
+      guard.observe(deliveredBytes: 2450000 + 9000 * s, decoderInputs: 0,
+          videoTrackReady: false, readIdle: const Duration(milliseconds: 790));
+      guard.tick(foreground: true, backupReady: false, primed: true);
+    }
+    expect(guard.miniUnderfed(pending: true, neededMbps: 16), isTrue);
+    expect(guard.miniUnderfed(pending: false, neededMbps: 16), isFalse);
+    guard.observe(deliveredBytes: 2920000, decoderInputs: 1, videoTrackReady: true);
+    expect(guard.miniUnderfed(pending: true, neededMbps: 16), isFalse);
+    for (var s = 0; s < 10; s++) {
+      guard.observe(deliveredBytes: 2920000 + 9000 * s, decoderInputs: 1, videoTrackReady: true);
+      guard.tick(foreground: true, backupReady: false, primed: true);
+    }
+    expect(guard.miniUnderfed(pending: true, neededMbps: 16), isTrue);
+  });
+  test('a healthy delivery and a short observation never imply Mini underflow', () {
+    final guard = CinemaOriginalStartupGuard();
+    for (var s = 0; s < 14; s++) {
+      guard.observe(deliveredBytes: s * 2000000, decoderInputs: 0, videoTrackReady: false);
+      guard.tick(foreground: true, backupReady: false, primed: true);
+      expect(guard.miniUnderfed(pending: true, neededMbps: 16), isFalse);
+    }
+  });
+
   test(
     'Mini prepares on stalled direct input, promotes only after a quiet interval',
     () {

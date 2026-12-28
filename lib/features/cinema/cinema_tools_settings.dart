@@ -10,6 +10,7 @@ import 'cinema_library_backup.dart';
 import 'cinema_media_cache.dart';
 import 'cinema_source_subscriptions.dart';
 import 'cinema_store.dart';
+import 'cinema_cloud_panel.dart';
 import 'cinema_theme.dart';
 
 class CinemaToolsSettingsPage extends StatefulWidget {
@@ -299,6 +300,14 @@ class _CinemaToolsSettingsPageState extends State<CinemaToolsSettingsPage> {
                 ListView(
                   padding: const EdgeInsets.all(24),
                   children: [
+                    if (Platform.isMacOS)
+                      ListTile(
+                        contentPadding: EdgeInsets.zero,
+                        leading: const Icon(Icons.cloud_outlined),
+                        title: const Text('夸克原画'),
+                        trailing: const Icon(Icons.chevron_right_rounded),
+                        onTap: () => showCloudSettings(context),
+                      ),
                     const Text(
                       '订阅支持 JSON 和 TVBox 的直接 MacCMS API。影视来源与动漫规则分开管理。',
                     ),

@@ -13,8 +13,16 @@ class CinemaTVDiagnostics extends ChangeNotifier {
   int? aheadMs, drops, totalRendered, totalDropped;
   bool decoderActive = false;
   int queuedVideoInputs = 0;
+  final _refillAge = Stopwatch();
+  int _refillMs = 0;
+  int refillTargetMs = 0;
+  bool get waitingForNativeRefill => _phase == 'buffering' &&
+      _refillMs > 0 && _refillAge.elapsedMilliseconds < _refillMs;
   double? fps, hz, outputFps;
   double _rate = 1;
+
+  bool get positioning => _phase == 'seeking';
+  bool get waitingForPlayback => _phase == 'buffering' || positioning;
 
   String? get cadence {
     final source = fps, display = hz;
@@ -66,6 +74,11 @@ class CinemaTVDiagnostics extends ChangeNotifier {
       _bufferRanLow = false;
     }
     aheadMs = raw['ahead'] as int?;
+    _refillMs = (raw['refillMs'] as int? ?? 0).clamp(0, 34000);
+    refillTargetMs = phase == 'buffering'
+        ? (raw['refillTargetMs'] as int? ?? 0).clamp(0, 28000)
+        : 0;
+    _refillAge..reset()..start();
     decoderActive = raw['decoderActive'] == true;
     queuedVideoInputs = raw['queuedVideoInputs'] as int? ?? 0;
     if (phase == 'buffering' && (aheadMs ?? 9999) <= 1000) {

@@ -14,6 +14,7 @@ Future<List<CinemaTitle>?> resolveCinemaDiscoverySources(
   required List<CinemaSource> sources,
   required CinemaRepository repository,
   Future<CinemaTitle?>? localOriginal,
+  bool showDetailWhenEmpty = false,
 }) async {
   if (!context.mounted) return null;
   final available = List<CinemaSource>.unmodifiable(
@@ -33,6 +34,7 @@ Future<List<CinemaTitle>?> resolveCinemaDiscoverySources(
       child: _DiscoveryDialog(
         anchor: anchor,
         localOriginal: localOriginal,
+        showDetailWhenEmpty: showDetailWhenEmpty,
         sources: available,
         repository: repository,
         callerMounted: () => context.mounted,
@@ -48,10 +50,12 @@ class _DiscoveryDialog extends StatefulWidget {
     required this.repository,
     required this.callerMounted,
     this.localOriginal,
+    required this.showDetailWhenEmpty,
   });
 
   final CinemaTitle anchor;
   final Future<CinemaTitle?>? localOriginal;
+  final bool showDetailWhenEmpty;
   final List<CinemaSource> sources;
   final CinemaRepository repository;
   final bool Function() callerMounted;
@@ -117,8 +121,8 @@ class _DiscoveryDialogState extends State<_DiscoveryDialog> {
       } else {
         final matched = await original;
         if (!_current) return;
-        if (matched != null) {
-          _finish([matched]);
+        if (matched != null || widget.showDetailWhenEmpty) {
+          _finish([matched ?? widget.anchor]);
           return;
         }
         setState(() => _complete = true);
@@ -130,8 +134,8 @@ class _DiscoveryDialogState extends State<_DiscoveryDialog> {
       } else {
         final matched = await original;
         if (!_current) return;
-        if (matched != null) {
-          _finish([matched]);
+        if (matched != null || widget.showDetailWhenEmpty) {
+          _finish([matched ?? widget.anchor]);
           return;
         }
         setState(() {

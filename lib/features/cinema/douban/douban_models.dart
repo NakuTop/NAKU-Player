@@ -15,6 +15,7 @@ class DoubanTitle {
     required this.title,
     required this.kind,
     this.year = '',
+    this.releaseYear = '',
     this.poster = '',
     this.score,
     this.ratingCount,
@@ -30,6 +31,8 @@ class DoubanTitle {
   final String title;
   final DoubanKind kind;
   final String year;
+  // A domestic release date can be a reissue. Prefer the subject's year.
+  final String releaseYear;
   final String poster;
   final double? score;
   final int? ratingCount;
@@ -83,6 +86,9 @@ class DoubanTitle {
       title: title,
       kind: kind,
       year: _text(json['year']),
+      releaseYear: RegExp(r'^(?:18|19|20)\d{2}(?=-|$)').stringMatch(
+        _text(json['release_date']),
+      ) ?? '',
       poster: uri != null && uri.scheme == 'https' && uri.host.isNotEmpty
           ? uri.toString()
           : '',
@@ -378,8 +384,18 @@ List<String> _names(Object? value) => value is List
           .toList()
     : const [];
 
+enum DoubanRanking {
+  weekly('movie_weekly_best', 10),
+  top250('movie_top250', 50);
+
+  const DoubanRanking(this.slug, this.count);
+  final String slug;
+  final int count;
+}
+
 class DoubanChartSection {
-  const DoubanChartSection(this.label, this.items);
+  const DoubanChartSection(this.label, this.items, {this.collection});
+  final DoubanRanking? collection;
   final String label;
   final List<DoubanTitle> items;
 }

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_lan_cast.dart';
+import 'package:kazumi/features/cinema/cinema_original_engine.dart';
+import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_remote_session.dart';
 import 'package:kazumi/features/cinema/cinema_playback_pressure.dart';
 import 'package:kazumi/features/cinema/cinema_season_skip.dart';
@@ -13,6 +15,80 @@ import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 import 'package:kazumi/features/cinema/mini/mini_output.dart';
 
 void main() {
+  test('Mini retains the measured HEVC level when choosing an output', () {
+    final engine = CinemaOriginalEngine();
+    const edition = OriginalEdition(
+      hash: 'example',
+      name: 'Example',
+      size: 30500000000,
+      seeds: 0,
+      pack: false,
+      magnet: '',
+    );
+    final matches = OriginalMatches(
+      OriginalWork(names: ['Example'], years: {'2025'}),
+      [edition],
+    );
+    const video = CinemaVideoMetadata(3840, 2160, 'HEVC', hevcLevelIdc: 183);
+    engine.record(matches, edition, video);
+    final measured = engine.measured(matches, edition);
+    expect(measured?.hevcLevelIdc, 183);
+    final policy = MiniOutputPolicy({
+      'HEVC': [3840, 2160],
+    });
+    expect(policy.decide('remux', measured), 'hevc');
+  });
+
+  test('Level 6 UHD video is transcoded for 4K-only HEVC decoders', () {
+    final tv = MiniOutputPolicy({
+      'HEVC': [3840, 2160],
+    });
+    final modern = MiniOutputPolicy({
+      'HEVC': [7680, 4320],
+    });
+    final hd = MiniOutputPolicy({
+      'HEVC': [1920, 1080],
+    });
+    for (final mode in ['direct', 'remux']) {
+      for (final level in [180, 183, 186]) {
+        final video = CinemaVideoMetadata(
+          3840,
+          1608,
+          'H.265',
+          hevcLevelIdc: level,
+        );
+        expect(tv.decide(mode, video), 'hevc');
+        expect(tv.decide('hd', video), 'hd');
+        expect(modern.decide(mode, video), mode);
+        expect(hd.decide(mode, video), 'hd');
+        expect(MiniOutputPolicy(null).decide(mode, video), mode);
+      }
+      for (final level in [null, 153, 156, 182, 255]) {
+        final video = CinemaVideoMetadata(
+          3840,
+          2160,
+          'HEVC',
+          hevcLevelIdc: level,
+        );
+        expect(tv.decide(mode, video), mode);
+      }
+      expect(
+        tv.decide(
+          mode,
+          const CinemaVideoMetadata(1920, 1080, 'HEVC', hevcLevelIdc: 183),
+        ),
+        mode,
+      );
+      expect(
+        tv.decide(
+          mode,
+          const CinemaVideoMetadata(3840, 2160, 'H.264', hevcLevelIdc: 183),
+        ),
+        mode,
+      );
+    }
+  });
+
   test(
     'TV output uses measured stream and device limits, including modern TV and legacy HEGE',
     () {

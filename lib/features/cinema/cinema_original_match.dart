@@ -1,3 +1,4 @@
+import 'cinema_cloud_origin.dart';
 import 'dart:math' as math;
 import 'dart:convert';
 import 'package:crypto/crypto.dart';
@@ -73,7 +74,25 @@ final _encoderSetting = RegExp(
   r'((?:8|10|12)[ ._-]*bit[ ._-]+)s[5-9]\d(?=[ ._-]+[a-z])(?![ ._-]+(?:e(?:pisode|p)?|s(?:eason)?)[ ._-]*\d)',
   caseSensitive: false,
 );
+// "E01 - 2160p" is a rendition, while "E01-02" names two episodes.
+// A second spelling of the same episode is not a range either.
+final _technicalSeparator = RegExp(
+  r'[-–—]\s*(?=(?:2160p|4k|(?:3840|4096)\s*[x×]\s*\d{3,4}|(?:8|10|12)[ .-]*bit)(?![a-z0-9]))',
+  caseSensitive: false,
+);
+final _translatedEpisode = RegExp(
+  r'(e(\d{1,4}))\s*[-–—]\s*(第\s*(\d+)\s*[集话話])',
+  caseSensitive: false,
+);
 String _episodeIdentity(String text) {
+  if (text.contains('-') || text.contains('–') || text.contains('—')) {
+    text = text.replaceAll(_technicalSeparator, ' ').replaceAllMapped(
+      _translatedEpisode,
+      (m) => originalNumber(m[2]) == originalNumber(m[4])
+          ? '${m[1]} ${m[3]}'
+          : m[0]!,
+    );
+  }
   if (!text.contains('(') && !text.contains('[')) return text;
   return text.replaceAllMapped(_encoderBlock, (block) {
     final tag = block[0]!;
@@ -133,6 +152,7 @@ class OriginalWork {
   OriginalWork({
     required this.names,
     required this.years,
+    this.actors = '',
     this.doubanId = '',
     this.imdbId = '',
     this.episodeCount = 0,
@@ -141,6 +161,7 @@ class OriginalWork {
     this.episode,
   }) : keys = names.map(originalNameKey).where((s) => s.isNotEmpty).toSet();
   final List<String> names;
+  final String actors;
   final String doubanId, imdbId;
   final Set<String> keys, years;
   final int? season, episode;
@@ -395,7 +416,7 @@ bool originalChineseSubtitles(String value) {
       );
 }
 
-enum OriginalTransport { torrent, archive, hls, file }
+enum OriginalTransport { torrent, archive, hls, file, cloud }
 
 /// Exists for the current playback only. Never store signed links in a
 /// torrent reference or send a provider's headers to a paired device.
@@ -404,9 +425,36 @@ class OriginalOnline {
     this.kind,
     this.uri, {
     this.headers = const {},
+    this.cloud,
+    this.miniTicket,
+    this.miniRank = 0,
+    this.miniVerified = false,
+    this.miniResolution = '',
+    this.miniSupplemental = false,
+    this.miniPart,
+    this.miniSubtitle,
+    this.miniTranslation,
     this.seconds = 0,
     this.source = '',
   });
+  final CloudMedia? cloud;
+  // Opaque and session-local. Not part of identity, sync or history.
+  final String? miniTicket;
+  final int miniRank;
+  // Trust the paired Mini's track probe, never a release name or rank.
+  final bool miniVerified;
+  final String miniResolution;
+  final bool miniSupplemental;
+  final int? miniPart;
+  bool get supplemental => miniSupplemental || cloud?.supplemental == true;
+  String get resolution => cloud?.verifiedSize ?? miniResolution;
+  int? get part => cloud?.supplementPart ?? miniPart;
+  bool get verifiedMiniAlternative =>
+      miniSupplemental && miniTicket != null && miniVerified &&
+      kind == OriginalTransport.cloud && uri.scheme == 'mini-media' &&
+      miniResolution.isNotEmpty;
+  final Future<({String name, String text})?> Function()? miniSubtitle;
+  final Future<List<String>?> Function(List<String>)? miniTranslation;
   final OriginalTransport kind;
   final Uri uri;
   final Map<String, String> headers;
@@ -495,6 +543,7 @@ class OriginalEdition {
   String get label {
     if (online case final media?) {
       return switch (media.kind) {
+        OriginalTransport.cloud => '${media.source} · ${(size / 1e9).toStringAsFixed(1)} GB',
         OriginalTransport.archive =>
           '公开原文件 · ${(size / 1e9).toStringAsFixed(1)} GB',
         OriginalTransport.hls => '${media.source} · HLS',
@@ -573,7 +622,7 @@ OriginalFile? originalMainFile(
   final hits = <OriginalFile>[];
   for (final f in videos) {
     final parts = f.path.replaceAll('\\', '/').split('/');
-    if (_multiple.hasMatch(parts.last)) continue;
+    if (_multiple.hasMatch(_episodeIdentity(parts.last))) continue;
     final scopes = parts
         .expand(
           (part) => _scope.allMatches(

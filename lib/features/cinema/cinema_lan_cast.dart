@@ -269,6 +269,16 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     () => _nas.call('castSecret', {'namespace': namespace, 'id': id}),
   );
 
+  bool _refreshAfterAuth = false;
+  void sessionReady() {
+    if (!NakuDevice.isTV || onPlay == null || !_observing) return;
+    if (_refreshing) {
+      _refreshAfterAuth = true;
+    } else {
+      unawaited(_refresh());
+    }
+  }
+
   Future<void> _refresh() async {
     if (_refreshing) return;
     _refreshing = true;
@@ -296,6 +306,7 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
         status = '登录 NAS 后可接收手机发送的影片';
         return;
       }
+      CinemaMiniClient.instance.announcing();
       _secret = _randomHex();
       _id = _randomHex();
       await _nas.call('castPublish', {
@@ -327,6 +338,10 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     } finally {
       _refreshing = false;
       notifyListeners();
+      if (_refreshAfterAuth) {
+        _refreshAfterAuth = false;
+        sessionReady();
+      }
     }
   }
 
@@ -334,10 +349,14 @@ class CinemaLanCast extends ChangeNotifier with WidgetsBindingObserver {
     try {
       if (request.uri.path == '/mini/attach') {
         final expected = _namespace;
-        await CinemaMiniClient.instance.attach(request, () async =>
-            expected.isNotEmpty &&
-            (await _nas.call('currentSession'))['namespace'] == expected &&
-            expected == _namespace);
+        await CinemaMiniClient.instance.attach(request, () async {
+          if (expected.isEmpty || expected != _namespace || onPlay == null) return false;
+          if (Platform.isAndroid) {
+            return CinemaAndroidNAS.instance.hasCastAccount(expected);
+          }
+          return (await _nas.call('currentSession'))['namespace'] == expected &&
+              expected == _namespace;
+        });
         await request.response.close();
         return;
       }

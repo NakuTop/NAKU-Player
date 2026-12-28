@@ -27,6 +27,17 @@ Map<String, Object?> point(
 };
 
 void main() {
+  test('waiting for native recovery is scoped to the current rebuffer', () {
+    final data = CinemaTVDiagnostics();
+    addTearDown(data.dispose);
+    data.sample({'segment': 2, 'time': 100, 'phase': 'buffering', 'refillMs': 1650});
+    expect(data.waitingForNativeRefill, isTrue);
+    data.sample({'segment': 2, 'time': 105, 'phase': 'playing'});
+    expect(data.waitingForNativeRefill, isFalse);
+    data.sample({'segment': 3, 'time': 200, 'phase': 'buffering'});
+    expect(data.waitingForNativeRefill, isFalse);
+  });
+
   test(
     'two short empty-buffer interruptions are visible after playback resumes',
     () {

@@ -5,16 +5,64 @@ import 'dart:io';
 
 /// One authenticated TV session owns one helper and one private directory.
 /// The caller checks the TV token before dispatching requests to [serve].
-/// The EVENT timeline starts at [position]. Reopen at the requested movie
-/// position to seek outside the generated window (remux seeks to a keyframe).
+/// [position] is the requested movie time. A copied video can begin at an
+/// earlier keyframe, so the EVENT timeline starts at [windowStart].
 class MiniHlsSession {
-  MiniHlsSession._(this._process, this._cache, this.position, this._budget);
+  MiniHlsSession._(
+    this._process,
+    this._cache,
+    this.position,
+    this._budget,
+    this._standby,
+    bool measureStart,
+  ) : _firstVideo = measureStart ? Completer<Duration?>() : null;
 
   final Process _process;
   final Directory _cache;
   final Duration position;
+  final Completer<Duration?>? _firstVideo;
+  Duration? _windowStart;
+  Duration get windowStart => _windowStart ?? position;
   Duration? _inputDuration;
   Duration? get inputDuration => _inputDuration;
+
+  // Before HLS rebases the timeline, FFmpeg reports the copied packet's
+  // presentation time relative to -ss. Decode order, the first audio packet
+  // and the source container's start time do not identify the video keyframe.
+  static final _packet = RegExp(
+    r'^\[vost#0:0/copy @ 0x[0-9a-fA-F]+\] muxer <- (?:pts:\S+ pts_time:(\S+) )?',
+  );
+  static final _frameDuration = RegExp(r' duration_time:(\S+)');
+
+  Duration? _packetStart(String line, RegExpMatch match) {
+    final seconds = double.tryParse(match[1] ?? '');
+    if (seconds == null || !seconds.isFinite) return null;
+    // Audio priming can put the first video frame a few ms after -ss or
+    // slightly before movie zero. Bound this by one packet and 50 ms.
+    final frame = double.tryParse(_frameDuration.firstMatch(line)?[1] ?? '');
+    final tolerance = frame != null && frame.isFinite && frame > 0
+        ? frame.clamp(0.0, 0.050)
+        : 0.010;
+    final start = position.inMilliseconds / 1000 + seconds;
+    if (seconds > tolerance || start < -tolerance) return null;
+    return start < 0
+        ? Duration.zero
+        : Duration(milliseconds: (start * 1000).round());
+  }
+
+  // This is a private Process pipe, never the user's terminal or a TV input.
+  // FFmpeg's '-' command lowers INFO to below the per-packet timestamp logs.
+  // Close immediately after this single constant byte, even on short inputs.
+  Future<void> _silenceTimestamps() async {
+    try {
+      _process.stdin.write('-');
+      await _process.stdin.close();
+    } on IOException {
+      // A short input may have already finished.
+    } on StateError {
+      // The session was cancelled while the first fragment was being built.
+    }
+  }
 
   // Read the input demuxer's duration from the same process. Never retain or
   // print diagnostic lines: they can include the private loopback ticket.
@@ -24,11 +72,27 @@ class MiniHlsSession {
     );
     var input = false;
     var consumed = false;
+    var output = false;
+    final first = _firstVideo;
     try {
       await for (final line
           in _process.stderr
+              // Drain the pipe, skipping all further text decoding once the
+              // first timestamp has been read.
+              .where((_) => !consumed || first?.isCompleted == false)
               .transform(const Utf8Decoder(allowMalformed: true))
               .transform(const LineSplitter())) {
+        if (first != null && !first.isCompleted) {
+          if (line.startsWith('Output #0, hls,')) output = true;
+          if (output && line.startsWith('[vost#0:0/copy ')) {
+            final match = _packet.firstMatch(line);
+            if (match != null) {
+              unawaited(_silenceTimestamps());
+              // A malformed first packet cannot be replaced by a later PTS.
+              first.complete(_packetStart(line, match));
+            }
+          }
+        }
         if (consumed) continue;
         if (line.startsWith('Input #0,')) input = true;
         if (line.startsWith('Output #') || line.startsWith('Stream mapping:')) {
@@ -50,10 +114,13 @@ class MiniHlsSession {
       }
     } on IOException {
       // Cancelling a startup race can close the pipe while we are draining it.
+    } finally {
+      if (first != null && !first.isCompleted) first.complete(null);
     }
   }
 
   final int _budget;
+  final bool _standby;
   final _sizes = Queue<int>();
   static final _segment = RegExp(r'^seg-([0-9]{6})\.m4s$');
   static final _range = RegExp(r'^bytes=(\d*)-(\d*)$');
@@ -66,6 +133,8 @@ class MiniHlsSession {
   bool _failed = false;
   Timer? _timer;
   Future<void>? _closing;
+  (int, DateTime, int)? _playlistVersion;
+  List<int>? _playlistBytes;
 
   static Future<MiniHlsSession> start({
     required Uri origin,
@@ -73,8 +142,12 @@ class MiniHlsSession {
     required String mode,
     Duration position = Duration.zero,
     String? executable,
+    bool standby = false,
     bool Function()? isCancelled,
     Duration startupTimeout = const Duration(seconds: 24),
+    bool Function()? seekProgressing,
+    Duration? seekBudget,
+    Duration? coverThrough,
     int cacheBytes = 2 * 1024 * 1024 * 1024,
   }) async {
     if (origin.scheme != 'http' ||
@@ -93,6 +166,17 @@ class MiniHlsSession {
       throw ArgumentError('无效的分片参数');
     }
     if (isCancelled?.call() ?? false) throw StateError('已取消');
+    // A seek may repeatedly stall on one particular cue. Try the same
+    // file once from an earlier keyframe, then publish only a window that
+    // reaches the original target. The TV skips the pre-roll via offset.
+    final watch = Stopwatch()..start();
+    const lead = Duration(seconds: 10);
+    final recover =
+        !standby &&
+        position >= lead &&
+        seekBudget != null &&
+        seekBudget > startupTimeout &&
+        (mode == 'hevc' || mode == 'remux');
     final helper =
         executable ??
         File(
@@ -104,7 +188,7 @@ class MiniHlsSession {
     try {
       process = await Process.start(
         helper,
-        _arguments(origin, mode, position),
+        _arguments(origin, mode, position, standby),
         workingDirectory: cache.path,
         includeParentEnvironment: false,
       );
@@ -113,7 +197,14 @@ class MiniHlsSession {
       // ProcessException includes every argument, including the origin ticket.
       throw const FileSystemException('无法启动分片组件');
     }
-    final session = MiniHlsSession._(process, cache, position, cacheBytes);
+    final session = MiniHlsSession._(
+      process,
+      cache,
+      position,
+      cacheBytes,
+      standby,
+      mode == 'remux' && position > Duration.zero,
+    );
     unawaited(process.stdout.drain<void>());
     unawaited(session._readInputClock());
     unawaited(
@@ -123,9 +214,36 @@ class MiniHlsSession {
       }),
     );
     try {
-      await session._waitForFirstSegment(startupTimeout, isCancelled);
+      await session._waitForFirstSegment(
+        startupTimeout,
+        isCancelled,
+        coverThrough ?? position,
+        position > Duration.zero && !standby
+            ? () =>
+                  (!recover ||
+                      watch.elapsed <
+                          startupTimeout + const Duration(seconds: 2)) &&
+                  (seekProgressing?.call() ?? false)
+            : null,
+      );
       session._schedule();
       return session;
+    } on TimeoutException {
+      await session.close();
+      if (!recover || (isCancelled?.call() ?? false)) rethrow;
+      final remaining = seekBudget - watch.elapsed;
+      if (remaining < const Duration(seconds: 6)) rethrow;
+      return start(
+        origin: origin,
+        directory: directory,
+        mode: mode,
+        position: position - lead,
+        executable: helper,
+        isCancelled: isCancelled,
+        startupTimeout: remaining,
+        cacheBytes: cacheBytes,
+        coverThrough: position,
+      );
     } catch (_) {
       await session.close();
       rethrow;
@@ -136,11 +254,13 @@ class MiniHlsSession {
     Uri origin,
     String mode,
     Duration position,
+    bool standby,
   ) => [
     '-hide_banner',
-    '-nostdin',
+    if (mode == 'remux' && position > Duration.zero) '-stdin' else '-nostdin',
     '-loglevel',
     'info',
+    if (mode == 'remux' && position > Duration.zero) '-debug_ts',
     '-nostats',
     '-y',
     '-protocol_whitelist',
@@ -156,7 +276,9 @@ class MiniHlsSession {
     '-readrate',
     '1.6',
     '-readrate_initial_burst',
-    '24',
+    // A standby shares the direct stream's input. Don't consume a 24-second
+    // burst on a speculative remux which may never reach the decoder.
+    standby ? '7' : '24',
     if (mode != 'remux') ...['-hwaccel', 'auto'],
     if (position > Duration.zero) ...[
       '-ss',
@@ -235,18 +357,55 @@ class MiniHlsSession {
   Future<void> _waitForFirstSegment(
     Duration timeout,
     bool Function()? isCancelled,
+    Duration target,
+    bool Function()? seekProgressing,
   ) async {
     final elapsed = Stopwatch()..start();
-    while (elapsed.elapsed < timeout) {
+    // A high-bitrate keyframe may still be arriving at the normal limit.
+    // Do not restart a live range mid-read. No grace for stalled reads,
+    // speculative jobs or zero-position starts. Keep a hard upper bound.
+    final hardStop = timeout + const Duration(seconds: 15);
+    while (elapsed.elapsed < timeout ||
+        (elapsed.elapsed < hardStop && (seekProgressing?.call() ?? false))) {
       if (isCancelled?.call() ?? false) throw StateError('已取消');
       final finished = _finished;
       final playlist = _file('index.m3u8');
-      if (!_failed &&
-          await playlist.exists() &&
-          (await playlist.readAsString()).contains('seg-000000.m4s') &&
+      final manifest = !_failed && await playlist.exists()
+          ? await playlist.readAsString()
+          : '';
+      if (manifest.contains('seg-000000.m4s') &&
           await _file('init.mp4').length() > 0 &&
           await _part(0).length() > 0) {
-        return;
+        final first = _firstVideo;
+        if (first == null && target <= position) return;
+        // A completed segment already passed the muxer. Allow pending pipe
+        // events to arrive, and reject an unknown clock as an output failure.
+        _windowStart ??= first == null
+            ? position
+            : await first.future.timeout(
+                const Duration(milliseconds: 300),
+                onTimeout: () => null,
+              );
+        if (_windowStart == null) {
+          throw const FormatException('无法确认转封装起点');
+        }
+        // Media3 clamps a seek to the currently advertised EVENT window.
+        // Publish the lease only once the target is inside that window.
+        final skip = target - windowStart;
+        if (skip <= Duration.zero) return;
+        var available = 0.0;
+        for (final line in const LineSplitter().convert(manifest)) {
+          if (!line.startsWith('#EXTINF:')) continue;
+          final seconds = double.tryParse(line.substring(8).split(',').first);
+          if (seconds == null || !seconds.isFinite || seconds <= 0) {
+            throw const FormatException('无效分片时长');
+          }
+          available += seconds;
+        }
+        if (available * 1000 > skip.inMilliseconds) return;
+        if (manifest.contains('#EXT-X-ENDLIST')) {
+          throw const FormatException('转封装未覆盖目标位置');
+        }
       }
       if (finished) throw const FormatException('视频未能生成首个可用分片');
       await Future<void>.delayed(const Duration(milliseconds: 80));
@@ -257,10 +416,10 @@ class MiniHlsSession {
   // Atomic segment renames let us count only complete fragments. Stop the
   // encoder when the client pauses, even while the playlist is being polled.
   void _schedule() {
-    if (_closing != null) return;
+    if (_closing != null || _timer != null) return;
     _timer = Timer(const Duration(milliseconds: 250), () async {
+      final finished = _finished;
       try {
-        final finished = _finished;
         while (_closing == null) {
           final stat = await _part(_next).stat();
           if (stat.type != FileSystemEntityType.file) break;
@@ -271,7 +430,11 @@ class MiniHlsSession {
         if (_closing != null) return;
         // Keep standby work small. Refill an actively consumed stream faster
         // than real time so a short upstream stall doesn't drain every client.
-        final high = _requested < 1 ? 8 : 14;
+        final high = _standby && _requested < 0
+            ? 3
+            : _requested < 1
+            ? 8
+            : 14;
         if (!_finished && !_paused && _next - _requested > high) {
           _paused = _process.kill(ProcessSignal.sigstop);
         }
@@ -282,14 +445,31 @@ class MiniHlsSession {
           _bytes -= _sizes.removeFirst();
           _first++;
         }
-        if (!finished || _bytes > _budget) _schedule();
       } on FileSystemException {
         if (_closing == null) await close();
+      } finally {
+        _timer = null;
+        // A paused encoder and a completed input cannot produce new files.
+        // If protected segments occupy the budget, wait for the next GET
+        // to advance the eviction window rather than polling indefinitely.
+        if ((!finished && !_paused) ||
+            (_bytes > _budget && _first < _requested - 1)) {
+          _schedule();
+        }
       }
     });
   }
 
   Future<List<int>> _playlist(File file) async {
+    // The helper atomically replaces its EVENT list. Players poll the
+    // same manifest repeatedly, especially while paused. Cache just the last
+    // validated rewrite and also invalidate when segment eviction moves.
+    final stat = await file.stat();
+    final cached = _playlistBytes;
+    if (cached != null &&
+        _playlistVersion == (stat.size, stat.modified, _first)) {
+      return cached;
+    }
     final manifest = await file.readAsString();
     final out = StringBuffer();
     for (final line in const LineSplitter().convert(manifest)) {
@@ -306,7 +486,9 @@ class MiniHlsSession {
         out.writeln('#EXT-X-START:TIME-OFFSET=0.0,PRECISE=YES');
       }
     }
-    return utf8.encode(out.toString());
+    final bytes = utf8.encode(out.toString());
+    _playlistVersion = (stat.size, stat.modified, _first);
+    return _playlistBytes = bytes;
   }
 
   Future<void> serve(HttpRequest request, String name) async {
@@ -389,13 +571,17 @@ class MiniHlsSession {
       response.contentLength = end - start + 1;
       if (request.method == 'HEAD') return;
       if (index != null && index > _requested) {
-        final startingPlayback = _requested < 1 && index >= 1;
+        // Reading the playlist is only a probe. The first actual segment
+        // GET promotes a standby, even if the player starts with segment 0.
+        final startingPlayback =
+            (_standby && _requested < 0) || (_requested < 1 && index >= 1);
         _requested = index;
         final low = startingPlayback ? 14 : (_requested < 1 ? 5 : 9);
         if (_paused && _next - _requested <= low) {
           _process.kill(ProcessSignal.sigcont);
           _paused = false;
         }
+        if ((!_finished && !_paused) || _bytes > _budget) _schedule();
       }
       await response.addStream(file.openRead(start, end + 1));
     } on FormatException {
@@ -415,6 +601,7 @@ class MiniHlsSession {
 
   Future<void> _dispose() async {
     _timer?.cancel();
+    _playlistBytes = null;
     if (!_finished) {
       if (_paused) _process.kill(ProcessSignal.sigcont);
       _process.kill(ProcessSignal.sigterm);

@@ -17,6 +17,7 @@ import 'cinema_media_routing.dart';
 import 'cinema_nas_media.dart';
 import 'cinema_seasons.dart';
 import 'cinema_variety_episode.dart';
+import 'cinema_show_picker.dart' show CinemaShowGuide;
 import 'cinema_tv_media_policy.dart';
 
 /// A detail-screen session. Closing it cancels all media reads, and late
@@ -33,6 +34,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     this.preferFullHD = false,
     this.fastStart = false,
     this.positionFor,
+    this.mainResumeFor,
     this.initialRoute = 0,
     this.initialEpisode = 0,
     CinemaPlaybackCandidate? historyEpisode,
@@ -40,7 +42,9 @@ class CinemaDetailComparison extends ChangeNotifier {
        preferMainShow =
            historyEpisode == null &&
            cinemaVarietyCategory(title.category) &&
-           !cinemaVarietyEdition.hasMatch(title.title),
+           (NakuDevice.isTV ||
+               !cinemaVarietyEdition.hasMatch(title.title) ||
+               cinemaVarietyEdition.stringMatch(title.title)!.contains('完整版')),
        catalogue = CinemaPlaybackCatalogue(
          title: title,
          source: source,
@@ -445,11 +449,9 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           });
         }
-        final previous =
-            preferMainShow &&
-                _anchor?.showEpisode.section != CinemaShowSection.main
-            ? null
-            : _anchor;
+        // A slower catalogue can add an earlier broadcast. Keep the same
+        // guide order as the picker, never the response or upload order.
+        final previous = preferMainShow ? null : _anchor;
         _anchor =
             (previous == null ? null : catalogue.rebased(previous)) ??
             (previous != null && cinemaVarietyCategory(previous.title.category)
@@ -625,7 +627,50 @@ class CinemaDetailComparison extends ChangeNotifier {
     }
   }
 
+  final _openingGuide = CinemaShowGuide();
+  final CinemaPlaybackCandidate? Function(CinemaTitle)? mainResumeFor;
+  CinemaPlaybackCandidate? _mainResume;
+  CinemaPlaybackCandidate? get mainResume => _mainResume;
+  Object? _lastGuide;
+
   CinemaPlaybackCandidate? _initialCandidate() {
+    if (preferMainShow) {
+      final loaded = [
+        for (final v in catalogue.variants)
+          if (v.sourceId != 'douban-discovery')
+            if (catalogue.loaded(v) case final t?
+                when cinemaVarietyCategory(t.category))
+              t,
+      ];
+      final rows = _openingGuide.build(
+        loaded,
+        catalogue.sourceFor,
+        classify: false,
+      );
+      if (!identical(_lastGuide, rows)) {
+        _lastGuide = rows;
+        _mainResume = null;
+        if (mainResumeFor != null) {
+          for (final title in loaded) {
+            final previous = mainResumeFor!(title);
+            if (previous != null &&
+                rows.any(
+                  (r) =>
+                      r.info.section == CinemaShowSection.main &&
+                      r.contains(previous),
+                )) {
+              _mainResume = previous;
+              break;
+            }
+          }
+        }
+      }
+      return _mainResume ??
+          rows
+              .where((row) => row.info.section == CinemaShowSection.main)
+              .firstOrNull
+              ?.candidate;
+    }
     for (final variant in [
       _initialTitle,
       ...catalogue.variants.where((v) => v.key != _initialTitle.key),
@@ -642,26 +687,6 @@ class CinemaDetailComparison extends ChangeNotifier {
         0,
         title.routes[route].episodes.length - 1,
       );
-      if (preferMainShow) {
-        for (final index in {route, ...title.routes.asMap().keys}) {
-          final items = title.routes[index].episodes;
-          for (final item in {
-            if (index == route) episode,
-            ...items.asMap().keys,
-          }) {
-            final candidate = CinemaPlaybackCandidate(
-              title: title,
-              source: catalogue.sourceFor(title),
-              routeIndex: index,
-              episodeIndex: item,
-            );
-            if (candidate.showEpisode.section == CinemaShowSection.main) {
-              return candidate;
-            }
-          }
-        }
-        continue;
-      }
       return CinemaPlaybackCandidate(
         title: title,
         source: catalogue.sourceFor(title),

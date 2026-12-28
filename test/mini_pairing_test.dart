@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart' show CancelToken;
+import 'package:flutter/services.dart'
+    show MethodCall, PlatformException, StandardMethodCodec;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_nas_media.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
@@ -62,11 +64,13 @@ class _Pair {
   late final HttpServer discovery, origin;
   late final MiniHostController host;
   final nasCalls = <String>[];
+  final secretErrors = <Object>[];
   final origins = <String>[];
   final attachments = <int>[];
   String ticketAccount = _namespace;
   bool loggedIn = true;
   bool expired = false;
+  int grantMs = 60000;
   int released = 0;
   int opens = 0;
   Object? openError;
@@ -96,9 +100,10 @@ class _Pair {
               args?['id'] != id) {
             throw StateError('Unexpected pairing call');
           }
+          if (secretErrors.isNotEmpty) throw secretErrors.removeAt(0);
           return {
             'namespace': ticketAccount,
-            'expires': miniNow + (expired ? -1 : 60000),
+            'expires': miniNow + (expired ? -1 : grantMs),
             'secret': secret,
           };
         },
@@ -208,9 +213,220 @@ class _Pair {
   }
 }
 
+// Inject a failure before sending a specific control request. Every other
+// request still uses the authenticated loopback server and the same session.
+class _ControlFaults extends HttpOverrides {
+  _ControlFaults(this.beforePost);
+  final void Function(String path) beforePost;
+
+  @override
+  HttpClient createHttpClient(SecurityContext? context) =>
+      _ControlClient(super.createHttpClient(context), beforePost);
+}
+
+class _ControlClient implements HttpClient {
+  _ControlClient(this.client, this.beforePost);
+  final HttpClient client;
+  final void Function(String path) beforePost;
+
+  @override
+  Future<HttpClientRequest> postUrl(Uri url) async {
+    beforePost(url.path);
+    return client.postUrl(url);
+  }
+
+  @override
+  set findProxy(String Function(Uri)? value) => client.findProxy = value;
+  @override
+  set autoUncompress(bool value) => client.autoUncompress = value;
+  @override
+  set connectionTimeout(Duration? value) => client.connectionTimeout = value;
+  @override
+  set idleTimeout(Duration value) => client.idleTimeout = value;
+  @override
+  void close({bool force = false}) => client.close(force: force);
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+// Capture only the initial discovery timers. Loopback HTTP, proof validation
+// and all other deadlines use the actual production path.
+class _DiscoveryClock {
+  final pending = <({Duration delay, Timer timer, void Function() fire})>[];
+  Future<void> discover(_Pair pair) async {
+    runZoned(
+      pair.discover,
+      zoneSpecification: ZoneSpecification(
+        createTimer: (self, parent, zone, delay, callback) {
+          if (delay != const Duration(milliseconds: 700) &&
+              delay != const Duration(seconds: 2)) {
+            return parent.createTimer(zone, delay, callback);
+          }
+          final timer = parent.createTimer(
+            zone,
+            const Duration(days: 1),
+            callback,
+          );
+          pending.add((
+            delay: delay,
+            timer: timer,
+            fire: () => zone.run(callback),
+          ));
+          return timer;
+        },
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  Future<void> advance(Duration expected) async {
+    final item = pending.removeAt(0);
+    expect(item.delay, expected);
+    expect(item.timer.isActive, isTrue);
+    item.timer.cancel();
+    item.fire();
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
 void main() {
   _LoopbackBinding();
   _Pair sample() => _Pair(Uint8List.fromList(List.generate(256, (n) => n)));
+
+  // Use a synthetic 24 fps HEVC source with an audio track. The reverse
+  // discovery socket vanishes, but authenticated TV-to-host requests work.
+  const longClip = String.fromEnvironment('NAKU_MINI_STEADY');
+  test('long paired stream survives interrupted reverse discovery', () async {
+    final pair = _Pair(await File(longClip).readAsBytes(), hasDuration: false)
+      ..grantMs = 300000;
+    await pair.start(helper: _helper);
+    final stream = await pair.open(mode: 'remux');
+    await pair.discovery.close(force: true);
+    final run = await Process.start(_decoder, [
+      '-nostdin', '-loglevel', 'info', '-re', '-live_start_index', '0',
+      '-i', stream.url.toString(), '-t', '155', '-map', '0:v:0',
+      '-an', '-fps_mode', 'passthrough', '-f', 'null', '-',
+    ]);
+    addTearDown(() {run.kill();});
+    final errors = run.stderr.transform(utf8.decoder).join();
+    await run.stdout.drain<void>();
+    expect(await run.exitCode, 0);
+    final log = await errors;
+    final frames = RegExp(r'frame=\s*(\d+)').allMatches(log);
+    expect(log, contains('3840x2160'));
+    final count = int.parse(frames.last.group(1)!);
+    print('Mini sustained 4K frames=$count inputs=${pair.opens} '
+        'requests=${stream.readActivity?.requests}');
+    // A concatenated fixture may have gaps between the audio and video
+    // clocks. Compare with the identical source timestamps, not 24 * 155.
+    final reference = await Process.run(_decoder, [
+      '-nostdin', '-loglevel', 'info', '-i', longClip, '-t', '155',
+      '-map', '0:v:0', '-an', '-fps_mode', 'passthrough', '-f', 'null', '-',
+    ]);
+    expect(reference.exitCode, 0);
+    final referenceFrames = RegExp(r'frame=\s*(\d+)').allMatches(reference.stderr as String);
+    final expected = int.parse(referenceFrames.last.group(1)!);
+    print('Direct 4K reference frames=$expected');
+    expect(expected, greaterThan(3600));
+    expect(count, expected);
+    expect(pair.tv.connected, isTrue);
+    expect(pair.host.streamCount, 1);
+    expect(pair.opens, 1);
+    await stream.close();
+  }, skip: longClip.isEmpty || _helper.isEmpty || _decoder.isEmpty,
+      timeout: const Timeout(Duration(minutes: 5)));
+
+  group('initial discovery', () {
+    test(
+      'transient NAS and socket failures recover before the next tick',
+      () async {
+        final pair = sample()
+          ..secretErrors.addAll([
+            PlatformException(code: 'nas_transient'),
+            const SocketException('offline'),
+          ]);
+        await pair.start();
+        final clock = _DiscoveryClock();
+        await clock.discover(pair);
+        pair.discover();
+        expect(pair.nasCalls, hasLength(1));
+        await clock.advance(const Duration(milliseconds: 700));
+        await clock.advance(const Duration(seconds: 2));
+        await _until(() => pair.host.televisionCount == 1 && pair.tv.connected);
+        expect(pair.nasCalls, hasLength(3));
+        expect(clock.pending, isEmpty);
+      },
+    );
+
+    test('timeout budget ends at normal backoff', () async {
+      final pair = sample()
+        ..secretErrors.addAll(
+          List.generate(4, (_) => TimeoutException('timeout')),
+        );
+      await pair.start();
+      final clock = _DiscoveryClock();
+      await clock.discover(pair);
+      await clock.advance(const Duration(milliseconds: 700));
+      await clock.advance(const Duration(seconds: 2));
+      pair.host.refreshCloudAccess();
+      await Future<void>.delayed(Duration.zero);
+      expect(pair.nasCalls, hasLength(3));
+      expect(clock.pending, isEmpty);
+      expect(pair.tv.connected, isFalse);
+    });
+
+    for (final failure in ['generic', 'expired', 'other']) {
+      test('no early retry for $failure rejection', () async {
+        final pair = sample()
+          ..expired = failure == 'expired'
+          ..ticketAccount = failure == 'other' ? _other : _namespace;
+        if (failure == 'generic') {
+          pair.secretErrors.add(PlatformException(code: 'nas'));
+        }
+        await pair.start();
+        final clock = _DiscoveryClock();
+        await clock.discover(pair);
+        expect(clock.pending, isEmpty);
+        expect(pair.nasCalls, hasLength(1));
+        expect(pair.attachments, isEmpty);
+      });
+    }
+
+    for (final event in ['lost', 'stop', 'replaced']) {
+      test('cancels timer on $event', () async {
+        final pair = sample()..secretErrors.add(TimeoutException('offline'));
+        await pair.start();
+        final clock = _DiscoveryClock();
+        await clock.discover(pair);
+        final timer = clock.pending.single.timer;
+        expect(timer.isActive, isTrue);
+        if (event == 'stop') {
+          await pair.host.stop();
+        } else if (event == 'lost') {
+          final codec = const StandardMethodCodec();
+          await TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .handlePlatformMessage(
+                'naku/mini-discovery',
+                codec.encodeMethodCall(MethodCall('lost', {'id': pair.id})),
+                (_) {},
+              );
+        } else {
+          pair.expired = true;
+          pair.host.discover({
+            'host': '127.0.0.1',
+            'port': pair.discovery.port == 65535
+                ? 65534
+                : pair.discovery.port + 1,
+            'id': pair.id,
+          });
+        }
+        expect(timer.isActive, isFalse);
+        expect(pair.nasCalls, hasLength(event == 'replaced' ? 2 : 1));
+      });
+    }
+  });
 
   test('closing one pending Mini response leaves another seek intact', () async {
     final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -354,6 +570,12 @@ void main() {
           ),
         ),
       );
+      // An elapsed media budget can reacquire a cloud ticket once. A
+      // malformed media header must still fail without a network retry.
+      pair.openError = const OriginalReadDeadline();
+      await expectLater(open(), throwsA(isA<TimeoutException>()));
+      pair.openError = const FormatException('unusable header');
+      await expectLater(open(), throwsFormatException);
       pair.openError = TimeoutException('private playback URL');
       await expectLater(
         open(),
@@ -375,6 +597,131 @@ void main() {
       await _until(() => pair.released == 1);
     },
   );
+
+  test('Mini failed seek open preserves a live paired movie without replay', () async {
+    final pair = sample();
+    await pair.start();
+    final movie = await pair.open();
+    var opens = 0;
+    final seek = await HttpOverrides.runWithHttpOverrides(
+      () => pair.tv.open(_selection(), CancelToken(), pair.phases.add,
+          mode: 'remux', position: const Duration(minutes: 105), pinned: true),
+      _ControlFaults((path) {
+        if (path == '/mini/open') {
+          opens++;
+          throw TimeoutException('range');
+        }
+      }),
+    );
+    expect(seek, isNull);
+    expect(opens, 1);
+    expect(pair.tv.connected, isTrue);
+    expect(pair.host.streamCount, 1);
+    expect((await pair.read(movie.url, range: 'bytes=31-84')).status, 206);
+    await movie.close();
+    await _until(() => pair.released == 1);
+  });
+
+  for (final scenario in [
+    'socket',
+    'timeout',
+    'twice',
+    'cancel',
+    'reset',
+    'refused',
+    'open',
+  ]) {
+    test('Mini bounds transient startup check recovery: $scenario', () async {
+      final pair = sample();
+      await pair.start();
+      pair.discover();
+      await _until(() => pair.host.televisionCount == 1 && pair.tv.connected);
+      final cancel = CancelToken();
+      var opens = 0, checks = 0;
+      final faults = _ControlFaults((path) {
+        if (path == '/mini/open') {
+          opens++;
+          if (scenario == 'open') throw TimeoutException('open');
+        }
+        if (path != '/mini/check') return;
+        checks++;
+        if (checks > 1 && scenario != 'twice') return;
+        if (scenario == 'refused') throw const HttpException('refused');
+        if (scenario == 'timeout') throw TimeoutException('check');
+        if (scenario == 'cancel') Timer.run(cancel.cancel);
+        if (scenario == 'reset') Timer.run(pair.tv.reset);
+        throw const SocketException('interrupted');
+      });
+      final stream = await HttpOverrides.runWithHttpOverrides(
+        () => pair.tv.open(_selection(), cancel, pair.phases.add),
+        faults,
+      );
+      final recovered = scenario == 'socket' || scenario == 'timeout';
+      expect(opens, 1);
+      expect(pair.opens, scenario == 'open' ? 0 : 1);
+      expect(checks, switch (scenario) {
+        'open' => 0,
+        'socket' || 'timeout' || 'twice' => 2,
+        _ => 1,
+      });
+      expect(stream != null, recovered);
+      expect(pair.tv.connected, recovered || scenario == 'cancel');
+      await stream?.close();
+    });
+  }
+
+  for (final mode in ['hevc', null]) {
+    test('Mini ticket output failure preserves server mode $mode', () async {
+      final pair = sample();
+      await pair.start();
+      final auth = MiniAuth(pair.id, _namespace, pair.secret);
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var checks = 0;
+      server.listen(
+        (r) => miniServe(r, () async {
+          final path = r.uri.path;
+          final message = auth.read(path, await miniText(r));
+          if (path == '/mini/check') {
+            checks++;
+            auth.reply(r, message, {
+              'stage': OriginalStartupPhase.openingVideo.index,
+              'failed': true,
+              'reason': 'output',
+              'mode': ?mode,
+            });
+          } else {
+            auth.reply(r, message, {'ok': true});
+          }
+        }),
+      );
+      await auth.send(
+        pair.player,
+        Uri.http('127.0.0.1:${pair.discovery.port}', '/'),
+        '/mini/attach',
+        {'epoch': miniId(), 'port': server.port, 'quark': 1},
+      );
+      final edition = OriginalEdition.fromOnline(
+        '夸克原画',
+        OriginalOnline(
+          OriginalTransport.cloud,
+          Uri.parse('mini-media:fixture'),
+          miniTicket: miniId(),
+        ),
+        size: 9000000000,
+      );
+      final selection = (
+        matches: OriginalMatches(_selection().matches.work, [edition]),
+        edition: edition,
+      );
+      await expectLater(
+        pair.tv.open(selection, CancelToken(), pair.phases.add),
+        throwsA(isA<MiniOutputFailed>().having((e) => e.mode, 'mode', mode)),
+      );
+      expect(checks, 1);
+      expect(pair.tv.connected, isTrue);
+    });
+  }
 
   test(
     'a missing transcoder still allows local playback without unpairing',
@@ -492,7 +839,7 @@ void main() {
         pair.phases.add,
         mode: mode,
         sharedOnly: mode == 'remux',
-        position: const Duration(seconds: 2),
+        position: const Duration(milliseconds: 2750),
       ))!;
       final direct = await open('direct');
       expect(direct.miniSharedInput, isTrue);
@@ -500,7 +847,9 @@ void main() {
       expect(backup.miniSharedInput, isFalse);
       expect(pair.opens, 1);
       expect(backup.miniMode, 'remux');
-      expect(backup.miniOffset, const Duration(seconds: 2));
+      // A seek between keyframes must report the actual origin, including
+      // any E-AC-3 priming offset, instead of echoing the requested 2750ms.
+      expect(backup.miniOffset?.inMilliseconds, closeTo(2000, 10));
       await direct.close();
       expect(pair.released, 0);
       expect((await pair.read(backup.url)).status, 200);
@@ -548,6 +897,42 @@ void main() {
       expect((await pair.read(direct!.url)).status, 200);
       await direct.close();
       await _until(() => pair.released == 2);
+    },
+    skip: _fixture.isEmpty || _helper.isEmpty,
+  );
+
+  test(
+    'verified byte ranges can resume a different offset only for recovery',
+    () async {
+      final pair = _Pair(await File(_fixture).readAsBytes());
+      await pair.start(helper: _helper);
+      pair.discover();
+      await _until(() => pair.host.televisionCount == 1 && pair.tv.connected);
+      final direct = await pair.open();
+      final bytes = await pair.read(direct.url, range: 'bytes=128-8191');
+      expect(bytes.status, 206);
+      expect(bytes.data.length, 8192 - 128);
+      Future<OriginalStream?> open(bool speculative) => pair.tv.open(
+        _selection(),
+        CancelToken(),
+        pair.phases.add,
+        mode: 'remux',
+        sharedOnly: speculative,
+        position: const Duration(milliseconds: 6750),
+      );
+      expect(await open(true), isNull);
+      expect(pair.opens, 1);
+      final recovery = (await open(false))!;
+      expect(pair.opens, 1);
+      expect(recovery.miniOffset?.inMilliseconds, closeTo(6000, 10));
+      await direct.close();
+      expect(pair.released, 0);
+      expect(
+        (await pair.read(recovery.url.resolve('seg-000000.m4s'))).status,
+        200,
+      );
+      await recovery.close();
+      await _until(() => pair.released == 1);
     },
     skip: _fixture.isEmpty || _helper.isEmpty,
   );

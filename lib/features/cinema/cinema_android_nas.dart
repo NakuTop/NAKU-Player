@@ -75,6 +75,14 @@ class CinemaAndroidNAS {
   Map<String, dynamic>? _closeBody;
   Map<String, String>? _closeHeaders;
 
+  // The Mini's reverse callback and signed playback heartbeat have short
+  // deadlines. A read-only membership check must not queue behind a sync
+  // upload. Never expose a token or approve a login that's being replaced.
+  int _pendingCredentials = 0;
+  bool hasCastAccount(String expected) =>
+      _pendingCredentials == 0 && expected.isNotEmpty &&
+      _token.isNotEmpty && _namespace == expected;
+
   // Serialize account changes with requests, so responses cannot adopt another
   // account's data after logout. The socket heartbeat runs independently.
   Future<dynamic> invoke(String method, [Map<String, dynamic>? arguments]) {
@@ -86,6 +94,8 @@ class CinemaAndroidNAS {
     }
     if (method == 'qrCancel' || method == 'qrCreate') _qrGeneration++;
     final requestedQRGeneration = _qrGeneration;
+    final switching = const {'login', 'logout', 'forget', 'qrPoll'}.contains(method);
+    if (switching) _pendingCredentials++;
     final completed = Completer<dynamic>();
     _tail = _tail.then((_) async {
       try {
@@ -130,6 +140,8 @@ class CinemaAndroidNAS {
                   message: 'NAS 请求失败，请检查地址、网络、证书和账号权限。',
                 ),
         );
+      } finally {
+        if (switching) _pendingCredentials--;
       }
     });
     return completed.future;

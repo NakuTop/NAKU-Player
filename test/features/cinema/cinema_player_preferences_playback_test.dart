@@ -1,5 +1,8 @@
+import 'package:kazumi/features/cinema/mini/mini_client.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_playback_preferences.dart';
 import 'dart:async';
+import 'cinema_video_metadata_test.dart' show metadataMp4;
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_stream_view.dart';
@@ -92,6 +95,143 @@ class _PopObserver extends NavigatorObserver {
   }
 }
 
+class _PairedIndex extends CinemaCloudIndex {
+  _PairedIndex(this.mode):super.quark();
+  final String mode;
+  bool includeOtherEditionOnRefresh = false;
+  final coordinates=<int?>[];
+  final release=Completer<void>();
+  @override
+  Future<void> search(OriginalWork work, void Function(OriginalEdition) found, {
+      required bool Function() current,void Function(CloudShare)? share,
+      void Function()? updated,void Function(String)? unavailable,bool explicit=false,
+      bool supplemental=false, Iterable<CloudShare> directories=const []}) async {
+    coordinates.add(work.episode);
+    if (mode == 'missing' || mode.startsWith('catalogue')) return;
+    if ((mode == 'detail-error' || mode == 'handoff-transient') && coordinates.length == 1) {
+      if (mode == 'handoff-transient') {
+        await Future<void>.delayed(const Duration(milliseconds: 600));
+      }
+      unavailable?.call('Mac mini');
+      return;
+    }
+    if (mode == 'late-second') {
+      found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
+        OriginalTransport.cloud, Uri.parse('mini-media:first'),
+        miniTicket: 'opaque-1', source: '夸克'), size: 8000000000));
+      await Future<void>.delayed(const Duration(seconds: 5));
+    }
+    if (mode=='skip' || mode=='late' || mode=='cold') {
+      await release.future;
+    }
+    if (mode == 'alternate' && current()) {
+      found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
+        OriginalTransport.cloud, Uri.parse('mini-media:second'),
+        miniTicket: 'other-ticket', source: '夸克'), size: 18000000000));
+    }
+    if (includeOtherEditionOnRefresh && coordinates.length > 1 && current()) {
+      // A smaller version may rank first, but it is not the user's choice.
+      found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
+        OriginalTransport.cloud, Uri.parse('mini-media:other'),
+        miniTicket: 'other-ticket', source: '夸克'), size: 7000000000));
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+    }
+    if(current()) found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
+      OriginalTransport.cloud,Uri.parse('mini-media:sample'),miniTicket:'opaque-${coordinates.length}',source:'夸克'),size:9000000000));
+  }
+}
+class _PairedMini extends CinemaMiniClient {
+  _PairedMini(String mode):index=_PairedIndex(mode) {
+    if (mode.startsWith('discovery')) {
+      attached = false;
+      announcing();
+    }
+  }
+  bool attached = true;
+  void pairTV() {
+    attached = true;
+    notifyListeners();
+  }
+  final _PairedIndex index;
+  final opened=<int?>[];
+  final quickStarts = <bool>[];
+  final outputModes = <String>[];
+  final requests = <({String? ticket, String hash, Duration position})>[];
+  String? timelineMode;
+  final closedWindows = <Duration>[];
+  Completer<void>? prepareGate;
+  CancelToken? prepareToken;
+  OriginalSelection? lastSelection;
+  @override
+  bool get connected=>attached;
+  @override
+  CinemaCloudIndex? cloud(Object? preference)=>enabled(preference)?index:null;
+  @override
+  Future<OriginalStream?> open(OriginalSelection selection,CancelToken cancel,void Function(OriginalStartupPhase) stage,{
+      String mode='direct',bool sharedOnly=false,bool pinned=false,Duration position=Duration.zero}) async {
+    quickStarts.add(pinned);
+    requests.add((
+      ticket: selection.edition.online?.miniTicket,
+      hash: selection.edition.hash,
+      position: position,
+    ));
+    lastSelection = selection;
+    outputModes.add(mode);
+    if (prepareGate != null) {
+      prepareToken = cancel;
+      await prepareGate!.future;
+    }
+    if (index.mode == 'late-second' && opened.isEmpty) {
+      opened.add(selection.matches.work.episode);
+      throw const FormatException('first unavailable');
+    }
+    if (index.mode == 'socket' && opened.isEmpty || index.mode == 'offline') {
+      opened.add(selection.matches.work.episode);
+      throw const SocketException('fixture');
+    }
+    if (index.mode == 'output' && mode != 'hevc' || index.mode == 'broken') {
+      throw MiniOutputFailed(mode: mode);
+    }
+    opened.add(selection.matches.work.episode);
+    if (index.mode == 'alternate' && opened.length == 1) {
+      throw const FormatException('file unavailable');
+    }
+    expect(selection.edition.online?.miniTicket,
+        index.mode == 'alternate' ? 'other-ticket' : 'opaque-${index.coordinates.length}');
+    if (index.mode=='expired' || index.mode=='renew' && opened.length==1) {
+      throw const MiniTicketExpired();
+    }
+    if(index.mode=='denied') return null;
+    if (timelineMode case final output?) {
+      if (opened.length > 1) {
+        if (index.mode == 'seek-failed') return null;
+        if (index.mode == 'seek-hd-only') {
+          throw const MiniOutputFailed(mode: 'hevc');
+        }
+        if (index.mode == 'seek-expired' && index.coordinates.length == 1) {
+          throw const MiniTicketExpired();
+        }
+      }
+      final window = output != 'direct';
+      final path = window ? 'index.m3u8' : 'drive.mp4';
+      return OriginalStream(
+        Uri.parse('http://127.0.0.1:9812/${position.inSeconds}/$path'),
+        const {},
+        OriginalFile(0, 'video.mp4', 9000000000),
+        () async { closedWindows.add(position); },
+        miniMode: output,
+        miniOffset: window ? position : null,
+        containerDuration: const Duration(minutes: 173),
+      );
+    }
+    return OriginalStream(Uri.parse('http://127.0.0.1:9812/drive.mp4'),const {},OriginalFile(0,'video.mp4',9000000000),()async{},miniMode: switch (index.mode) {
+      'converted' => 'hd',
+      'output' => mode,
+      _ => 'direct',
+    });
+  }
+}
+
 class _OriginalFixture extends CinemaOriginalEngine {
   @override
   Future<CinemaVideoMetadata?> readOriginalHead(
@@ -104,6 +244,7 @@ class _OriginalFixture extends CinemaOriginalEngine {
   final bool failAll;
   Completer<void>? openGate;
   OriginalReadActivity? Function(String)? activity;
+  Duration? fileDuration;
   final attempts = <String>[], released = <String>[];
   final attemptTokens = <CancelToken>[];
   @override
@@ -127,11 +268,12 @@ class _OriginalFixture extends CinemaOriginalEngine {
     return _OriginalFixtureStream(
       Uri.parse('http://127.0.0.1:7777/video'),
       {},
-      const OriginalFile(3, 'episode.mkv', 100),
+      OriginalFile(3, 'episode.mkv', fileDuration == null ? 100 : edition.size),
       () async {
         released.add(edition.hash);
       },
       () => activity?.call(edition.hash),
+      fileDuration,
     );
   }
 }
@@ -143,7 +285,8 @@ class _OriginalFixtureStream extends OriginalStream {
     OriginalFile file,
     Future<void> Function() release,
     this.activity,
-  ) : super(originalUrl, headers, file, release);
+    Duration? fileDuration,
+  ) : super(originalUrl, headers, file, release, containerDuration: fileDuration);
   final OriginalReadActivity? Function() activity;
   @override
   OriginalReadActivity? get readActivity => activity();
@@ -164,6 +307,14 @@ class _ResumeLookup extends OriginalLookup {
     done = true;
     notifyListeners();
   }
+}
+
+class _QuarkIndex extends CinemaOriginalSearch {
+  _QuarkIndex() : super(quarkPlaybackOnly: true);
+  final lookup = _ResumeLookup();
+  @override
+  OriginalLookup findForPlayback(CinemaTitle title, String episode,
+      {required bool includeArchive}) => lookup;
 }
 
 class _ResumeIndex extends CinemaOriginalSearch {
@@ -574,6 +725,9 @@ void main() {
         );
       await font.load();
     }
+    await (FontLoader('MI_Sans_Regular')
+          ..addFont(rootBundle.load('assets/fonts/MiSans-Regular.ttf')))
+        .load();
     final icons = FontLoader('MaterialIcons')
       ..addFont(rootBundle.load('fonts/MaterialIcons-Regular.otf'));
     await icons.load();
@@ -679,8 +833,10 @@ void main() {
     CinemaMediaProbeResult? measuredQuality,
     CinemaPlaybackQuality? qualityMode,
     OriginalSelection? initialOriginal,
+    OriginalLookup? initialOriginalLookup,
     CinemaOriginalEngine? originalEngine,
     CinemaOriginalSearch? originalSearch,
+    CinemaMiniClient? miniClient,
     Future<void> Function(Player)? originalFrameSignal,
     CinemaRepository? repository,
     CinemaMediaProbe? probe,
@@ -735,8 +891,10 @@ void main() {
       qualityMode: qualityMode,
       manualRouteSelection: manualRouteSelection,
       initialOriginal: initialOriginal,
+      initialOriginalLookup: initialOriginalLookup,
       originalEngine: originalEngine,
       originalSearch: originalSearch,
+      miniClient:miniClient,
       originalFrameSignal: originalFrameSignal,
       backgroundPlaybackClock: backgroundClock,
       mediaProbe: probe,
@@ -1917,6 +2075,780 @@ void main() {
       expect(engine.released, manual ? isEmpty : ['second']);
       debugDefaultTargetPlatformOverride = null;
     });
+  }
+  for (final adopted in [true, false]) {
+    testWidgets('TV Mini Quark keeps pending film through route transition, adopted=$adopted', (tester) async {
+      final index = _PairedIndex('cold');
+      final search = CinemaOriginalSearch(identity: (_) async => [], get: (_) async => null);
+      const movie = CinemaTitle(id: 'film', sourceId: 'provider', title: 'Coastal Lights',
+          category: '电影', year: '2024');
+      final lookup = search.findForMini(movie, '正片', index);
+      void detail() {}
+      lookup.addListener(detail);
+      await tester.pump();
+      expect(lookup.cloudBusy, isTrue);
+      expect(lookup.samePendingTVMovie('正片', 'HD'), isTrue);
+      expect(lookup.samePendingTVMovie('正片', '第3集'), isFalse);
+      lookup.handoffTVCloud();
+      lookup.removeListener(detail);
+      lookup.stopUnusedCloudWork();
+      await tester.pump(const Duration(seconds: 1));
+      expect(lookup.cloudBusy, isTrue);
+      if (adopted) {
+        lookup.attachTVCloud(index);
+        final ready = lookup.firstTVCloud(skip: Completer<void>().future);
+        index.release.complete();
+        await tester.pump();
+        expect((await ready)?.edition.online?.miniTicket, isNotNull);
+      } else {
+        await tester.pump(const Duration(seconds: 4));
+        expect(lookup.cloudBusy, isFalse);
+        index.release.complete();
+        await tester.pump();
+        expect(lookup.tvCloudSelection, isNull);
+      }
+      expect(index.coordinates, [null]);
+      lookup.dispose();
+    });
+  }
+  const yiYiRegularUrl = 'https://fixture.invalid/yi-yi.mp4';
+  const yiYi = CinemaTitle(
+    id: '1292434',
+    sourceId: 'fixture',
+    title: '一一',
+    year: '2000',
+    category: '电影',
+    doubanId: '1292434',
+    imdbId: 'tt0244316',
+    routes: [
+      CinemaRoute(name: 'mp4', episodes: [
+        CinemaEpisode(name: '正片', url: yiYiRegularUrl),
+      ]),
+    ],
+  );
+  Future<Finder> showYiYiOriginal(WidgetTester tester) async {
+    expect(find.byType(CinemaTVControlSurface), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV sources');
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.text('播放线路'), findsOneWidget);
+    final originals = find.widgetWithText(ExpansionTile, '原画');
+    await tester.tap(find.descendant(of: originals, matching: find.text('原画')));
+    await tester.pumpAndSettle();
+    final edition = find.descendant(
+      of: originals,
+      matching: find.widgetWithText(ListTile, '夸克 · 9.0 GB'),
+    );
+    expect(edition, findsOneWidget);
+    await tester.ensureVisible(edition);
+    await tester.pumpAndSettle();
+    return edition;
+  }
+
+  for (final output in ['remux', 'direct', 'hevc', 'hd']) {
+    final forced = output == 'hevc' || output == 'hd';
+    for (final action in [
+      'clock-reset',
+      if (!forced) ...[
+        'failed', 'expired', 'far', 'near', 'superseded', 'cancel', 'first-frame-failed',
+        'hd-only', 'paused',
+      ],
+      if (output == 'direct') '3901',
+    ]) {
+      testWidgets('TV Mini timeline Yi Yi $output $action', (tester) async {
+        final wasTV = NakuDevice.isTV;
+        NakuDevice.isTV = true;
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        final mini = _PairedMini('seek-$action')..timelineMode = output;
+        mini.index.includeOtherEditionOnRefresh = action == 'expired';
+        const channel = MethodChannel('test/tv-mini-timeline');
+        final events = StreamController<dynamic>.broadcast();
+        final calls = <MethodCall>[];
+        Iterable<Map> native(String method) => calls
+            .where((call) => call.method == method)
+            .map((call) => call.arguments as Map);
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          if (call.method == 'pause' || call.method == 'play') {
+            events.add({'id': call.arguments['id'], 'playing': call.method == 'play'});
+          }
+          return null;
+        });
+        addTearDown(() async {
+          NakuDevice.isTV = wasTV;
+          debugDefaultTargetPlatformOverride = null;
+          messenger.setMockMethodCallHandler(channel, null);
+          await events.close();
+          mini.dispose();
+        });
+
+        const resume = Duration(minutes: 37, seconds: 17);
+        const far = Duration(hours: 1, minutes: 45);
+        const latest = Duration(hours: 2, minutes: 20);
+        const length = Duration(minutes: 173);
+        final window = output != 'direct';
+        if (forced) {
+          await tester.runAsync(() => store.setExtra('miniPlaybackMode', output));
+        }
+        final probe = fullHDProbe();
+        final players = <CinemaTVNativePlayer>[];
+        Future<void> pump([int count = 6]) async {
+          for (var i = 0; i < count; i++) {
+            await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+            await tester.pump(const Duration(milliseconds: 50));
+          }
+        }
+
+        CinemaTVTimeline timeline() =>
+            tester.widget<CinemaTVTimeline>(find.byType(CinemaTVTimeline));
+        Future<void> frame(
+          Duration target, {
+          bool regular = false,
+          bool zeroFrame = false,
+          bool playing = true,
+        }) async {
+          final open = native('open').last;
+          final serverWindow = !regular && mini.timelineMode != 'direct';
+          final local = serverWindow ? Duration.zero : target;
+          if (!regular) {
+            expect(open['url'], contains('/${target.inSeconds}/'));
+            expect(open['positionMs'], local.inMilliseconds);
+            expect(open['play'], playing);
+            // Media3 can report zero while opening, before the first frame.
+            events.add({'id': open['id'], 'positionMs': 0, 'buffering': true});
+            await tester.pump();
+          }
+          events.add({
+            'id': open['id'],
+            'width': regular || output == 'hd' ? 1920 : 3840,
+            'height': regular || output == 'hd' ? 1080 : 2160,
+            'durationMs': serverWindow ? 30000 : length.inMilliseconds,
+            'positionMs': zeroFrame ? 0 : local.inMilliseconds,
+            'bufferMs': zeroFrame ? 0 : local.inMilliseconds + 20000,
+            'firstFrame': true,
+            'buffering': false,
+            'playing': playing,
+          });
+          await pump();
+          expect(players.last.state.playing, playing);
+          if (!zeroFrame) {
+            expect(timeline().position, target);
+            expect(timeline().duration, length);
+          }
+        }
+
+        await mount(
+          tester,
+          {'autoPlay': true},
+          viewport: const Size(1280, 720),
+          autoBest: false,
+          selectedTitle: yiYi,
+          miniClient: mini,
+          originalEngine: _OriginalFixture(),
+          originalSearch: CinemaOriginalSearch(
+            identity: (_) async => [],
+            get: (_) async => null,
+          ),
+          probe: probe,
+          playerFactory: (config) {
+            final player = CinemaTVNativePlayer(
+              configuration: config,
+              channel: channel,
+              events: events.stream,
+            );
+            players.add(player);
+            return player;
+          },
+          originalFrameSignal: (p) =>
+              (p as CinemaTVNativePlayer).waitUntilFirstFrameRendered,
+        );
+        await pump();
+        expect(native('open').single['url'], yiYiRegularUrl);
+        await frame(resume, regular: true);
+        final edition = await showYiYiOriginal(tester);
+        final before = probe.calls.toList();
+        if (action == 'clock-reset') mini.prepareGate = Completer<void>();
+        await tester.tap(edition);
+        if (action == 'clock-reset') {
+          await pump();
+          expect(mini.requests.single.position, resume);
+          events.add({'id': players.single.id, 'positionMs': 0, 'buffering': true});
+          await tester.pump();
+          mini.prepareGate!.complete();
+        }
+        await pump(12);
+        expect(mini.requests.single.position, resume);
+        expect(native('open'), hasLength(2));
+        await frame(resume, zeroFrame: action == '3901');
+        final active = players.last;
+        if (action == '3901') {
+          // Media3 can advance through the opening seconds before it decides
+          // the direct file is unseekable and asks for a server window.
+          await tester.pump(const Duration(milliseconds: 1300));
+          events.add({'id': active.id, 'positionMs': 1600, 'playing': true});
+          await tester.pump();
+          mini.timelineMode = 'remux';
+          events.add({'id': active.id, 'error': '原画无法定位到指定进度（3901）'});
+          await pump(12);
+          expect(mini.requests.map((r) => r.position), [resume, resume]);
+          expect(native('open'), hasLength(3));
+          await frame(resume);
+        } else if (action != 'clock-reset') {
+          if (action == 'paused') {
+            await active.pause();
+            await pump();
+            expect(active.state.playing, isFalse);
+          }
+          final bar = timeline();
+          const near = Duration(minutes: 37, seconds: 27);
+          final cancel = action == 'cancel';
+          final superseded = action == 'superseded';
+          final local = action == 'near' || cancel;
+          if (superseded || cancel) mini.prepareGate = Completer<void>();
+          // Skip the long key repeat, then use the TV's actual final step and OK.
+          bar.focusNode.requestFocus();
+          await tester.pump();
+          if (action != 'near') {
+            bar.preview.preview(resume, length, (far - resume).inSeconds - 10);
+          }
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+          await tester.pump();
+          expect(bar.preview.target, action == 'near' ? near : far);
+          expect(mini.requests, hasLength(1));
+          await tester.sendKeyEvent(LogicalKeyboardKey.select);
+          await pump(12);
+          if (superseded || cancel) {
+            expect(mini.requests.last.position, far);
+            final token = mini.prepareToken!;
+            final gate = mini.prepareGate!;
+            expect(token.isCancelled, isFalse);
+            mini.prepareGate = null;
+            bar.onCommit(cancel ? near : latest);
+            await pump(12);
+            expect(token.isCancelled, isTrue);
+            gate.complete();
+            await pump();
+            expect(mini.closedWindows, contains(far));
+          }
+          expect(mini.requests.map((r) => r.position), [
+            resume,
+            if (action != 'near') far,
+            if (action == 'expired') far,
+            if (superseded) latest,
+          ]);
+          if (action == 'expired') {
+            expect(mini.requests.map((r) => r.ticket), [
+              'opaque-1', 'opaque-1', 'opaque-2',
+            ]);
+          }
+          if (local || action == 'failed' || action == 'hd-only') {
+            expect(native('open'), hasLength(2));
+            expect(players.last, same(active));
+            expect(mini.closedWindows, isNot(contains(resume)));
+            for (final method in ['stop', 'dispose']) {
+              expect(native(method).where((m) => m['id'] == active.id), isEmpty);
+            }
+            expect(active.state.playing, isTrue);
+            if (local) {
+              final ms = (window ? near - resume : near).inMilliseconds;
+              expect(native('seek').last['positionMs'], ms);
+              events.add({'id': active.id, 'positionMs': ms});
+              await pump();
+            }
+            expect(timeline().position, local ? near : resume);
+          } else {
+            expect(native('open'), hasLength(3));
+            expect(mini.closedWindows, isNot(contains(resume)));
+            if (action == 'first-frame-failed') {
+              final attempt = native('open').last;
+              expect(attempt['url'], contains('/${far.inSeconds}/'));
+              events.add({'id': attempt['id'], 'positionMs': 0, 'buffering': true});
+              await tester.pump();
+              events.add({'id': attempt['id'], 'error': '原画无法定位到指定进度（3901）'});
+              await pump(12);
+              expect(mini.requests, hasLength(2));
+              expect(native('open'), hasLength(4));
+              expect(native('open').last['url'], native('open').elementAt(1)['url']);
+              await frame(resume);
+              expect(mini.closedWindows, [far]);
+            } else {
+              await frame(superseded ? latest : far, playing: action != 'paused');
+              expect(mini.closedWindows, contains(resume));
+            }
+          }
+        }
+        expect(probe.calls, before, reason: 'must not retest the HD route');
+        expect(mini.requests.map((r) => r.hash).toSet(), hasLength(1));
+        expect(mini.outputModes, everyElement(forced ? output : 'remux'));
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      });
+    }
+  }
+
+  for (final mode in ['paired', 'renew', 'reordered', 'expired', 'denied', 'cancel', 'advancing', 'alternate']) {
+    testWidgets('TV Mini manual source picker switches Yi Yi: $mode', (tester) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final mini = _PairedMini(mode == 'reordered' ? 'renew' : mode);
+      mini.index.includeOtherEditionOnRefresh = mode == 'reordered';
+      if (mode == 'cancel' || mode == 'advancing') mini.prepareGate = Completer<void>();
+      addTearDown(() {
+        NakuDevice.isTV = wasTV;
+        debugDefaultTargetPlatformOverride = null;
+        mini.dispose();
+      });
+      final probe = fullHDProbe();
+      final engine = _OriginalFixture();
+      final search = CinemaOriginalSearch(
+        identity: (_) async => [],
+        get: (_) async => null,
+      );
+      await mount(
+        tester,
+        {'autoPlay': true},
+        viewport: const Size(1280, 720),
+        autoBest: false,
+        selectedTitle: yiYi,
+        miniClient: mini,
+        originalEngine: engine,
+        originalSearch: search,
+        probe: probe,
+        playerFactory: (config) {
+          final backend = _Backend(
+            config,
+            videoWidth: backends.isEmpty ? 1920 : 3840,
+            videoHeight: backends.isEmpty ? 1080 : 2160,
+          );
+          backends.add(backend);
+          return _Player(backend);
+        },
+      );
+      await tester.pumpAndSettle();
+      final regular = backends.single;
+      final media = regular.opened!;
+      expect(media.uri, yiYiRegularUrl);
+      expect(regular.state.playing, isTrue);
+      expect(mini.requests, isEmpty);
+      const position = Duration(seconds: 137);
+      await regular.seek(position);
+      await tester.pump();
+
+      final edition = await showYiYiOriginal(tester);
+      final before = probe.calls.toList();
+      await tester.tap(edition);
+      const advanced = Duration(seconds: 141);
+      if (mode == 'advancing') {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(regular.disposed, isFalse);
+        await tester.tap(edition);
+        await tester.pump();
+        expect(mini.requests, hasLength(1));
+        await regular.seek(advanced);
+        await tester.pump();
+        mini.prepareGate!.complete();
+      }
+      if (mode == 'cancel') {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(mini.prepareToken?.isCancelled, isFalse);
+        expect(find.text('播放线路'), findsOneWidget);
+        expect(regular.disposed, isFalse);
+        expect(regular.state.playing, isTrue);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(mini.prepareToken?.isCancelled, isTrue);
+        mini.prepareGate!.complete();
+      }
+      for (var tick = 0; tick < 50; tick++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pump();
+
+      final renewed = mode == 'renew' || mode == 'reordered' || mode == 'expired';
+      expect(mini.index.coordinates, renewed ? [null, null] : [null]);
+      expect(mini.requests.map((r) => r.ticket), [
+        'opaque-1',
+        if (renewed) 'opaque-2',
+        if (mode == 'alternate') 'other-ticket',
+      ]);
+      expect(mini.requests.map((r) => r.hash).toSet(), hasLength(mode == 'alternate' ? 2 : 1));
+      expect(mini.requests.map((r) => r.position), everyElement(position));
+      expect(mini.lastSelection?.matches.work.imdbId, 'tt0244316');
+      expect(engine.attempts, isEmpty);
+      expect(probe.calls, before, reason: 'never re-probe the playing HD route');
+      final resume = mode == 'advancing' ? advanced : position;
+      if (['paired', 'renew', 'reordered', 'advancing', 'alternate'].contains(mode)) {
+        expect(find.text('播放线路'), findsNothing);
+        expect(backends, hasLength(2));
+        expect(regular.disposed, isTrue);
+        expect(backends.last.opened?.uri, 'http://127.0.0.1:9812/drive.mp4');
+        expect(backends.last.opened?.start, resume);
+      } else {
+        expect(find.text('播放线路'), mode == 'cancel' ? findsNothing : findsOneWidget);
+        expect(backends.single, same(regular));
+        expect(regular.disposed, isFalse);
+        expect(regular.opened, same(media));
+      }
+      expect(backends.last.state.playing, isTrue);
+      expect(backends.last.state.position, resume);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
+  for (final mode in ['converted', 'socket', 'offline', 'output', 'broken', 'below',
+      'late-second', 'detail-error', 'handoff-transient', 'catalogue-4k', 'catalogue-false']) {
+    testWidgets('TV Mini film keeps source and output separate: $mode', (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      final mini = _PairedMini(mode);
+      addTearDown(() {
+        NakuDevice.isTV = wasTV;
+        mini.dispose();
+        debugDefaultTargetPlatformOverride = null;
+      });
+      final engine = _OriginalFixture();
+      final catalogue = mode.startsWith('catalogue');
+      final movie = CinemaTitle(
+        id: '1292434', sourceId: 'fixture', title: '一一',
+        year: '2000', category: '电影', doubanId: '1292434', imdbId: 'tt0244316',
+        routes: [
+          const CinemaRoute(name: 'mp4', episodes: [
+            CinemaEpisode(name: '正片', url: 'https://fixture.invalid/1.mp4'),
+          ]),
+          if (catalogue) const CinemaRoute(name: '4K', episodes: [
+            CinemaEpisode(name: '正片', url: 'https://fixture.invalid/uhd.mp4'),
+          ]),
+        ],
+      );
+      final hd = {'converted', 'below', 'offline', 'broken', 'catalogue-false'}.contains(mode);
+      final probe = fullHDProbe();
+      final sampled = <String>[];
+      if (catalogue) {
+        probe.transport.dio.interceptors.add(InterceptorsWrapper(onRequest: (req, handler) {
+          sampled.add(req.uri.path);
+          final body = <int>[
+            ...metadataMp4(width: hd ? 1920 : 3840, height: hd ? 1080 : 2160, codec: 'hvc1'),
+            ...Uint8List(300000),
+          ];
+          handler.resolve(Response<ResponseBody>(
+            data: ResponseBody.fromBytes(body, 200), requestOptions: req,
+            statusCode: 200, headers: Headers.fromMap({
+              'content-type': ['video/mp4'], 'content-length': ['${body.length}'],
+            }),
+          ));
+        }));
+      }
+      final search = CinemaOriginalSearch(identity: (_) async => [], get: (_) async => null);
+      final handoff = search.findForMini(movie, '正片', mini.index);
+      await tester.pump();
+      if (mode == 'detail-error') {
+        expect(handoff.cloudErrors, isNotEmpty);
+      } else if (mode == 'handoff-transient') {
+        expect(handoff.cloudBusy, isTrue);
+      } else if (!catalogue) {
+        expect(handoff.tvCloudSelection, isNotNull);
+      }
+      await mount(tester, {}, autoBest: true, selectedTitle: movie,
+        qualityMode: CinemaPlaybackQuality.ultraHD, miniClient: mini,
+        originalEngine: engine, initialOriginalLookup: handoff,
+        initialOriginal: handoff.tvCloudSelection, originalSearch: search,
+        probe: probe, playerFactory: (config) {
+          final backend = _Backend(config, videoWidth: hd ? 1920 : 3840, videoHeight: hd ? 1080 : 2160);
+          backends.add(backend);
+          return _Player(backend);
+        });
+      for (int i = 0; i < 65; i++) {
+        // The media probe inspects the actual MP4 header on another isolate.
+        if (catalogue && backends.isEmpty) {
+          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 8)));
+        }
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(mini.index.coordinates, everyElement(isNull));
+      expect(engine.attempts, isEmpty);
+      final fallback = {'offline', 'broken', 'below', 'catalogue-false'}.contains(mode);
+      if (catalogue) {
+        expect(sampled, contains('/uhd.mp4'));
+        expect(mini.opened, isEmpty);
+      }
+      expect(backends.last.opened?.uri, fallback
+          ? 'https://fixture.invalid/1.mp4'
+          : catalogue ? 'https://fixture.invalid/uhd.mp4' : 'http://127.0.0.1:9812/drive.mp4');
+      if (mode == 'converted' || mode == 'output') {
+        final last = mini.lastSelection!;
+        expect(engine.measured(last.matches, last.edition), isNull);
+        expect(engine.preferred(last.matches), isNotNull);
+      }
+      if (mode == 'late-second') {
+        expect(mini.index.coordinates, [null]);
+        expect(mini.opened, [null, null]);
+        expect(backends, hasLength(1));
+      }
+      if (mode == 'detail-error' || mode == 'handoff-transient') {
+        expect(mini.index.coordinates, [null, null]);
+        expect(mini.opened, [null]);
+      }
+      if (mode == 'socket' || mode == 'offline') {
+        expect(mini.index.coordinates, [null, null]);
+        expect(mini.opened, [null, null]);
+      }
+      if (mode == 'output') expect(mini.outputModes.last, 'hevc');
+      if (mode == 'broken') {
+        expect(mini.outputModes.last, 'hd');
+        expect(mini.outputModes.length, lessThanOrEqualTo(3));
+      }
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+  for (final scenario in ['paired','manual','missing','denied','skip','cold','late','local',
+    'discovery','chip-discovery','chip-discoverySkip','chip-renew','chip-expired','chip-paired','chip-missing','chip-denied','chip-skip','chip-cold']) {
+    final chip = scenario.startsWith('chip-');
+    final mode = scenario.replaceFirst('chip-', '');
+    testWidgets('TV Mini Quark starts exact episode or preserves HD when $scenario',(tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV=true;
+      final mini=_PairedMini(mode);
+      addTearDown(() {NakuDevice.isTV=wasTV;mini.dispose();});
+      if(mode=='local') await tester.runAsync(() => store.setExtra('miniPlaybackMode','local'));
+      final engine=_OriginalFixture();
+      final search=CinemaOriginalSearch(identity:(_)async=>[],get:(_)async=>null);
+      // A detail-page quality button can have a swarm result before
+      // the paired Mini has returned its same-episode drive ticket.
+      const torrent = OriginalEdition(hash: 'swarm', name: 'Coastal Lights S01E02 2160p',
+        size: 10000000000, seeds: 800, pack: false, magnet: '');
+      final cached = OriginalMatches(OriginalWork(names: ['Coastal Lights'],
+        years: {'2024'}, season: 1, episode: 2), [torrent]);
+      final success = mode=='paired' || mode=='cold' || mode=='renew' || mode=='discovery';
+      await mount(tester,{},autoBest:true,initialEpisode:1,
+        initialOriginal: chip ? (matches: cached, edition: torrent) : null,
+        qualityMode: chip ? CinemaPlaybackQuality.ultraHD : null,
+        selectedTitle:CinemaTitle(id:_title.id,sourceId:_title.sourceId,routes:_title.routes,title:'Coastal Lights 第一季',category:'欧美剧',year:'2024'),
+        manualRouteSelection:mode=='manual',miniClient:mini,originalEngine:engine,originalSearch:search,
+        probe: fullHDProbe(),playerFactory:(config){
+          final backend=_Backend(config,videoWidth:success?3840:1920,videoHeight:success?2160:1080);
+          backends.add(backend);
+          return _Player(backend);
+        });
+      for (int i=0;i<10;i++) {await tester.pump(const Duration(milliseconds:100));}
+      if (mode.startsWith('discovery')) {
+        expect(backends, isEmpty);
+        expect(mini.index.coordinates, isEmpty);
+        expect(find.text('优先 1080p'), findsOneWidget);
+        if (mode == 'discoverySkip') {
+          await tester.tap(find.text('优先 1080p'));
+          await tester.pump();
+        } else if (chip) {
+          await tester.pump(const Duration(seconds: 3));
+        }
+        mini.pairTV();
+      }
+      if(mode=='skip'||mode=='late'||mode=='cold'){
+        expect(backends,isEmpty);
+        expect(find.text('优先 1080p'),findsOneWidget);
+        if(mode=='skip') {
+          await tester.tap(find.text('优先 1080p'));
+        } else {
+          await tester.pump(Duration(seconds: mode == 'late' ? 12 : chip ? 16 : 5));
+        }
+        await tester.pump(const Duration(milliseconds:200));
+        if (mode=='cold') expect(backends, isEmpty);
+        mini.index.release.complete();
+      }
+      for(int i=0;i<40;i++){await tester.pump(const Duration(milliseconds:100));}
+      expect(engine.attempts,isEmpty);
+      if(mode!='manual'&&mode!='local'&&mode!='discoverySkip') expect(mini.index.coordinates.toSet(),{2});
+      expect(mini.opened, mode=='renew'||mode=='expired' ? [2,2] :
+          (success||mode=='denied')?[2]:isEmpty);
+      if (success) expect(mini.quickStarts, everyElement(isTrue));
+      expect(backends.last.opened?.uri,success?'http://127.0.0.1:9812/drive.mp4':'https://fixture.invalid/2.mp4');
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+  for (final hasFile in [true, false]) {
+    testWidgets('Mac Quark requests wait for the drive and fall back to the same episode, file=$hasFile', (tester) async {
+      await enableMacSources(tester);
+      final index = _QuarkIndex();
+      final engine = _OriginalFixture(failHashes: {});
+      final file = OriginalEdition.fromOnline(
+        'Series S01E02 2160p',
+        OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:drive')),
+        size: 12 << 30,
+      );
+      await mount(
+        tester, {}, autoBest: true, initialEpisode: 1,
+        qualityMode: CinemaPlaybackQuality.ultraHD,
+        originalSearch: index, originalEngine: engine, probe: fullHDProbe(),
+        playerFactory: (config) {
+          final backend = _Backend(config,
+              videoWidth: hasFile ? 3840 : 1920, videoHeight: hasFile ? 2160 : 1080);
+          backends.add(backend);
+          return _Player(backend);
+        },
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(engine.attempts, isEmpty);
+      expect(backends, isEmpty);
+      index.lookup.deliver(OriginalMatches(
+        OriginalWork(names: ['Series'], years: {'2022'}, season: 1, episode: 2),
+        [if (hasFile) file],
+      ));
+      await tester.pumpAndSettle();
+      expect(engine.attempts, hasFile ? [file.hash] : isEmpty);
+      expect(backends.last.opened!.uri, hasFile
+          ? 'http://127.0.0.1:7777/video' : _title.routes.first.episodes[1].url);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    }, skip: !Platform.isMacOS);
+  }
+  for (final recovers in [true, false]) {
+    testWidgets(
+      'Mac slow cloud decoder keeps a late frame or resumes on HD, recovers=$recovers',
+      (tester) async {
+        await enableMacSources(tester);
+        final file = OriginalEdition.fromOnline(
+          'Series S01E02 2160p',
+          OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:cold')),
+          size: 12 << 30,
+        );
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: ['Series'],
+            years: {'2022'},
+            season: 1,
+            episode: 2,
+          ),
+          [file],
+        );
+        var received = 0;
+        final frame = Completer<void>();
+        final engine = _OriginalFixture()
+          ..fileDuration = const Duration(minutes: 100)
+          ..activity = (_) => (
+            requests: 1,
+            bytes: received,
+            pending: 1,
+            idle: Duration.zero,
+          );
+        await mount(
+          tester,
+          {},
+          autoBest: false,
+          stallFirst: true,
+          initialPosition: 134,
+          initialEpisode: 1,
+          manualRouteSelection: true,
+          initialOriginal: (matches: matches, edition: file),
+          originalSearch: _OriginalIndexFixture(matches),
+          originalFrameSignal: (_) => frame.future,
+          probe: fullHDProbe(),
+          originalEngine: engine,
+          playerFactory: (c) {
+            final b = _Backend(
+              c,
+              videoWidth: backends.isEmpty ? 3840 : 1920,
+              videoHeight: backends.isEmpty ? 2160 : 1080,
+            );
+            backends.add(b);
+            return _Player(b);
+          },
+        );
+        for (var s = 0; s < 12; s++) {
+          received += 90000;
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(backends, hasLength(1));
+        if (recovers) {
+          received += 4 << 20;
+          await tester.pump(const Duration(seconds: 1));
+          frame.complete();
+        }
+        for (var s = 0; s < 8; s++) {
+          received += 90000;
+          await tester.pump(const Duration(seconds: 1));
+        }
+        expect(engine.attempts, [file.hash]);
+        expect(backends, hasLength(recovers ? 1 : 2));
+        expect(
+          backends.last.opened?.uri,
+          recovers
+              ? 'http://127.0.0.1:7777/video'
+              : _title.routes[0].episodes[1].url,
+        );
+        expect(backends.last.opened?.start, const Duration(seconds: 134));
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
+  }
+  for (final exhaust in [true, false]) {
+    testWidgets(
+      'Mac manual cloud starts first, then same-episode recovery, exhausted=$exhaust',
+      (tester) async {
+        await enableMacSources(tester);
+        OriginalEdition file(String id) => OriginalEdition.fromOnline(
+          'Series S01E02 2160p $id',
+          OriginalOnline(OriginalTransport.cloud, Uri.parse('naku-cloud:$id')),
+          size: 12 << 30,
+        );
+        final first = file('manual'), other = file('other');
+        final matches = OriginalMatches(
+          OriginalWork(
+            names: ['Series'],
+            years: {'2022'},
+            season: 1,
+            episode: 2,
+          ),
+          [other, first],
+        );
+        final engine = _OriginalFixture(
+          failHashes: {first.hash, if (exhaust) other.hash},
+        );
+        await mount(
+          tester,
+          {},
+          autoBest: false,
+          initialPosition: 134,
+          initialEpisode: 1,
+          manualRouteSelection: true,
+          initialOriginal: (matches: matches, edition: first),
+          originalSearch: _OriginalIndexFixture(matches),
+          probe: fullHDProbe(),
+          originalEngine: engine,
+          playerFactory: (c) {
+            final b = _Backend(
+              c,
+              videoWidth: exhaust ? 1920 : 3840,
+              videoHeight: exhaust ? 1080 : 2160,
+            );
+            backends.add(b);
+            return _Player(b);
+          },
+        );
+        await tester.pumpAndSettle();
+        expect(engine.attempts, [first.hash, other.hash]);
+        expect(
+          backends.last.opened?.uri,
+          exhaust
+              ? _title.routes[0].episodes[1].url
+              : 'http://127.0.0.1:7777/video',
+        );
+        expect(backends.last.opened?.start, const Duration(seconds: 134));
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      },
+    );
   }
   for (final exhaust in [false, true]) {
     testWidgets(
@@ -5846,6 +6778,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(hud, findsOneWidget, reason: 'The retired 1080p shortcut must not take arrows');
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV play');
+      await snapshotRecommendation(
+        tester,
+        'tv-4k-actions-${size.width.toInt()}',
+        target: hud,
+      );
       final nodes = tester.widget<CinemaTVControlNavigation>(find.byType(CinemaTVControlNavigation)).actions;
       expect(nodes, hasLength(8));
       final y = nodes.first.rect.center.dy;
@@ -6007,6 +6944,110 @@ void main() {
       },
     );
   }
+  testWidgets(
+    'TV remote holds preview locally and commit once on release',
+    (tester) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      addTearDown(() => NakuDevice.isTV = wasTV);
+      await tester.runAsync(
+        () => store.setExtra('tvPlaybackControlsV1', {'step': 15}),
+      );
+      var builds = 0;
+      await mount(
+        tester,
+        {'autoPlay': true},
+        viewport: const Size(720, 405),
+        initialPosition: 120,
+        onSurfaceBuild: () => builds++,
+      );
+      final player = backends.single;
+      final positions = <Duration>[];
+      final sub = player.stream.position.listen(positions.add);
+      addTearDown(sub.cancel);
+      final bar = find.byType(CinemaTVControlSurface);
+      final height = tester.getSize(bar).height;
+      expect(height, lessThan(160));
+      await snapshotRecommendation(tester, 'tv-actions', target: bar);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      final selected = FocusManager.instance.primaryFocus;
+      expect(selected?.debugLabel, 'TV episodes');
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+      expect(find.text('跳至 2:15'), findsOneWidget);
+      expect(tester.getSize(bar).height, height);
+      expect(find.byKey(const ValueKey('tv-timeline-thumb')), findsOneWidget);
+      await snapshotRecommendation(tester, 'tv-timeline', target: bar);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      expect(FocusManager.instance.primaryFocus, selected);
+      expect(positions, isEmpty);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.mediaFastForward);
+      await tester.pump();
+      final firstPreview = builds;
+      for (var index = 0; index < 8; index++) {
+        await tester.sendKeyRepeatEvent(LogicalKeyboardKey.mediaFastForward);
+        await tester.pump();
+      }
+      expect(builds, firstPreview);
+      expect(positions, isEmpty);
+      expect(find.text('+6:15'), findsOneWidget);
+      expect(find.text('8:15'), findsOneWidget);
+      expect(find.byType(CinemaTVQuickSeekFeedback), findsOneWidget);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.mediaFastForward);
+      await tester.pump();
+      expect(positions, [const Duration(seconds: 495)]);
+      expect(FocusManager.instance.primaryFocus, selected);
+      expect(player.state.playing, isTrue);
+      expect(find.byType(CinemaTVQuickSeekFeedback), findsNothing);
+      await unmount(tester);
+    },
+  );
+
+  testWidgets(
+    'TV remote Back and losing foreground cancel a held seek and stale repeats',
+    (tester) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      addTearDown(() => NakuDevice.isTV = wasTV);
+      await mount(
+        tester,
+        {'autoPlay': true},
+        viewport: const Size(720, 405),
+        initialPosition: 50,
+      );
+      await tester.pump(const Duration(seconds: 6));
+      final feedback = find.byType(CinemaTVQuickSeekFeedback);
+      for (final key in [
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.mediaRewind,
+      ]) {
+        await tester.sendKeyDownEvent(key);
+        await tester.pump();
+        expect(feedback, findsOneWidget);
+        expect(find.text('−0:10'), findsOneWidget);
+        await snapshotRecommendation(tester, 'tv-quick-seek', target: feedback);
+        if (key == LogicalKeyboardKey.arrowLeft) {
+          await tester.binding.handlePopRoute();
+        } else {
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        }
+        await tester.pump();
+        await tester.sendKeyRepeatEvent(key);
+        await tester.sendKeyUpEvent(key);
+        await tester.pump();
+        expect(feedback, findsNothing);
+        expect(find.byType(CinemaTVControlSurface), findsNothing);
+        expect(backends.single.state.position, const Duration(seconds: 50));
+      }
+      await unmount(tester);
+    },
+  );
+
   testWidgets(
     'TV hidden controls accept immediate seek and pause without manual source UI',
     (tester) async {

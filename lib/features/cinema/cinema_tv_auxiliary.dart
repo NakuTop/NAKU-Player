@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'cinema_tv_motion.dart';
 import 'cinema_tv_focus.dart';
 
@@ -26,6 +27,7 @@ Future<T?> showCinemaTVPanel<T>(
   BuildContext context, {
   required String title,
   required WidgetBuilder builder,
+  Widget? heading,
   double width = 620,
 }) => showDialog<T>(
   context: context,
@@ -70,13 +72,15 @@ Future<T?> showCinemaTVPanel<T>(
                   child: Row(
                     children: [
                       Expanded(
-                        child: Text(
-                          title,
-                          style: const TextStyle(
-                            fontSize: 25,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
+                        child:
+                            heading ??
+                            Text(
+                              title,
+                              style: const TextStyle(
+                                fontSize: 25,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
                       ),
                       TextButton(
                         key: const ValueKey('tv-panel-return'),
@@ -178,4 +182,98 @@ class CinemaTVAuxiliaryAction extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Both entry buttons still open their own list. Switching lists does not
+/// pop the route, remount the video or resume deferred background work.
+Future<void> showCinemaTVWatchPanel(
+  BuildContext context, {
+  required bool openSources,
+  required WidgetBuilder sources,
+  required WidgetBuilder episodes,
+  required VoidCallback beginSourceLookup,
+  VoidCallback? leaveSources,
+  required bool allowSwitch,
+}) async {
+  if (openSources) beginSourceLookup();
+  if (!allowSwitch) {
+    return showCinemaTVPanel<void>(
+      context,
+      title: openSources ? '片源' : '选集',
+      builder: openSources ? sources : episodes,
+    );
+  }
+  final tab = ValueNotifier(openSources);
+  void select(bool next) {
+    if (tab.value == next) return;
+    if (next) {
+      beginSourceLookup();
+    } else {
+      leaveSources?.call();
+    }
+    tab.value = next;
+  }
+
+  try {
+    await showCinemaTVPanel<void>(
+      context,
+      title: openSources ? '片源' : '选集',
+      heading: ValueListenableBuilder<bool>(
+        valueListenable: tab,
+        builder: (context, showSources, _) => Row(
+          children: [
+            for (final source in [false, true])
+              Expanded(
+                child: Semantics(
+                  selected: showSources == source,
+                  child: TextButton(
+                    key: ValueKey(
+                      source ? 'tv-tab-sources' : 'tv-tab-episodes',
+                    ),
+                    style: CinemaTVButtons.style(chosen: showSources == source)
+                        .copyWith(
+                          padding: const WidgetStatePropertyAll(
+                            EdgeInsets.symmetric(horizontal: 4),
+                          ),
+                        ),
+                    onPressed: () => select(source),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        source ? '片源' : '选集',
+                        style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(width: 8),
+          ],
+        ),
+      ),
+      builder: (context) => ValueListenableBuilder<bool>(
+        valueListenable: tab,
+        builder: (context, showSources, _) => FocusScope(
+          key: ValueKey(showSources),
+          autofocus: true,
+          child: Focus(
+            canRequestFocus: false,
+            onKeyEvent: (_, event) {
+              if (event.logicalKey != LogicalKeyboardKey.contextMenu) {
+                return KeyEventResult.ignored;
+              }
+              if (event is KeyDownEvent) select(!tab.value);
+              return KeyEventResult.handled;
+            },
+            child: Builder(builder: showSources ? sources : episodes),
+          ),
+        ),
+      ),
+    );
+  } finally {
+    tab.dispose();
+  }
 }

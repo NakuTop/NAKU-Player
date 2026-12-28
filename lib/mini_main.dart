@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:kazumi/features/cinema/mini/mini_dashboard.dart';
+import 'package:kazumi/features/cinema/mini/mini_quark_settings.dart';
+import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'package:kazumi/services/storage/cinema_disk_cache_files.dart';
 
 void main() {
@@ -10,6 +12,8 @@ void main() {
   // The server has its own cache directory. Reclaim unlocked original-stream
   // sessions left by an interrupted process without delaying NAS sign-in.
   unawaited(_reapStaleSessions());
+  unawaited(MacOSSystemProxy.initialize());
+  MacOSSystemProxy.startMonitoring();
   runApp(
     MaterialApp(
       title: 'NAKU 影音服务器',
@@ -33,7 +37,7 @@ void main() {
           ),
         ),
       ),
-      home: const MiniDashboard(),
+      home: MiniDashboard(quark: MiniQuarkSettings()),
     ),
   );
 }

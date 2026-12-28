@@ -60,6 +60,11 @@ android {
 
     sourceSets {
         main.java.srcDirs += 'src/main/kotlin'
+        main.java.srcDir(nakuTvBuild ? 'src/tv/kotlin' : 'src/phone/kotlin')
+        if (nakuTvBuild) {
+            main.assets.srcDir('src/tv/assets')
+            main.assets.srcDir(new File(buildDir, 'generated/voice-assets'))
+        }
     }
 
     defaultConfig {
@@ -91,7 +96,16 @@ android {
     buildTypes {
         release {
             signingConfig signingConfigs.release
+            if (nakuTvBuild) {
+                proguardFile 'src/tv/voice-rules.pro'
+            }
         }
+    }
+}
+
+if (nakuTvBuild) {
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+        variant.sources.manifests.addStaticManifestFile('src/tv/AndroidManifest.xml')
     }
 }
 
@@ -109,6 +123,48 @@ def prepareOriginalMedia = tasks.register('prepareOriginalMedia', Exec) {
 }
 tasks.named('preBuild').configure { dependsOn prepareOriginalMedia }
 
+// The speech model is a TV build input, never fetched on the user's TV.
+if (nakuTvBuild) {
+    def archive = 'vosk-model-small-cn-0.22.zip'
+    def checksum = '3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba'
+    def dest = new File(buildDir, "generated/voice-assets/$archive")
+    def prepareVoice = tasks.register('prepareNakuVoice') {
+        inputs.property('modelSHA256', checksum)
+        outputs.file(dest)
+        doLast {
+            def fileOverride = System.getenv('NAKU_TV_VOICE_MODEL')
+            def local = fileOverride ? new File(fileOverride) :
+                new File(gradle.gradleUserHomeDir, "caches/naku-voice/$archive")
+            def verify = { File f ->
+                f.isFile() && java.security.MessageDigest.getInstance('SHA-256')
+                    .digest(f.bytes).encodeHex().toString() == checksum
+            }
+            if (!verify(local)) {
+                if (fileOverride || gradle.startParameter.offline) {
+                    throw new GradleException("Missing or invalid TV voice model. Set NAKU_TV_VOICE_MODEL to $archive ($checksum).")
+                }
+                local.parentFile.mkdirs()
+                def tmp = File.createTempFile('vosk-', '.zip', local.parentFile)
+                try {
+                    def connection = new URL("https://alphacephei.com/vosk/models/$archive").openConnection()
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 45000
+                    connection.inputStream.withCloseable { input ->
+                        tmp.withOutputStream { output -> output << input }
+                    }
+                    if (!verify(tmp)) throw new GradleException('TV voice model SHA256 mismatch')
+                    java.nio.file.Files.move(tmp.toPath(), local.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                } finally {
+                    tmp.delete()
+                }
+            }
+            dest.parentFile.mkdirs()
+            java.nio.file.Files.copy(local.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+    tasks.named('preBuild').configure { dependsOn prepareVoice }
+}
+
 flutter {
     source '../..'
 }
@@ -116,6 +172,8 @@ flutter {
 dependencies {
     if (nakuTvBuild) {
         implementation 'io.put:media3-ffmpeg-decoder:1.11.1+2'
+        implementation 'com.alphacephei:vosk-android:0.3.75@aar'
+        implementation 'net.java.dev.jna:jna:5.18.1@aar'
     }
     // Media3 uses Android MediaCodec/AudioTrack and a real HDR-capable Surface.
     implementation "androidx.media3:media3-exoplayer:1.11.1"

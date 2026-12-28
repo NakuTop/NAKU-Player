@@ -17,6 +17,7 @@ import 'package:kazumi/features/cinema/cinema_detail_artwork.dart';
 import 'package:kazumi/features/cinema/cinema_featured_wall.dart';
 import 'package:kazumi/features/cinema/cinema_home_page.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
+import 'package:kazumi/features/cinema/cinema_media_transport.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
 import 'package:kazumi/features/cinema/cinema_player_page.dart';
@@ -34,7 +35,9 @@ import 'package:kazumi/features/cinema/cinema_store.dart';
 import 'package:kazumi/features/cinema/cinema_theme.dart';
 import 'package:kazumi/features/cinema/cinema_tv_application.dart';
 import 'package:kazumi/features/cinema/douban/douban_models.dart';
+import 'package:kazumi/features/cinema/douban/douban_page.dart';
 import 'package:kazumi/features/cinema/douban/douban_repository.dart';
+import 'package:kazumi/features/cinema/douban/douban_themes.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 
 const _source = CinemaSource(
@@ -75,6 +78,10 @@ const _variety = CinemaTitle(
           name: '20261120 下',
           url: 'https://media.invalid/show-2.mp4',
         ),
+        CinemaEpisode(
+          name: '20261120 加更版',
+          url: 'https://media.invalid/bonus.mp4',
+        ),
       ],
     ),
   ],
@@ -105,6 +112,43 @@ const _series = CinemaTitle(
 class _TVOriginalEngine extends CinemaOriginalEngine {
   @override
   bool get available => true;
+}
+
+class _RetryProbe extends CinemaMediaProbe {
+  _RetryProbe({this.failFirst = true})
+    : super(transport: CinemaMediaTransport(dio: Dio()));
+  final bool failFirst;
+  int retries = 0;
+  final reads = <String>[];
+
+  @override
+  void invalidate() {
+    super.invalidate();
+    retries++;
+  }
+
+  @override
+  Future<CinemaMediaProbeResult> measureAt(
+    String url,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    Duration timeout = const Duration(seconds: 8),
+    bool hls = false,
+    int positionSeconds = 0,
+  }) async {
+    reads.add(url);
+    if (failFirst && retries == 0) {
+      return const CinemaMediaProbeResult(ok: false, elapsedMs: 30);
+    }
+    return const CinemaMediaProbeResult(
+      ok: true,
+      elapsedMs: 15,
+      width: 1920,
+      height: 1080,
+      mbps: 20,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+    );
+  }
 }
 
 class _Repository extends CinemaRepository {
@@ -194,6 +238,7 @@ class _ArchivedSourceRepository extends _Repository {
     int page = 1,
   }) {
     searchedSources.add(source.id);
+    searches.add(keyword);
     return late.future;
   }
 
@@ -251,8 +296,72 @@ class _LatePosterRepository extends _Repository {
   }
 }
 
+const _chartMovie = DoubanTitle(
+  id: '100007',
+  title: '榜单测试影片',
+  kind: DoubanKind.movie,
+  year: '2026',
+  score: 8.6,
+);
+
 class _Discovery extends DoubanRepository {
+  _Discovery({this.includeTop250 = false});
+  final bool includeTop250;
   final kinds = <DoubanKind>[];
+
+  @override
+  Future<DoubanCharts> charts({required CancelToken cancelToken}) async =>
+      DoubanCharts(
+        [
+          const DoubanChartSection('豆瓣新片榜', [_chartMovie]),
+          const DoubanChartSection('一周口碑榜', [
+            DoubanTitle(id: '100008', title: '口碑榜影片', kind: DoubanKind.movie),
+          ]),
+          if (includeTop250)
+            const DoubanChartSection('豆瓣电影TOP250', [
+              DoubanTitle(
+                id: '100010',
+                title: '随机预览影片',
+                kind: DoubanKind.movie,
+              ),
+            ], collection: DoubanRanking.top250),
+        ],
+        const {'动作': '5', '剧情': '11'},
+      );
+
+  @override
+  Future<List<DoubanTitle>> rankedMovies(
+    DoubanRanking ranking, {
+    required int start,
+    required CancelToken cancelToken,
+  }) async => [
+    if (ranking == DoubanRanking.top250 && start == 0)
+      const DoubanTitle(id: '100011', title: '榜首影片', kind: DoubanKind.movie),
+    if (ranking == DoubanRanking.top250 && start == 50)
+      const DoubanTitle(id: '100061', title: '下一页影片', kind: DoubanKind.movie),
+  ];
+
+  @override
+  Future<List<DoubanTitle>> genreChart(
+    String type, {
+    required CancelToken cancelToken,
+    int start = 0,
+  }) async => [
+    if (type == '11')
+      const DoubanTitle(id: '100009', title: '剧情榜影片', kind: DoubanKind.movie),
+  ];
+
+  @override
+  Future<DoubanTitle> chartMovie(DoubanTitle row, CancelToken token) async =>
+      row;
+
+  @override
+  Future<List<DoubanTagGroup>> tagGroups({
+    required DoubanKind kind,
+    DoubanFilters filters = const DoubanFilters(),
+    CancelToken? cancelToken,
+  }) async => const [];
+
   @override
   Future<DoubanResultPage> browse({
     required DoubanKind kind,
@@ -505,6 +614,9 @@ void main() {
   Future<void> mount(
     WidgetTester tester, {
     Size size = const Size(1280, 720),
+    double scale = 1,
+    double keyboard = 0,
+    CinemaMediaProbe? probe,
     bool enableSearchDiscovery = false,
     CinemaSearchDiscoveryRepository? searchDiscovery,
     CinemaOriginalSearch? originalSearch,
@@ -520,14 +632,21 @@ void main() {
         home: RepaintBoundary(
           key: const ValueKey('home-tv-capture'),
           child: MediaQuery(
-            data: MediaQueryData(size: size, disableAnimations: true),
+            data: MediaQueryData(
+              size: size,
+              textScaler: TextScaler.linear(scale),
+              viewInsets: EdgeInsets.only(bottom: keyboard),
+              disableAnimations: true,
+            ),
             child: CinemaTVApplication(
               now: () => Duration.zero,
               screensaverBuilder: (_) => const Scaffold(body: Text('屏保测试页')),
               home: CinemaHomePage(
                 store: store,
                 repository: repository,
+                detailMediaProbe: probe,
                 catalogDiscovery: discovery,
+                doubanThemeCatalog: DoubanThemeCatalog(),
                 ratingsRepository: ratings,
                 artworkRepository: _Artwork(),
                 navigationPreferences: navigation,
@@ -558,21 +677,37 @@ void main() {
     await tester.pump();
   }
 
+  const header = [
+    'search',
+    'home',
+    'movies',
+    'series',
+    'variety',
+    'douban',
+    'nas',
+    'webcast',
+    'mine',
+    'screensaver',
+  ];
+
+  Future<void> moveFromHomeTo(WidgetTester tester, String destination) async {
+    for (final key in header.skip(header.indexOf('home') + 1)) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      expect(
+        Focus.of(tester.element(find.byKey(ValueKey('tv-nav-$key')))).hasFocus,
+        isTrue,
+        reason: 'Expected remote focus on $key',
+      );
+      if (key == destination) return;
+    }
+    fail('Missing TV destination $destination');
+  }
+
   testWidgets(
     'TV header keeps Mine then Screensaver and removes unrelated destinations',
     (tester) async {
       await mount(tester);
-      for (final key in [
-        'search',
-        'home',
-        'movies',
-        'series',
-        'variety',
-        'nas',
-        'webcast',
-        'mine',
-        'screensaver',
-      ]) {
+      for (final key in header) {
         expect(find.byKey(ValueKey('tv-nav-$key')), findsOneWidget);
       }
       final mine = tester.getRect(find.byKey(const ValueKey('tv-nav-mine'))),
@@ -589,15 +724,7 @@ void main() {
       expect(find.byType(CinemaGlass), findsNothing);
       expect(find.byType(CinemaPaneTransition), findsNothing);
       expect(find.byType(BackdropFilter), findsNothing);
-      for (var destination = 0; destination < 7; destination++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      }
-      expect(
-        Focus.of(
-          tester.element(find.byKey(const ValueKey('tv-nav-screensaver'))),
-        ).hasFocus,
-        isTrue,
-      );
+      await moveFromHomeTo(tester, 'screensaver');
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
       expect(find.text('屏保测试页'), findsOneWidget);
@@ -608,6 +735,260 @@ void main() {
       await clean(tester);
     },
   );
+
+  Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
+    await tester.sendKeyEvent(key);
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> back(WidgetTester tester) async {
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+  }
+
+  void expectFocus(WidgetTester tester, String key) {
+    final bounds = tester.getRect(find.byKey(ValueKey(key)));
+    expect(
+      bounds.contains(FocusManager.instance.primaryFocus!.rect.center),
+      isTrue,
+      reason: 'Expected remote focus on $key',
+    );
+  }
+
+  Future<void> openDouban(WidgetTester tester) async {
+    await moveFromHomeTo(tester, 'douban');
+    await press(tester, LogicalKeyboardKey.select);
+    expect(find.byType(DoubanPage), findsOneWidget);
+    expectFocus(tester, 'tv-douban-chart');
+    expect(find.text('排行榜'), findsOneWidget);
+    expect(find.text('豆瓣新片榜'), findsOneWidget);
+    expect(find.text(_chartMovie.title), findsOneWidget);
+  }
+
+  testWidgets('TV Douban switches movie, series and chart tabs by D-pad', (
+    tester,
+  ) async {
+    await mount(tester, size: const Size(960, 540));
+    await openDouban(tester);
+    for (final (direction, tab, title) in [
+      (LogicalKeyboardKey.arrowLeft, 'tv', _series.title),
+      (LogicalKeyboardKey.arrowLeft, 'movie', _movie.title),
+      (LogicalKeyboardKey.arrowRight, 'tv', _series.title),
+      (LogicalKeyboardKey.arrowRight, 'chart', _chartMovie.title),
+    ]) {
+      await press(tester, direction);
+      expectFocus(tester, 'tv-douban-$tab');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text(title), findsOneWidget);
+    }
+    await clean(tester);
+  });
+
+  testWidgets('TV Douban D-pad switches genre and weekly charts', (
+    tester,
+  ) async {
+    await mount(tester, size: const Size(960, 540));
+    await openDouban(tester);
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    expectFocus(tester, 'tv-douban-menu-分类榜');
+    await press(tester, LogicalKeyboardKey.select);
+    expect(find.byType(Dialog), findsOneWidget);
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    await press(tester, LogicalKeyboardKey.select);
+    expect(find.byType(Dialog), findsNothing);
+    expect(find.text('剧情榜影片'), findsOneWidget);
+    expectFocus(tester, 'tv-douban-menu-分类榜');
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    expectFocus(tester, 'tv-douban-section-一周口碑榜');
+    await press(tester, LogicalKeyboardKey.select);
+    expect(find.text('剧情榜影片'), findsNothing);
+    expect(find.text('口碑榜影片'), findsOneWidget);
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    expectFocus(tester, 'tv-douban-title-100008');
+    await clean(tester);
+  });
+
+  testWidgets(
+    'TV Douban TOP250 uses ranked pages and retains rank 51 after details',
+    (tester) async {
+      discovery = _Discovery(includeTop250: true);
+      await mount(tester);
+      await openDouban(tester);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      expectFocus(tester, 'tv-douban-section-豆瓣电影TOP250');
+      await press(tester, LogicalKeyboardKey.select);
+
+      void expectRank(String id, String title, int rank) {
+        final poster = find.byKey(ValueKey('tv-douban-title-$id'));
+        expect(
+          find.descendant(of: poster, matching: find.text(title)),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: poster, matching: find.text('$rank')),
+          findsOneWidget,
+        );
+        expect(find.text('随机预览影片'), findsNothing);
+      }
+
+      expectRank('100011', '榜首影片', 1);
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expectFocus(tester, 'tv-douban-menu-排名');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text('51–100'), findsOneWidget);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text('榜首影片'), findsNothing);
+      expectRank('100061', '下一页影片', 51);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      expectFocus(tester, 'tv-douban-title-100061');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.byKey(const ValueKey('tv-static-detail')), findsOneWidget);
+      expect(find.text('下一页影片'), findsOneWidget);
+      await back(tester);
+      expectRank('100061', '下一页影片', 51);
+      expect(find.textContaining('51–100'), findsOneWidget);
+      expectFocus(tester, 'tv-douban-title-100061');
+      await clean(tester);
+    },
+  );
+
+  testWidgets(
+    'TV Douban chart resolves enabled playback and restores poster and home focus',
+    (tester) async {
+      final fixtures = _ArchivedSourceRepository();
+      final probe = _RetryProbe(failFirst: false);
+      repository = fixtures;
+      await tester.runAsync(
+        () => store.saveSource(
+          _LatePosterRepository.prioritySource.copyWith(enabled: false),
+        ),
+      );
+      CinemaPlayerPage? opened;
+      await mount(
+        tester,
+        probe: probe,
+        playerPageBuilder: (page) {
+          opened = page;
+          return const Scaffold(body: Text('榜单播放测试'));
+        },
+      );
+      await openDouban(tester);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      await press(tester, LogicalKeyboardKey.arrowDown);
+      final poster = 'tv-douban-title-${_chartMovie.id}';
+      expectFocus(tester, poster);
+      await press(tester, LogicalKeyboardKey.select);
+      final detail = find.byKey(const ValueKey('tv-static-detail'));
+      final play = find.byKey(const ValueKey('cinema-detail-primary-play'));
+      expect(detail, findsOneWidget);
+      expect(find.text(_chartMovie.title), findsOneWidget);
+      expect(tester.widget<FilledButton>(play).onPressed, isNull);
+      expect(fixtures.searches, contains(_chartMovie.title));
+      expect(fixtures.searchedSources, everyElement(_source.id));
+
+      final provider = CinemaTitle(
+        id: 'chart-movie',
+        sourceId: _source.id,
+        title: _chartMovie.title,
+        doubanId: _chartMovie.id,
+        category: '电影',
+        year: _chartMovie.year,
+        routes: _movie.routes,
+      );
+      fixtures.late.complete(CinemaPage(items: [provider]));
+      await tester.pumpAndSettle();
+      expect(probe.reads, contains(provider.routes.single.episodes.single.url));
+      expect(tester.widget<FilledButton>(play).onPressed, isNotNull);
+      await back(tester);
+      expect(detail, findsNothing);
+      expectFocus(tester, poster);
+      await press(tester, LogicalKeyboardKey.select);
+      expectFocus(tester, 'cinema-detail-primary-play');
+      await press(tester, LogicalKeyboardKey.select);
+      expect(find.text('榜单播放测试'), findsOneWidget);
+      final player = opened!;
+      expect(player.source.id, _source.id);
+      expect(player.title.key, provider.key);
+      expect(player.title.title, _chartMovie.title);
+      expect(player.title.doubanId, _chartMovie.id);
+      final route = player.title.routes[player.routeIndex];
+      expect(
+        route.episodes[player.episodeIndex].url,
+        provider.routes.single.episodes.single.url,
+      );
+      await back(tester);
+      expectFocus(tester, poster);
+      await back(tester);
+      expect(find.byType(DoubanPage), findsNothing);
+      expect(find.text('为你推荐'), findsOneWidget);
+      expectFocus(tester, 'tv-nav-douban');
+      await clean(tester);
+    },
+  );
+
+  for (final (index, identified) in [
+    (1, false),
+    (2, false),
+    (1, true),
+    (2, true),
+  ]) {
+    testWidgets(
+      'TV primary play keeps only main history, saved item $index, linked card $identified',
+      (tester) async {
+        await tester.runAsync(
+          () => store.recordProgress(
+            title: identified
+                ? _variety.copyWith(year: '2026', doubanId: '100004')
+                : _variety,
+            routeIndex: 0,
+            episodeIndex: index,
+            positionSeconds: 83,
+            durationSeconds: 4000,
+          ),
+        );
+        final probe = _RetryProbe(failFirst: false);
+        addTearDown(() => probe.transport.dio.close(force: true));
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          probe: probe,
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
+          },
+        );
+        await tester.tap(find.byKey(const ValueKey('tv-nav-variety')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(_variety.title).first);
+        await tester.pumpAndSettle();
+        final play = find.byKey(const ValueKey('cinema-detail-primary-play'));
+        expect(
+          find.descendant(
+            of: play,
+            matching: find.text(index == 1 ? '继续观看' : '开始观看'),
+          ),
+          findsOneWidget,
+        );
+        await tester.ensureVisible(play);
+        if (identified) {
+          tester.widget<FilledButton>(play).focusNode!.requestFocus();
+          await tester.pumpAndSettle();
+          await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        } else {
+          await tester.tap(play);
+        }
+        await tester.pumpAndSettle();
+        expect(opened?.episodeIndex, index == 1 ? 1 : 0);
+        expect(opened?.initialPositionSeconds, index == 1 ? 83 : isNull);
+        expect(opened?.showPlaylist?.rows.map((row) => row.part), ['上', '下']);
+        expect(probe.reads.any((url) => url.endsWith('bonus.mp4')), isFalse);
+        await clean(tester);
+      },
+    );
+  }
+
   testWidgets('TV directional navigation enters movie and series catalogues', (
     tester,
   ) async {
@@ -712,6 +1093,160 @@ void main() {
       expect(repo.opened, isNot(contains(_LatePosterRepository.exact.key)));
       expect(find.byKey(const ValueKey('tv-detail-poster')), findsOneWidget);
       expect(find.text('灯塔之夜'), findsWidgets);
+      await clean(tester);
+    },
+  );
+
+  for (final (screen, scale, keyboard) in [
+    (const Size(720, 405), 1.25, 0.0),
+    (const Size(960, 540), 1.2, 295.0),
+  ]) {
+    testWidgets('TV remote input fits $screen with large text', (tester) async {
+      await mount(tester, size: screen, scale: scale, keyboard: keyboard);
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      await press(tester, LogicalKeyboardKey.enter);
+      expectFocus(tester, 'tv-search-voice');
+      await press(tester, LogicalKeyboardKey.arrowRight);
+      expect(find.byKey(const ValueKey('tv-search-field')), findsOneWidget);
+      await tester.enterText(
+        find.byKey(const ValueKey('tv-search-field')),
+        '电影测试',
+      );
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await clean(tester);
+    });
+  }
+
+  testWidgets(
+    'TV remote enters voice first without starting a recorder or keyboard',
+    (tester) async {
+      const channel = MethodChannel('naku/tv_voice');
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return call.method == 'listen' ? '我 想 看 流浪 地球' : null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await mount(tester, size: const Size(960, 540));
+      expect(
+        tester.getRect(find.byKey(const ValueKey('tv-nav-screensaver'))).right,
+        lessThanOrEqualTo(960 - 30),
+      );
+      await press(tester, LogicalKeyboardKey.arrowLeft);
+      await press(tester, LogicalKeyboardKey.enter);
+      expectFocus(tester, 'tv-search-voice');
+      expect(calls, isEmpty);
+      expect(tester.testTextInput.isVisible, isFalse);
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(calls.where((c) => c == 'listen').length, 1);
+      expect(repository.searches, contains('流浪地球'));
+      final before = repository.searches.length;
+      await tester.tap(find.widgetWithText(TextButton, '电影').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(TextButton, '剧集').last);
+      await tester.pumpAndSettle();
+      expect(repository.searches.length, before);
+      await back(tester);
+      expectFocus(tester, 'tv-nav-home');
+      await clean(tester);
+    },
+  );
+
+  testWidgets('TV search fits a complete first row and contains focus inside the viewport', (tester) async {
+    await mount(tester, size: const Size(960, 540));
+    await tester.tap(find.byKey(const ValueKey('tv-nav-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('tv-search-field')), '电影测试');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    final card = find.byKey(ValueKey('title-card:${_movie.key}'));
+    final ink = find.ancestor(of: card, matching: find.byType(InkWell)).first;
+    final bounds = tester.getRect(card);
+    expect(bounds.bottom, lessThanOrEqualTo(540));
+    expect(bounds.top, greaterThan(tester.getRect(find.text('全部')).bottom));
+    await press(tester, LogicalKeyboardKey.arrowDown);
+    expect(tester.widget<InkWell>(ink).focusNode!.hasPrimaryFocus, isTrue);
+    expect(tester.widget<InkWell>(ink).overlayColor?.resolve({WidgetState.focused}),
+        Colors.transparent);
+    expect(tester.getRect(card).top, closeTo(bounds.top, 1));
+    await clean(tester);
+  });
+
+  testWidgets('TV speech offers a homophone without replacing the original', (
+    tester,
+  ) async {
+    await tester.runAsync(() => store.toggleFavorite(const CinemaTitle(
+      id: 'fjord', sourceId: 'tv-fixture', title: '峡湾', category: '剧情片',
+    )));
+    const channel = MethodChannel('naku/tv_voice');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listen') return '下 完';
+      if (call.method == 'similarTitle') {
+        expect(call.arguments['choices'], contains('峡湾'));
+        return '峡湾';
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    await mount(tester, size: const Size(960, 540));
+    await press(tester, LogicalKeyboardKey.browserSearch);
+    expect(repository.searches, contains('下完'));
+    expect(repository.searches, isNot(contains('峡湾')));
+    final hint = find.byKey(const ValueKey('tv-sound-match'));
+    await tester.tap(hint);
+    await tester.pumpAndSettle();
+    expect(repository.searches, contains('峡湾'));
+    expect(hint, findsNothing);
+    await clean(tester);
+  });
+
+  testWidgets('TV D-pad can leave an empty edit field horizontally', (
+    tester,
+  ) async {
+    await mount(tester, size: const Size(960, 540));
+    await press(tester, LogicalKeyboardKey.arrowLeft);
+    await press(tester, LogicalKeyboardKey.enter);
+    expectFocus(tester, 'tv-search-voice');
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    expectFocus(tester, 'tv-search-submit');
+    await press(tester, LogicalKeyboardKey.arrowRight);
+    expectFocus(tester, 'tv-search-phone');
+    await clean(tester);
+  });
+
+  testWidgets(
+    'TV search shortcut runs once and cancellation keeps the typed query',
+    (tester) async {
+      const channel = MethodChannel('naku/tv_voice');
+      final calls = <String>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return call.method == 'listen' && calls.length == 1 ? '千与千寻' : '';
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      await mount(tester, size: const Size(825, 464));
+      await press(tester, LogicalKeyboardKey.browserSearch);
+      expect(repository.searches, contains('千与千寻'));
+      final before = repository.searches.length;
+      await tester.tap(find.byKey(const ValueKey('tv-search-voice')));
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const ValueKey('tv-search-field')))
+            .controller!
+            .text,
+        '千与千寻',
+      );
+      expect(repository.searches.length, before);
+      expect(tester.takeException(), isNull);
       await clean(tester);
     },
   );
@@ -838,7 +1373,7 @@ void main() {
         ],
       });
       await tester.pumpAndSettle();
-      expect(find.text('4K 原画'), findsOneWidget);
+      expect(find.text('查找原画'), findsOneWidget);
       await tester.ensureVisible(chip);
       await tester.tap(chip);
       await tester.pumpAndSettle();
@@ -1088,12 +1623,12 @@ void main() {
         await tester.tap(find.byKey(ValueKey('title-card:${retired.key}')));
         await tester.pumpAndSettle();
         expect(find.text('正在查找常规线路…'), findsOneWidget);
-        expect(find.text('4K 原画'), findsOneWidget);
+        expect(find.text('查找原画'), findsOneWidget);
         expect(find.text('已移除片源'), findsNothing);
         expect(opened, isNull);
         fixtures.late.complete(CinemaPage(items: [if (regularFound) _movie]));
         await tester.pumpAndSettle();
-        expect(find.text('4K 原画'), findsOneWidget);
+        expect(find.text('查找原画'), findsOneWidget);
         if (!regularFound) {
           expect(find.text('重试常规线路'), findsOneWidget);
           expect(opened, isNull);
@@ -1188,7 +1723,7 @@ void main() {
         expect(original, findsOneWidget);
         expect(
           (tester.widget<ActionChip>(original).label as Text).data,
-          '4K 原画',
+          '查找原画',
         );
       }
       fixtures.late.complete(CinemaPage(items: [providerTitle]));
@@ -1206,7 +1741,7 @@ void main() {
         expect(original, findsOneWidget);
         expect(
           (tester.widget<ActionChip>(original).label as Text).data,
-          '4K 原画',
+          '查找原画',
         );
       }
       if (tab == 'home') {
@@ -1260,6 +1795,12 @@ void main() {
         expect(find.text('为你推荐'), findsOneWidget);
         final recommendation = tester.getRect(find.text('为你推荐'));
         expect(recommendation.top, lessThan(size.height * .3));
+        final firstPoster = find.byWidgetPredicate(
+          (w) => w is InkWell && w.key is ValueKey<String> &&
+              (w.key! as ValueKey<String>).value.startsWith('title-card:'),
+        ).first;
+        expect(tester.getRect(firstPoster).bottom, lessThan(size.height),
+            reason: 'Initial home rail includes title and ratings before scrolling');
         final capture =
             Platform.environment['NAKU_TV_UI_OUTPUT'] ??
             const String.fromEnvironment('NAKU_TV_UI_OUTPUT');
@@ -1314,6 +1855,30 @@ void main() {
       },
     );
   }
+  testWidgets('TV retries failed HD reads in place without leaving the title', (tester) async {
+    final probe = _RetryProbe();
+    await tester.runAsync(() => store.toggleFavorite(_series));
+    await mount(tester, size: const Size(960, 540), probe: probe);
+    await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('剧集测试作品').first);
+    await tester.pumpAndSettle();
+    final action = find.byKey(const ValueKey('tv-recheck-sources'));
+    final detail = find.byKey(const ValueKey('tv-static-detail'));
+    final original = tester.element(detail);
+    expect(probe.reads, isNotEmpty);
+    final first = probe.reads.first;
+    final count = probe.reads.length;
+    await tester.ensureVisible(action);
+    await tester.tap(action);
+    await tester.pumpAndSettle();
+    expect(probe.retries, 1);
+    expect(probe.reads.skip(count), contains(first));
+    expect(tester.element(detail), same(original));
+    expect(find.textContaining('1080p'), findsWidgets);
+    expect(tester.takeException(), isNull);
+    await clean(tester);
+  });
   testWidgets('TV episode actions stay in a focused on-demand list', (
     tester,
   ) async {

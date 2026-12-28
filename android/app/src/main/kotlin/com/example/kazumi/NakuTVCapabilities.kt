@@ -47,6 +47,7 @@ internal object NakuTVCapabilities {
             "proxyExclusionList" to (proxy?.exclusionList?.toList() ?: emptyList<String>()),
             "hasPac" to (pac != null && pac != Uri.EMPTY && pac.toString().isNotEmpty()),
             "displayCapabilities" to mapOf("known" to output.known,
+                "legacyHuawei" to NakuTVColorPolicy.legacyHuawei(Build.MODEL),
                 "dolbyVision" to output.dolbyVision, "hdr10" to output.hdr10, "hlg" to output.hlg),
             "audioOutputs" to (audio?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.map {
                 mapOf("type" to it.type, "encodings" to it.encodings.toList(),

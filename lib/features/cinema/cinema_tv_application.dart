@@ -63,7 +63,7 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
     FocusManager.instance.addListener(_focusChanged);
     FocusManager.instance.addEarlyKeyEventHandler(_key);
     _playback.addListener(checkIdle);
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => checkIdle());
+    _scheduleIdle();
   }
 
   void activity() => _idle.activity(_now);
@@ -127,6 +127,15 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
     });
   }
 
+  void _scheduleIdle() {
+    _timer?.cancel();
+    if (!mounted || !_foreground || screensaverVisible || _playback.isWatching) {
+      return;
+    }
+    final delay = _idle.remaining(_now);
+    if (delay != null) _timer = Timer(delay, checkIdle);
+  }
+
   void checkIdle() {
     if (_idle.poll(
       _now,
@@ -134,6 +143,8 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
       foreground: _foreground,
     )) {
       unawaited(showScreensaver(manual: false));
+    } else {
+      _scheduleIdle();
     }
   }
 
@@ -164,6 +175,7 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
       _idle.wake(_now);
       return;
     }
+    _timer?.cancel();
     if (manual) _idle.manual();
     _savedFocus = FocusManager.instance.primaryFocus;
     final closed = Completer<void>();
@@ -191,6 +203,7 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
       if (!closed.isCompleted) closed.complete();
       if (mounted) {
         _restorePending = true;
+        _scheduleIdle();
         if (_foreground) _restoreFocus();
       }
     }
@@ -222,6 +235,7 @@ class CinemaTVApplicationState extends State<CinemaTVApplication>
     _wakeKeys.clear();
     if (!_foreground && screensaverVisible) unawaited(dismissScreensaver());
     _idle.poll(_now, watching: _playback.isWatching, foreground: _foreground);
+    _scheduleIdle();
     if (_foreground && _restorePending) _restoreFocus();
     if (_foreground) _queueFocusRepair();
   }

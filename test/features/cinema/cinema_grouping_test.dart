@@ -1,4 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:kazumi/features/cinema/cinema_movie_versions.dart';
+import 'package:kazumi/features/cinema/cinema_repository.dart';
 import 'package:kazumi/features/cinema/cinema_grouping.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
 
@@ -19,6 +21,28 @@ CinemaTitle _title(
 );
 
 void main() {
+  test('numbered dubs of a movie join its other posters, never actual multipart titles', () {
+    const provider=CinemaSource(id:'a',name:'源',kind:CinemaSourceKind.maccms,url:'https://api.example/');
+    CinemaTitle parse(String category,String remarks,{String name='山海'}) =>
+        CinemaRepository.parseMacCmsPage(provider,{
+          'list':[{
+            'vod_id':'123','vod_name':name,'type_name':category,'vod_remarks':remarks,
+            'vod_year':'2016','vod_play_from':'hls',
+            'vod_play_url':r'第 1 集$https://media.example/a.m3u8#第 2 集$https://media.example/b.m3u8',
+          }],
+        }).items.single;
+    final item=parse('动画电影','HD中字|国语');
+    final second=_title('b',name:'山海。',year:'2016',category:'4K电影',doubanId:'1234567');
+    expect(groupCinemaTitles([item,second]).single.variants,hasLength(2));
+    expect(item.routes.single.episodes.map((e)=>e.name),['HD中字','国语']);
+    expect(item.routes.single.episodes.last.url,endsWith('b.m3u8'));
+    expect(cinemaHasMovieVersions(item,0),isTrue);
+    for(final other in [parse('日本动漫','HD中字|国语'),parse('动画电影','第2集'),parse('电影','国语|粤语|英语'),parse('剧情片','HD国语|日语',name:'山海第一季')]){
+      expect(other.routes.single.episodes.first.name,'第 1 集');
+      expect(cinemaHasMovieVersions(other,0),isFalse);
+    }
+  });
+
   test(
     'a named anime season resolves a numbered listing and metadata card without joining other seasons',
     () {
@@ -611,6 +635,81 @@ void main() {
         hasLength(2),
       );
     }
+  });
+
+  test('a public documentary retains both spellings of its native sources', () {
+    const card = CinemaTitle(
+      id: '100501',
+      sourceId: 'douban-discovery',
+      title: '山川四季6',
+      year: '1998',
+      category: '电影',
+      genres: '纪录片 / 传记',
+      aliases: 'Mountains 6 / 山川四季第六季',
+      doubanId: '100501',
+    );
+    final provider = _title(
+      '11',
+      source: 'row1',
+      name: card.title,
+      year: card.year,
+      category: '纪录片',
+      doubanId: card.doubanId,
+    );
+    final variant = provider.copyWith(sourceId: 'row2', category: '记录片');
+    for (final records in [
+      [card, provider, variant],
+      [variant, provider, card],
+    ]) {
+      expect(groupCinemaTitles(records).single.variants, records);
+    }
+    for (final other in [
+      provider.copyWith(year: '2002'),
+      provider.copyWith(doubanId: '100502'),
+      provider.copyWith(doubanId: ''),
+      provider.copyWith(category: '纪录剧集'),
+      provider.copyWith(category: '电影解说'),
+      provider.copyWith(category: '欧美剧'),
+      provider.copyWith(
+        routes: const [
+          CinemaRoute(
+            name: 'series',
+            episodes: [
+              CinemaEpisode(name: '第01集', url: 'https://example.com/a.m3u8'),
+              CinemaEpisode(name: '第02集', url: 'https://example.com/b.m3u8'),
+            ],
+          ),
+        ],
+      ),
+      _title(
+        '12',
+        name: '山川四季7',
+        year: card.year,
+        category: '纪录片',
+        doubanId: card.doubanId,
+      ),
+      _title(
+        '13',
+        name: '山川四季第六季',
+        year: card.year,
+        category: '纪录片',
+        doubanId: card.doubanId,
+      ),
+    ]) {
+      expect(
+        groupCinemaTitles([card, other]),
+        hasLength(2),
+        reason: other.title,
+      );
+    }
+    expect(
+      groupCinemaTitles([card.copyWith(category: '电视剧'), provider]),
+      hasLength(2),
+    );
+    expect(
+      groupCinemaTitles([card.copyWith(sourceId: 'movie'), provider]),
+      hasLength(2),
+    );
   });
 
   test('movies series anime commentary and documentaries cannot be mixed', () {

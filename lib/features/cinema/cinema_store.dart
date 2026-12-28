@@ -418,6 +418,25 @@ class CinemaStore extends ChangeNotifier {
     }
   }
 
+  /// Even a clean conditional poll must respect an in-flight restore or write.
+  Future<void> settleForAccountSync() async {
+    await _ready();
+    await flush();
+  }
+
+  /// Only the complete account records, including merged variants and records
+  /// outside the 200-item UI. Copy at the boundary, just as a full export does.
+  Future<Map<String, dynamic>> accountSyncRecords() async {
+    await settleForAccountSync();
+    final records = <String, dynamic>{
+      for (final item in _favorites)
+        'cf:${item.key}': _favoriteDocuments[item.key]!,
+      for (final item in _history)
+        'ch:${item.title.key}': _historyDocuments[item.title.key]!,
+    };
+    return jsonDecode(jsonEncode(records)) as Map<String, dynamic>;
+  }
+
   Future<Map<String, dynamic>> exportLibrary() async {
     await _ready();
     await flush();

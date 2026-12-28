@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:convert';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter/material.dart';
@@ -7,11 +9,51 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_nas_media.dart';
 import 'package:kazumi/features/cinema/mini/mini_dashboard.dart';
 import 'package:kazumi/features/cinema/mini/mini_host.dart';
+import 'package:kazumi/features/cinema/mini/mini_quark_settings.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
+import 'package:kazumi/features/cinema/cinema_pan_search.dart';
+
+class _Worker extends CinemaPanSearch {
+  const _Worker();
+  @override
+  bool get available => true;
+}
+
+class _Settings extends MiniQuarkSettings {
+  _Settings({required super.verify, this.saved = false});
+  final bool saved;
+  @override
+  bool get available => true;
+
+  @override
+  Future<bool> prepareLogin(String namespace) async => true;
+  @override
+  Future<void> activate(String namespace) async {
+    linked = saved;
+  }
+
+  @override
+  void suspend() {
+    linked = false;
+  }
+
+  @override
+  Future<bool> update(String namespace, {bool? enabled, int? limitGB}) async {
+    linked = enabled ?? linked;
+    limit = limitGB ?? limit;
+    return true;
+  }
+}
 
 class _Host extends MiniHostController {
   _Host(this.events);
   final List<String> events;
   Future<void>? delay;
+  @override
+  void refreshCloudAccess({bool revoke = true}) {
+    events.add('cloud-refresh-$revoke');
+  }
+
   String? active;
   @override
   bool get running => active != null;
@@ -114,14 +156,163 @@ void main() {
     );
   });
 
-  Future<void> mount(WidgetTester tester) async {
+  Future<void> mount(WidgetTester tester, {MiniQuarkSettings? cloud}) async {
     await tester.pumpWidget(
       MaterialApp(
-        home: MiniDashboard(client: client, host: host),
+        home: MiniDashboard(client: client, host: host, quark: cloud),
       ),
     );
     await tester.pumpAndSettle();
   }
+
+  test(
+    'Quark account changes require a fresh provider login even if cancelled',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('mini-quark-owner-');
+      addTearDown(() => temp.delete(recursive: true));
+      final path = File('${temp.path}/prefs.json');
+      final index = CinemaCloudIndex.quark(null, const _Worker());
+      int resets = 0;
+      final settings = MiniQuarkSettings(
+        index: index,
+        file: () async => path,
+        resetLogin: () async {
+          resets++;
+        },
+      );
+      final a = 'a' * 64, b = 'b' * 64;
+      await settings.activate(a);
+      await settings.update(a, enabled: true);
+      await settings.activate(a);
+      expect(settings.linked, isTrue);
+      expect(await settings.prepareLogin(a), isTrue);
+      expect(resets, 0);
+      await settings.activate(b);
+      expect(settings.linked, isFalse);
+      expect(await settings.prepareLogin(a), isFalse);
+      expect(await settings.prepareLogin(b), isTrue);
+      expect(resets, 1);
+      await settings.activate(a);
+      expect(settings.linked, isFalse);
+      expect((await index.configuration).quark, isFalse);
+      expect(MiniQuarkSettings.ownsDomain('quark.cn'), isTrue);
+      expect(MiniQuarkSettings.ownsDomain('pan.quark.cn'), isTrue);
+      expect(MiniQuarkSettings.ownsDomain('quark.cn.example'), isFalse);
+      expect(MiniQuarkSettings.ownsDomain('notquark.cn'), isFalse);
+      expect(MiniQuarkSettings.ownsDomain(null), isFalse);
+    },
+  );
+  test(
+    'Mini persists only consent and file limit for the same NAS account',
+    () async {
+      final temp = await Directory.systemTemp.createTemp('mini-quark-test-');
+      addTearDown(() => temp.delete(recursive: true));
+      final path = File('${temp.path}/prefs.json');
+      final index = CinemaCloudIndex.quark(null, const _Worker());
+      MiniQuarkSettings open() =>
+          MiniQuarkSettings(index: index, file: () async => path);
+      final initial = open();
+      final owner = 'a' * 64;
+      await initial.activate(owner);
+      expect(initial.limit, 40);
+      expect(initial.linked, isFalse);
+      expect((await index.configuration).bundled, isTrue);
+      expect(await initial.update(owner, enabled: true), isTrue);
+      final revision = index.revision;
+      expect(await initial.update(owner, limitGB: 60), isTrue);
+      expect(index.revision, greaterThan(revision));
+      expect((await index.configuration).quarkLimitGB, 60);
+      expect(await initial.update(owner, limitGB: 600), isFalse);
+      expect(jsonDecode(await path.readAsString()), {
+        'owner': owner,
+        'linked': true,
+        'limit': 60,
+      });
+      final restored = open();
+      await restored.activate(owner);
+      expect(restored.linked, isTrue);
+      expect(restored.limit, 60);
+      expect((await index.configuration).quark, isTrue);
+      restored.suspend();
+      expect((await index.configuration).quark, isFalse);
+      expect(await restored.update(owner, enabled: true), isFalse);
+      await restored.activate('b' * 64);
+      expect(restored.linked, isFalse);
+      expect(restored.limit, 40);
+      expect(await restored.update(owner, enabled: true), isFalse);
+      await path.writeAsString('{');
+      await restored.activate(owner);
+      expect(restored.linked, isFalse);
+      expect(restored.limit, 40);
+    },
+  );
+
+  testWidgets(
+    'Mini requires a verified Quark login, updates the limit and revokes on disconnect',
+    (tester) async {
+      session = account;
+      bool verified = false;
+      final cloud = _Settings(verify: () async => verified);
+      await mount(tester, cloud: cloud);
+      await tester.tap(find.text('登录夸克'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('完成登录'));
+      await tester.pumpAndSettle();
+      expect(cloud.linked, isFalse);
+      expect(find.textContaining('未确认登录'), findsOneWidget);
+      verified = true;
+      await tester.tap(find.text('完成登录'));
+      await tester.pumpAndSettle();
+      expect(cloud.linked, isTrue);
+      expect(find.text('已登录'), findsOneWidget);
+      expect(find.text('40 GB'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('mini-quark-limit')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('60 GB'));
+      await tester.pumpAndSettle();
+      expect(cloud.limit, 60);
+      await tester.tap(find.text('断开'));
+      await tester.pumpAndSettle();
+      expect(cloud.linked, isFalse);
+      expect(host.running, isTrue);
+      expect(events, [
+        'start',
+        'power-true',
+        'cloud-refresh-true',
+        'cloud-refresh-false',
+        'cloud-refresh-true',
+      ]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'Quark verification never blocks TV pairing or retains a lost NAS session',
+    (tester) async {
+      session = account;
+      final status = Completer<bool>();
+      final cloud = _Settings(verify: () => status.future, saved: true);
+      await tester.binding.setSurfaceSize(const Size(420, 430));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await mount(tester, cloud: cloud);
+      expect(host.running, isTrue);
+      expect(find.text('验证中…'), findsOneWidget);
+      status.complete(false);
+      await tester.pumpAndSettle();
+      expect(find.text('待确认'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('重新登录'));
+      await tester.pumpAndSettle();
+      session = {};
+      await tester.pump(const Duration(seconds: 15));
+      await tester.pumpAndSettle();
+      expect(host.running, isFalse);
+      expect(cloud.linked, isFalse);
+      expect(find.text('完成登录'), findsNothing);
+      expect(find.text('登录'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets('NAS password login, TV stream, pause, resume and logout', (
     tester,
