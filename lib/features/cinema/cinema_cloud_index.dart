@@ -387,6 +387,7 @@ class CinemaCloudIndex {
     void Function(String)? unavailable,
     bool explicit = false,
     bool supplemental = false,
+    Iterable<CloudShare> directories = const [],
   }) async {
     final generation = revision;
     final stored = await configuration;
@@ -405,9 +406,25 @@ class CinemaCloudIndex {
         : stored;
     final optedIn = config.pan == null && (explicit || config.bundled);
     final builtin = optedIn && worker.available;
-    // Local Quark leads still need fresh inspection if PanSou is unavailable.
-    final useDirectory =
-        builtin || (optedIn && config.quark && library != null);
+    // A manual search may revisit Quark directories while the catalogue is
+    // offline. Reacquire the listing and grant and verify the file again.
+    final revisit = supplemental && explicit && stored.quark
+        ? directories
+              .where((h) =>
+                  h.link.scheme == 'https' &&
+                  h.link.host == 'pan.quark.cn' &&
+                  h.link.port == 443 &&
+                  h.link.userInfo.isEmpty &&
+                  h.link.pathSegments.length == 2 &&
+                  h.link.pathSegments.first == 's')
+              .toList()
+        : <CloudShare>[];
+    revisit.sort((a, b) {
+      final quality = (b.lower?.width ?? 0).compareTo(a.lower?.width ?? 0);
+      return quality != 0 ? quality : b.rank.compareTo(a.rank);
+    });
+    final useDirectory = builtin ||
+        (optedIn && config.quark && (library != null || revisit.isNotEmpty));
     if ((!useDirectory && !config.enabled) || !current()) return;
     final names = cloudQueryNames(work, supplemental: supplemental);
     if (names.isEmpty) return;
@@ -429,7 +446,10 @@ class CinemaCloudIndex {
     // full-width search or reducing its directory budget.
     bool verifiedTarget(QuarkFile file) =>
         !file.manualOnly && file.verifiedSize.isNotEmpty &&
-        (supplemental || (file.video?.width ?? 0) >= 3840);
+        (supplemental
+            // Repeated UHD grants must not end a request for other qualities.
+            ? revisit.isEmpty || file.belowUhd
+            : (file.video?.width ?? 0) >= 3840);
 
     void media(
       String label,
@@ -730,6 +750,10 @@ class CinemaCloudIndex {
               updated?.call();
             }
           }
+          use(revisit.take(8).map((hit) => CloudShare(
+            hit.provider, hit.title, hit.link, hit.code,
+            level: hit.level, rank: hit.rank, localWork: hit.localWork,
+          )));
           use(hints.recall(work, now));
           if (library != null) {
             final saved = await library.recall(work,now)

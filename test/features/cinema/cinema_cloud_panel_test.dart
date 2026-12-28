@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -6,8 +7,10 @@ import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_panel.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_quark.dart';
+import 'package:kazumi/features/cinema/cinema_models.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
+import 'package:kazumi/features/cinema/cinema_quark_supplement.dart';
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 class _Paths extends PathProviderPlatform {
@@ -55,6 +58,8 @@ OriginalEdition _edition(
   int bytes = 20000000000,
   String measured = '3840×2072',
   bool slow = false,
+  bool alternate = false,
+  int? dv,
   String? tag,
   Uri? service,
 }) {
@@ -73,6 +78,9 @@ OriginalEdition _edition(
         bytes,
         (_) async => grant,
         verifiedSize: measured,
+        segmented: alternate,
+        supplemental: alternate,
+        dvProfile: dv,
         directorySize: '3840×2160',
         slowAt: slow ? DateTime.now() : null,
         head: CloudHead.capture(grant, tag, [1, 2, 3]),
@@ -105,7 +113,211 @@ Future<void> _open(WidgetTester tester, _Lookup lookup) async {
   expect(lookup.searches, 1);
 }
 
+class _LowerDrive extends CinemaCloudIndex {
+  _LowerDrive() : super.quark(const CinemaCloudConfig(quark: true));
+  final listed = _share()
+    ..lower = QuarkFile('lower.mkv', 2600000000, 1920, 1080);
+  final ready = Completer<void>();
+  final choice = _edition('版本一', measured: '1920×1080', alternate: true);
+  int checks = 0;
+  bool receivedListing = false;
+  bool timeOut = false;
+  @override
+  Future<void> search(
+    OriginalWork work,
+    void Function(OriginalEdition) found, {
+    required bool Function() current,
+    void Function(CloudShare)? share,
+    void Function()? updated,
+    void Function(String)? unavailable,
+    bool explicit = false,
+    bool supplemental = false,
+    Iterable<CloudShare> directories = const [],
+  }) async {
+    if (!explicit) return;
+    if (!supplemental) {
+      share?.call(listed);
+      return;
+    }
+    checks++;
+    receivedListing = directories.contains(listed);
+    await ready.future;
+    // Simulate even a late callback delivered by a cancelled provider.
+    found(
+      _edition('版本二', measured: '1280×720', alternate: true, bytes: 1000000000),
+    );
+    found(_edition('未验证', measured: '', alternate: true));
+    found(_edition('偏色', measured: '1920×1080', alternate: true, dv: 5));
+    found(
+      _edition(
+        '超上限',
+        measured: '1920×1080',
+        alternate: true,
+        bytes: 40000000000,
+      ),
+    );
+    found(choice);
+    if (timeOut) throw TimeoutException('late provider');
+  }
+}
+
+Future<OriginalLookup> _openQualityDialog(
+  WidgetTester tester,
+  _LowerDrive drive,
+  void Function(OriginalSelection?) onChosen,
+) async {
+  final search = CinemaOriginalSearch(
+    identity: (_) async => [],
+    cloudIndex: drive,
+    quarkPlaybackOnly: true,
+  );
+  final lookup = search.findForPlayback(
+    const CinemaTitle(
+      sourceId: 'test',
+      id: 'film',
+      title: '测试电影',
+      year: '1986',
+      category: '电影',
+    ),
+    '正片',
+    includeArchive: true,
+  );
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Builder(
+          builder: (context) => TextButton(
+            onPressed: () async {
+              final file = await showCloudMovies(context, lookup);
+              if (file != null) onChosen(lookup.selectCloudEdition(file));
+            },
+            child: const Text('打开'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('打开'));
+  await tester.pumpAndSettle();
+  return lookup;
+}
+
 void main() {
+  test(
+    'a slow provider cannot discard previously verified lower files',
+    () async {
+      final drive = _LowerDrive()
+        ..timeOut = true
+        ..ready.complete();
+      final result = await cinemaQuarkSupplements(
+        OriginalWork(names: ['测试电影'], years: {'1986'}),
+        current: () => true,
+        explicit: true,
+        index: drive,
+        directories: [drive.listed],
+      );
+      expect(result?.editions, contains(drive.choice));
+      expect(result?.editions.length, 2);
+    },
+  );
+
+  test('an unusual aspect ratio cannot promote a lower file to UHD', () {
+    for (final dims in ['1080×2160', '3840×1024', '1920×1080']) {
+      expect(
+        cinemaQuarkSupplementUhd(
+          _edition('test', measured: dims, alternate: true),
+        ),
+        isFalse,
+      );
+    }
+    for (final dims in ['3840×1600', '2960×2160']) {
+      expect(
+        cinemaQuarkSupplementUhd(
+          _edition('test', measured: dims, alternate: true),
+        ),
+        isTrue,
+      );
+    }
+  });
+
+  testWidgets(
+    'lower resolution requires an explicit recheck and never populates auto UHD',
+    (tester) async {
+      final drive = _LowerDrive();
+      OriginalSelection? selected;
+      final lookup = await _openQualityDialog(
+        tester,
+        drive,
+        (s) => selected = s,
+      );
+      expect(drive.checks, 0);
+      expect(find.textContaining('1920×1080'), findsOneWidget);
+      expect(find.byType(ListTile), findsNothing);
+      await tester.tap(find.text('查看其他清晰度'));
+      await tester.pump();
+      expect(drive.checks, 1);
+      expect(drive.receivedListing, isTrue);
+      expect(find.byType(ListTile), findsNothing);
+      drive.ready.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(ListTile), findsNWidgets(2));
+      expect(find.textContaining('4K ·'), findsNothing);
+      expect(
+        find.descendant(
+          of: find.byType(ListTile).first,
+          matching: find.textContaining('1920×1080'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('1280×720'), findsOneWidget);
+      expect(lookup.cloudFiles, isEmpty);
+      expect(lookup.playbackMatches, isNull);
+      await tester.tap(find.text(drive.choice.name));
+      await tester.pumpAndSettle();
+      expect(selected?.edition, same(drive.choice));
+      expect(lookup.allCloudQualities, isFalse);
+      expect(lookup.playbackMatches, isNull);
+      lookup.refreshCloud(explicit: true);
+      expect(lookup.selectCloudEdition(drive.choice), isNull);
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'return to 4K drops late results and retry works at a narrow width',
+    (tester) async {
+      tester.view.physicalSize = const Size(440, 560);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final drive = _LowerDrive();
+      final lookup = await _openQualityDialog(
+        tester,
+        drive,
+        (_) => fail('unexpected playback'),
+      );
+      await tester.tap(find.text('查看其他清晰度'));
+      await tester.pump();
+      await tester.tap(find.byTooltip('仅看 4K'));
+      await tester.pump();
+      drive.ready.complete();
+      await tester.pumpAndSettle();
+      expect(lookup.otherCloudFiles, isEmpty);
+      expect(find.byType(ListTile), findsNothing);
+      await tester.tap(find.text('查看其他清晰度'));
+      await tester.pumpAndSettle();
+      expect(drive.checks, 2);
+      expect(find.byType(ListTile), findsNWidgets(2));
+      drive.configure(const CinemaCloudConfig(quark: false));
+      expect(lookup.selectCloudEdition(drive.choice), isNull);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(lookup.otherCloudFiles, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets(
     'one click selects a readable Quark file, never opening a public share',
     (tester) async {

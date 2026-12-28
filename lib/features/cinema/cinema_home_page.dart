@@ -8569,7 +8569,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }) async {
     final lookup = _originalLookup;
     if (lookup == null) return;
-    if (!pick) {
+    if (!pick && !lookup.hasLowerDirectory) {
       final config = await _originalSearch.cloudIndex?.configuration;
       if (!mounted || _disposing || lookup != _originalLookup) return;
       final current = _qualityOptions(title, snapshot, originalRequested: true);
@@ -8593,6 +8593,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
       );
       return;
     }
+    final mode = cinemaQuarkSupplementCandidate(selection.edition) &&
+            !cinemaQuarkSupplementUhd(selection.edition)
+        ? CinemaPlaybackQuality.fullHD
+        : CinemaPlaybackQuality.ultraHD;
     final current = _qualityOptions(title, snapshot, originalRequested: true);
     final route = current.regular ?? current.ultraHD?.route;
     if (route != null && selection.matches.acceptsEpisode(
@@ -8601,7 +8605,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _playCompared(
         route.title, route.source, route.routeIndex, route.episodeIndex,
         _variants, true, original: selection,
-        qualityMode: CinemaPlaybackQuality.ultraHD,
+        qualityMode: mode,
       );
       return;
     }
@@ -8610,7 +8614,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     _playCompared(
       target.title, target.source, target.road, target.episode,
       _variants, true, original: selection,
-      qualityMode: CinemaPlaybackQuality.ultraHD,
+      qualityMode: mode,
     );
   }
 
@@ -8620,6 +8624,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   ) {
     final options = _qualityOptions(title, snapshot);
     final regular = options.regular, original = options.ultraHD;
+    final showOtherQualities = _originalLookup?.hasLowerDirectory == true;
     final supplemental = _supplementSelection;
     final parts = <OriginalSelection>[
       if (supplemental != null) supplemental,
@@ -8703,10 +8708,10 @@ class _TitleDetailsState extends State<_TitleDetails> {
           ),
         if (_originalSearch.quarkPlaybackOnly && _originalLookup != null)
           _qualityChip(
-            '4K 原画',
+            showOtherQualities ? '原画列表' : '4K 原画',
             key: const ValueKey('source-original'),
             highlighted: regular == null && original != null,
-            hint: '用夸克免转存播放原画',
+            hint: showOtherQualities ? '查看其他清晰度' : '用夸克免转存播放原画',
             onPlay: () => _openQuark(title, snapshot, pick: false),
             onPick: () => _openQuark(title, snapshot, pick: true),
           )

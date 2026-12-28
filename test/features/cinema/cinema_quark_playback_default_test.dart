@@ -30,6 +30,7 @@ class _Drive extends CinemaCloudIndex {
     void Function(String)? unavailable,
     bool explicit = false,
     bool supplemental = false,
+    Iterable<CloudShare> directories = const [],
   }) async {
     if (!explicit) return;
     calls++;

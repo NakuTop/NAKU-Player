@@ -13,6 +13,7 @@ import 'cinema_cloud_index.dart';
 import 'cinema_models.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
+import 'cinema_quark_supplement.dart';
 import 'cinema_public_films.dart';
 import 'cinema_variety_episode.dart';
 import 'cinema_catalog_categories.dart' show cinemaVarietyCategory;
@@ -226,6 +227,8 @@ originalPlaybackTarget(CinemaTitle title, OriginalSelection selection) {
   return (title: identity, source: originalCatalogSource, road: 0, episode: 0);
 }
 
+enum CloudAlternativeStatus { link, expired, restricted, unavailable, empty }
+
 class OriginalLookup extends ChangeNotifier {
   final _ready = Completer<void>();
   final _finished = Completer<void>();
@@ -259,6 +262,93 @@ class OriginalLookup extends ChangeNotifier {
   List<OriginalEdition> get cloudFiles => List.unmodifiable(_currentConfig ? _cloud.values : const <OriginalEdition>[]);
   Set<String> get cloudErrors => Set.unmodifiable(_unavailable);
   bool get cloudBusy => _cloudBusy || _cloudStarting;
+
+  // Manual alternatives are scoped to a picker. They must never enter
+  // playbackMatches, the UHD race, automatic retries or the season cache.
+  int _otherTicket = 0;
+  OriginalMatches? _otherMatches;
+  bool _otherOpen = false, _otherBusy = false;
+  CloudAlternativeStatus? _otherStatus;
+  bool get canBroadenCloud => _currentConfig && work != null &&
+      work!.show == null && (!work!.series || work!.episode != null);
+  bool get allCloudQualities => _otherOpen && _currentConfig;
+  bool get otherCloudBusy => allCloudQualities && _otherBusy;
+  CloudAlternativeStatus? get otherCloudStatus =>
+      allCloudQualities ? _otherStatus : null;
+  // A recent lower-resolution listing can open the picker directly. It
+  // never authorizes playback until a fresh, explicit file verification.
+  bool get hasLowerDirectory =>
+      canBroadenCloud && !cloudBusy && _cloud.isEmpty &&
+      _cloudCompleted != null &&
+      DateTime.now().difference(_cloudCompleted!) < const Duration(minutes: 2) &&
+      _shares.any((hit) => hit.lower != null);
+
+  List<OriginalEdition> get otherCloudFiles =>
+      allCloudQualities ? _otherMatches?.editions ?? const [] : const [];
+
+  void closeOtherQualities({bool notify = true, OriginalEdition? selected}) {
+    _otherTicket++;
+    _otherOpen = _otherBusy = false;
+    _otherStatus = null;
+    if (selected == null || selected.online?.cloud?.supplemental != true) {
+      _otherMatches = null;
+    }
+    if (notify && hasListeners) notifyListeners();
+  }
+
+  Future<void> searchOtherQualities() async {
+    final scope = work, index = _cloudIndex;
+    if (!canBroadenCloud || scope == null || index == null || _otherBusy) return;
+    final ticket = ++_otherTicket;
+    bool current() => ticket == _otherTicket && _currentConfig &&
+        work?.key == scope.key && _otherOpen;
+    _otherOpen = _otherBusy = true;
+    _otherMatches = null;
+    _otherStatus = null;
+    notifyListeners();
+    final shares = <CloudShare>[];
+    var unavailable = false;
+    try {
+      final config = await index.configuration;
+      if (!current()) return;
+      if (!config.quark) {
+        _otherStatus = CloudAlternativeStatus.link;
+        return;
+      }
+      await cinemaQuarkSupplements(
+        scope,
+        index: index,
+        explicit: true,
+        directories: cloudShares,
+        current: current,
+        share: shares.add,
+        unavailable: (_) => unavailable = true,
+        onResults: (matches) {
+          if (!current()) return;
+          _otherMatches = matches;
+          notifyListeners();
+        },
+      );
+    } on Exception {
+      unavailable = true;
+    } finally {
+      if (current()) {
+        _otherBusy = false;
+        final blocked = shares.expand((s) => s.files).map((f) => f.blocked);
+        if (_otherMatches == null) {
+          _otherStatus ??= blocked.contains(401) || blocked.contains(31001)
+              ? CloudAlternativeStatus.expired
+              : blocked.contains(23018)
+              ? CloudAlternativeStatus.restricted
+              : unavailable || shares.any((s) => s.failed)
+              ? CloudAlternativeStatus.unavailable
+              : CloudAlternativeStatus.empty;
+        }
+        notifyListeners();
+      }
+    }
+  }
+
   bool get playbackDone => done && !_searching && !cloudBusy;
 
   DateTime? _cloudCompleted;
@@ -327,6 +417,7 @@ class OriginalLookup extends ChangeNotifier {
     _explicitCloud = explicit || _explicitCloud;
     final service = _cloudIndex, scope = _work;
     _cancelCloudProgress();
+    closeOtherQualities(notify: false);
     final generation = ++_cloudGeneration;
     _cloudStarting = false;
     if (!keepMatches) _cloud.clear();
@@ -363,7 +454,9 @@ class OriginalLookup extends ChangeNotifier {
   bool get _dormant => playbackDone && !hasListeners;
 
   void stopUnusedCloudWork() {
-    if (hasListeners || !cloudBusy) return;
+    if (hasListeners) return;
+    if (_otherOpen) closeOtherQualities(notify: false);
+    if (!cloudBusy) return;
     _cancelCloudProgress();
     _cloudGeneration++;
     _cloudStarting = false;
@@ -396,6 +489,17 @@ class OriginalLookup extends ChangeNotifier {
   /// the current generation before using a result from an open dialog.
   OriginalSelection? selectCloudEdition(OriginalEdition requested) {
     final scope = work;
+    if (requested.online?.cloud?.supplemental == true) {
+      final alternatives = _otherMatches;
+      if (!_currentConfig || scope == null || alternatives == null ||
+          alternatives.work.key != scope.key ||
+          !alternatives.editions.any((e) => identical(e, requested)) ||
+          !cinemaQuarkSupplementCandidate(requested)) {
+        return null;
+      }
+      if (!_otherOpen) _otherMatches = null;
+      return (edition: requested, matches: alternatives);
+    }
     final chosen = _cloud[requested.hash];
     if (!_currentConfig || scope == null || chosen == null) return null;
     return (
@@ -443,7 +547,11 @@ class OriginalLookup extends ChangeNotifier {
         _shares.any((h) => h.seasonEpisodes.length > 1 &&
             h.seasonEpisodes.contains(value.episode) &&
             h.files.any((f) => f.resolve != null && !f.manualOnly && f.verifiedSize.isNotEmpty));
-    if (!covered) _startCloud(keepMatches: compatible);
+    if (!covered) {
+      _startCloud(keepMatches: compatible);
+    } else if (_otherOpen && previous.key != value.key) {
+      closeOtherQualities(notify: false);
+    }
     _archive.clear();
     _searching = false;
     _revision++;

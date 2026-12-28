@@ -5,6 +5,7 @@ import 'cinema_cloud_origin.dart';
 import 'cinema_cloud_quark.dart';
 import 'cinema_original_match.dart';
 import 'cinema_original_search.dart';
+import 'cinema_quark_supplement.dart';
 import 'cinema_webview_page.dart';
 
 Future<bool> showCloudSettings(BuildContext context) async {
@@ -223,7 +224,7 @@ typedef _Choice = ({OriginalEdition edition, CloudMedia media, bool slow});
 List<_Choice> _choices(OriginalLookup lookup, int limitGB) {
   final now = DateTime.now();
   final ranked = <_Choice>[];
-  for (final edition in lookup.cloudFiles) {
+  for (final edition in [...lookup.cloudFiles, ...lookup.otherCloudFiles]) {
     final media = edition.online?.cloud;
     if (edition.transport != OriginalTransport.cloud ||
         media == null ||
@@ -244,6 +245,16 @@ List<_Choice> _choices(OriginalLookup lookup, int limitGB) {
     if (measuredA != measuredB) return measuredA ? -1 : 1;
     if ((a.media.dvProfile == 5) != (b.media.dvProfile == 5)) {
       return a.media.dvProfile == 5 ? 1 : -1;
+    }
+    if (lookup.allCloudQualities && measuredA && measuredB) {
+      final part = (a.media.supplementPart ?? 0).compareTo(
+        b.media.supplementPart ?? 0,
+      );
+      if (part != 0) return part;
+      final resolution = _area(
+        b.media.verifiedSize,
+      ).compareTo(_area(a.media.verifiedSize));
+      if (resolution != 0) return resolution;
     }
     if (a.slow != b.slow) return a.slow ? 1 : -1;
     final size = a.edition.size.compareTo(b.edition.size);
@@ -293,9 +304,24 @@ class _NoMovies extends StatelessWidget {
               )
               .firstOrNull
         : null;
-    final expired = files.any((f) => f.blocked == 401 || f.blocked == 31001);
-    final needsLogin = files.any((f) => f.blocked == null && f.resolve == null);
+    final expanded = lookup.allCloudQualities;
+    final expired = expanded
+        ? lookup.otherCloudStatus == CloudAlternativeStatus.expired
+        : files.any((f) => f.blocked == 401 || f.blocked == 31001);
+    final needsLogin = expanded
+        ? lookup.otherCloudStatus == CloudAlternativeStatus.link
+        : files.any((f) => f.blocked == null && f.resolve == null);
     String message() {
+      if (expanded) {
+        if (lookup.otherCloudBusy) return '正在核对其他清晰度…';
+        return switch (lookup.otherCloudStatus) {
+          CloudAlternativeStatus.link => '请先关联夸克网盘',
+          CloudAlternativeStatus.expired => '夸克登录已过期',
+          CloudAlternativeStatus.restricted => '夸克未开放免转存读取',
+          CloudAlternativeStatus.unavailable => '部分目录未能读取，请重试',
+          CloudAlternativeStatus.empty || null => '未找到可直接播放的其他版本',
+        };
+      }
       if (expired) return '夸克登录已过期';
       if (needsLogin) return '目录已匹配，关联夸克后可检查原文件';
       if (lookup.cloudBusy ||
@@ -324,7 +350,20 @@ class _NoMovies extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(message(), textAlign: TextAlign.center),
-          if (suggested != null)
+          if (!lookup.allCloudQualities &&
+              lookup.canBroadenCloud &&
+              !expired &&
+              !needsLogin &&
+              (!lookup.cloudBusy || lower != null))
+            Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: FilledButton.tonalIcon(
+                onPressed: lookup.searchOtherQualities,
+                icon: const Icon(Icons.video_settings_rounded, size: 19),
+                label: const Text('查看其他清晰度'),
+              ),
+            ),
+          if (suggested != null && !lookup.allCloudQualities)
             TextButton(onPressed: settings, child: const Text('调整大小上限')),
           if (expired || needsLogin)
             Padding(
@@ -340,16 +379,39 @@ class _NoMovies extends StatelessWidget {
   }
 }
 
+int _area(String resolution) =>
+    resolution.split('×').fold<int>(1, (a, v) => a * (int.tryParse(v) ?? 0));
+
 String _resolutionLabel(String resolution) {
-  final width = int.tryParse(resolution.split('×').first) ?? 0;
-  return '${width >= 3840 ? "4K" : "2160p"} · $resolution';
+  final parts = resolution.split('×');
+  final width = int.tryParse(parts.first) ?? 0;
+  final height = int.tryParse(parts.last) ?? 0;
+  if (width >= 3840 && height >= 1440) return '4K · $resolution';
+  if (height == 2160 && width >= 2880) return '2160p · $resolution';
+  // Cropped films should not be rounded up to a higher resolution tier.
+  if ((height == 1080 && width >= 1920) || (height == 720 && width >= 1280)) {
+    return '${height}p · $resolution';
+  }
+  return resolution;
 }
 
 Future<OriginalEdition?> showCloudMovies(
   BuildContext context,
   OriginalLookup lookup,
+) async {
+  OriginalEdition? result;
+  try {
+    return result = await _cloudMovieDialog(context, lookup);
+  } finally {
+    lookup.closeOtherQualities(notify: false, selected: result);
+  }
+}
+
+Future<OriginalEdition?> _cloudMovieDialog(
+  BuildContext context,
+  OriginalLookup lookup,
 ) {
-  lookup.ensureCloudSearch();
+  if (!lookup.hasLowerDirectory) lookup.ensureCloudSearch();
   return showDialog<OriginalEdition>(
     context: context,
     builder: (ctx) => ListenableBuilder(
@@ -360,20 +422,38 @@ Future<OriginalEdition?> showCloudMovies(
         final ranges = {
           for (final hit in lookup.cloudShares)
             if (hit.seasonEpisodes.length >= 2)
-              for (final id in hit.mediaIds) id: hit.episodeRange(lookup.work?.season),
+              for (final id in hit.mediaIds)
+                id: hit.episodeRange(lookup.work?.season),
         };
-        void retry() => lookup.refreshCloud(explicit: true);
+        final expanded = lookup.allCloudQualities;
+        final busy = expanded ? lookup.otherCloudBusy : lookup.cloudBusy;
+        void retry() {
+          if (expanded) {
+            lookup.searchOtherQualities();
+          } else {
+            lookup.refreshCloud(explicit: true);
+          }
+        }
+
         Future<void> settings() async {
-          if (await showCloudSettings(ctx) && ctx.mounted) retry();
+          if (await showCloudSettings(ctx) && ctx.mounted) {
+            lookup.refreshCloud(explicit: true);
+          }
         }
 
         return AlertDialog(
           title: Row(
             children: [
-              const Expanded(child: Text('夸克原画')),
+              if (expanded)
+                IconButton(
+                  tooltip: '仅看 4K',
+                  onPressed: () => lookup.closeOtherQualities(),
+                  icon: const Icon(Icons.arrow_back_rounded),
+                ),
+              Expanded(child: Text(expanded ? '全部清晰度' : '夸克原画')),
               IconButton(
                 tooltip: '重新搜索',
-                onPressed: lookup.cloudBusy ? null : retry,
+                onPressed: busy ? null : retry,
                 icon: const Icon(Icons.refresh_rounded),
               ),
               Tooltip(
@@ -391,8 +471,26 @@ Future<OriginalEdition?> showCloudMovies(
             child: ListView(
               shrinkWrap: true,
               children: [
-                if (lookup.cloudBusy) const LinearProgressIndicator(),
+                if (busy) const LinearProgressIndicator(),
                 if (files.isEmpty) _NoMovies(lookup, settings),
+                if (files.isNotEmpty &&
+                    expanded &&
+                    !busy &&
+                    !files.any(
+                      (f) =>
+                          f.media.supplemental &&
+                          !cinemaQuarkSupplementUhd(f.edition),
+                    ))
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      lookup.otherCloudStatus ==
+                              CloudAlternativeStatus.unavailable
+                          ? '部分目录未能读取，可重新搜索'
+                          : '暂未找到其他可播放的清晰度',
+                      style: Theme.of(ctx).textTheme.bodySmall,
+                    ),
+                  ),
                 for (final file in files)
                   ListTile(
                     key: ValueKey(file.edition.hash),
@@ -410,8 +508,12 @@ Future<OriginalEdition?> showCloudMovies(
                           '< $limitGB GB'
                         else
                           '${(file.edition.size / 1e9).toStringAsFixed(2)} GB',
-                        if (ranges[file.media.id] case final label? when label.isNotEmpty) label,
+                        if (ranges[file.media.id] case final label?
+                            when label.isNotEmpty)
+                          label,
                         if (file.media.manualOnly) '需核对片名或集数',
+                        if (file.media.supplementPart case final part?)
+                          part == 1 ? '上部' : '下部',
                         if (file.slow) '读取较慢',
                       ].join(' · '),
                     ),
@@ -426,6 +528,11 @@ Future<OriginalEdition?> showCloudMovies(
             ),
           ),
           actions: [
+            if (!expanded && files.isNotEmpty && lookup.canBroadenCloud)
+              TextButton(
+                onPressed: lookup.searchOtherQualities,
+                child: const Text('查看其他清晰度'),
+              ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('关闭'),

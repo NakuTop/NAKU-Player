@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'cinema_cloud_index.dart';
 import 'cinema_cloud_quark.dart';
 import 'cinema_media_identity.dart';
@@ -72,8 +74,10 @@ bool cinemaQuarkSupplementUhd(OriginalEdition edition) {
   if (file == null || !file.supplemental) return false;
   final dims = file.verifiedSize.split('×');
   return dims.length == 2 &&
-      ((int.tryParse(dims.first) ?? 0) >= 3840 ||
-          (int.tryParse(dims.last) ?? 0) >= 2160);
+      QuarkFile.isOriginalFrame(
+        int.tryParse(dims.first) ?? 0,
+        int.tryParse(dims.last) ?? 0,
+      );
 }
 
 bool cinemaQuarkSupplementCandidate(OriginalEdition edition) {
@@ -95,6 +99,7 @@ Future<OriginalMatches?> cinemaQuarkSupplements(
   required bool Function() current,
   bool explicit = false,
   CinemaCloudIndex? index,
+  Iterable<CloudShare> directories = const [],
   void Function(OriginalMatches)? onResults,
   void Function(CloudShare)? share,
   void Function(String)? unavailable,
@@ -126,22 +131,28 @@ Future<OriginalMatches?> cinemaQuarkSupplements(
     return OriginalMatches(work, list);
   }
 
-  await service.search(
-    work,
-    (edition) {
-      if (!active() ||
-          !cinemaQuarkSupplementCandidate(edition) ||
-          found.containsKey(edition.hash)) {
-        return;
-      }
-      found[edition.hash] = edition;
-      onResults?.call(snapshot());
-    },
-    current: active,
-    explicit: explicit,
-    supplemental: true,
-    share: share,
-    unavailable: unavailable,
-  );
+  try {
+    await service.search(
+      work,
+      (edition) {
+        if (!active() ||
+            !cinemaQuarkSupplementCandidate(edition) ||
+            found.containsKey(edition.hash)) {
+          return;
+        }
+        found[edition.hash] = edition;
+        onResults?.call(snapshot());
+      },
+      current: active,
+      explicit: explicit,
+      supplemental: true,
+      directories: directories,
+      share: share,
+      unavailable: unavailable,
+    );
+  } on TimeoutException {
+    // A slow index must not discard grants already checked by other providers.
+    if (found.isEmpty) rethrow;
+  }
   return !active() || found.isEmpty ? null : snapshot();
 }

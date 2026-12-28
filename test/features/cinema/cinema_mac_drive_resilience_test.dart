@@ -41,6 +41,7 @@ class _Missing extends CinemaCloudIndex {
     void Function(String)? unavailable,
     bool explicit = false,
     bool supplemental = false,
+    Iterable<CloudShare> directories = const [],
   }) async {
     attempts++;
     if (explicit && current()) found(_video('recovered'));

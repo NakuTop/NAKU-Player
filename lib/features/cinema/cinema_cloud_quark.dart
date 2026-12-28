@@ -1071,10 +1071,10 @@ class QuarkFile {
   }
   // Academy-ratio transfers are often cropped to the active image area.
   // Keep the true dimensions. A portrait file or a 1440p rip does not qualify.
-  static bool _originalFrame(int w, int h) =>
+  static bool isOriginalFrame(int w, int h) =>
       (w >= 3840 && h >= 1440) || (h == 2160 && w >= 2880);
   bool get belowUhd =>
-      video != null && !_originalFrame(video!.width, video!.height);
+      video != null && !isOriginalFrame(video!.width, video!.height);
   bool _rangeChecked = false;
   bool get supplementCandidate =>
       supplemental &&
@@ -1171,7 +1171,7 @@ class QuarkFile {
     folderBased = identity != CloudFolderIdentity.none;
     _manual = folderBased && (!oneMember || identity != CloudFolderIdentity.exact);
   }
-  bool get wide => height == 0 ? width >= 3840 : _originalFrame(width, height);
+  bool get wide => height == 0 ? width >= 3840 : isOriginalFrame(width, height);
   bool eligible({required bool tagged}) =>
       !supplemental &&
       CinemaQuarkDrive.acceptsSize(size, limitGB: limitGB) &&

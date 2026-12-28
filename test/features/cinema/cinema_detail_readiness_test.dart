@@ -16,6 +16,8 @@ import 'package:kazumi/features/cinema/cinema_home_page.dart';
 import 'package:kazumi/features/cinema/cinema_classic_sources.dart';
 import 'package:kazumi/features/cinema/cinema_playback_candidates.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
+import 'package:kazumi/features/cinema/cinema_cloud_quark.dart';
 import 'package:kazumi/features/cinema/cinema_player_page.dart';
 import 'package:kazumi/features/cinema/cinema_source_glow.dart';
 import 'package:kazumi/features/cinema/cinema_appearance.dart';
@@ -359,6 +361,52 @@ class _Appearance extends CinemaAppearance {
   Future<void> flush() async {}
 }
 
+class _DirectoryOnly extends CinemaCloudIndex {
+  _DirectoryOnly()
+      : super.quark(const CinemaCloudConfig(quark: true, bundled: true));
+
+  final listed = CloudShare('夸克', '就绪影片', Uri.https('pan.quark.cn', '/s/sample'), '')
+    ..lower = QuarkFile('video.mp4', 3000000000, 1920, 1080);
+  int requests = 0;
+  final finish = Completer<void>();
+
+  @override
+  Future<void> search(
+    OriginalWork work,
+    void Function(OriginalEdition) found, {
+    required bool Function() current,
+    void Function(CloudShare)? share,
+    void Function()? updated,
+    void Function(String)? unavailable,
+    bool explicit = false,
+    bool supplemental = false,
+    Iterable<CloudShare> directories = const [],
+  }) async {
+    if (!supplemental) {
+      share?.call(listed);
+      return;
+    }
+    if (!explicit || !directories.contains(listed)) return;
+    requests++;
+    final id = Uri.parse('naku-cloud:manual');
+    found(OriginalEdition.fromOnline(
+      '匹配版本.mp4',
+      OriginalOnline(
+        OriginalTransport.cloud,
+        id,
+        source: '夸克',
+        cloud: CloudMedia(
+          id, CinemaQuarkDrive.service, 3000000000,
+          (_) async => throw StateError('only the player may reopen this file'),
+          verifiedSize: '1920×1080', segmented: true, supplemental: true,
+        ),
+      ),
+      size: 3000000000,
+    ));
+    await finish.future;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late Directory cacheDirectory;
@@ -612,6 +660,52 @@ void main() {
       expect(opened?.manualRouteSelection, isFalse);
       expect(opened?.initialOriginalLookup, isNotNull);
       expect(opened?.initialOriginal, isNull);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  testWidgets(
+    'Mac directory-only detail opens a verified lower edition while search continues',
+    (tester) async {
+      final drive = _DirectoryOnly();
+      final probe = _DetailProbe(fasterSecond: true);
+      addTearDown(() => probe.transport.dio.close(force: true));
+      CinemaPlayerPage? opened;
+      await mount(
+        tester,
+        detailProbe: probe,
+        originalSearch: CinemaOriginalSearch(
+          identity: (_) async => [],
+          cloudIndex: drive,
+          quarkPlaybackOnly: true,
+        ),
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      ratings.complete('ready-a');
+      posters['ready-a']!.complete(frame);
+      await frames(tester);
+      final chip = find.descendant(of: originalChip, matching: find.text('原画列表'));
+      expect(chip, findsOneWidget);
+      await tester.ensureVisible(chip);
+      await tester.tap(chip);
+      await tester.pumpAndSettle();
+      expect(opened, isNull);
+      expect(drive.requests, 0);
+      await tester.tap(find.text('查看其他清晰度'));
+      await tester.pump();
+      expect(drive.requests, 1);
+      expect(find.byType(LinearProgressIndicator), findsWidgets);
+      await tester.tap(find.text('匹配版本.mp4'));
+      await tester.pumpAndSettle();
+      expect(opened?.initialOriginal?.edition.name, '匹配版本.mp4');
+      expect(opened?.manualRouteSelection, isTrue);
+      expect(opened?.qualityMode, CinemaPlaybackQuality.fullHD);
+      expect(opened?.initialOriginalLookup?.playbackMatches, isNull);
+      drive.finish.complete();
+      await tester.pumpAndSettle();
     },
     skip: !Platform.isMacOS,
   );
