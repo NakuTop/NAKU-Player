@@ -58,7 +58,10 @@ class CinemaShowCalendar {
   static Stream<CinemaShowCalendar> get updates => _updates.stream;
   static final _calendars = <(String, String), CinemaShowCalendar>{};
   static final _durations = <String, double>{};
-  static (String, String) key(CinemaTitle title) => (
+  // Title metadata is immutable. A long programme guide can consult this
+  // key thousands of times while ranking the same set of sources.
+  static final _keys = Expando<(String, String)>();
+  static (String, String) key(CinemaTitle title) => _keys[title] ??= (
     cinemaWorkTitleKey(
       title.title.replaceFirst(cinemaVarietyEdition, ''),
       title.year,

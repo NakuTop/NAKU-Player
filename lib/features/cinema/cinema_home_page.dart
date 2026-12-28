@@ -2934,10 +2934,20 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         detailHistory = record;
       }
     }
-    final saved = detailHistory;
-    final historyEpisode = NakuDevice.isTV && saved != null
-        ? _savedTVEpisode(saved)
+    final previous = NakuDevice.isTV && detailHistory != null
+        ? _savedTVEpisode(detailHistory)
         : null;
+    // The home history tile resumes an explicit selection above. A detail
+    // recommendation must not turn an old bonus clip into its main feature.
+    final mainOnly =
+        NakuDevice.isTV &&
+        source.id != cinemaNASSource.id &&
+        cinemaVarietyCategory(title.category);
+    final saved =
+        mainOnly && previous?.showEpisode.section != CinemaShowSection.main
+        ? null
+        : detailHistory;
+    final historyEpisode = saved == null ? null : previous;
     final detailVariants = restoreTVSources
         ? [
             ...variants,
@@ -3000,6 +3010,18 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             qualityMode,
             showPlaylist,
           ) {
+            final mainProgress =
+                mainOnly &&
+                    saved == null &&
+                    CinemaPlayerPreferences.read().resume &&
+                    showPlaylist?.section == CinemaShowSection.main
+                ? cinemaResumePosition(
+                    detail,
+                    _store.historyFor(detail),
+                    road,
+                    episode,
+                  )
+                : 0;
             Navigator.pop(context);
             _playTitle(
               detail,
@@ -3033,6 +3055,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                       (saved.durationSeconds <= 0 ||
                           saved.positionSeconds < saved.durationSeconds - 8)
                   ? saved.positionSeconds
+                  : mainProgress > 0
+                  ? mainProgress
                   : null,
             );
           },
@@ -6908,6 +6932,26 @@ class _TitleDetails extends StatefulWidget {
 }
 
 class _TitleDetailsState extends State<_TitleDetails> {
+  // A discovery card may lack an ID or year. Only take a source-level
+  // resume after that exact provider, media and main cut are confirmed.
+  CinemaPlaybackCandidate? _resumeMain(CinemaTitle title) {
+    final saved = widget.store.historyFor(title);
+    if (saved == null ||
+        saved.positionSeconds <= 0 ||
+        (saved.durationSeconds > 0 &&
+            saved.positionSeconds >= saved.durationSeconds - 8) ||
+        !CinemaPlayerPreferences.read().resume)
+      return null;
+    final point = cinemaResumeSelection(title, saved);
+    if (point == null) return null;
+    return CinemaPlaybackCandidate(
+      title: title,
+      source: _comparison.catalogue.sourceFor(title),
+      routeIndex: point.routeIndex,
+      episodeIndex: point.episodeIndex,
+    );
+  }
+
   late final _initialResume = widget.resume == null
       ? null
       : cinemaResumeSelection(
@@ -6929,6 +6973,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     initialRoute: _initialResume?.routeIndex ?? 0,
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
+    mainResumeFor: NakuDevice.isTV ? _resumeMain : null,
     positionFor: (candidate) {
       if (!CinemaPlayerPreferences.read().resume) return 0;
       final saved = widget.resume ?? widget.store.historyFor(candidate.title);
@@ -7921,6 +7966,22 @@ class _TitleDetailsState extends State<_TitleDetails> {
           }
         }
         KazumiDialog.showToast(context: context, message: '此片源暂未找到该集');
+      } else if (cinemaVarietyCategory(title.category)) {
+        final rows = _availableShowChoices();
+        final first = rows
+            .where((row) => row.info.section == CinemaShowSection.main)
+            .firstOrNull;
+        if (first == null) {
+          KazumiDialog.showToast(context: context, message: '此片源暂无正片');
+          return;
+        }
+        final target = measured && first.contains(best)
+            ? best
+            : first.candidate;
+        _playQuality(
+          target,
+          showPlaylist: CinemaShowPlaylist.select(rows, first),
+        );
       } else if (road >= 0) {
         final episode = measured
             ? best.episodeIndex
@@ -8092,8 +8153,34 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final original = options.regular == null && !waitingForRegular
         ? options.ultraHD
         : null;
-    final target = options.regular ?? original?.route;
-    final cloudFallback = !_variantChosen && !_routeChosen &&
+    final suggested = options.regular ?? original?.route;
+    final mainOnly =
+        NakuDevice.isTV &&
+        widget.source.id != cinemaNASSource.id &&
+        (cinemaVarietyCategory(widget.title.category) ||
+            cinemaVarietyCategory(title.category) ||
+            suggested != null &&
+                cinemaVarietyCategory(suggested.title.category));
+    final rows = mainOnly
+        ? _availableShowChoices()
+        : const <CinemaShowChoice>[];
+    // A manual episode click has its own play action. The primary button
+    // always follows the main programme, even on a bonus-first route.
+    final requested = widget.historyEpisode ?? _comparison.mainResume;
+    var picked = suggested;
+    CinemaShowPlaylist? opening;
+    if (mainOnly) {
+      if (picked?.showEpisode.section != CinemaShowSection.main) {
+        final main = requested == null
+            ? rows.where((row) => row.info.section == CinemaShowSection.main).firstOrNull
+            : cinemaPlayingShowRow(rows, requested);
+        picked = main?.info.section == CinemaShowSection.main ? main?.candidate : null;
+      }
+      if (picked != null) opening = CinemaShowPlaylist.forPlayback(picked, rows);
+    }
+    final target = picked;
+    final useOriginal = identical(target,suggested) ? original : null;
+    final cloudFallback = !mainOnly && !_variantChosen && !_routeChosen &&
             (target == null || original == null && !target.title.isDirectMedia &&
                 _comparison.results[target.key]?.ok == false)
         ? _supplementSelection : null;
@@ -8107,15 +8194,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
     final source = target?.source ?? _selectedSource;
     final route = target?.routeIndex ?? 0;
     final saved = widget.resume ?? widget.store.historyFor(title);
-    final tvResume = NakuDevice.isTV && saved != null && playable
+    final tvResume = NakuDevice.isTV && !mainOnly && saved != null && playable
         ? cinemaResumeSelection(title, saved)
         : null;
-    final savedMedia = widget.historyEpisode;
-    final continueOnTarget = NakuDevice.isTV && savedMedia != null &&
+    final savedMedia = mainOnly ? requested : widget.historyEpisode;
+    final continueOnTarget =
+        NakuDevice.isTV &&
+        savedMedia != null &&
         (target == null ||
             cinemaMatchPlaybackEpisode(
-              current: savedMedia, target: title, routeIndex: target.routeIndex,
-            ) == target.episodeIndex);
+                  current: savedMedia,
+                  target: title,
+                  routeIndex: target.routeIndex,
+                ) ==
+                target.episodeIndex);
     final actions = Wrap(
       spacing: 10,
       runSpacing: 10,
@@ -8145,16 +8237,22 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   tvResume?.episodeIndex ?? target.episodeIndex,
                   _variants,
                   _variantChosen || _routeChosen,
-                  original: original?.selection,
-                  qualityMode: _compactQuality && original != null
+                  showPlaylist: opening,
+                  original: useOriginal?.selection,
+                  qualityMode: _compactQuality && useOriginal != null
                       ? CinemaPlaybackQuality.ultraHD
                       : null,
                 )
               : retryTV ? _retryQualityOptions : null,
           icon: Icon(retryTV ? Icons.refresh_rounded : Icons.play_arrow_rounded, size: 25),
           label: Text(
-            retryTV ? '重试常规线路' : tvResume != null || continueOnTarget ||
-                    saved != null && !NakuDevice.isTV && widget.historyEpisode != null
+            retryTV
+                ? (mainOnly ? '重试正片' : '重试常规线路')
+                : tvResume != null ||
+                      continueOnTarget ||
+                      saved != null &&
+                          !NakuDevice.isTV &&
+                          widget.historyEpisode != null
                 ? '继续观看'
                 : _compactQuality && original != null
                 ? '播放 4K'
