@@ -675,6 +675,9 @@ class CinemaOriginalStreamView {
     // the playback decoder selects it. It never gets a disk reservation.
     if (_adaptiveRead && selected) flow._limit = _playbackWindows;
     if (_newReserve != null) {
+      // Do not let a fleeting seek evict the previous playhead or spend
+      // the entire disk allowance. RAM reads and decoding start immediately.
+      if (_keepSeeks && _parked != null) flow.settleBeforeSpill();
       flow.enableReserve(_parked ?? _newReserve!());
       _parked = null;
       flow.returnSlots = _returnSlots;
@@ -1684,7 +1687,17 @@ class _OriginalForwardRead {
   int get ahead => reserve == null || !_selected || cancelled
       ? 0
       : max(0, writable.loadedEnd - head.end);
+  Timer? _settling;
+  void settleBeforeSpill() {
+    _settling?.cancel();
+    _settling = Timer(const Duration(milliseconds: 950), () {
+      _settling = null;
+      if (!_done && !cancelled) _wake();
+    });
+  }
+
   bool get canSpill =>
+      _settling == null &&
       _selected &&
       reserve != null &&
       reserve!.enabled &&
@@ -1784,6 +1797,8 @@ class _OriginalForwardRead {
 
   void finish() {
     _done = true;
+    _settling?.cancel();
+    _settling = null;
     for (final window in _windows) {
       window.finish();
     }
