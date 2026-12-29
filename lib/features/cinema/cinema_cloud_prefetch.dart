@@ -447,7 +447,18 @@ class CinemaCloudPrefetch {
     if (_sustained < 2 && (_fastPeriods < 2 || _paceMedia || _repairing)) {
       return min(size, 64 << 10);
     }
-    return min(size, 256 << 10);
+    // Apple silicon. Two independently fast 2 MiB spans earn larger
+    // consecutive ranges. Keep the short head and the existing byte ceiling.
+    // A late head, repair or paced lane demotes the very next allocation.
+    final coalesce =
+        _guarded &&
+        _fastPeriods >= 2 &&
+        !_paceMedia &&
+        !_repairing &&
+        !_failed &&
+        offset >= 4 << 20 &&
+        (_queue.isEmpty || !_queue.first.checked);
+    return min(size, coalesce ? 512 << 10 : 256 << 10);
   }
 
   int _adaptiveSize(int offset) {

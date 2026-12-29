@@ -11,6 +11,11 @@ abstract final class MacOSSystemProxy {
 
   static final changes = ValueNotifier<int>(0);
   static int get revision => changes.value;
+  // Opaque, process-local scheduling hint only. Never a key for HTTP bodies,
+  // origin credentials or media measurements. Returning to the same network
+  // can reuse its scheduling order even after a VPN toggle.
+  static int? _profile;
+  static int? get profile => _profile;
   static Timer? _monitor, _debounce;
   static bool _reading = false, _dirty = false;
   static int _generation = 0;
@@ -91,6 +96,18 @@ abstract final class MacOSSystemProxy {
       return;
     }
     _settings = Map.of(value);
+    _profile = value['NAKUNetworkSignature'] == null
+        ? null
+        : Object.hashAllUnordered(
+            value.entries.map(
+              (entry) => Object.hash(
+                entry.key,
+                entry.value is List
+                    ? Object.hashAll(entry.value as List)
+                    : entry.value,
+              ),
+            ),
+          );
     changes.value++;
   }
 

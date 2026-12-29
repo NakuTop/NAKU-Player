@@ -10,7 +10,12 @@ typedef CinemaPreviewMedia = ({Uri url, Duration offset, bool hlsSegment});
 /// Small, per-playback memory cache. Moving across the seek bar never creates
 /// more than one outstanding decoder or requests a frame at pointer frequency.
 class CinemaTimelineFrames {
-  CinemaTimelineFrames(this.resolve, {this.decode = decodeCinemaPreview});
+  CinemaTimelineFrames(
+    this.resolve, {
+    this.decode = decodeCinemaPreview,
+    this.permit,
+  });
+  final void Function(bool Function()? stillWanted)? permit;
 
   final Future<CinemaPreviewMedia?> Function(Duration) resolve;
   final Future<Uint8List?> Function(CinemaPreviewMedia) decode;
@@ -89,7 +94,15 @@ class CinemaTimelineFrames {
     try {
       final input = await resolve(time);
       if (_closed || !stillInterested() || input == null) return null;
-      return await decode(input);
+      if (input.url.host != '127.0.0.1' || input.hlsSegment || permit == null) {
+        return await decode(input);
+      }
+      permit!(() => !_closed && stillInterested());
+      try {
+        return await decode(input);
+      } finally {
+        permit!(null);
+      }
     } catch (_) {
       return null;
     }

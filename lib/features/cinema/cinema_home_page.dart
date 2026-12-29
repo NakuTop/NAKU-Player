@@ -89,6 +89,7 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
+import 'package:kazumi/services/platform/macos_playback_power.dart';
 import 'package:kazumi/services/network/proxy_aware_image_cache_manager.dart';
 
 import 'cinema_catalog_categories.dart';
@@ -427,6 +428,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   bool get _touchPreview => Platform.isAndroid && !NakuDevice.isTV;
   Future<bool> _canPreview() async {
     if (CinemaPlayerPreferences.read().privateMode) return false;
+    if (Platform.isMacOS) {
+      final power = MacOSPlaybackPower.instance;
+      return !power.lowPowerMode && !power.thermalPressure && !power.metered;
+    }
     if (!_touchPreview) return true;
     try {
       return await const MethodChannel('naku/device')
@@ -438,6 +443,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Timer? _previewProbeDelay;
+  bool _loadingPosterDetail = false;
   CancelToken? _posterRead;
   String? _previewWork;
   bool _previewCommitted = false;
@@ -473,9 +479,30 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (source == null ||
         !source.enabled ||
         source.kind != CinemaSourceKind.maccms ||
-        title.routes.isEmpty ||
         !source.searchable ||
         _health.cooling(source)) {
+      return;
+    }
+    if (title.routes.isEmpty) {
+      if (Platform.isMacOS && !open) {
+        _previewProbeDelay = Timer(const Duration(milliseconds: 250), () async {
+          if (_loadingPosterDetail ||
+              !await _canPreview() ||
+              !mounted ||
+              _previewWork != title.key ||
+              ModalRoute.of(context)?.isCurrent != true) {
+            return;
+          }
+          _loadingPosterDetail = true;
+          try {
+            await _repository.warmDetail(source, title);
+          } catch (_) {
+            // A cancelled or failed speculative request never hides the card.
+          } finally {
+            _loadingPosterDetail = false;
+          }
+        });
+      }
       return;
     }
     final resume = _store.historyFor(title);
@@ -602,7 +629,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   @override
   void initState() {
     super.initState();
-    if (Platform.isMacOS) WidgetsBinding.instance.addObserver(this);
+    if (Platform.isMacOS) {
+      WidgetsBinding.instance.addObserver(this);
+      unawaited(MacOSPlaybackPower.instance.initialize());
+    }
     if (Platform.isAndroid) {
       final cast = CinemaLanCast.instance;
       if (NakuDevice.isTV) {
@@ -6959,6 +6989,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           widget.resume!,
         );
   late final _comparison = CinemaDetailComparison(
+    personalizeProbes: !CinemaPlayerPreferences.read().privateMode,
     title: widget.title,
     source: widget.source,
     variants: widget.variants,
@@ -7003,8 +7034,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
   CinemaShowEpisode? _officialMain;
   bool _programmeRead = false;
   final _cutReads = <String>{}, _cutTokens = <CancelToken>{};
+  List<(CinemaTitle, CinemaShowCalendar?, int, int)>? _scannedCuts;
   void _scanCutDurations(List<CinemaTitle> titles) {
     if (_disposing || _cutTokens.length >= 2) return;
+    final key = [
+      for (final t in titles)
+        (
+          t,
+          CinemaShowCalendar.of(t),
+          CinemaShowCalendar.of(t)?.revision ?? -1,
+          _cutReads.length,
+        ),
+    ];
+    if (listEquals(_scannedCuts, key)) return;
+    _scannedCuts = key;
     for (final title in titles) {
       final calendar = CinemaShowCalendar.of(title);
       if (calendar == null) continue;
@@ -8583,9 +8626,36 @@ class _TitleDetailsState extends State<_TitleDetails> {
   bool _episodesExpanded = false;
   CinemaShowSection? _downloadSection;
   final _showGuide = CinemaShowGuide();
+  CinemaPlaybackCandidate? _lastShownEpisode(List<CinemaShowChoice> choices) {
+    if (!Platform.isMacOS ||
+        _variantChosen ||
+        _routeChosen ||
+        _downloadSection != null ||
+        !CinemaPlayerPreferences.read().resume) {
+      return null;
+    }
+    final record = widget.resume ?? widget.store.historyFor(widget.title);
+    if (record == null || !cinemaSamePlaybackWork(record.title, widget.title)) {
+      return null;
+    }
+    final provider = widget.store.sources
+        .where((s) => s.enabled && s.id == record.title.sourceId)
+        .firstOrNull;
+    if (provider == null) return null;
+    final resume = cinemaResumeSelection(record.title, record);
+    if (resume == null) return null;
+    final candidate = CinemaPlaybackCandidate(
+      title: record.title,
+      source: provider,
+      routeIndex: resume.routeIndex,
+      episodeIndex: resume.episodeIndex,
+    );
+    return cinemaPlayingShowRow(choices, candidate)?.candidate;
+  }
+
   void _toggleEpisodes() => setState(() {
     _episodesExpanded = !_episodesExpanded;
-    _downloadSection = null;
+    if (!Platform.isMacOS) _downloadSection = null;
   });
   Widget _episodeList(
     int length,
@@ -8851,9 +8921,14 @@ class _TitleDetailsState extends State<_TitleDetails> {
           CinemaShowPicker(
             choices: showChoices,
             onSectionChanged: (section) => _downloadSection = section,
-            initialSection: _preferMainShow
-                ? CinemaShowSection.main
-                : showChoices.first.info.section,
+            current: _lastShownEpisode(showChoices),
+            initialSection:
+                _downloadSection != null &&
+                    showChoices.any((c) => c.info.section == _downloadSection)
+                ? _downloadSection!
+                : (_preferMainShow
+                      ? CinemaShowSection.main
+                      : showChoices.first.info.section),
             select: (playlist) {
               setState(() => _episodesExpanded = false);
               _playChosenEpisode(playlist.current, showPlaylist: playlist);

@@ -82,6 +82,47 @@ void main() {
     );
   });
 
+  test('poster previews transfer once and never stale a second open', () async {
+    final adapter = FixtureAdapter(
+      (_) => ResponseBody.fromString(
+        jsonEncode({
+          'code': 1,
+          'list': [
+            {
+              'vod_id': 123,
+              'vod_name': '电影',
+              'type_name': '电影',
+              'vod_play_from': 'hls',
+              'vod_play_url': '正片\$https://media.example/original.m3u8',
+            },
+          ],
+        }),
+        200,
+      ),
+    );
+    final repo = CinemaRepository(dio: Dio()..httpClientAdapter = adapter);
+    const card = CinemaTitle(id: '123', sourceId: 'movies', title: '电影');
+    await repo.warmDetail(source, card);
+    expect(
+      (await repo.detail(source, card)).routes.single.episodes.single.name,
+      '正片',
+    );
+    expect(adapter.requests, hasLength(1));
+    await repo.detail(source, card);
+    expect(adapter.requests, hasLength(2));
+    await Future.wait([
+      repo.warmDetail(source, card),
+      repo.detail(source, card),
+    ]);
+    expect(adapter.requests, hasLength(3));
+    await repo.detail(source, card);
+    expect(adapter.requests, hasLength(4));
+    await repo.warmDetail(source, card);
+    repo.invalidateSearchCache();
+    await repo.detail(source, card);
+    expect(adapter.requests, hasLength(6));
+  });
+
   test(
     'large concurrent bundle reads share parsing and keep whole and season routes',
     () async {

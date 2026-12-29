@@ -102,13 +102,19 @@ class CinemaCatalogViewCache {
       old.key == next.key &&
       old.search == next.search;
 
-  static bool _dense(_CatalogInput input) {
-    if (input.items.length + input.discovery.length >= 80) return true;
+  bool _dense(_CatalogInput input) {
+    // Keep the first small batch immediate. Once the same query is visible,
+    // merge late arrivals off the UI isolate while preserving the old grid.
+    final adding = defaultTargetPlatform == TargetPlatform.macOS &&
+        _view != null && _query == input.search && _filterKey == input.key;
+    if (input.items.length + input.discovery.length >= (adding ? 40 : 80)) {
+      return true;
+    }
     var episodes = 0;
     for (final title in input.items) {
       for (final route in title.routes) {
         episodes += route.episodes.length;
-        if (episodes >= 320) return true;
+        if (episodes >= (adding ? 160 : 320)) return true;
       }
     }
     return false;

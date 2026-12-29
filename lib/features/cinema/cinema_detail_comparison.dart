@@ -11,6 +11,8 @@ import 'cinema_movie_versions.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_repository.dart';
 import 'cinema_route_probe.dart';
+import 'cinema_mac_playback.dart';
+import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'cinema_source_priority.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_media_routing.dart';
@@ -33,6 +35,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     this.onMeasured,
     this.preferFullHD = false,
     this.fastStart = false,
+    this.personalizeProbes = true,
     this.positionFor,
     this.mainResumeFor,
     this.initialRoute = 0,
@@ -73,6 +76,7 @@ class CinemaDetailComparison extends ChangeNotifier {
   final CinemaPlaybackCatalogue catalogue;
   final CinemaMediaProbe _probe;
   final bool _ownsProbe, preferFullHD, preferMainShow, fastStart;
+  final bool personalizeProbes;
   static const _quickParallelism = 2;
   // A master playlist, a variant playlist and its first video sample are
   // separate requests. Give the sample time to confirm the advertised size.
@@ -359,6 +363,9 @@ class CinemaDetailComparison extends ChangeNotifier {
     bool current() => !_disposed && !_paused && !token.isCancelled;
     final tasks = <Future<void>>{};
     final requested = <String>{};
+    final profile = Platform.isMacOS && personalizeProbes && race && _ownsProbe
+        ? MacOSSystemProxy.profile
+        : null;
     final queued = <CinemaRouteProbeTarget>[];
     final targets = <String, CinemaRouteProbeTarget>{};
     final completed = preferFullHD
@@ -409,7 +416,14 @@ class CinemaDetailComparison extends ChangeNotifier {
             .where((g) => round < g.length)
             .map((g) => g[round]);
         if (preferFullHD) {
-          final roundCandidates = row.indexed.toList()
+          final scheduled = profile == null
+              ? row
+              : MacRouteExperience.shared.schedule(
+                  row,
+                  profile,
+                  (c) => c.source.id,
+                );
+          final roundCandidates = scheduled.indexed.toList()
             ..sort((a, b) {
               final order = _hdPriority(a.$2).compareTo(_hdPriority(b.$2));
               return order == 0 ? a.$1.compareTo(b.$1) : order;

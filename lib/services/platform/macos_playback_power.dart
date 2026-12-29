@@ -13,6 +13,7 @@ class MacOSPlaybackPower extends ChangeNotifier {
   final bool supported;
   bool lowPowerMode = false, _disposed = false;
   bool thermalPressure = false;
+  int maxRefreshHz = 0;
   bool onBattery = false, metered = false;
   Future<int> reserveSpace() async {
     if (!supported || _disposed) return -1;
@@ -52,12 +53,16 @@ class MacOSPlaybackPower extends ChangeNotifier {
     final hot = value['thermalPressure'] == true;
     final battery = value['onBattery'] == true;
     final limited = value['metered'] == true;
+    final hz = value['maxRefreshHz'];
+    final refresh = hz is int && hz >= 24 && hz <= 600 ? hz : 0;
     if (next == lowPowerMode &&
+        refresh == maxRefreshHz &&
         hot == thermalPressure &&
         battery == onBattery &&
         limited == metered) {
       return;
     }
+    maxRefreshHz = refresh;
     onBattery = battery;
     metered = limited;
     thermalPressure = hot;

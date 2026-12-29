@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:isolate';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'package:crypto/crypto.dart';
@@ -1328,6 +1329,15 @@ class CinemaOnlineSubtitles {
   }
 
   static Future<String> _decodeDownloadedSubtitle(List<int> bytes) async {
+    if (Platform.isMacOS && bytes.length >= 48 << 10) {
+      final buffer = TransferableTypedData.fromList([
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
+      ]);
+      return Isolate.run(
+        () => decodeSubtitle(buffer.materialize().asUint8List()),
+        debugName: 'NAKU subtitle decode',
+      );
+    }
     final utf16 =
         bytes.length >= 2 &&
         ((bytes[0] == 0xff && bytes[1] == 0xfe) ||

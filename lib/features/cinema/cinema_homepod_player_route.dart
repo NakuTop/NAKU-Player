@@ -35,6 +35,12 @@ class CinemaHomePodPlayerRoute {
   AudioDevice? _previous;
   bool _desiredActive = false, _disposed = false;
   int _generation = 0;
+  // Only change the video clock for a successfully selected player device.
+  bool get active =>
+      _supported &&
+      !_disposed &&
+      _desiredActive &&
+      player.state.audioDevice.name == device.name;
 
   static void _writeDiagnostic(String message) {
     KazumiLogger().i('Cinema HomePod audio: $message', forceLog: true);

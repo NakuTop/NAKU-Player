@@ -478,12 +478,13 @@ class MainFlutterWindow: NakuFullscreenWindow {
     let playbackPowerChannel = FlutterMethodChannel(name: "naku/playback-power",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
     let pathMonitor = routePath
-    let readPower: () -> [String: Bool] = { [weak pathMonitor] in
+    let readPower: () -> [String: Any] = { [weak self, weak pathMonitor] in
       let info = ProcessInfo.processInfo
       let thermal = info.thermalState
       let battery = IOPSGetProvidingPowerSourceType(nil)?.takeUnretainedValue() as String?
       let path = pathMonitor?.currentPath
-      return ["onBattery": battery == "Battery Power",
+      return ["maxRefreshHz": self?.screen?.maximumFramesPerSecond ?? 0,
+              "onBattery": battery == "Battery Power",
               "metered": path?.isExpensive == true || path?.isConstrained == true,
               "lowPowerMode": info.isLowPowerModeEnabled,
               "thermalPressure": thermal == .serious || thermal == .critical]
@@ -504,7 +505,8 @@ class MainFlutterWindow: NakuFullscreenWindow {
     }, nil)?.takeRetainedValue()
     if let source = powerSource { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
     let powerEvents: [Notification.Name] = [Notification.Name("NAKU.PowerSource"),
-      .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification
+      .NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification,
+      NSWindow.didChangeScreenNotification, NSApplication.didChangeScreenParametersNotification
     ]
     playbackPowerObservers = powerEvents.map { name in
       NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in

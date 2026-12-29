@@ -13,6 +13,75 @@ const mib = 1 << 20;
 
 void main() {
   test(
+    'display clock, HomePod and HDR decisions are independent of source labels',
+    () {
+      bool smooth(
+        int hz,
+        double fps, {
+        bool external = false,
+        bool hot = false,
+        double rate = 1,
+      }) => MacPlaybackBudget.motion(
+        requested: true,
+        light: hot,
+        externalAudio: external,
+        refreshHz: hz,
+        sourceFps: fps,
+        rate: rate,
+      );
+      expect(smooth(60, 59.94), isFalse);
+      expect(smooth(120, 60), isTrue);
+      expect(smooth(60, 30, rate: 2), isFalse);
+      expect(smooth(60, 24), isTrue);
+      expect(smooth(60, 24, external: true), isFalse);
+      expect(smooth(60, 24, hot: true), isFalse);
+      expect(MacPlaybackBudget.outputFor('bt.1886'), isEmpty);
+      expect(MacPlaybackBudget.outputFor(''), isEmpty);
+      expect(MacPlaybackBudget.outputFor('pq')['target-prim'], 'bt.709');
+      expect(MacPlaybackBudget.outputFor('hlg')['tone-mapping'], 'bt.2390');
+    },
+  );
+
+  test(
+    'route scheduling uses recent rendered full HD on the current path only',
+    () {
+      final recent = MacRouteExperience();
+      final now = DateTime.now();
+      void add(String id, int ms, {bool stall = false, int width = 1920}) =>
+          recent.record(
+            7,
+            id,
+            now,
+            width: width,
+            height: 1080,
+            firstFrameMs: ms,
+            stalled: stall,
+          );
+      add('a', 100, width: 1440);
+      add('b', 2100, stall: true);
+      add('c', 700);
+      add('d', 700);
+      final ids = ['b', 'a', 'd', 'c'];
+      expect(recent.schedule(ids, 7, (x) => x), ['d', 'c', 'a', 'b']);
+      expect(recent.schedule(ids, null, (x) => x), ids);
+      expect(recent.schedule(ids, 8, (x) => x), ids);
+      expect(recent.priority(7, 'a', now), recent.priority(7, 'unknown', now));
+      expect(
+        recent.priority(7, 'b', now.add(const Duration(minutes: 6))),
+        recent.priority(7, 'a', now),
+      );
+      expect(
+        recent.priority(7, 'c', now.add(const Duration(minutes: 46))),
+        recent.priority(7, 'a', now),
+      );
+      expect(
+        recent.priority(7, 'c', now.subtract(const Duration(minutes: 1))),
+        recent.priority(7, 'a', now),
+      );
+    },
+  );
+
+  test(
     'movie indexes never cross an identity, gap, logout or memory purge',
     () {
       final hints = CloudReadHints();
@@ -76,6 +145,7 @@ void main() {
       bool paused = false,
       bool private = false,
       bool weak = false,
+      double? supply,
       double rate = 1,
     }) => MacPlaybackBudget.reserve(
       quota: 2048 * mib,
@@ -90,9 +160,15 @@ void main() {
       economy: economy,
       preferredSeconds: 300,
       atRisk: weak,
+      supplyRatio: supply,
       rate: rate,
     );
     expect(target(), inInclusiveRange(710 * mib, 716 * mib));
+    expect(target(supply: 1.1), greaterThan(target()));
+    expect(target(supply: 1.1), lessThan(target(weak: true)));
+    expect(target(supply: 1.5), target());
+    expect(target(supply: 1.1, paused: true), target());
+    expect(target(supply: 1.1, used: 2016 * mib), 30 * mib);
     expect(target(used: 2016 * mib), 30 * mib);
     expect(target(used: 2049 * mib), 0);
     expect(target(metered: true), 0);
@@ -273,7 +349,7 @@ void main() {
   test(
     'paused range spills, preview cannot steal the active stream or refetch it',
     () async {
-      const length = 99 * mib;
+      const length = 280 * mib;
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       final client = HttpClient()..findProxy = (_) => 'DIRECT';
       final uri = Uri.http('127.0.0.1:${server.port}', '/data');
@@ -281,7 +357,7 @@ void main() {
       final block = Uint8List.fromList(
         List.generate(mib + 251, (i) => i % 251),
       );
-      var hit60 = 0;
+      var hit60 = 0, hit160 = 0, hitPreview = 0;
       server.listen((q) async {
         final m = RegExp(
           r'bytes=(\d+)-(\d+)',
@@ -291,7 +367,9 @@ void main() {
           ..statusCode = 206
           ..contentLength = stop - s;
         resp.headers.set('Content-Range', 'bytes $s-${stop - 1}/$length');
+        if (s <= 118 * mib && stop > 118 * mib) hitPreview++;
         if (s <= 60 * mib && stop > 60 * mib) hit60++;
+        if (s <= 160 * mib && stop > 160 * mib) hit160++;
         try {
           while (s < stop) {
             final n = min(stop - s, 4096);
@@ -368,6 +446,25 @@ void main() {
       await fetch(60 * mib, 67 * mib);
       await fetch(60 * mib, 61 * mib);
       expect(hit60, hits);
+      // Leave the entire rolling horizon twice and return. Decoder and
+      // thumbnail reads should find verified bytes, across reader generations.
+      await fetch(160 * mib, 164 * mib);
+      expect(hit160, 1);
+      await fetch(60 * mib, 61 * mib);
+      expect(hit60, hits, reason: 'old disk slot was downloaded again');
+      await fetch(222 * mib, 226 * mib);
+      await fetch(160 * mib, 161 * mib);
+      expect(hit160, 1, reason: 'seek anchor was downloaded again');
+      await fetch(160 * mib, 161 * mib, preview: true);
+      final before = view.aheadBytes;
+      final baseline = hitPreview;
+      view.armPreview(() => true);
+      await fetch(118 * mib, 118 * mib + 65536, preview: true);
+      expect(hitPreview, baseline + 1);
+      await fetch(118 * mib, 118 * mib + 65536, preview: true);
+      expect(hitPreview, baseline + 1);
+      expect(view.aheadBytes, greaterThanOrEqualTo(before));
+      expect(hit160, 1);
       expect(view.diskAllocation, lessThanOrEqualTo(72 * mib));
       await view.close();
       expect(CinemaRollingReserve.allocatedBytes, 0);

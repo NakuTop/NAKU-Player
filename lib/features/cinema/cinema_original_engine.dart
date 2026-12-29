@@ -103,8 +103,17 @@ bool originalMeasuredStarvation(OriginalStartupEvidence evidence) =>
 /// A manual choice is always allowed to build a reserve.
 bool originalQuarkQuickStart(OriginalEdition edition) {
   final file = edition.online?.cloud;
-  return file != null && file.dvProfile != 5 && file.verifiedSize.isNotEmpty &&
-      !file.manualOnly && edition.size > 0 && edition.size <= 32 * 1000000000;
+  return file != null &&
+      file.dvProfile != 5 &&
+      file.verifiedSize.isNotEmpty &&
+      !file.manualOnly &&
+      edition.size > 0 &&
+      (edition.size <= 32 * 1000000000 ||
+          Platform.isMacOS &&
+              !const bool.fromEnvironment('NAKU_MINI') &&
+              file.segmented &&
+              !file.limitedAt(DateTime.now()) &&
+              edition.size <= 40 * 1000000000);
 }
 
 /// Allow one more catalogue wave only for a verified, slow, sizeable file.
@@ -329,6 +338,8 @@ class OriginalStream {
   Uri get url => _legacy?.url ?? _view?.url ?? originalUrl;
   Uri? get previewUrl => _view?.previewUrl;
   int get reserveBytes => _view?.aheadBytes ?? 0;
+  double? get supplyRatio => _view?.supplyRatio;
+  void armPreview(bool Function()? permission) => _view?.armPreview(permission);
   int get diskAllocation => _view?.diskAllocation ?? 0;
   void setReserve(Future<int> Function() freeBytes, int bytes) =>
       _view?.setReserve(freeBytes, bytes);
@@ -1187,7 +1198,9 @@ class CinemaOriginalEngine {
           origin is CloudOrigin &&
           origin.file.segmented &&
           origin.file.verifiedSize.isNotEmpty &&
-          (origin.file.slowAt != null || origin.file.supplemental);
+          (Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI') ||
+              origin.file.slowAt != null ||
+              origin.file.supplemental);
       // Use the same destination-keyed tunnel policy for the header, Cues
       // and media ranges. Do not override a user's proxy with direct retries.
       if (origin is CloudOrigin && origin.file.segmented &&

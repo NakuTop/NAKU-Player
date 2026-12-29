@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 /// Only the unconsumed part of the media budget is available for disk spill.
@@ -31,6 +32,7 @@ abstract final class MacPlaybackBudget {
     required bool atRisk,
     required int preferredSeconds,
     double rate = 1,
+    double? supplyRatio,
   }) {
     if (!enabled ||
         !mbps.isFinite ||
@@ -45,15 +47,57 @@ abstract final class MacPlaybackBudget {
     // Respect a deliberately short user setting. The automatic extension
     // is only available with the default horizon or a longer one.
     final chosen = preferredSeconds.clamp(30, 600);
+    // A single slow lane is not a deficit. Use smoothed contiguous supply,
+    // not the sum of parallel transfers. Do not override a short user cap.
+    final marginal =
+        supplyRatio != null &&
+        supplyRatio.isFinite &&
+        supplyRatio > 0 &&
+        supplyRatio < 1.25 * rate;
     final horizon = battery
         ? math.min(chosen, 60)
         : (atRisk || paused && !economy) && chosen >= 300
         ? 600
+        : marginal && chosen >= 300 && !hidden && !(paused && economy)
+        ? math.max(chosen, 450)
         : chosen;
     final speed = rate.isFinite ? rate.clamp(1.0, 3.0) : 1.0;
     final target = (horizon * (mbps.clamp(0.1, 512) * 125000) * speed).ceil();
     return math.min(target, room) ~/ (3 * mib) * (3 * mib);
   }
+
+  /// Avoid fighting the external audio clock. A screen change or a rate
+  /// change does not reopen the file or replace the user's preference.
+  static bool motion({
+    required bool requested,
+    required bool light,
+    required bool externalAudio,
+    required int refreshHz,
+    required double? sourceFps,
+    required double rate,
+  }) {
+    if (!requested || light || externalAudio) return false;
+    if (sourceFps == null ||
+        !sourceFps.isFinite ||
+        sourceFps <= 0 ||
+        refreshHz <= 0 ||
+        !rate.isFinite ||
+        rate <= 0) {
+      return true;
+    }
+    return sourceFps * rate < refreshHz * .995;
+  }
+
+  /// The embedded Flutter texture is 8-bit BGRA, including on an EDR panel.
+  /// Map only media whose decoded transfer function actually requires it.
+  static Map<String, String> outputFor(String transfer) => switch (transfer) {
+    'pq' || 'hlg' || 'smpte2084' || 'arib-std-b67' => const {
+      'target-prim': 'bt.709',
+      'target-trc': 'srgb',
+      'tone-mapping': 'bt.2390',
+    },
+    _ => const {},
+  };
 
   static bool mayPrepare({
     required bool pinned,
@@ -97,5 +141,92 @@ class MacVideoLoad {
       _healthy = null;
     }
     return before != light;
+  }
+}
+
+/// Bounded, in-memory only. An observation changes the order in which
+/// independent probes start. It cannot qualify a source or force a winner.
+class MacRouteExperience {
+  static final shared = MacRouteExperience();
+  final _entries = <(int, String), ({int ms, DateTime time})>{};
+  void record(
+    int? network,
+    String source,
+    DateTime now, {
+    required int width,
+    required int height,
+    required int firstFrameMs,
+    required bool stalled,
+  }) {
+    if (network == null ||
+        source.isEmpty ||
+        width != 1920 ||
+        height != 1080 ||
+        firstFrameMs < 0) {
+      return;
+    }
+    final key = (network, source);
+    final old = _entries.remove(key);
+    final sample = stalled ? 12000 : firstFrameMs.clamp(50, 8000);
+    final prior = old != null && now.difference(old.time).inMinutes < 45;
+    final ms = prior && !stalled ? (old.ms + sample * 2) ~/ 3 : sample;
+    while (_entries.length >= 96) {
+      _entries.remove(_entries.keys.first);
+    }
+    _entries[key] = (ms: ms, time: now);
+  }
+
+  int priority(int? network, String source, DateTime now) {
+    const unknown = 2400;
+    if (network == null) return unknown;
+    final entry = _entries[(network, source)];
+    if (entry == null ||
+        now.isBefore(entry.time) ||
+        now.difference(entry.time).inMinutes >= (entry.ms >= 8000 ? 5 : 45)) {
+      return unknown;
+    }
+    return entry.ms;
+  }
+
+  List<T> schedule<T>(
+    Iterable<T> values,
+    int? network,
+    String Function(T) source,
+  ) {
+    if (network == null) return values.toList();
+    final now = DateTime.now();
+    final sorted =
+        values.indexed
+            .map((v) => (priority(network, source(v.$2), now), v))
+            .toList()
+          ..sort(
+            (a, b) => a.$1 != b.$1
+                ? a.$1.compareTo(b.$1)
+                : a.$2.$1.compareTo(b.$2.$1),
+          );
+    return sorted.map((e) => e.$2.$2).toList();
+  }
+}
+
+/// A single click reaches mpv immediately. Fast repeated keyboard or pointer
+/// jumps get one trailing seek to the final destination, with no stale writes.
+class MacSeekGate {
+  Timer? _timer;
+  bool _closed = false;
+  void issue(void Function() seek) {
+    if (_closed) return;
+    final burst = _timer != null;
+    _timer?.cancel();
+    _timer = Timer(const Duration(milliseconds: 100), () {
+      _timer = null;
+      if (burst && !_closed) seek();
+    });
+    if (!burst) seek();
+  }
+
+  void close() {
+    _closed = true;
+    _timer?.cancel();
+    _timer = null;
   }
 }
