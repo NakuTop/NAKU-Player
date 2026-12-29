@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+  <channel>
+    <title>NAKU 影音服务器</title>
+    <link>https://raw.githubusercontent.com/NakuTop/NAKU-Player/main/mini-appcast.xml</link>
+    <language>zh-CN</language>
+    <item>
+      <title>NAKU 影音服务器 5.0.0</title>
+      <pubDate>Tue, 29 Dec 2026 10:20:36 GMT</pubDate>
+      <sparkle:version>24</sparkle:version>
+      <sparkle:shortVersionString>5.0.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <description>同一部影片在已授权的播放会话内，直送、回拖和重新转封装可复用已读片段。远跳先读目标位置，等位置稳定后再扩展预读。大分片只在持续供速充足时启用，弱网保留小分片和缺口补读。</description>
+      <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v5.0.0/NAKU-Mini-Server-5.0.0-macOS-arm64.zip" length="83836416" type="application/octet-stream" sparkle:edSignature="NpGG2cwmG8eqo52SlwNmUBl9JAIxMV4bQLGnpsbIK00NAs0rsAaptwmNZqyeqOdSTP+kzzl52YVb/LS28xIRBw=="></enclosure>
+      <sparkle:deltas>
+        <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v5.0.0/NAKU-Mini-24-23.delta" length="900854" type="application/octet-stream" sparkle:edSignature="dRBcD7QofcDHHBiduv68aXPz7RSxax75DomogrCosIcnKoL9rZJP9JdLBhI9ttrkdlaxSChYhRaeVYdNMVVHCA==" sparkle:deltaFrom="23"></enclosure>
+      </sparkle:deltas>
+    </item>
+  </channel>
+</rss><!-- sparkle-signatures:
+edSignature: MwXztgM6fxys77R+SjFT5ZyLaa05wZHskFpgCbHChpgZxdfo6clhGO79Q1tz5Qc+ftRyxkQEtdmQVWTiy+0jAw==
+length: 1907
+-->
