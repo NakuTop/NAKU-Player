@@ -256,6 +256,69 @@ class CinemaRepository {
   }
 
   final Dio _dio;
+  // Only explicit poster warm-ups populate this short, one-use cache.
+  // Regular opens, reloads and retries retain their normal fresh semantics.
+  final _posterDetails =
+      <(String, String, String), ({DateTime until, _MacCmsDetailRows rows})>{};
+  final _warming = <(String, String, String)>{};
+  int _posterGeneration = 0;
+  Future<_MacCmsDetailRows> _details(
+    CinemaSource source,
+    (String, String, String) key,
+  ) => _pendingDetailResponses.putIfAbsent(
+    key,
+    () =>
+        _request(source, {
+          'ac': 'detail',
+          'ids': key.$3,
+        }, decode: _decodeMacCmsDetail).whenComplete(() {
+          _pendingDetailResponses.remove(key);
+        }),
+  );
+
+  Future<void> warmDetail(CinemaSource source, CinemaTitle title) async {
+    if (source.kind != CinemaSourceKind.maccms ||
+        source.id != title.sourceId ||
+        !source.enabled ||
+        title.routes.isNotEmpty) {
+      return;
+    }
+    source.validate();
+    final key = (source.id, _sourceIdentity(source), cinemaCatalogId(title.id));
+    final revision = _posterGeneration;
+    if (_pendingDetailResponses.containsKey(key) ||
+        _posterDetails[key]?.until.isAfter(DateTime.now()) == true) {
+      return;
+    }
+    _warming.add(key);
+    late _MacCmsDetailRows rows;
+    bool consumed = false;
+    try {
+      rows = await _details(source, key);
+    } finally {
+      consumed = !_warming.remove(key);
+    }
+    if (consumed ||
+        _posterGeneration != revision ||
+        rows.whole.isEmpty ||
+        rows.whole.fold<int>(
+              0,
+              (n, t) =>
+                  n + t.routes.fold<int>(0, (i, r) => i + r.episodes.length),
+            ) >
+            800) {
+      return;
+    }
+    _posterDetails.remove(key);
+    while (_posterDetails.length >= 3) {
+      _posterDetails.remove(_posterDetails.keys.first);
+    }
+    _posterDetails[key] = (
+      until: DateTime.now().add(const Duration(seconds: 8)),
+      rows: rows,
+    );
+  }
+
   final _pendingDetailResponses =
       <(String, String, String), Future<_MacCmsDetailRows>>{};
   final CinemaSourceHealth? health;
@@ -273,8 +336,12 @@ class CinemaRepository {
 
   /// Shared by card lookup, source discovery and explicit searches. Source
   /// settings also form part of each key, including headers and nested rules.
-  void invalidateSearchCache({CinemaSource? source}) =>
-      _searches.invalidate((key) => source == null || key.$1 == source.id);
+  void invalidateSearchCache({CinemaSource? source}) {
+    _posterGeneration++;
+    _posterDetails.clear();
+    _warming.clear();
+    _searches.invalidate((key) => source == null || key.$1 == source.id);
+  }
 
   static String _sourceIdentity(CinemaSource source) =>
       jsonEncode(_canonicalConfig(source.toJson()));
@@ -751,16 +818,11 @@ class CinemaRepository {
       // whole-work or season projection.
       final id = cinemaCatalogId(title.id);
       final key = (source.id, _sourceIdentity(source), id);
-      final details = await _pendingDetailResponses.putIfAbsent(
-        key,
-        () =>
-            _request(source, {
-              'ac': 'detail',
-              'ids': id,
-            }, decode: _decodeMacCmsDetail).whenComplete(() {
-              _pendingDetailResponses.remove(key);
-            }),
-      );
+      _warming.remove(key);
+      final warmed = _posterDetails.remove(key);
+      final details = warmed != null && DateTime.now().isBefore(warmed.until)
+          ? warmed.rows
+          : await _details(source, key);
       final items = cinemaIsSeasonProjection(title)
           ? details.seasons
           : details.whole;

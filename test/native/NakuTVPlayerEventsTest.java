@@ -31,6 +31,9 @@ public final class NakuTVPlayerEventsTest {
         return expected;
     }
     public static void main(String[] args) {
+        check(NakuTVPlayerEvents.retainedBehind(5000, 13000, 5000) == 3000, "GOP margin");
+        check(NakuTVPlayerEvents.retainedBehind(15000, 13000, 5000) == 0, "seek reset");
+        check(NakuTVPlayerEvents.retainedBehind(0, 13000, 0) == 0, "no allocation");
         check(NakuTVPlayerEvents.captionLiftPx(1080, 1080, .30f, .92f) == 238, "plain text clears HUD exactly once");
         check(NakuTVPlayerEvents.captionLiftPx(1080, 1080, .30f, .98f) == 302, "ASS at bottom clears HUD");
         check(NakuTVPlayerEvents.captionLiftPx(1080, 1080, .08f, .98f) == 0, "restore authored position on dismiss");
@@ -207,6 +210,21 @@ public final class NakuTVPlayerEventsTest {
         for (int i = 0; i <= 4; ++i)
             check(bursts.indexedReady(1500000 + 535000*i,1f,false,60500 + 300*i) == (i == 4),
                     "one brief stall must not penalize the whole movie");
+        NakuTVPlayerEvents.RemuxLead remuxLead = new NakuTVPlayerEvents.RemuxLead();
+        check(!remuxLead.ready(1200000, 1f, false, 0), "first fragment");
+        check(!remuxLead.ready(1800000, 1f, false, 160), "one remux advance");
+        check(remuxLead.ready(2300000, 1f, false, 320), "two sustained remux advances");
+        check(!remuxLead.ready(2500000, 1f, true, 480), "never rush a remux underrun");
+        check(!remuxLead.ready(3300000, 1f, false, 640), "underrun persists for this window");
+        remuxLead.reset();
+        check(!remuxLead.ready(3000000, 1f, false, 810), "seek invalidates remux rate");
+        check(!remuxLead.ready(3000000, 1f, false, 1010), "no credit on a flat queue");
+        NakuTVPlayerEvents.PeerReserve lan = new NakuTVPlayerEvents.PeerReserve();
+        lan.enableMiniRecovery();
+        lan.beginSeek(0, 120000, 0, 1000);
+        check(!lan.indexedReady(200000,1f,false,1100), "initial sample");
+        check(!lan.indexedReady(1800000,1f,false,1350), "one LAN fill");
+        check(lan.indexedReady(3400000,1f,false,1600), "strong repeatable LAN fill");
         NakuTVPlayerEvents.PeerReserve fastMini = new NakuTVPlayerEvents.PeerReserve();
         fastMini.enableMiniRecovery();
         fastMini.beginPacedStart(28.0);

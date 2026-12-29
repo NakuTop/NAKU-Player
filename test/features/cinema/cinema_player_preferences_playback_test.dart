@@ -196,7 +196,7 @@ class _PairedMini extends CinemaMiniClient {
     if (index.mode == 'alternate' && opened.length == 1) {
       throw const FormatException('file unavailable');
     }
-    expect(selection.edition.online?.miniTicket,
+    expectSync(selection.edition.online?.miniTicket,
         index.mode == 'alternate' ? 'other-ticket' : 'opaque-${index.coordinates.length}');
     if (index.mode=='expired' || index.mode=='renew' && opened.length==1) {
       throw const MiniTicketExpired();

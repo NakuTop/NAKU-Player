@@ -564,10 +564,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   CancelToken? _posterRead;
   String? _previewWork;
   bool _previewCommitted = false;
+  bool _loadingPosterDetail = false;
   void _warmSelection(CinemaTitle title, bool selected, {bool open = false}) {
     if (widget.store != null ||
         !_isCatalog ||
-        (!_searching && !open && NakuDevice.isTV) ||
         !(Platform.isMacOS || Platform.isAndroid)) {
       return;
     }
@@ -596,9 +596,26 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (source == null ||
         !source.enabled ||
         source.kind != CinemaSourceKind.maccms ||
-        title.routes.isEmpty ||
         !source.searchable ||
         _health.cooling(source)) {
+      return;
+    }
+    if (title.routes.isEmpty) {
+      if (NakuDevice.isTV && !open) {
+        _previewProbeDelay = Timer(const Duration(milliseconds: 380), () async {
+          if (!mounted || _loadingPosterDetail || _previewWork != title.key ||
+              _previewCommitted || CinemaPlayerPreferences.read().privateMode ||
+              ModalRoute.of(context)?.isCurrent != true) return;
+          _loadingPosterDetail = true;
+          try {
+            await _repository.warmDetail(source, title);
+          } catch (_) {
+            // A focus preview must not fail the foreground selection.
+          } finally {
+            _loadingPosterDetail = false;
+          }
+        });
+      }
       return;
     }
     final resume = _store.historyFor(title);
@@ -665,7 +682,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (open) {
       unawaited(inspect());
     } else {
-      _previewProbeDelay = Timer(Duration(milliseconds: _touchPreview ? 35 : 280), inspect);
+      _previewProbeDelay = Timer(Duration(milliseconds: _touchPreview ? 35 : NakuDevice.isTV ? 420 : 280), inspect);
     }
   }
 

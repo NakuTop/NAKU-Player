@@ -465,8 +465,8 @@
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
 			files = ();
-			inputPaths = ("$(SRCROOT)/OriginalMedia/package.sh", "$(SRCROOT)/OriginalMedia/supervisor.c", "$(SRCROOT)/OriginalMedia/inherit.plist", "$(SRCROOT)/OriginalMedia/LICENSE-TorrServer");
-			outputPaths = ("$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/NakuOriginalHost", "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/TorrServer", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/OriginalMedia/LICENSE");
+			inputPaths = ("$(SRCROOT)/OriginalMedia/package.sh", "$(SRCROOT)/OriginalMedia/pansou/build.sh", "$(SRCROOT)/OriginalMedia/pansou/main.go", "$(SRCROOT)/OriginalMedia/supervisor.c", "$(SRCROOT)/OriginalMedia/inherit.plist", "$(SRCROOT)/OriginalMedia/LICENSE-TorrServer");
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/NakuOriginalHost", "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/NakuPanSearch", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/OriginalMedia/PanSou-MIT.txt", "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/TorrServer", "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/OriginalMedia/LICENSE");
 			name = "Embed original media engine";
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;

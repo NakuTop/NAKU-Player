@@ -1218,6 +1218,7 @@ class CinemaMediaCache extends ChangeNotifier {
             uri,
             headers,
             cancel: token,
+            rememberVOD: Platform.isMacOS && titleKey != null,
           );
         } finally {
           _background--;

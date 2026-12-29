@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a prebuilt lib/mini_main.dart release as a local Apple Silicon DMG."""
+"""Package a prebuilt lib/mini_main.dart release for the Apple Silicon server update channel."""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ DISPLAY_NAME = "NAKU 影音服务器"
 IDENTIFIER = "com.nakutop.naku.mini-server"
 SERVER = ROOT / "macos/Runner/Mini.entitlements"
 INHERIT = ROOT / "macos/OriginalMedia/inherit.plist"
-VERSION = "1.0.6"
-BUILD = "7"
+VERSION = "5.0.0"
+BUILD = "24"
+FEED = "https://raw.githubusercontent.com/NakuTop/NAKU-Player/main/mini-appcast.xml"
 DMG_NAME = f"NAKU-Mini-Server-{VERSION}.dmg"
 
 
@@ -44,6 +45,14 @@ def server_info(original: dict) -> dict:
         CFBundleName=DISPLAY_NAME,
         CFBundleDisplayName=DISPLAY_NAME,
         NAKUMiniServer=True,
+        SUFeedURL=FEED,
+        SUPublicEDKey=original["SUPublicEDKey"],
+        SUEnableInstallerLauncherService=True,
+        SUEnableAutomaticChecks=True,
+        SUAutomaticallyUpdate=True,
+        SUScheduledCheckInterval=86400,
+        SUVerifyUpdateBeforeExtraction=True,
+        SURequireSignedFeed=True,
         NSBonjourServices=["_nakuplay._tcp"],
         NSLocalNetworkUsageDescription="发现登录同一 NAS 账号的电视，通过局域网发送影片。",
         LSArchitecturePriority=["arm64"],
@@ -65,6 +74,20 @@ def check_ffmpeg(folder: Path) -> None:
     for line in links.splitlines()[1:]:
         if not line.strip().startswith(("/System/Library/", "/usr/lib/")):
             raise ValueError(f"FFmpeg requires a non-system library: {line.strip()}")
+
+
+def check_search(contents: Path) -> None:
+    """Xcode must embed the pinned one-shot search helper and MIT notice."""
+    helper = contents / "Helpers/NakuPanSearch"
+    notice = contents / "Resources/OriginalMedia/PanSou-MIT.txt"
+    if helper.is_symlink() or not helper.is_file() or not os.access(helper, os.X_OK):
+        raise ValueError("Missing executable NakuPanSearch. Rebuild the original media target")
+    if notice.is_symlink() or not notice.is_file() or not notice.stat().st_size:
+        raise ValueError("Missing PanSou MIT notice")
+    text = notice.read_text(encoding="utf-8")
+    if "MIT License" not in text or "fish2018" not in text or "Permission is hereby granted" not in text:
+        raise ValueError("Invalid PanSou MIT notice")
+    subprocess.run(["lipo", helper, "-verify_arch", "arm64"], check=True)
 
 
 def ensure_arm64(app: Path) -> None:
@@ -114,11 +137,13 @@ def stage_app(source: Path, ffmpeg: Path, stage: Path) -> None:
     media.mkdir()
     subprocess.run([*copy, ffmpeg / "ffmpeg", helper], check=True)
     subprocess.run([*copy, ffmpeg / "licenses", media / "licenses"], check=True)
+    check_search(contents)
     ensure_arm64(app)
     # Guard against accidentally redistributing the full player with a server name.
     aot = contents / "Frameworks/App.framework/App"
-    if b"naku/mini-discovery" not in aot.read_bytes():
-        raise ValueError("Mini discovery missing from Flutter AOT. Rebuild with --target lib/mini_main.dart")
+    payload = aot.read_bytes()
+    if b"naku/mini-discovery" not in payload or b"mini_quark.json" not in payload:
+        raise ValueError("Missing Mini entry point or Quark support. Rebuild with --target lib/mini_main.dart")
     executable = contents / "MacOS" / info["CFBundleExecutable"]
     if b"NakuMiniDiscovery" not in executable.read_bytes():
         raise ValueError("Missing native Mini isolation. Rebuild the macOS Runner")
@@ -130,7 +155,8 @@ def stage_app(source: Path, ffmpeg: Path, stage: Path) -> None:
     (contents / "Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
     helper.chmod(0o755)
     # Never blanket-sign the bundle with --deep: each task inherits the app sandbox.
-    for binary in (contents / "Helpers/NakuOriginalHost", contents / "Helpers/TorrServer", helper):
+    for binary in (contents / "Helpers/NakuOriginalHost", contents / "Helpers/TorrServer",
+                   contents / "Helpers/NakuPanSearch", helper):
         if not os.access(binary, os.X_OK):
             raise ValueError(f"Missing executable: {binary}")
         sign(binary, INHERIT)

@@ -32,6 +32,13 @@ public final class NakuTVPlayerEvents {
         return (int) Math.min(16_000.0, (budgetMiB * 1024 * 1024) / (125 * mbps));
     }
 
+    // Keep one GOP clear of the discard boundary. Reset the floor on every
+    // discontinuity rather than treating the whole EVENT playlist as buffered.
+    public static long retainedBehind(long floor, long position, int backBufferMs) {
+        if (floor < 0 || position <= floor || backBufferMs <= 2000) return 0;
+        return Math.max(0L, Math.min(position - floor, (long) backBufferMs) - 2000);
+    }
+
     public static boolean isDirectOriginal(boolean localPeer, String mimeType, String fileName) {
         // An EVENT playlist has its own clock starting at zero, even when
         // the Mini opened the original movie a long way into the file.
@@ -122,6 +129,38 @@ public final class NakuTVPlayerEvents {
         if (rebuffering && recoveringMs >= 6000) return true;
         long targetUs = rebuffering ? 6_500_000L : 3_500_000L;
         return bufferedUs >= targetUs * (speed > 0 && speed <= 4 ? speed : 1f);
+    }
+
+    /** A verified Mini remux can release before the generic 3.5 second
+     * peer threshold. Require two actual deliveries after the initial burst;
+     * never use a previous window, a single fragment or an underrun. */
+    public static final class RemuxLead {
+        private long at = -1, buffered;
+        private int advances;
+        private boolean blocked;
+
+        public synchronized void reset() {
+            at = -1;
+            advances = 0;
+            blocked = false;
+        }
+
+        public synchronized boolean ready(long us, float speed, boolean recovering, long now) {
+            if (recovering) blocked = true;
+            if (blocked || !(speed > 0 && speed <= 2)) return false;
+            if (at < 0 || now < at || now - at > 650 || us < buffered) {
+                at = now;
+                buffered = us;
+                advances = 0;
+                return false;
+            }
+            long elapsed = now - at;
+            if (elapsed < 140) return false;
+            advances = us - buffered >= elapsed * 2500L * speed ? advances + 1 : 0;
+            at = now;
+            buffered = us;
+            return advances >= 2 && us >= 2_100_000L * speed;
+        }
     }
 
     /** The startup and seek path only waits for the ordinary peer threshold.
@@ -251,6 +290,14 @@ public final class NakuTVPlayerEvents {
                 // separated by empty ticks. Measure the whole new window.
                 // Never count the initial burst or the previous seek's queue.
                 boolean settled = previous < 0 || nowMs - previous > 45_000;
+                // A strong, steady LAN may already have delivered several
+                // seconds of playable video. Never unlock on a single burst.
+                if (miniRecovery && settled && !thinSeek && !pacedStart &&
+                        strongSamples >= 2 && fillingMs >= 480 && nowMs - lastGainMs < 240 &&
+                        bufferedUs - windowBaseUs >= fillingMs * 6000L * speed &&
+                        bufferedUs >= (highDemand ? 3_600_000L : 3_000_000L) * speed) {
+                    return true;
+                }
                 if (miniRecovery && settled && strongSamples >= 2 &&
                         fillingMs >= 480 && nowMs - lastGainMs < 240 &&
                         bufferedUs >= (highDemand ? 5_500_000L : 3_700_000L) * speed &&

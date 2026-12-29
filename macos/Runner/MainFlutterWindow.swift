@@ -452,6 +452,14 @@ class MainFlutterWindow: NakuFullscreenWindow {
   }
 
   override func awakeFromNib() {
+    // A headless Mini test must fail closed when existing grants do not
+    // cover this signed build. Never trigger an interactive login or ACL prompt.
+    if NakuMiniBundle.isServer && ProcessInfo.processInfo.environment["NAKU_MINI_UNATTENDED"] == "1" {
+      guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+        NSApp.terminate(nil)
+        return
+      }
+    }
     enableNativeFullscreen()
     let flutterViewController = FlutterViewController()
     // Match native titlebar/sheets to the cinema surface, not the light desktop.
@@ -512,6 +520,9 @@ class MainFlutterWindow: NakuFullscreenWindow {
       switch call.method {
       case "start": discovery?.start(); result(nil)
       case "stop": discovery?.stop(); result(nil)
+      case "reserveSpace":
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSTemporaryDirectory())
+        result((attrs?[.systemFreeSize] as? NSNumber)?.int64Value ?? -1)
       default: result(FlutterMethodNotImplemented)
       }
     }
@@ -588,6 +599,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
     }
 
     for (channelName, service) in [
+      ("naku/bili-credentials", "com.shenminghao.yingchuan.bilibili.playback"),
       ("naku/danmaku-credentials", "com.shenminghao.yingchuan.dandanplay"),
       ("naku/logvar-credentials", "com.shenminghao.yingchuan.logvar"),
     ] {
@@ -617,7 +629,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
       switch call.method {
       case "read":
         var request = query
-        if channelName == "naku/logvar-credentials" {
+        if channelName != "naku/danmaku-credentials" {
           let authentication = LAContext()
           authentication.interactionNotAllowed = true
           request[kSecUseAuthenticationContext as String] = authentication
@@ -630,7 +642,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
         guard status == errSecSuccess else { failure(status); return }
         guard let data = value as? Data,
               let credentials = try? JSONSerialization.jsonObject(with: data) as? [String: String] else {
-          respond(FlutterError(code: "keychain_data", message: "弹幕凭据无法读取，请重新填写", details: nil))
+          respond(FlutterError(code: "keychain_data", message: "本机凭据无法读取，请重新登录", details: nil))
           return
         }
         respond(credentials)
@@ -641,7 +653,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
               !id.contains("\n"), !id.contains("\r"),
               !secret.contains("\n"), !secret.contains("\r"),
               let data = try? JSONSerialization.data(withJSONObject: ["id": id, "secret": secret]) else {
-          respond(FlutterError(code: "invalid", message: "请填写有效的弹幕凭据", details: nil)); return
+          respond(FlutterError(code: "invalid", message: "本机凭据无效", details: nil)); return
         }
         let updates = [kSecValueData as String: data] as CFDictionary
         var status = SecItemUpdate(query as CFDictionary, updates)
@@ -658,7 +670,7 @@ class MainFlutterWindow: NakuFullscreenWindow {
       default: respond(FlutterMethodNotImplemented)
       }
       }
-      if channelName == "naku/logvar-credentials" {
+      if channelName != "naku/danmaku-credentials" {
         credentialQueue.async(execute: handle)
       } else { handle() }
     }
@@ -751,10 +763,16 @@ class MainFlutterWindow: NakuFullscreenWindow {
       result(nil)
     }
 
-    // The player appcast must never replace the independent server bundle.
+    // Legacy packages omit SU keys. Only enable the Mini updater in its
+    // independent bundle and with its own signed, pinned release feed.
     if NakuMiniBundle.isServer {
-      super.awakeFromNib()
-      return
+      let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
+      guard Bundle.main.bundleIdentifier == "com.nakutop.naku.mini-server",
+            feed == "https://raw.githubusercontent.com/NakuTop/NAKU-Player/main/mini-appcast.xml",
+            Bundle.main.object(forInfoDictionaryKey: "SURequireSignedFeed") as? Bool == true else {
+        super.awakeFromNib()
+        return
+      }
     }
 
     // Keep one native controller alive for the window lifetime. Sparkle owns its

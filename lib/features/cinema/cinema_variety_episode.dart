@@ -43,26 +43,54 @@ class CinemaShowEpisode {
        _unclear = unclear,
        _corroborated = corroborated;
 
+  // Never attach mutable alias evidence to a row that has already been
+  // displayed. Parse each immutable route once; a late provider only needs
+  // to update the consensus and rebuild rows whose evidence changed.
+  static final _parsed = Expando<_EpisodeMemo>();
+  static _EpisodeMemo _memo(
+    CinemaTitle title,
+    CinemaRoute route,
+    CinemaEpisode episode,
+  ) {
+    final calendar = CinemaShowCalendar.of(title);
+    final cached = _parsed[episode];
+    if (cached != null &&
+        identical(cached.route, route) &&
+        cached.title == title.title &&
+        cached.year == title.year &&
+        identical(cached.calendar, calendar) &&
+        cached.revision == calendar?.revision) {
+      return cached;
+    }
+    return _parsed[episode] = _EpisodeMemo(
+      route,
+      title.title,
+      title.year,
+      calendar,
+      calendar?.revision,
+      _duplicateNames(route, title).contains(episode.name),
+    );
+  }
+
   factory CinemaShowEpisode.forRoute(
     CinemaTitle title,
     CinemaRoute route,
     CinemaEpisode episode,
-  ) => CinemaShowEpisode(
-    episode.name,
-    calendar: CinemaShowCalendar.of(title),
-    year: title.year,
-    address: episode.url,
-    duplicate: _duplicateNames(route, title).contains(episode.name),
-    unclear: _unclearUploads[episode] ?? false,
-    corroborated: _corroboratedUploads[episode] ?? false,
-    routeName: cinemaIdentityTypography(route.name),
-    showTitle: title.title,
-    collectionEdition:
-        cinemaVarietyEdition.stringMatch(
-          cinemaIdentityTypography(title.title),
-        ) ??
-        '',
-  ).._alias = _aliases[episode];
+  ) {
+    final memo = _memo(title, route, episode);
+    final alias = _aliases[episode];
+    final unclear = _unclearUploads[episode] ?? false;
+    final corroborated = _corroboratedUploads[episode] ?? false;
+    final row = memo.row;
+    if (row != null &&
+        row._alias == alias &&
+        row._unclear == unclear &&
+        row._corroborated == corroborated) {
+      return row;
+    }
+    return memo.row = memo.parse(episode, unclear, corroborated)
+      .._alias = alias;
+  }
 
   final String text;
   final bool _bonus, _duplicate, _unclear, _corroborated;
@@ -82,11 +110,10 @@ class CinemaShowEpisode {
       for (final route in title.routes) {
         for (final ep in route.episodes) {
           _aliases[ep] = null;
-          group.add((
-            title.sourceId,
-            ep,
-            CinemaShowEpisode.forRoute(title, route, ep),
-          ));
+          final memo = _memo(title, route, ep);
+          final facts = memo.facts ??= memo.parse(ep, false, false);
+          facts._alias = null;
+          group.add((title.sourceId, ep, facts));
         }
       }
     }
@@ -659,4 +686,36 @@ class CinemaShowEpisode {
     if (day.isNotEmpty && other.day.isNotEmpty) return day == other.day;
     return slot.isNotEmpty && slot == other.slot;
   }
+}
+
+class _EpisodeMemo {
+  _EpisodeMemo(
+    this.route,
+    this.title,
+    this.year,
+    this.calendar,
+    this.revision,
+    this.duplicate,
+  );
+  final CinemaRoute route;
+  final String title, year;
+  final CinemaShowCalendar? calendar;
+  final int? revision;
+  final bool duplicate;
+  CinemaShowEpisode? facts, row;
+  CinemaShowEpisode parse(CinemaEpisode ep, bool unclear, bool corroborated) =>
+      CinemaShowEpisode(
+        ep.name,
+        calendar: calendar,
+        year: year,
+        address: ep.url,
+        duplicate: duplicate,
+        unclear: unclear,
+        corroborated: corroborated,
+        routeName: cinemaIdentityTypography(route.name),
+        showTitle: title,
+        collectionEdition:
+            cinemaVarietyEdition.stringMatch(cinemaIdentityTypography(title)) ??
+            '',
+      );
 }

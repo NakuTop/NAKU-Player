@@ -46,6 +46,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   String? mediaMimeType;
   bool originalPlayback = false;
   bool miniDirect = false;
+  bool miniRemux = false;
   bool measuredSlowMini = false;
 
   /// Set before open for a server HLS window. Public clocks stay on the
@@ -55,6 +56,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
   Duration _windowStart = Duration.zero;
   Duration? _filmLength;
   bool _miniWindow = false;
+  Duration _miniBehind = Duration.zero;
   bool _indexedOriginal = false;
   Duration _windowEnd = Duration.zero;
   Duration? _originalStart;
@@ -67,7 +69,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
         _firstFrame.isCompleted && target < state.duration) return true;
     if (target == state.position) return true;
     if (target < state.position) {
-      return !_miniWindow && state.position - target <= const Duration(seconds: 15);
+      return state.position - target <=
+          (_miniWindow ? _miniBehind : const Duration(seconds: 15));
     }
     return target + const Duration(milliseconds: 500) <= state.buffer;
   }
@@ -201,6 +204,14 @@ class CinemaTVNativePlayer extends PlatformPlayer
       }
     }
     if (_miniWindow) {
+      // Native retention is relative, unlike position and bufferMs which
+      // include the movie offset. Never carry it over to a replacement.
+      if (raw['miniBehindMs'] is num || raw['positionMs'] is num) {
+        final behind = raw['miniBehindMs'];
+        _miniBehind = behind is num && behind.isFinite && behind > 0
+            ? Duration(milliseconds: behind.toInt().clamp(0, 16000))
+            : Duration.zero;
+      }
       _windowEnd = durationValue('durationMs', _windowEnd);
       // A finished HLS playlist has an ENDLIST. Until then durationMs
       // only covers the fragments generated so far, including on pause.
@@ -379,6 +390,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     // reinterpret still-in-flight packets from the previous stream.
     _windowStart = miniOffset ?? Duration.zero;
     _miniWindow = miniOffset != null;
+    _miniBehind = Duration.zero;
     _indexedOriginal = false;
     _windowEnd = _windowStart;
     _filmLength = _miniWindow && (miniDuration ?? Duration.zero) > _windowStart
@@ -431,6 +443,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
           uri.scheme == 'http' &&
           uri.host == '127.0.0.1',
       if (miniDirect && !_miniWindow) 'indexedMini': true,
+      if (miniRemux && _miniWindow) 'miniRemux': true,
       if (miniDirect && !_miniWindow && measuredSlowMini) 'measuredSlowMini': true,
       'url': uri.toString(),
       'mimeType': mediaMimeType,

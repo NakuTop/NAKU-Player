@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import LocalAuthentication
 import CryptoKit
 import WebKit
 import FlutterMacOS
@@ -84,6 +85,11 @@ struct NASMovieCredentialStore {
     }
     func loadValue<T: Decodable>(_ type: T.Type) throws -> T? {
         var q=query; q[kSecReturnData as String]=true; q[kSecMatchLimit as String]=kSecMatchLimitOne
+        if NakuMiniBundle.isServer && ProcessInfo.processInfo.environment["NAKU_MINI_UNATTENDED"] == "1" {
+            let context = LAContext()
+            context.interactionNotAllowed = true
+            q[kSecUseAuthenticationContext as String] = context
+        }
         var item: CFTypeRef?
         let status=SecItemCopyMatching(q as CFDictionary,&item)
         if status == errSecItemNotFound { return nil }
@@ -1693,6 +1699,14 @@ final class NakuNASMovies {
                 await MainActor.run { result(value) }
             } catch {
                 // URLSession errors can contain authenticated URLs. Never forward descriptions.
+                if call.method == "castSecret", let transport = error as? URLError,
+                   [URLError.Code.timedOut, .networkConnectionLost, .cannotConnectToHost,
+                    .notConnectedToInternet, .cannotFindHost, .dnsLookupFailed].contains(transport.code) {
+                    await MainActor.run {
+                        result(FlutterError(code:"nas_transient", message:"连接 NAS 暂时中断", details:nil))
+                    }
+                    return
+                }
                 let message: String
                 switch error {
                 case NASMovieError.login(let code): message = code == 1003 ? "账号或密码不正确，请重新输入。" : "NAS 返回错误（\(code)）；请检查账号权限或验证要求。"

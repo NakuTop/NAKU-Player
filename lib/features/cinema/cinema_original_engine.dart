@@ -324,6 +324,7 @@ class OriginalStream {
   void enableMiniReserve(Future<int> Function() freeBytes) =>
       _view?.enableMiniReserve(freeBytes);
   int get miniAheadBytes => _view?.miniAheadBytes ?? 0;
+  int get miniReusedBytes => _view?.miniReusedBytes ?? 0;
   int get miniDiskBytes => _view?.miniDiskBytes ?? 0;
   int get miniReadLanes => _view?.miniReadLanes ?? 0;
   // A confirmed lost Mini lease can precede decoder starvation by tens
@@ -1215,7 +1216,8 @@ class CinemaOriginalEngine {
           origin is CloudOrigin &&
           origin.file.segmented &&
           origin.file.verifiedSize.isNotEmpty &&
-          (origin.file.slowAt != null || origin.file.supplemental);
+          (const bool.fromEnvironment('NAKU_MINI') ||
+              origin.file.slowAt != null || origin.file.supplemental);
       // Use the same destination-keyed tunnel policy for the header, Cues
       // and media ranges. Do not override a user's proxy with direct retries.
       if (origin is CloudOrigin && origin.file.segmented &&

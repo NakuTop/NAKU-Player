@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:isolate';
 import 'dart:ffi' as ffi;
 import 'package:ffi/ffi.dart';
 import 'package:crypto/crypto.dart';
@@ -1328,10 +1329,38 @@ class CinemaOnlineSubtitles {
   }
 
   static Future<String> _decodeDownloadedSubtitle(List<int> bytes) async {
+    if (Platform.isMacOS && bytes.length >= 48 << 10) {
+      final buffer = TransferableTypedData.fromList([
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
+      ]);
+      return Isolate.run(
+        () => decodeSubtitle(buffer.materialize().asUint8List()),
+        debugName: 'NAKU subtitle decode',
+      );
+    }
     final utf16 =
         bytes.length >= 2 &&
         ((bytes[0] == 0xff && bytes[1] == 0xfe) ||
             (bytes[0] == 0xfe && bytes[1] == 0xff));
+    if (Platform.isAndroid && NakuDevice.isTV && bytes.length >= 48 << 10) {
+      final buffer = TransferableTypedData.fromList([
+        bytes is Uint8List ? bytes : Uint8List.fromList(bytes),
+      ]);
+      final text = await Isolate.run(() {
+        final data = buffer.materialize().asUint8List();
+        if (!utf16) {
+          try {
+            utf8.decode(data);
+          } on FormatException {
+            return null;
+          }
+        }
+        return decodeSubtitle(data);
+      }, debugName: 'NAKU TV subtitle decode');
+      // Platform channels must stay on the root isolate for legacy encodings.
+      return text ?? decodeSubtitle(
+          utf8.encode(await CinemaSubtitleArchive.decodeChinese(bytes)));
+    }
     if (Platform.isAndroid && !utf16) {
       try {
         utf8.decode(bytes);

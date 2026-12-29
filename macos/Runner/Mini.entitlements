@@ -8,5 +8,10 @@
     <true/>
     <key>com.apple.security.network.server</key>
     <true/>
+    <key>com.apple.security.temporary-exception.mach-lookup.global-name</key>
+    <array>
+        <string>com.nakutop.naku.mini-server-spks</string>
+        <string>com.nakutop.naku.mini-server-spki</string>
+    </array>
 </dict>
 </plist>

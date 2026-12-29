@@ -238,7 +238,19 @@ class MiniHostController extends ChangeNotifier {
     return '等待同一网络下的电视';
   }
 
+  bool _protectingSession = false;
+
   void _changed() {
+    // The installer may prepare an update, but must not stop an opening,
+    // playing or paused TV stream. Old/test hosts need no update channel.
+    final busy = _leases.isNotEmpty;
+    if (!_loopback && busy != _protectingSession) {
+      _protectingSession = busy;
+      unawaited(const MethodChannel('naku/updater')
+          .invokeMethod<void>('playbackSession',
+              {'id': 'mini-media', 'active': busy})
+          .catchError((Object _) {}));
+    }
     if (!_disposed) notifyListeners();
   }
 
@@ -366,7 +378,7 @@ class MiniHostController extends ChangeNotifier {
           .send(client, p.address, '/mini/attach', {
             'epoch': _epoch,
             'port': _server!.port,
-            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '1.1.12'),
+            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '5.0.0'),
             if (_cloud.enabled) 'quark': _cloudGeneration,
             if (_cloud.enabled) 'quarkQualities': 1,
           })
@@ -519,6 +531,7 @@ class MiniHostController extends ChangeNotifier {
               'readBytes': read.bytes,
               'sentBytes': lease.sentBytes,
               'reserveBytes': stream.miniDiskBytes,
+              'reusedBytes': stream.miniReusedBytes,
               'readLanes': stream.miniReadLanes,
               if (stream.firstPayloadMs != null) 'firstReadMs': stream.firstPayloadMs,
               if (lease.firstMediaReplyMs != null) 'firstServeMs': lease.firstMediaReplyMs,
@@ -575,7 +588,7 @@ class MiniHostController extends ChangeNotifier {
       // the authenticated peer still own the stream. Never retry an HLS asset.
       final drive = lease.selection.edition.transport == OriginalTransport.cloud;
       if (drive && request.method == 'GET') {
-        // Never start a disk reader for discovery, idle candidates or HLS.
+        // Never start a disk reader for discovery or idle candidates.
         // The stream view also waits for the actual long media range.
         lease.stream!.enableMiniReserve(() async =>
             await _channel.invokeMethod<int>('reserveSpace') ?? -1);
@@ -768,6 +781,10 @@ class MiniHostController extends ChangeNotifier {
         throw const FormatException('此色彩格式需要原画直送');
       }
       if (s.mode != 'direct') {
+        if (!sharedOnly && selection.edition.transport == OriginalTransport.cloud) {
+          stream.enableMiniReserve(() async =>
+              await _channel.invokeMethod<int>('reserveSpace') ?? -1);
+        }
         final hls = await MiniHlsSession.start(
           standby: sharedOnly,
           origin: stream.url,

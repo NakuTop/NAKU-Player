@@ -45,6 +45,7 @@ import 'cinema_file_captions.dart';
 import 'cinema_media_identity.dart' show cinemaTitleAliases;
 import 'cinema_live_subtitles.dart';
 import 'cinema_tv_native_player.dart';
+import 'cinema_tv_response.dart';
 import 'cinema_tv_audio_tracks.dart';
 import 'cinema_external_subtitles.dart';
 import 'cinema_season_subtitle_controller.dart';
@@ -4413,10 +4414,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             (original.edition.online?.supplemental != true ||
                 cinemaQuarkSupplementUhd(original.edition)),
         androidNativeHls: nativeHls,
-        miniDirectMbps: NakuDevice.isTV && _originalLease?.miniMode == 'direct' &&
-                original?.edition.online?.miniTicket != null
-            ? _originalLease?.startup?.mediaMbps
-            : null,
+        miniDirectMbps: NakuDevice.isTV && _originalLease?.miniOffset != null
+            // Allocate a bounded back buffer even for remux sessions that
+            // have no direct-file estimate. Use a conservative 40 Mbps floor.
+            ? math.max(40.0, _originalLease?.startup?.mediaMbps ?? 0.0)
+            : NakuDevice.isTV && _originalLease?.miniMode == 'direct' &&
+                  original?.edition.online?.miniTicket != null
+                ? _originalLease?.startup?.mediaMbps
+                : null,
         useMpvOriginalFrameSignal:
             Platform.isAndroid &&
             !NakuDevice.isTV &&
@@ -4915,6 +4920,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             original?.edition.online?.miniTicket != null;
         television.measuredSlowMini = television.miniDirect &&
             (original?.edition.online?.miniRank ?? 0) >= 2;
+        television.miniRemux = _originalLease?.miniMode == 'remux' &&
+            original?.edition.online?.miniTicket != null;
         television.miniOffset = _originalLease?.miniOffset;
         television.miniDuration = television.miniOffset == null
             ? null : _originalLease?.containerDuration;
@@ -6434,6 +6441,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!current()) return;
         _syncPauseCache(playback);
         if (value) playback.continuity.reset();
+        if (value && playback.tvExperienceTimer?.isActive == true) {
+          playback.tvEarlyStall = true;
+        }
         if (value) playback.cancelNextWarmup('当前视频正在缓冲，暂停下一集预热');
         playback.cacheSession?.update(
           playback.position,
@@ -6925,6 +6935,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     playback.firstFrameWatch = null;
     playback.presentationClock.start();
+    if (NakuDevice.isTV && !_preferences.privateMode && _original == null &&
+        _source.kind == CinemaSourceKind.maccms && playback.player is CinemaTVNativePlayer) {
+      final source = _source.id;
+      final network = _ordinaryNetworkRevision;
+      final ms = clock.elapsedMilliseconds;
+      playback.tvExperienceTimer = Timer(const Duration(seconds: 7), () {
+        if (!mounted || _closing || !identical(playback, _playback) ||
+            _preferences.privateMode || _mediaNetwork.revision != network ||
+            !playback.player.state.playing) return;
+        CinemaTVRouteExperience.shared.record(network, source, DateTime.now(),
+            width: playback.width, height: playback.height,
+            firstFrameMs: ms, stalled: playback.tvEarlyStall);
+      });
+    }
     // Android's mpv surface can report a resize before it presents a frame.
     // Its dimensions confirm video, while Media3 and the Mac texture also
     // provide a rendered-frame signal.
@@ -11984,6 +12008,31 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (playback == null || !playback.ready) return;
     final limit = NakuDevice.isTV ? playback.tvSeekEnd : playback.duration;
     if (limit <= Duration.zero) return;
+    playback.tvExperienceTimer?.cancel();
+    if (NakuDevice.isTV && _original != null) {
+      final target = Duration(milliseconds: position.inMilliseconds.clamp(0, limit.inMilliseconds));
+      final generation = _generation;
+      final player = playback.player;
+      final server = _originalLease;
+      final cold = server?.miniMode != null &&
+          (server?.miniOffset != null || _original?.edition.online?.miniTicket != null) &&
+          !(player is CinemaTVNativePlayer && player.canSeekMiniLocally(target));
+      if (playback.miniSeekNotice != null) {
+        _miniRestart?.cancel();
+        _miniRestart = null;
+      }
+      playback.tvSeekGate.issue(target, cold: cold, send: (latest) {
+        if (_isCurrent(generation) && identical(playback, _playback) && playback.ready) {
+          _commitSeek(playback, latest, playback.tvSeekEnd);
+        }
+      });
+      return;
+    }
+    _commitSeek(playback, position, limit);
+  }
+
+  void _commitSeek(_CinemaPlayback playback, Duration position, Duration limit) {
+    if (limit <= Duration.zero) return;
     playback.skips?.userSeek(
       position.inMilliseconds,
       playback.duration.inMilliseconds,
@@ -12051,7 +12100,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _seekBy(int seconds) {
     final playback = _playback;
     if (playback == null || !playback.ready) return;
-    _seekTo(playback.position + Duration(seconds: seconds));
+    _seekTo((playback.tvSeekGate.pending ?? playback.position) + Duration(seconds: seconds));
   }
 
   void _tryNextRoute() {
@@ -13413,6 +13462,9 @@ class _CinemaPlayback {
 
   Timer? watchdogTimer;
   Timer? miniNoticeTimer;
+  final tvSeekGate = CinemaTVSeekGate();
+  Timer? tvExperienceTimer;
+  bool tvEarlyStall = false;
   String? miniSeekNotice;
   Duration position = Duration.zero;
   Duration lastOriginalPosition = Duration.zero;
@@ -13501,6 +13553,8 @@ class _CinemaPlayback {
     firstFrameTimer?.cancel();
     originalStartupTimer?.cancel();
     undoTimer?.cancel();
+    tvSeekGate.close();
+    tvExperienceTimer?.cancel();
     miniNoticeTimer?.cancel();
     miniCompanion?.cancel();
     reserveLimit?.cancel();

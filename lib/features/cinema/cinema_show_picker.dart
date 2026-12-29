@@ -264,7 +264,8 @@ class CinemaShowPlaylist {
 class CinemaShowGuide {
   List<CinemaTitle> _titles = [];
   int? _road;
-  List<int> _revisions = [];
+  List<(CinemaShowCalendar?, int)> _revisions = [];
+  bool _classified = false;
   List<CinemaShowChoice> _rows = [];
   List<CinemaShowChoice> _broadcasts(
     List<List<CinemaShowChoice>> lists,
@@ -402,43 +403,61 @@ class CinemaShowGuide {
     bool classify = true,
   }) {
     final revisions = [
-      for (final title in titles) CinemaShowCalendar.of(title)?.revision ?? 0,
+      for (final title in titles)
+        (
+          CinemaShowCalendar.of(title),
+          CinemaShowCalendar.of(title)?.revision ?? 0,
+        ),
     ];
     if (listEquals(_titles, titles) &&
         listEquals(_revisions, revisions) &&
-        _road == road)
+        _road == road &&
+        _classified == classify) {
       return _rows;
-    if (classify && !listEquals(_titles, titles))
+    }
+    if (classify &&
+        (!_classified ||
+            !listEquals(_titles, titles) ||
+            !listEquals(_revisions, revisions))) {
       CinemaShowEpisode.classifyUnclearUploads(titles);
+    }
+    _classified = classify;
     _revisions = revisions;
     _titles = List.of(titles);
     _road = road;
     final guides = <List<CinemaShowChoice>>[];
+    final grouped = <CinemaShowSection, List<List<CinemaShowChoice>>>{};
     for (final t in titles) {
+      late final provider = source(t);
       for (final (r, route) in t.routes.indexed) {
         if (road != null && road != r) continue;
         final seen = <String>{};
-        guides.add([
+        final group = <CinemaShowChoice>[
           for (final (i, e) in route.episodes.indexed)
             if (e.url.trim().isNotEmpty && seen.add(e.url))
               CinemaShowChoice(
                 CinemaPlaybackCandidate(
                   title: t,
-                  source: source(t),
+                  source: provider,
                   routeIndex: r,
                   episodeIndex: i,
                 ),
               ),
-        ]);
+        ];
+        guides.add(group);
+        final sections = <CinemaShowSection, List<CinemaShowChoice>>{};
+        for (final row in group) {
+          (sections[row.info.section] ??= []).add(row);
+        }
+        for (final part in sections.entries) {
+          (grouped[part.key] ??= []).add(part.value);
+        }
       }
     }
     final result = <CinemaShowChoice>[];
     for (final type in CinemaShowSection.values) {
-      final lists = guides
-          .map((g) => g.where((e) => e.info.section == type).toList())
-          .where((g) => g.isNotEmpty)
-          .toList();
-      if (lists.isEmpty) continue;
+      final lists = grouped[type];
+      if (lists == null) continue;
       if (type != CinemaShowSection.pure) {
         result.addAll(_broadcasts(lists, guides));
         continue;

@@ -31,7 +31,9 @@ void main() {
       expect(total, end);
       expect(profile.compact, isFalse);
       expect(spans.first.$2, 4 << 10);
-      expect(spans.every((r) => r.$2 <= 256 << 10), isTrue);
+      expect(spans.every((r) => r.$2 <= 512 << 10), isTrue);
+      expect(spans.where((r) => r.$2 > 256 << 10).first.$1,
+          greaterThanOrEqualTo(4 << 20));
       expect(
         spans.where((r) => r.$2 > 64 << 10).first.$1,
         greaterThanOrEqualTo(4 << 20),

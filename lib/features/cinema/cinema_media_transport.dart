@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'dart:convert';
@@ -500,10 +501,15 @@ class CinemaMediaTransport {
       if (NakuDevice.isTV) debugPrint('NAKU-TV startup manifest=reused');
       return (text: prepared.text, uri: prepared.base);
     }
-    // One extra handoff for a static TV VOD when the provider permits
+    // One extra handoff for a static VOD when the provider permits
     // caching. Keep the original playlist, never another session's loopback URLs.
-    final result = await read(uri, headers, cancel: cancel, metadata: true,
-        rememberVOD: rememberVOD && NakuDevice.isTV);
+    final result = await read(
+      uri,
+      headers,
+      cancel: cancel,
+      metadata: true,
+      rememberVOD: rememberVOD && (NakuDevice.isTV || Platform.isMacOS),
+    );
     return (
       text: utf8.decode(result.bytes).replaceFirst('\uFEFF', ''),
       uri: result.uri,

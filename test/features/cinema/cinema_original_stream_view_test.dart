@@ -242,6 +242,39 @@ void main() {
     expect(view.miniAheadBytes, 0);
   });
 
+  test('Mini keeps completed seek ranges when direct playback moves and HLS forks', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(113 * mib);
+    final view = await cloudView(origin, segmented: true, verifiedSize: '3840x2160');
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    await view.warmPlayback(start: 0, length: 3 * mib, miniPreload: true,
+        earlyHandoff: true, timeout: const Duration(seconds: 3), requiredMbps: 11.3);
+    view.enableMiniReserve(() async => 10 << 30, maxBytes: 12 * mib);
+    Future<void> read(CinemaOriginalStreamView reader, int from) async {
+      final bytes = await _range(client, reader.url, 'bytes=$from-${from + mib - 1}').then(_collect);
+      expect(listEquals(bytes, Uint8List.sublistView(origin.data, from, from + mib)), isTrue);
+    }
+    await read(view, 0);
+    final elapsed = Stopwatch()..start();
+    while (view.miniDiskBytes < 12 * mib && elapsed.elapsed.inSeconds < 5) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(view.miniDiskBytes, 12 * mib);
+    await read(view, 78 * mib);
+    await read(view, 9 * mib + 19);
+    expect(view.miniReusedBytes, greaterThanOrEqualTo(mib));
+    final next = (await view.forkCloudSeek())!;
+    addTearDown(next.close);
+    await view.close();
+    final accepted = origin.requested;
+    await Future.wait([read(next, 9 * mib + 25), read(next, 10 * mib + 100)]);
+    expect(next.miniReusedBytes, 2 * mib);
+    expect(origin.requested, accepted);
+    await next.close();
+    expect(next.miniDiskBytes, 0);
+  });
+
   test('Mini re-open from the file header keeps prior and future cached media', () async {
     const mib = 1 << 20, length = 81 * mib;
     final origin = await _Origin.start(length);

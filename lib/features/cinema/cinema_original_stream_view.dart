@@ -53,16 +53,21 @@ class CinemaOriginalStreamView {
   // Match the Mini helper's input -probesize, without limiting the response.
   static const _resumeProbe = 4 << 20;
   _OriginalForwardRead? _forward;
-  CinemaMiniReserve Function()? _newReserve;
+  _MiniPlaybackCache? _cache;
+  int _reused = 0;
+  int get miniReusedBytes => _reused;
+  bool _hasRead = false;
   // Only the selected Mini direct stream enables this. Exclude the whole
   // window being handed to the TV so we never count it as extra lookahead.
   int get miniAheadBytes => _forward?.ahead ?? 0;
-  int get miniDiskBytes => (_forward?.reserve?.count ?? 0) * _mediaBudget;
+  int get miniDiskBytes => (_cache?.disk.count ?? 0) * _mediaBudget;
   int get miniReadLanes => _cloudLanes ?? 0;
   void enableMiniReserve(Future<int> Function() freeBytes, {int maxBytes = 1 << 30}) {
-    if (_closed || !_segmented || _newReserve != null) return;
-    _newReserve = () => CinemaMiniReserve(freeBytes, _mediaBudget, maxBytes);
-    _forward?.enableReserve(_newReserve!());
+    if (_closed || !_segmented || _cache != null || maxBytes < _mediaBudget) return;
+    final cache = _cache = _MiniPlaybackCache(
+      CinemaMiniReserve(freeBytes, _mediaBudget, maxBytes),
+    );
+    _forward?.enableReserve(cache);
   }
   int _decoderGeneration = 0;
   final _opening = <_OriginalMediaWindow>[];
@@ -113,8 +118,8 @@ class CinemaOriginalStreamView {
   static final _zeros = Uint8List(64 << 10);
 
   // A replacement HLS window must not take over the current FFmpeg
-  // reader. Reuse only immutable metadata, completed index bytes and
-  // retained intro spans. Give each decoder its own socket pool, forward
+  // reader. Reuse only immutable metadata and complete, owned ranges.
+  // Give each decoder its own socket pool, forward
   // window and cancellation lifetime, even while both are playing.
   Future<CinemaOriginalStreamView?> forkCloudSeek() async {
     if (_closed || !_segmented || slowDecoderIndex ||
@@ -144,6 +149,12 @@ class CinemaOriginalStreamView {
         mp4: _contentType == 'video/mp4', archive: _archive,
         television: _television, prioritizeCloudIndexes: _manualRead,
         indexSpans: spans);
+    if (_closed) {
+      await next.close();
+      return null;
+    }
+    next._cache = _cache?.retain();
+    next._hasRead = true;
     next._miniPreload = _miniPreload;
     next._cloudLanes = _cloudLanes;
     next._miniRanges = _miniRanges;
@@ -584,7 +595,13 @@ class CinemaOriginalStreamView {
           : _directClient(),
     );
     if (_miniPreload) flow._limit = _playbackWindows;
-    if (_newReserve != null) flow.enableReserve(_newReserve!());
+    if (_cache case final cache?) {
+      flow.enableReserve(cache);
+      // Do not spend the entire disk horizon on an intermediate remote
+      // destination. The decoder still gets its first packets immediately.
+      if (_hasRead) flow.settle();
+    }
+    _hasRead = true;
     _forward = flow;
     unawaited(_pumpForward(flow));
     return flow.head;
@@ -604,7 +621,7 @@ class CinemaOriginalStreamView {
         !flow._done && identical(_segmentClient, flow.client);
     if (busy) _segmentClient = null;
     flow?.stop(reuseClient: _segmented && !busy);
-    return flow?.reserve?.close() ?? Future<void>.value();
+    return Future<void>.value();
   }
 
   Future<void> _pumpForward(_OriginalForwardRead flow) async {
@@ -1220,9 +1237,12 @@ class CinemaOriginalStreamView {
           _cancelForward();
         }
         final cloud = _archive;
+        final retained = contiguous == null && opening == null
+            ? _cache?.lookup(original, except: _forward) : null;
         if (cloud is CloudOrigin &&
             contiguous == null &&
             opening == null &&
+            retained == null &&
             _windowAt(original) == null &&
             cloud.retryAfter > Duration.zero) {
           // Don't allocate a new set of parallel readers for every decoder
@@ -1246,6 +1266,7 @@ class CinemaOriginalStreamView {
         // degrading to a pass-through reader after leaving the first window.
         if (contiguous == null &&
             opening == null &&
+            retained == null &&
             _forward == null &&
             _playbackWindows > 2 &&
             playing &&
@@ -1275,6 +1296,7 @@ class CinemaOriginalStreamView {
         final shared =
             contiguous ??
             opening ??
+            retained ??
             _windowAt(original) ??
             (!secondary && last - original <= _mediaWindow
                 ? _beginMediaWindow(original, last)
@@ -1282,6 +1304,7 @@ class CinemaOriginalStreamView {
         if (shared != null) {
           final before = pos;
           final limit = min(last, shared.end);
+          shared.readers++;
           try {
             await response.addStream(
               shared.read(original, limit).map((chunk) {
@@ -1295,9 +1318,15 @@ class CinemaOriginalStreamView {
               // The loopback retry will request exactly the first missing
               // byte. Never splice bytes from an unreadable slot.
               await _cancelForward();
-              _newReserve = null;
+              final cache = _cache;
+              _cache = null;
+              await cache?.release();
             }
             rethrow;
+          } finally {
+            if (retained != null) _reused += pos - before;
+            shared.readers--;
+            if (shared.readers == 0) _cache?.wake();
           }
           if (contiguous != null) {
             if (_closed || finished) return;
@@ -1426,6 +1455,9 @@ class CinemaOriginalStreamView {
     }
     await _server.close(force: true);
     await closing;
+    final cache = _cache;
+    _cache = null;
+    await cache?.release();
   }
 }
 
@@ -1459,6 +1491,79 @@ class _CloudLane {
   }
 }
 
+// A cache has no global lookup key. A second reader can only acquire it
+// through forkCloudSeek on the same authenticated view. Overlap is bounded
+// by the lease count. Never count old slots in a new reader's horizon.
+class _MiniPlaybackCache {
+  _MiniPlaybackCache(this.disk);
+  final CinemaMiniReserve disk;
+  final _parked = <_OriginalMediaWindow>{};
+  final _anchors = <int, _OriginalMediaWindow>{};
+  final _active = <_OriginalForwardRead>{};
+  int _users = 1;
+
+  _MiniPlaybackCache retain() {
+    _users++;
+    return this;
+  }
+
+  Future<void> release() async {
+    if (--_users != 0) return;
+    _parked.clear();
+    _anchors.clear();
+    await disk.close();
+  }
+
+  void wake() {
+    for (final flow in _active) {
+      if (flow.canSpill) flow._wake();
+    }
+  }
+
+  void park(_OriginalMediaWindow w, {bool anchor = false}) {
+    if (w.onDisk) {
+      _parked.add(w);
+    } else if (anchor && !w.loading && w.loadedEnd == w.end && w.used > 0) {
+      // Four complete head windows, at most 12 MiB per file (not per seek).
+      _anchors.remove(w.start);
+      if (_anchors.length >= 4) _anchors.remove(_anchors.keys.first);
+      _anchors[w.start] = w;
+    }
+  }
+
+  _OriginalMediaWindow? lookup(int pos, {required _OriginalForwardRead? except}) {
+    final hit = _anchors.values.where((w) => w.contains(pos)).firstOrNull;
+    if (hit != null) {
+      _anchors.remove(hit.start);
+      _anchors[hit.start] = hit;
+      return hit;
+    }
+    final past = _parked.where((w) => !w.diskReadFailed && w.contains(pos)).firstOrNull;
+    if (past != null) {
+      _parked.remove(past);
+      _parked.add(past);
+      return past;
+    }
+    for (final other in _active) {
+      if (identical(other, except)) continue;
+      final block = other.at(pos);
+      if (block != null && !block.loading && !block.diskReadFailed &&
+          block.loadedEnd == block.end) return block;
+    }
+    return null;
+  }
+
+  bool get canRecycle => _parked.any((w) => w.readers == 0);
+  bool makeSpace() {
+    if (!disk.full) return true;
+    final oldest = _parked.where((w) => w.readers == 0).firstOrNull;
+    if (oldest == null) return false;
+    _parked.remove(oldest);
+    oldest.retire();
+    return !disk.full;
+  }
+}
+
 // Two 3 MiB windows while probing. Active TV streams can extend this
 // rolling buffer up to the rate-based cap selected by warmPlayback.
 // Retire the head only after the decoder actually enters the next window.
@@ -1475,23 +1580,30 @@ class _OriginalForwardRead {
   bool sampledResume = false;
   bool _done = false;
   bool _selected = false;
-  CinemaMiniReserve? reserve;
-  // Re-opening a demuxer can read well past the header before seeking back
-  // into the same media. Keep old disk slots until their space is needed,
-  // without crediting any of them toward the forward RAM or time budget.
-  final _past = <_OriginalMediaWindow>[];
-  int get _capacity => _limit + (reserve?.count ?? 0) - _past.length;
+  _MiniPlaybackCache? _cache;
+  CinemaMiniReserve? get reserve => _cache?.disk;
+  int _onDisk = 0;
+  Timer? _settling;
+  int get _capacity => _limit + _onDisk;
   int get ahead => reserve == null || !_selected || cancelled
       ? 0 : max(0, writable.loadedEnd - head.end);
-  bool get canSpill => _selected && reserve != null &&
-      (!reserve!.full || _past.isNotEmpty) && _windows.length >= 3;
+  bool get canSpill => _selected && _settling == null && _cache != null &&
+      (!reserve!.full || _cache!.canRecycle) && _windows.length >= 3;
   bool get shouldSpillEarly => canSpill &&
       _windows.length < _capacity &&
       _capacity - _windows.length <= min(5, _limit ~/ 3) &&
       horizon < end;
-  void enableReserve(CinemaMiniReserve value) {
-    reserve = value;
+  void enableReserve(_MiniPlaybackCache value) {
+    _cache = value;
+    value._active.add(this);
     if (_selected) _wake();
+  }
+
+  void settle() {
+    _settling = Timer(const Duration(milliseconds: 950), () {
+      _settling = null;
+      _wake();
+    });
   }
 
   void _wake() {
@@ -1506,14 +1618,15 @@ class _OriginalForwardRead {
     final item = _windows.skip(2).where((w) => !w.onDisk && !w.loading &&
         w.used == CinemaOriginalStreamView._mediaBudget).firstOrNull;
     if (item == null) return false;
-    if (disk.full && _past.isNotEmpty) _past.removeAt(0).retire();
+    if (item.readers != 0 || !_cache!.makeSpace()) return false;
     final slot = await disk.store(item, item.data);
     if (slot == null) return false;
-    if (cancelled || !_windows.contains(item)) {
+    if (cancelled || !_windows.contains(item) || item.readers != 0) {
       disk.release(slot, item);
       return false;
     }
     item.offload(disk, slot);
+    _onDisk++;
     return true;
   }
 
@@ -1527,12 +1640,14 @@ class _OriginalForwardRead {
     int windows = 2,
   }) {
     final index = _windows.indexWhere((window) => window.contains(offset));
-    if (index < 0) return _past.where((w) => w.contains(offset)).firstOrNull;
+    if (index < 0) return null;
     if (!advance) return _windows[index];
     final selectedNow = !_selected;
     _selected = true;
     for (var i = 0; i < index; i++) {
-      if (_windows[i].onDisk) _past.add(_windows[i]);
+      final previous = _windows[i];
+      if (previous.onDisk) _onDisk--;
+      _cache?.park(previous, anchor: i == index - 1);
     }
     if (index > 0) _windows.removeRange(0, index);
     final grown = _limit < windows;
@@ -1561,8 +1676,17 @@ class _OriginalForwardRead {
   }
 
   void stop({required bool reuseClient}) {
+    if (cancelled) return;
     cancelled = true;
+    _settling?.cancel();
     finish();
+    if (_cache case final cache?) {
+      cache._active.remove(this);
+      for (final block in _windows) {
+        cache.park(block, anchor: identical(block, head));
+      }
+      cache.wake();
+    }
     if (!reuseClient) client.close(force: true);
   }
 }
@@ -1579,6 +1703,7 @@ class _OriginalMediaWindow {
   (CinemaMiniReserve, int)? _disk;
   bool get onDisk => _disk != null;
   bool diskReadFailed = false;
+  int readers = 0;
   void offload(CinemaMiniReserve reserve, int slot) {
     _disk = (reserve, slot);
     _data = null;

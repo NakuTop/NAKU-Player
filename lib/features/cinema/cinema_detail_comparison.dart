@@ -4,6 +4,8 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_catalog_categories.dart';
+import 'cinema_player_preferences.dart';
+import 'cinema_tv_response.dart';
 import 'cinema_models.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_series_episodes.dart';
@@ -318,7 +320,11 @@ class CinemaDetailComparison extends ChangeNotifier {
     if (_disposed) return;
     if (refresh) _paused = false;
     if (_paused) return;
-    if (_probe.routingPolicy == CinemaMediaRoutingPolicy.directOnly) {
+    // TV uses the configured route, but its throughput history and probe
+    // cache still belong to a single network (Wi-Fi/Ethernet/VPN).
+    if (_probe.routingPolicy == CinemaMediaRoutingPolicy.directOnly ||
+        (NakuDevice.isTV && _ownsProbe && preferFullHD &&
+            catalogue.variants.any((title) => title.sourceId != cinemaNASSource.id))) {
       final network = CinemaMediaNetwork.instance;
       await network.refresh();
       if (_disposed || _paused) return;
@@ -409,7 +415,12 @@ class CinemaDetailComparison extends ChangeNotifier {
             .where((g) => round < g.length)
             .map((g) => g[round]);
         if (preferFullHD) {
-          final roundCandidates = row.indexed.toList()
+          final ordered = NakuDevice.isTV && _ownsProbe && race &&
+                  !CinemaPlayerPreferences.read().privateMode
+              ? CinemaTVRouteExperience.shared.schedule(
+                  row, _networkRevision, (c) => c.source.id)
+              : row;
+          final roundCandidates = ordered.indexed.toList()
             ..sort((a, b) {
               final order = _hdPriority(a.$2).compareTo(_hdPriority(b.$2));
               return order == 0 ? a.$1.compareTo(b.$1) : order;

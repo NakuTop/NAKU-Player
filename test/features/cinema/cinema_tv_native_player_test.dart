@@ -222,6 +222,13 @@ void main() {
     expect(player.canSeekMiniLocally(target + const Duration(seconds: 15)), isFalse);
     expect(player.canSeekMiniLocally(const Duration(minutes: 15)), isFalse);
     expect(player.canSeekMiniLocally(const Duration(minutes: 140)), isFalse);
+    events.add({'id': player.id, 'positionMs': 10852, 'miniBehindMs': 6000});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.canSeekMiniLocally(target + const Duration(seconds: 5)), isTrue);
+    expect(player.canSeekMiniLocally(target + const Duration(seconds: 3)), isFalse);
+    events.add({'id': player.id, 'positionMs': 10852, 'miniBehindMs': 0});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.canSeekMiniLocally(target + const Duration(seconds: 5)), isFalse);
   });
 
   test(

@@ -271,6 +271,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
 
     private inner class Session(val id: Int, private val mediaMbps: Double) : Player.Listener, AnalyticsListener {
         private val backBufferMs = NakuTVPlayerEvents.backBufferMs(mediaMbps)
+        private var backStartMs = 0L
         var captionBottomFraction = .08f
         var captionTextFraction = .048f
         var captionRightFraction = 0f
@@ -294,6 +295,8 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         private var startPositionMs = 0L
         private var loggedCue = false
         @Volatile private var indexedMini = false
+        @Volatile private var miniRemux = false
+        private val remuxLead = NakuTVPlayerEvents.RemuxLead()
         private var directOriginal = false
         private val originalResume = NakuTVPlayerEvents.OriginalResume()
         private var recoveringError: PlaybackException? = null
@@ -410,6 +413,9 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     parameters.bufferedDurationUs, parameters.playbackSpeed,
                     parameters.rebuffering, recoveringMs,
                     getAllocator(parameters.playerId).totalBytesAllocated)
+                if (miniRemux && remuxLead.ready(
+                    parameters.bufferedDurationUs, parameters.playbackSpeed,
+                    parameters.rebuffering, SystemClock.elapsedRealtime())) return true
                 if (indexedMini && peerReserve.indexedReady(
                     parameters.bufferedDurationUs, parameters.playbackSpeed,
                     parameters.rebuffering, SystemClock.elapsedRealtime())) return true
@@ -553,12 +559,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 peerPlayback, call.argument<String>("mimeType"), uri.lastPathSegment)
             networkHls = !peerPlayback && uri.scheme in setOf("http", "https") &&
                 call.argument<String>("mimeType") == "application/x-mpegURL"
+            remuxLead.reset()
+            miniRemux = peerPlayback && !directOriginal && call.argument<Boolean>("miniRemux") == true
             indexedMini = directOriginal && call.argument<Boolean>("indexedMini") == true
             if (indexedMini) peerReserve.enableMiniRecovery()
             if (indexedMini && call.argument<Boolean>("measuredSlowMini") == true) {
                 peerReserve.beginPacedStart(mediaMbps)
             }
             startPositionMs = (call.argument<Number>("positionMs")?.toLong() ?: 0L).coerceAtLeast(0)
+            backStartMs = startPositionMs
             mediaEpoch = call.argument<Number>("mediaEpoch")?.toInt() ?: (mediaEpoch + 1)
             firstFrame = false
             openedAtMs = SystemClock.elapsedRealtime()
@@ -750,6 +759,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 player.duration > 0L) {
                 packet["finalWindowMs"] = player.duration
             }
+            if (peerPlayback && !directOriginal && backBufferMs > 0 && firstFrame) {
+                packet["miniBehindMs"] = NakuTVPlayerEvents.retainedBehind(
+                    backStartMs, player.currentPosition, backBufferMs)
+            }
             if (indexedMini) packet["indexedOriginal"] = player.isCurrentMediaItemSeekable
             packet["mediaEpoch"] = mediaEpoch
             sink?.success(packet)
@@ -847,6 +860,8 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         override fun onIsLoadingChanged(isLoading: Boolean) { emit() }
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,
             newPosition: Player.PositionInfo, reason: Int) {
+            backStartMs = newPosition.positionMs.coerceAtLeast(0L)
+            remuxLead.reset()
             if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
                 loggedCue = false
                 seekPosition = newPosition.positionMs

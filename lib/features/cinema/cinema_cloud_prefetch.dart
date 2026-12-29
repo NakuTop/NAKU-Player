@@ -443,7 +443,12 @@ class CinemaCloudPrefetch {
     if (_repairing || _sustained < 2 && (_fastPeriods < 2 || _paceMedia)) {
       return min(size, 64 << 10);
     }
-    return min(size, 256 << 10);
+    // Earn larger ranges only after two independent, fast 2 MiB spans.
+    // Never inflate the slow-link probe or a repair behind a blocked head.
+    final coalesce = _selectedMini && !_compact && _fastPeriods >= 2 &&
+        !_paceMedia && !_repairing && !_failed && offset >= 4 << 20 &&
+        (_queue.isEmpty || !_queue.first.checked);
+    return min(size, coalesce ? 512 << 10 : 256 << 10);
   }
 
   int _adaptiveSize(int offset) {

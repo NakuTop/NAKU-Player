@@ -39,3 +39,5 @@ for binary in TorrServer NakuOriginalHost; do
 done
 cp "$here/LICENSE-TorrServer" "$app/Contents/Resources/OriginalMedia/LICENSE"
 echo "TorrServer $version — https://github.com/YouROK/TorrServer/tree/$version" > "$app/Contents/Resources/OriginalMedia/Source.txt"
+"$here/pansou/build.sh" "$out/NakuPanSearch" "$cache" "$architectures"
+codesign --force --sign "$identity" --entitlements "$here/inherit.plist" "$out/NakuPanSearch"
