@@ -1,4 +1,3 @@
-import 'cinema_account_prompt.dart';
 import 'mini/mini_client.dart';
 import 'cinema_seasons.dart' show cinemaVarietyEdition;
 import 'cinema_variety_episode.dart' show CinemaShowEpisode, CinemaShowSection;
@@ -3231,9 +3230,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             onForward: index >= 0 && index + 1 < sections.length
                 ? () => _selectSection(sections[index + 1])
                 : null,
-            child: Platform.isMacOS
-                ? CinemaAccountPrompt(child: _buildHome(context))
-                : _buildHome(context),
+            child: _buildHome(context),
           ),
         ),
       ),

@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:kazumi/features/cinema/cinema_account_prompt.dart';
 import 'package:kazumi/features/cinema/cinema_startup_preferences.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_modular/flutter_modular.dart';
@@ -89,15 +91,17 @@ final indexModule = createModule(
       ..route(
         '/cinema',
         provide: provideCinemaAnimeControllers,
-        child: (context, state) => NakuDevice.isTV
-            ? const CinemaTVApplication(
-                home: CinemaHomePage(enableWatchTogether: false),
-              )
-            : CinemaHomePage(
-                initialStartup: CinemaStartupTarget.fromStored(
-                  state.uri.toString(),
-                ),
-              ),
+        child: (context, state) {
+          if (NakuDevice.isTV) {
+            return const CinemaTVApplication(
+              home: CinemaHomePage(enableWatchTogether: false),
+            );
+          }
+          final home = CinemaHomePage(
+            initialStartup: CinemaStartupTarget.fromStored(state.uri.toString()),
+          );
+          return Platform.isMacOS ? CinemaAccountPrompt(child: home) : home;
+        },
         transition: TransitionType.none,
       )
       ..route(
