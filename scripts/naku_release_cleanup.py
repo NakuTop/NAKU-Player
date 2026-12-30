@@ -2,7 +2,7 @@
 Place config.json alongside this file, e.g.
 {"repos":["NakuTop/NAKU-Player"],"projects":["src/naku"],"outputs":["src/naku/outputs"]}
 Globs are relative to home. Run without flags for inspection, --apply for cleanup.
-Schedule every 30 minutes via launchd. Only local files are touched.
+Run once after a verified production release. Do not schedule polling. Only local files are touched.
 Stable GitHub releases authorize matching old assets. Keep 12 releases per
 installer family for local delta creation. Rebuildable caches expire separately
 after 24 hours of inactivity, including abandoned builds. See last-report.json.
