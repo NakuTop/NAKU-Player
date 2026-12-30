@@ -12,17 +12,23 @@ typedef CinemaPreviewMedia = ({Uri url, Duration offset, bool hlsSegment});
 class CinemaTimelineFrames {
   CinemaTimelineFrames(
     this.resolve, {
-    this.decode = decodeCinemaPreview,
+    this.decode,
+    this.createDecoder = _MpvTimelineDecoder.new,
     this.permit,
   });
   final void Function(bool Function()? stillWanted)? permit;
 
   final Future<CinemaPreviewMedia?> Function(Duration) resolve;
-  final Future<Uint8List?> Function(CinemaPreviewMedia) decode;
+  final Future<Uint8List?> Function(CinemaPreviewMedia)? decode;
+  final CinemaPreviewDecoder Function(CinemaPreviewMedia) createDecoder;
+  CinemaPreviewDecoder? _decoder;
+  _PreviewProfile? _profile;
+  Timer? _idle;
+  Future<void>? _retiring;
+  int _epoch = 0;
   final _frames = <int, Uint8List>{};
   final _retryAfter = <int, DateTime>{};
   Future<Uint8List?>? _pending;
-  int? _pendingBucket;
   bool _closed = false;
   int _capacity = 12;
   void limit(int count) {
@@ -45,7 +51,9 @@ class CinemaTimelineFrames {
     required bool Function() stillInterested,
   }) async {
     final key = bucket(time);
-    while (!_closed && stillInterested()) {
+    final epoch = _epoch;
+    bool wanted() => !_closed && _epoch == epoch && stillInterested();
+    while (wanted()) {
       final cachedFrame = cached(time);
       if (cachedFrame != null) return cachedFrame;
       final retryAfter = _retryAfter[key];
@@ -54,25 +62,19 @@ class CinemaTimelineFrames {
       }
       final pending = _pending;
       if (pending != null) {
-        if (_pendingBucket == key) {
-          final result = await pending;
-          if (result != null || !stillInterested()) return result;
-        } else {
-          await pending;
-        }
+        await pending;
         continue;
       }
-      _pendingBucket = key;
-      final next = _render(time, stillInterested);
+      final next = _render(time, wanted);
       _pending = next;
       try {
         final result = await next;
-        if (_closed) return null;
+        if (!wanted()) return null;
         if (result != null) {
           _frames[key] = result;
           if (_frames.length > _capacity) _frames.remove(_frames.keys.first);
           _retryAfter.remove(key);
-        } else if (stillInterested()) {
+        } else {
           if (_retryAfter.length >= 12) {
             _retryAfter.remove(_retryAfter.keys.first);
           }
@@ -81,34 +83,63 @@ class CinemaTimelineFrames {
         return result;
       } finally {
         _pending = null;
-        _pendingBucket = null;
       }
     }
     return null;
   }
 
-  Future<Uint8List?> _render(
-    Duration time,
-    bool Function() stillInterested,
-  ) async {
+  Future<Uint8List?> _render(Duration time, bool Function() wanted) async {
+    var armed = false;
     try {
       final input = await resolve(time);
-      if (_closed || !stillInterested() || input == null) return null;
-      if (input.url.host != '127.0.0.1' || input.hlsSegment || permit == null) {
-        return await decode(input);
+      if (input == null || !wanted()) return null;
+      final profile = _profileFor(input);
+      if (profile == null) return null;
+
+      // Never carry an HTTP whitelist over to a local file or a transport
+      // stream. Different HLS segments can share the same output texture.
+      _idle?.cancel();
+      if (_profile != profile) _retire();
+      if (_retiring case final shutdown?) await shutdown;
+      if (!wanted()) return null;
+      if (input.url.host == '127.0.0.1' && permit != null) {
+        armed = true;
+        permit!(wanted);
       }
-      permit!(() => !_closed && stillInterested());
-      try {
-        return await decode(input);
-      } finally {
-        permit!(null);
+      if (decode case final oneShot?) return await oneShot(input);
+      _profile = profile;
+      final decoder = _decoder ??= createDecoder(input);
+      final bytes = await decoder.render(input, wanted);
+      if (bytes == null || !wanted()) {
+        _retire();
+        return null;
       }
+      // Only retain the paused decoder for nearby pointer movement. The
+      // bounded JPEG cache remains available after the decoder is released.
+      _idle = Timer(const Duration(seconds: 3), _retire);
+      return bytes;
     } catch (_) {
+      _retire();
       return null;
+    } finally {
+      if (armed) permit!(null);
+    }
+  }
+
+  void _retire() {
+    _idle?.cancel();
+    _idle = null;
+    final decoder = _decoder;
+    _decoder = null;
+    _profile = null;
+    if (decoder != null) {
+      _retiring = Future<void>.sync(decoder.dispose).catchError((Object _) {});
     }
   }
 
   void trim() {
+    ++_epoch;
+    _retire();
     _frames.clear();
     _retryAfter.clear();
   }
@@ -119,29 +150,57 @@ class CinemaTimelineFrames {
   }
 }
 
-/// Decode from a local file or one HLS fragment already handled by the
-/// playback cache. Keep this player isolated from main playback and audio.
-Future<Uint8List?> decodeCinemaPreview(CinemaPreviewMedia source) async {
+enum _PreviewProfile { file, segment, matroska, mov }
+
+_PreviewProfile? _profileFor(CinemaPreviewMedia source) {
   final uri = source.url;
-  final cached =
+  if (uri.scheme == 'file' && uri.host.isEmpty) {
+    return source.hlsSegment ? _PreviewProfile.segment : _PreviewProfile.file;
+  }
+  if (!source.hlsSegment &&
       uri.scheme == 'http' &&
       uri.host == '127.0.0.1' &&
       uri.hasPort &&
       uri.userInfo.isEmpty &&
       !uri.hasQuery &&
       !uri.hasFragment &&
-      RegExp(r'^/[A-Za-z0-9_-]{24}/preview[.](mkv|mp4)$').hasMatch(uri.path);
-  if (uri.scheme != 'file' && !cached) return null;
-  final player = Player(
-    configuration: PlayerConfiguration(
-      muted: true,
-      bufferSize: 1024 * 1024,
-      protocolWhitelist: cached ? const ['http', 'tcp'] : const ['file'],
-    ),
-  );
-  try {
+      RegExp(r'^/[A-Za-z0-9_-]{24}/preview[.](mkv|mp4)$').hasMatch(uri.path)) {
+    return uri.path.endsWith('.mkv')
+        ? _PreviewProfile.matroska
+        : _PreviewProfile.mov;
+  }
+  return null;
+}
+
+abstract interface class CinemaPreviewDecoder {
+  Future<Uint8List?> render(CinemaPreviewMedia input, bool Function() wanted);
+  Future<void> dispose();
+}
+
+/// Decode from a local file or a restricted playback-cache endpoint. The
+/// preview never opens the upstream stream or reads the main player's pixels.
+class _MpvTimelineDecoder implements CinemaPreviewDecoder {
+  _MpvTimelineDecoder(CinemaPreviewMedia source)
+    : _player = Player(
+        configuration: PlayerConfiguration(
+          muted: true,
+          bufferSize: 1024 * 1024,
+          protocolWhitelist: source.url.scheme == 'http'
+              ? const ['http', 'tcp']
+              : const ['file'],
+        ),
+      );
+
+  final Player _player;
+  Uri? _opened;
+  bool _disposed = false;
+
+  Future<void> _configure(
+    CinemaPreviewMedia source,
+    NativePlayer native,
+  ) async {
     final controller = VideoController(
-      player,
+      _player,
       initializeBeforeFrame: true,
       configuration: const VideoControllerConfiguration(
         width: 224,
@@ -151,56 +210,99 @@ Future<Uint8List?> decodeCinemaPreview(CinemaPreviewMedia source) async {
       ),
     );
     await controller.platform.future;
-    if (player.platform case final NativePlayer native) {
-      await native.setProperty('aid', 'no');
-      await native.setProperty('sid', 'no');
-      await native.setProperty('vd-lavc-threads', '1');
-      await native.setProperty('hr-seek', 'yes');
-      if (cached) {
-        await native.setProperty('http-proxy', '');
-        await native.setProperty('cache', 'no');
-        await native.setProperty('network-timeout', '1');
-        await native.setProperty('demuxer', 'lavf');
-        await native.setProperty(
-          'demuxer-lavf-format',
-          uri.path.endsWith('.mkv') ? 'matroska' : 'mov',
-        );
-        await native.setProperty('hr-seek', 'no');
-      }
-      if (source.hlsSegment) {
-        // A remote fragment is data, never a local playlist or a container
-        // with indirections. Decode it only as a standalone transport stream.
-        await native.setProperty('demuxer', 'lavf');
-        await native.setProperty('demuxer-lavf-format', 'mpegts');
-        await native.setProperty(
-          'hr-seek-demuxer-offset',
-          '${source.offset.inSeconds + 2}',
-        );
-      }
+    await native.setProperty('aid', 'no');
+    await native.setProperty('sid', 'no');
+    await native.setProperty('vd-lavc-threads', '1');
+    final cached = source.url.scheme == 'http';
+    await native.setProperty('hr-seek', cached ? 'no' : 'yes');
+    if (cached) {
+      await native.setProperty('http-proxy', '');
+      await native.setProperty('cache', 'no');
+      await native.setProperty('network-timeout', '1');
+      await native.setProperty('demuxer', 'lavf');
+      await native.setProperty(
+        'demuxer-lavf-format',
+        source.url.path.endsWith('.mkv') ? 'matroska' : 'mov',
+      );
     }
-    await player
-        .open(Media(source.url.toString(), start: source.offset), play: false)
-        .timeout(const Duration(seconds: 2));
-    await controller.waitUntilFirstFrameRendered.timeout(
-      const Duration(milliseconds: 1200),
-    );
-    // The texture can announce its size just before the frame is available.
-    for (var attempt = 0; attempt < 3; attempt++) {
+    if (source.hlsSegment) {
+      // Treat remote segment bytes only as transport streams, never playlists.
+      await native.setProperty('demuxer', 'lavf');
+      await native.setProperty('demuxer-lavf-format', 'mpegts');
+    }
+  }
+
+  @override
+  Future<Uint8List?> render(
+    CinemaPreviewMedia source,
+    bool Function() wanted,
+  ) async {
+    final native = _player.platform;
+    if (native is! NativePlayer) return null;
+    bool active() => !_disposed && wanted();
+    if (_opened == null) {
+      await _configure(source, native).timeout(const Duration(seconds: 2));
+    }
+    if (!active()) return null;
+    if (source.hlsSegment) {
+      await native.setProperty(
+        'hr-seek-demuxer-offset',
+        '${source.offset.inSeconds + 2}',
+      );
+    }
+    if (!active()) return null;
+    if (_opened == source.url) {
+      await _player.seek(source.offset).timeout(const Duration(seconds: 1));
+    } else {
+      await _player
+          .open(Media(source.url.toString(), start: source.offset), play: false)
+          .timeout(const Duration(seconds: 2));
+      _opened = source.url;
+    }
+
+    // waitUntilFirstFrameRendered completes once per controller, not once
+    // per seek. Wait for a decoded frame at the new position before reading
+    // back the texture. The restricted cloud endpoint uses keyframe seeks.
+    final deadline = Stopwatch()..start();
+    final target = source.offset.inMilliseconds / 1000;
+    final keyframe = source.url.scheme == 'http';
+    while (active() && deadline.elapsedMilliseconds < 1200) {
+      await Future<void>.delayed(const Duration(milliseconds: 24));
+      if (!active()) return null;
+      if (await native.getProperty('seeking') != 'no') continue;
+      if (await native.getProperty('vo-configured') != 'yes' ||
+          (await native.getProperty('video-frame-info/picture-type')).isEmpty) {
+        continue;
+      }
+      final pts = double.tryParse(await native.getProperty('time-pos'));
+      if (pts == null ||
+          !pts.isFinite ||
+          pts > target + 0.5 ||
+          pts < target - (keyframe ? 12 : 0.5)) {
+        continue;
+      }
+      // Give the small, asynchronous video output one display cycle to
+      // publish its new texture. Stop polling as soon as the cursor moves.
+      await Future<void>.delayed(const Duration(milliseconds: 24));
+      if (!active()) return null;
       final bytes =
-          await const MethodChannel(
-            'com.alexmercerind/media_kit_video',
-          ).invokeMethod<Uint8List>(
-            'VideoOutputManager.PreviewImage',
-            (await player.handle).toString(),
-          );
+          await const MethodChannel('com.alexmercerind/media_kit_video')
+              .invokeMethod<Uint8List>(
+                'VideoOutputManager.PreviewImage',
+                (await _player.handle).toString(),
+              )
+              .timeout(const Duration(milliseconds: 350));
       if (bytes != null && bytes.isNotEmpty && bytes.length <= 256 * 1024) {
         return bytes;
       }
-      await Future<void>.delayed(const Duration(milliseconds: 24));
     }
     return null;
-  } finally {
-    await player.dispose();
+  }
+
+  @override
+  Future<void> dispose() {
+    _disposed = true;
+    return _player.dispose();
   }
 }
 
@@ -248,7 +350,7 @@ class _CinemaTimelinePreviewState extends State<CinemaTimelinePreview> {
     final time = widget.time;
     _image = frames?.cached(time);
     if (_image != null || frames == null) return;
-    _settle = Timer(const Duration(milliseconds: 210), () async {
+    _settle = Timer(const Duration(milliseconds: 135), () async {
       bool interested() => mounted && revision == _revision;
       final image = await frames.frame(time, stillInterested: interested);
       if (image != null && interested()) setState(() => _image = image);
@@ -284,15 +386,18 @@ class _CinemaTimelinePreviewState extends State<CinemaTimelinePreview> {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (_image case final image?)
-              ClipRRect(
-                borderRadius: BorderRadius.circular(5),
-                child: Image.memory(
-                  image,
-                  width: 180,
-                  height: 102,
-                  fit: BoxFit.contain,
-                  excludeFromSemantics: true,
-                  errorBuilder: (_, _, _) => const SizedBox.shrink(),
+              RepaintBoundary(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(5),
+                  child: Image.memory(
+                    image,
+                    width: 180,
+                    height: 102,
+                    fit: BoxFit.contain,
+                    gaplessPlayback: true,
+                    excludeFromSemantics: true,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
                 ),
               ),
             Padding(

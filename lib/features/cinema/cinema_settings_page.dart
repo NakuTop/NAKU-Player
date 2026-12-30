@@ -1,7 +1,12 @@
 import 'package:flutter/foundation.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
 import 'package:flutter_modular/flutter_modular.dart';
+
+import 'cinema_store.dart';
+import 'cinema_subtitle_appearance.dart';
 
 import 'cinema_theme.dart';
 import 'cinema_bili_login.dart';
@@ -25,9 +30,11 @@ class CinemaSettingsPage extends StatelessWidget {
     this.onTools,
     this.platform,
     this.navigationPreferences,
+    this.store,
   });
 
   final TargetPlatform? platform;
+  final CinemaStore? store;
   final VoidCallback onSources;
   final VoidCallback? onTools;
   final VoidCallback onAppearance;
@@ -62,16 +69,37 @@ class CinemaSettingsPage extends StatelessWidget {
         }
       }
 
-      if (desktopRefined) {
-        return _desktopSettings(
-          context,
+      Widget searchable(Widget child) {
+        if ((platform ?? Theme.of(context).platform) != TargetPlatform.macOS) {
+          return child;
+        }
+        return _SettingsSearch(
           width: width.toDouble(),
-          inset: inset,
-          openRoute: openRoute,
+          actions: _searchActions(context, openRoute),
+          row: (action) => _entry(
+            key: 'settings-${action.id}',
+            icon: action.icon,
+            title: action.title,
+            compact: true,
+            subtitle: _essentialDescription(action.id),
+            onTap: action.open,
+          ),
+          child: child,
         );
       }
 
-      return ListView(
+      if (desktopRefined) {
+        return searchable(
+          _desktopSettings(
+            context,
+            width: width.toDouble(),
+            inset: inset,
+            openRoute: openRoute,
+          ),
+        );
+      }
+
+      final list = ListView(
         key: const PageStorageKey('cinema-settings-scroll'),
         padding: EdgeInsets.fromLTRB(inset, 6, inset, 32),
         children: [
@@ -100,6 +128,10 @@ class CinemaSettingsPage extends StatelessWidget {
                         if ((platform ?? Theme.of(context).platform) ==
                             TargetPlatform.macOS)
                           _biliAccount(context),
+                        if (store != null &&
+                            (platform ?? Theme.of(context).platform) ==
+                                TargetPlatform.macOS)
+                          _subtitleEntry(context),
                         if (onTools != null)
                           _entry(
                             key: 'settings-tools-v2',
@@ -230,8 +262,197 @@ class CinemaSettingsPage extends StatelessWidget {
           ),
         ],
       );
+      return searchable(list);
     },
   );
+
+  List<_SettingAction> _searchActions(
+    BuildContext context,
+    ValueChanged<String> route,
+  ) => [
+    if (store != null)
+      _SettingAction(
+        'subtitle-appearance',
+        '字幕大小与位置',
+        Icons.subtitles_outlined,
+        '字幕高度 字号 字体 subtitle',
+        () => _subtitleDialog(context),
+      ),
+    _SettingAction(
+      'homepod-audio',
+      'HomePod 低延迟输出',
+      Icons.speaker_group_outlined,
+      '声音 音频 音响 声卡 扬声器 audio',
+      () => showCinemaHomePodAudioSettings(context),
+    ),
+    _SettingAction(
+      'sources',
+      '片源管理',
+      Icons.video_library_outlined,
+      '线路 影视接口 原画 夸克',
+      onSources,
+    ),
+    _SettingAction(
+      'bilibili',
+      'B 站账号',
+      Icons.live_tv_outlined,
+      '哔哩哔哩 bilibili 登录 扫码',
+      () => showBiliLogin(context),
+    ),
+    _SettingAction(
+      'appearance',
+      '外观与透明度',
+      Icons.blur_on_rounded,
+      '磨砂 玻璃',
+      onAppearance,
+    ),
+    _SettingAction(
+      'desktop-window',
+      '窗口与快捷隐藏',
+      Icons.visibility_off_outlined,
+      '快捷键 隐藏 半透明',
+      () => showCinemaDesktopWindowSettings(context),
+    ),
+    _SettingAction(
+      'updates',
+      '软件更新',
+      Icons.system_update_alt_rounded,
+      '新版本 升级 检查更新',
+      onUpdates,
+    ),
+    if (onTools != null)
+      _SettingAction(
+        'tools-v2',
+        '播放缓存与片库迁移',
+        Icons.tune_rounded,
+        '影视订阅 导入 备份',
+        onTools!,
+      ),
+    for (final group in cinemaSettingsGroups)
+      for (final item in group.destinations)
+        if (!item.androidOnly &&
+            (item.id != 'downloads' || NakuDevice.canDownload))
+          _SettingAction(
+            item.id,
+            item.title,
+            item.icon,
+            '${item.description} ${switch (item.id) {
+              'decoder' => '硬解 软解 硬件加速 VideoToolbox hwdec',
+              'storage' => '清除缓存 缓存上限 空间',
+              'proxy' => 'VPN',
+              'player' => '自动播放 画中画 广告 方向键 后台播放 隐身模式 长按',
+              _ => '',
+            }}',
+            () => route(item.route),
+          ),
+  ];
+
+  Widget _subtitleEntry(BuildContext context) => _entry(
+    key: 'settings-subtitle-appearance',
+    icon: Icons.subtitles_outlined,
+    title: '字幕大小与位置',
+    subtitle: '',
+    compact: true,
+    onTap: () => _subtitleDialog(context),
+  );
+
+  Future<void> _subtitleDialog(BuildContext context) async {
+    final library = store!;
+    var style = CinemaSubtitleAppearance.from(
+      library.extras['subtitleAppearance'],
+    );
+    final result = await showDialog<CinemaSubtitleAppearance>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, update) => AlertDialog(
+          title: const Text('字幕大小与位置'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                    height: 156,
+                    alignment: Alignment.bottomCenter,
+                    padding: EdgeInsets.only(bottom: style.bottom * .55 + 8),
+                    decoration: BoxDecoration(
+                      color: Colors.black,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        '字幕预览',
+                        style: TextStyle(
+                          fontSize: style.fontSize,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text('字幕大小  ${style.fontSize.round()}'),
+                  Slider(
+                    key: const ValueKey('subtitle-font-size'),
+                    value: style.fontSize,
+                    min: 18,
+                    max: 64,
+                    divisions: 46,
+                    onChanged: (v) => update(
+                      () => style = CinemaSubtitleAppearance(
+                        fontSize: v,
+                        bottom: style.bottom,
+                      ),
+                    ),
+                  ),
+                  Text('字幕高度  ${style.bottom.round()}'),
+                  Slider(
+                    key: const ValueKey('subtitle-bottom-position'),
+                    value: style.bottom,
+                    max: 160,
+                    divisions: 80,
+                    onChanged: (v) => update(
+                      () => style = CinemaSubtitleAppearance(
+                        fontSize: style.fontSize,
+                        bottom: v,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () =>
+                  update(() => style = const CinemaSubtitleAppearance()),
+              child: const Text('恢复默认'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, style),
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (result == null) return;
+    try {
+      await library.setExtra('subtitleAppearance', result.toJson());
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(const SnackBar(content: Text('字幕设置未能保存')));
+      }
+    }
+  }
 
   Widget _desktopSettings(
     BuildContext context, {
@@ -300,6 +521,7 @@ class CinemaSettingsPage extends StatelessWidget {
                         group('播放与片源', [
                           destination('quality'),
                           destination('player'),
+                          if (store != null) _subtitleEntry(context),
                           destination('danmaku'),
                           _entry(
                             key: 'settings-sources',
@@ -535,4 +757,122 @@ class CinemaSettingsPage extends StatelessWidget {
       onTap: onTap,
     ),
   );
+}
+
+class _SettingAction {
+  const _SettingAction(this.id, this.title, this.icon, this.terms, this.open);
+  final String id, title, terms;
+  final IconData icon;
+  final VoidCallback open;
+}
+
+class _SettingsSearch extends StatefulWidget {
+  const _SettingsSearch({
+    required this.child,
+    required this.width,
+    required this.row,
+    required this.actions,
+  });
+  final Widget child;
+  final double width;
+  final Widget Function(_SettingAction) row;
+  final List<_SettingAction> actions;
+  @override
+  State<_SettingsSearch> createState() => _SettingsSearchState();
+}
+
+class _SettingsSearchState extends State<_SettingsSearch> {
+  final _text = TextEditingController();
+  final _focus = FocusNode();
+  @override
+  void dispose() {
+    _text.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _reset() {
+    setState(_text.clear);
+    _focus.requestFocus();
+  }
+
+  static String _normalize(String text) =>
+      text.toLowerCase().replaceAll(RegExp(r'\s+'), '');
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _normalize(_text.text);
+    final hits = [
+      if (query.isNotEmpty) ...[
+        for (final action in widget.actions)
+          if (_normalize(action.title).contains(query)) action,
+        for (final action in widget.actions)
+          if (!_normalize(action.title).contains(query) &&
+              _normalize(action.terms).contains(query))
+            action,
+      ],
+    ];
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyF, meta: true):
+            _focus.requestFocus,
+        if (_text.text.isNotEmpty)
+          const SingleActivator(LogicalKeyboardKey.escape): _reset,
+      },
+      child: Column(
+        children: [
+          SizedBox(
+            width: widget.width,
+            child: TextField(
+              key: const ValueKey('settings-search'),
+              controller: _text,
+              focusNode: _focus,
+              onChanged: (_) => setState(() {}),
+              onSubmitted: (_) {
+                if (hits.isNotEmpty) hits.first.open();
+              },
+              textInputAction: TextInputAction.search,
+              style: const TextStyle(fontSize: 14),
+              decoration: InputDecoration(
+                hintText: '搜索设置',
+                isDense: true,
+                filled: true,
+                fillColor: const Color(0x12FFFFFF),
+                prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(13),
+                  borderSide: BorderSide.none,
+                ),
+                suffixIcon: _text.text.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: '清除搜索',
+                        icon: const Icon(Icons.cancel_rounded, size: 18),
+                        onPressed: _reset,
+                      ),
+              ),
+            ),
+          ),
+          Expanded(
+            child: query.isEmpty
+                ? widget.child
+                : SizedBox(
+                    width: widget.width,
+                    child: hits.isEmpty
+                        ? const Center(
+                            child: Text(
+                              '没有匹配的设置',
+                              style: TextStyle(color: CinemaTheme.muted),
+                            ),
+                          )
+                        : ListView(
+                            padding: const EdgeInsets.symmetric(vertical: 12),
+                            children: hits.map(widget.row).toList(),
+                          ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
 }

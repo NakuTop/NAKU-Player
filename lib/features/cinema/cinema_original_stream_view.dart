@@ -81,10 +81,12 @@ class CinemaOriginalStreamView {
     if (!_keepSeeks ||
         window.loading ||
         window.onDisk ||
-        window.loadedEnd != window.end ||
+        window.used < 64 << 10 ||
         _opening.contains(window)) {
       return;
     }
+    // A stopped reader can have a short final window. Charge its whole
+    // allocation but expose only its immutable, contiguous loaded prefix.
     _reserveMediaWindow(
       window.start,
       window.end,
@@ -608,11 +610,51 @@ class CinemaOriginalStreamView {
     return window;
   }
 
+  // A short rewind can land just behind the active producer. Do not
+  // discard its entire reserve when retained bytes bridge back to it.
+  // Bound this walk even when hundreds of disk slots are parked.
+  int _retainedThrough(int position, int limit) {
+    for (var hop = 0; hop < 4 && position < limit; hop++) {
+      final hit =
+          _windowAt(position, touch: false) ??
+          _opening.where((w) => w.contains(position)).firstOrNull;
+      if (hit == null || hit.loading || hit.loadedEnd <= position) break;
+      position = hit.loadedEnd;
+    }
+    return position;
+  }
+
+  void _resumeBeyondCache(int original, int requestedEnd) {
+    final resume = _retainedThrough(original, requestedEnd);
+    if (resume <= original ||
+        requestedEnd - resume <= _mediaWindow ||
+        resume >= _length ||
+        resume < (_layout?.end ?? 0) ||
+        _windowAt(resume, touch: false) != null ||
+        _opening.any((w) => w.contains(resume)) ||
+        _blocks.entries.any(
+          (b) => b.key <= resume && resume < b.key + b.value.length,
+        ) ||
+        _indexReads.keys.any(
+          (span) => span.start <= resume && resume < span.end,
+        )) {
+      return;
+    }
+    final stop = _nextBoundary(resume, _length);
+    if (stop - resume <= _mediaBudget) return;
+    // Fill the first hole while the demuxer consumes the preceding bytes.
+    // Use the single existing pool and the same RAM/disk horizon.
+    _beginForward(resume, resume + _mediaBudget, stop);
+    _forward!.at(resume, advance: true, windows: _playbackWindows);
+  }
+
   int _nextBoundary(int start, int end) {
     for (final offset in [
       ..._blocks.keys,
       ..._mediaReads.keys,
       ..._returnSlots.keys,
+      if (_keepSeeks)
+        for (final w in _opening) w.start,
       if (_forward case final flow?) flow.head.start,
       for (final span in _indexReads.keys) span.start,
     ]) {
@@ -682,7 +724,7 @@ class CinemaOriginalStreamView {
       _parked = null;
       flow.returnSlots = _returnSlots;
     }
-    if (_keepSeeks) flow.firstAnchor = _rememberAnchor;
+    if (_keepSeeks) flow.retainBehind = _rememberAnchor;
     _forward = flow;
     unawaited(_pumpForward(flow));
     return flow.head;
@@ -704,6 +746,13 @@ class CinemaOriginalStreamView {
     if (busy) _segmentClient = null;
     _supplyRatio = null;
     flow?.stop(reuseClient: _segmented && !busy);
+    if (_keepSeeks && seeking && flow != null && flow._selected) {
+      // RAM slots near the previous playhead rarely reach the disk. A/B
+      // seeking should keep them just like a parked disk slot. No copies
+      // or new allowance: this shares the existing 12 MiB decoder LRU.
+      if (flow._windows.length > 1) _rememberAnchor(flow._windows[1]);
+      _rememberAnchor(flow.head);
+    }
     final disk = flow?.reserve ?? _parked;
     if (seeking && _keepSeeks && disk != null && disk.enabled && flow != null) {
       // Prefer windows by the old playhead over distant speculative data.
@@ -1396,11 +1445,16 @@ class CinemaOriginalStreamView {
             contiguous == null &&
             opening == null &&
             (pos == start || _segmented) &&
-            playing) {
+            playing &&
+            !(_keepSeeks &&
+                original < flow.head.start &&
+                _retainedThrough(original, flow.head.start) >=
+                    flow.head.start)) {
           // Retain the last complete decoder window for a return seek. Reuse
           // the existing look-behind budget; never evict the requested target.
           final prior = flow.head;
-          if ((_highBitrateCloud || _adaptiveRead) &&
+          if (!_keepSeeks &&
+              (_highBitrateCloud || _adaptiveRead) &&
               !_opening.contains(prior) &&
               !prior.onDisk &&
               !prior.loading &&
@@ -1413,6 +1467,7 @@ class CinemaOriginalStreamView {
               retained: prior,
             );
           }
+          if (_keepSeeks) _windowAt(original); // protect the requested LRU hit
           _cancelForward(seeking: true);
         }
         final cloud = _archive;
@@ -1433,6 +1488,14 @@ class CinemaOriginalStreamView {
             response.contentLength = 0;
           }
           return;
+        }
+        if (_keepSeeks &&
+            playing &&
+            _forward == null &&
+            cloud is CloudOrigin &&
+            cloud.retryAfter == Duration.zero &&
+            (opening != null || _windowAt(original, touch: false) != null)) {
+          _resumeBeyondCache(original, end);
         }
         // A still-live second reader can finish without moving the active
         // cursor. Never launch another multi-lane prefetch on a stale socket.
@@ -1680,7 +1743,7 @@ class _OriginalForwardRead {
   // without crediting any of them toward the forward RAM or time budget.
   final _past = <_OriginalMediaWindow>[];
   Map<int, _OriginalMediaWindow>? returnSlots;
-  void Function(_OriginalMediaWindow)? firstAnchor;
+  void Function(_OriginalMediaWindow)? retainBehind;
   int get _parkedCount => returnSlots?.length ?? 0;
   int get _capacity =>
       _limit + max(0, (reserve?.count ?? 0) - _past.length - _parkedCount);
@@ -1773,8 +1836,9 @@ class _OriginalForwardRead {
       if (_windows[i].onDisk) _past.add(_windows[i]);
     }
     if (index > 0) {
-      firstAnchor?.call(head);
-      firstAnchor = null;
+      // Keep the nearest preceding RAM window on every advance. The
+      // opening and disk-backed windows have their own existing owners.
+      retainBehind?.call(_windows[index - 1]);
       _windows.removeRange(0, index);
     }
     final grown = _limit < windows;
@@ -1873,16 +1937,17 @@ class _OriginalMediaWindow {
     if (_disk case (final reserve, final slot)) {
       late final Uint8List block;
       try {
-        block = await reserve.load(slot, this);
+        block = await reserve.load(
+          slot,
+          this,
+          offset: position - start,
+          length: min(limit, loadedEnd) - position,
+        );
       } on IOException {
         if (!preview) diskReadFailed = true;
         rethrow;
       }
-      yield Uint8List.sublistView(
-        block,
-        position - start,
-        min(limit, loadedEnd) - start,
-      );
+      yield block;
       return;
     }
     while (position < limit) {

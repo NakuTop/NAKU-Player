@@ -58,128 +58,57 @@ public class OpenGLHelpers {
     return textureCache
   }
 
-  static public func createPixelBuffer(_ size: CGSize) -> CVPixelBuffer {
+  // The mpv GL attachment and Flutter's Metal texture share a BGRA IOSurface.
+  // Never map it on the CPU in the hardware path.
+  static func createPixelBuffer(_ size: CGSize) -> CVPixelBuffer? {
     var pixelBuffer: CVPixelBuffer?
-
-    let attrs =
-      [
-        kCVPixelBufferMetalCompatibilityKey: true
-      ] as CFDictionary
-
-    let cvret: CVReturn = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      Int(size.width),
-      Int(size.height),
-      kCVPixelFormatType_32BGRA,
-      attrs,
-      &pixelBuffer
+    let attrs: [CFString: Any] = [
+      kCVPixelBufferMetalCompatibilityKey: true,
+      kCVPixelBufferOpenGLCompatibilityKey: true,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+    ]
+    let result = CVPixelBufferCreate(
+      kCFAllocatorDefault, Int(size.width), Int(size.height),
+      kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer
     )
-    assert(cvret == kCVReturnSuccess, "CVPixelBufferCreate")
-
-    return pixelBuffer!
+    return result == kCVReturnSuccess ? pixelBuffer : nil
   }
 
-  static public func createTexture(
+  static func createTexture(
     _ textureCache: CVOpenGLTextureCache,
     _ pixelBuffer: CVPixelBuffer
-  ) -> CVOpenGLTexture {
+  ) -> CVOpenGLTexture? {
     var texture: CVOpenGLTexture?
-
-    let cvret: CVReturn = CVOpenGLTextureCacheCreateTextureFromImage(
-      kCFAllocatorDefault,
-      textureCache,
-      pixelBuffer,
-      nil,
-      &texture
+    let result = CVOpenGLTextureCacheCreateTextureFromImage(
+      kCFAllocatorDefault, textureCache, pixelBuffer, nil, &texture
     )
-    assert(
-      cvret == kCVReturnSuccess,
-      "CVOpenGLTextureCacheCreateTextureFromImage"
-    )
-
-    return texture!
+    return result == kCVReturnSuccess ? texture : nil
   }
 
-  static public func createRenderBuffer(
-    _ context: CGLContextObj,
-    _ size: CGSize
-  ) -> GLuint {
-    CGLSetCurrentContext(context)
-    defer {
-      OpenGLHelpers.checkError("createRenderBuffer")
-      CGLSetCurrentContext(nil)
-    }
-
-    var renderBuffer: GLuint = GLuint()
-    glGenRenderbuffers(1, &renderBuffer)
-    glBindRenderbuffer(GLenum(GL_RENDERBUFFER), renderBuffer)
-    defer {
-      glBindRenderbuffer(GLenum(GL_RENDERBUFFER), 0)
-    }
-
-    glRenderbufferStorage(
-      GLenum(GL_RENDERBUFFER),
-      GLenum(GL_DEPTH24_STENCIL8),
-      GLsizei(size.width),
-      GLsizei(size.height)
-    )
-
-    return renderBuffer
-  }
-
-  static public func createFrameBuffer(
-    context: CGLContextObj,
-    renderBuffer: GLuint,
-    texture: CVOpenGLTexture,
-    size: CGSize
-  ) -> GLuint {
-    CGLSetCurrentContext(context)
-    defer {
-      OpenGLHelpers.checkError("createFrameBuffer")
-      CGLSetCurrentContext(nil)
-    }
-
-    let textureName: GLuint = CVOpenGLTextureGetName(texture)
-    glBindTexture(GLenum(GL_TEXTURE_RECTANGLE), textureName)
-    defer {
-      glBindTexture(GLenum(GL_TEXTURE_RECTANGLE), 0)
-    }
-
-    glTexParameteri(
-      GLenum(GL_TEXTURE_RECTANGLE),
-      GLenum(GL_TEXTURE_MAG_FILTER),
-      GL_LINEAR
-    )
-    glTexParameteri(
-      GLenum(GL_TEXTURE_RECTANGLE),
-      GLenum(GL_TEXTURE_MIN_FILTER),
-      GL_LINEAR
-    )
-
-    glViewport(0, 0, GLsizei(size.width), GLsizei(size.height))
+  // A 2D video surface only needs a color attachment. Depth/stencil would
+  // otherwise reserve another four bytes per pixel on every buffer.
+  static func createFrameBuffer(texture: CVOpenGLTexture) -> GLuint? {
+    let name = CVOpenGLTextureGetName(texture)
+    let target = CVOpenGLTextureGetTarget(texture)
+    guard name != 0 else { return nil }
+    glBindTexture(target, name)
+    defer { glBindTexture(target, 0) }
+    glTexParameteri(target, GLenum(GL_TEXTURE_MAG_FILTER), GL_LINEAR)
+    glTexParameteri(target, GLenum(GL_TEXTURE_MIN_FILTER), GL_LINEAR)
 
     var frameBuffer: GLuint = 0
     glGenFramebuffers(1, &frameBuffer)
+    guard frameBuffer != 0 else { return nil }
     glBindFramebuffer(GLenum(GL_FRAMEBUFFER), frameBuffer)
-    defer {
-      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0)
-    }
-
+    defer { glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0) }
     glFramebufferTexture2D(
-      GLenum(GL_FRAMEBUFFER),
-      GLenum(GL_COLOR_ATTACHMENT0),
-      GLenum(GL_TEXTURE_RECTANGLE),
-      textureName,
-      0
+      GLenum(GL_FRAMEBUFFER), GLenum(GL_COLOR_ATTACHMENT0), target, name, 0
     )
-
-    glFramebufferRenderbuffer(
-      GLenum(GL_FRAMEBUFFER),
-      GLenum(GL_DEPTH_ATTACHMENT),
-      GLenum(GL_RENDERBUFFER),
-      renderBuffer
-    )
-
+    guard glCheckFramebufferStatus(GLenum(GL_FRAMEBUFFER)) == GLenum(GL_FRAMEBUFFER_COMPLETE)
+    else {
+      glDeleteFramebuffers(1, &frameBuffer)
+      return nil
+    }
     return frameBuffer
   }
 
@@ -188,7 +117,7 @@ public class OpenGLHelpers {
   }
 
   static public func deleteContext(_ context: CGLContextObj) {
-    CGLSetCurrentContext(nil)
+    if CGLGetCurrentContext() == context { CGLSetCurrentContext(nil) }
     CGLReleaseContext(context)
   }
 
@@ -197,46 +126,6 @@ public class OpenGLHelpers {
 
     // 'CVOpenGLTextureCacheRelease' is unavailable: Core Foundation objects are
     // automatically memory managed
-  }
-
-  static public func deletePixeBuffer(
-    _ context: CGLContextObj,
-    _ pixelBuffer: CVPixelBuffer
-  ) {
-    // 'CVPixelBufferRelease' is unavailable: Core Foundation objects are
-    // automatically memory managed
-  }
-
-  // BUG: `glDeleteTextures` does not release `CVOpenGLTexture`.
-  // `CVOpenGLTextureCache` retains a direct or indirect reference to
-  // `IOSurface`, which causes a memory leak until `CVOpenGLTextureCache` is
-  // released.
-  static public func deleteTexture(
-    _ context: CGLContextObj,
-    _ texture: CVOpenGLTexture
-  ) {
-    CGLSetCurrentContext(context)
-    defer {
-      OpenGLHelpers.checkError("deleteTexture")
-      CGLSetCurrentContext(nil)
-    }
-
-    var textureName: GLuint = CVOpenGLTextureGetName(texture)
-    glDeleteTextures(1, &textureName)
-  }
-
-  static public func deleteRenderBuffer(
-    _ context: CGLContextObj,
-    _ renderBuffer: GLuint
-  ) {
-    CGLSetCurrentContext(context)
-    defer {
-      OpenGLHelpers.checkError("deleteRenderBuffer")
-      CGLSetCurrentContext(nil)
-    }
-
-    var renderBuffer = renderBuffer
-    glDeleteRenderbuffers(1, &renderBuffer)
   }
 
   static public func deleteFrameBuffer(

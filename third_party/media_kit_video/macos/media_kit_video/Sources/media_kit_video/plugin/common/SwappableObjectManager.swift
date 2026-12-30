@@ -66,6 +66,20 @@ public class SwappableObjectManager<T> {
     updateCurrent()
   }
 
+  func recycle(_ object: T) {
+    lock.lock()
+    defer { lock.unlock() }
+    available.append(object)
+  }
+
+  // Retain only the pixel buffer for the raster thread. Never let a GL
+  // wrapper outlive its CGL context or deinitialize on the raster thread.
+  func readCurrent<R>(_ read: (T) -> R) -> R? {
+    lock.lock()
+    defer { lock.unlock() }
+    return _current.map(read)
+  }
+
   public var current: T? {
     lock.lock()
     defer {

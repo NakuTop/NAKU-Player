@@ -42,7 +42,10 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
 
     super.init()
 
-    self.initMPV()
+    // Probe sharing before creating an mpv renderer. Freeing a live mpv
+    // render context would disable video, so choose the SW fallback here.
+    guard TextureGLContext(context: context, textureCache: textureCache,
+      size: CGSize(width: 16, height: 16)) != nil, initMPV() else { return nil }
   }
 
   deinit {
@@ -51,36 +54,24 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
     OpenGLHelpers.deleteTextureCache(textureCache)
     OpenGLHelpers.deletePixelFormat(pixelFormat)
 
-    // Deleting the context may cause potential RAM or VRAM memory leaks, as it
-    // is used in the `deinit` method of the `TextureGLContext`.
-    // Potential fix: use a counter, and delete it only when the counter reaches
-    // zero
     OpenGLHelpers.deleteContext(context)
   }
 
   public func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    let textureContext = textureContexts.current
-    if textureContext == nil {
-      return nil
-    }
-
-    return Unmanaged.passRetained(textureContext!.pixelBuffer)
+    textureContexts.readCurrent { Unmanaged.passRetained($0.pixelBuffer) }
   }
 
   public func dispose() {
     disposeMPV()
+    disposePixelBuffer()
   }
 
-  private func initMPV() {
-    CGLSetCurrentContext(context)
+  private func initMPV() -> Bool {
+    guard CGLSetCurrentContext(context) == kCGLNoError else { return false }
     defer {
       OpenGLHelpers.checkError("initMPV")
       CGLSetCurrentContext(nil)
     }
-
-    let api = UnsafeMutableRawPointer(
-      mutating: (MPV_RENDER_API_TYPE_OPENGL as NSString).utf8String
-    )
     var procAddress = mpv_opengl_init_params(
       get_proc_address: {
         (ctx, name) in
@@ -89,34 +80,30 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
       get_proc_address_ctx: nil
     )
 
-    var params: [mpv_render_param] = withUnsafeMutableBytes(of: &procAddress) {
-      procAddress in
-      return [
-        mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: api),
-        mpv_render_param(
-          type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS,
-          data: procAddress.baseAddress.map {
-            UnsafeMutableRawPointer($0)
-          }
-        ),
-        mpv_render_param(),
-      ]
+    let status = MPV_RENDER_API_TYPE_OPENGL.withCString { api in
+      withUnsafeMutablePointer(to: &procAddress) { address in
+        var params = [
+          mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: api)),
+          mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: address),
+          mpv_render_param(),
+        ]
+        return media_kit_mpv_render_context_create(&renderContext, handle, &params)
+      }
     }
-
-    MPVHelpers.checkError(
-      media_kit_mpv_render_context_create(&renderContext, handle, &params)
-    )
-
+    guard status >= 0, renderContext != nil else {
+      NSLog("TextureGL: renderer creation failed (%d)", status)
+      return false
+    }
     media_kit_mpv_render_context_set_update_callback(
       renderContext,
-      { (ctx) in
-        let that = unsafeBitCast(ctx, to: TextureHW.self)
-        DispatchQueue.main.async {
-          that.updateCallback()
-        }
+      { ctx in
+        guard let ctx = ctx else { return }
+        // updateCallback only enqueues work, never calls libmpv inline.
+        Unmanaged<TextureHW>.fromOpaque(ctx).takeUnretainedValue().updateCallback()
       },
-      UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+      Unmanaged.passUnretained(self).toOpaque()
     )
+    return true
   }
 
   private func disposeMPV() {
@@ -133,78 +120,75 @@ public class TextureHW: NSObject, FlutterTexture, ResizableTextureProtocol {
   }
 
   public func resize(_ size: CGSize) {
-    if size.width == 0 || size.height == 0 {
-      return
-    }
-
-    NSLog("TextureGL: resize: \(size.width)x\(size.height)")
-    createPixelBuffer(size)
-  }
-
-  private func createPixelBuffer(_ size: CGSize) {
+    guard size.width > 0, size.height > 0 else { return }
     disposePixelBuffer()
 
-    textureContexts.reinit(
-      objects: [
-        TextureGLContext(
-          context: context,
-          textureCache: textureCache,
-          size: size
-        ),
-        TextureGLContext(
-          context: context,
-          textureCache: textureCache,
-          size: size
-        ),
-        TextureGLContext(
-          context: context,
-          textureCache: textureCache,
-          size: size
-        ),
-      ],
-      skipCheckArgs: true
-    )
+    // Under GPU memory pressure keep the stream alive with a smaller
+    // presentation surface. Never replace a live decoder during a resize.
+    var target = size
+    while target.width >= 1 && target.height >= 1 {
+      if allocateSurfaces(target) {
+        if target != size {
+          NSLog("TextureGL: reduced presentation size to \(target)")
+        }
+        return
+      }
+      CVOpenGLTextureCacheFlush(textureCache, 0)
+      target = CGSize(width: floor(target.width / 2), height: floor(target.height / 2))
+    }
+    NSLog("TextureGL: could not allocate a presentation surface")
+  }
+
+  private func allocateSurfaces(_ size: CGSize) -> Bool {
+    var surfaces = [TextureGLContext]()
+    for _ in 0..<3 {
+      guard let surface = TextureGLContext(
+        context: context, textureCache: textureCache, size: size
+      ) else { return false }
+      surfaces.append(surface)
+    }
+    textureContexts.reinit(objects: surfaces)
+    return true
   }
 
   private func disposePixelBuffer() {
     textureContexts.reinit(objects: [], skipCheckArgs: true)
+    CVOpenGLTextureCacheFlush(textureCache, 0)
   }
 
   public func render(_ size: CGSize) {
-    guard renderContext != nil else { return }
-    let textureContext = textureContexts.nextAvailable()
-    if textureContext == nil {
+    guard let renderContext = renderContext, let surface = textureContexts.nextAvailable()
+    else { return }
+    guard CGLSetCurrentContext(context) == kCGLNoError else {
+      textureContexts.recycle(surface)
       return
     }
-
-    CGLSetCurrentContext(context)
     defer {
+      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0)
       OpenGLHelpers.checkError("render")
       CGLSetCurrentContext(nil)
     }
 
-    glBindFramebuffer(GLenum(GL_FRAMEBUFFER), textureContext!.frameBuffer)
-    defer {
-      glBindFramebuffer(GLenum(GL_FRAMEBUFFER), 0)
-    }
-
+    glBindFramebuffer(GLenum(GL_FRAMEBUFFER), surface.frameBuffer)
     var fbo = mpv_opengl_fbo(
-      fbo: Int32(textureContext!.frameBuffer),
-      w: Int32(size.width),
-      h: Int32(size.height),
+      fbo: Int32(surface.frameBuffer),
+      w: Int32(CVPixelBufferGetWidth(surface.pixelBuffer)),
+      h: Int32(CVPixelBufferGetHeight(surface.pixelBuffer)),
       internal_format: 0
     )
-    let fboPtr = withUnsafeMutablePointer(to: &fbo) { $0 }
-
-    var params: [mpv_render_param] = [
-      mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
-      mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-    ]
-    media_kit_mpv_render_context_render(renderContext, &params)
-
+    let status = withUnsafeMutablePointer(to: &fbo) { fboPtr in
+      var params = [
+        mpv_render_param(type: MPV_RENDER_PARAM_OPENGL_FBO, data: fboPtr),
+        mpv_render_param(),
+      ]
+      return media_kit_mpv_render_context_render(renderContext, &params)
+    }
+    guard status >= 0 else {
+      textureContexts.recycle(surface)
+      return
+    }
     glFlush()
-
-    textureContexts.pushAsReady(textureContext!)
+    textureContexts.pushAsReady(surface)
   }
 
   static private func getProcAddress(

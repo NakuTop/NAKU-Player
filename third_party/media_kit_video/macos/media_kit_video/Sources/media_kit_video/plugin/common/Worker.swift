@@ -7,7 +7,7 @@ class Worker {
   private let semaphore = DispatchSemaphore(value: 0)
   private let lock = NSRecursiveLock()
   private var thread: Thread!
-  private var queue = [Job]()
+  private var queue = [(frame: Bool, job: Job)]()
   private var canceled: Bool = false
 
   init() {
@@ -20,10 +20,12 @@ class Worker {
     thread.cancel()
   }
 
-  public func enqueue(_ job: @escaping Job) {
+  // Adjacent mpv requests can share one redraw. Never collapse a request
+  // across a resize, snapshot, or teardown, or into an in-flight frame.
+  public func enqueue(frame: Bool = false, _ job: @escaping Job) {
     let accepted = locked {
-      if canceled { return false }
-      queue.append(job)
+      if canceled || (frame && queue.last?.frame == true) { return false }
+      queue.append((frame, job))
       return true
     }
     if accepted { semaphore.signal() }
@@ -34,7 +36,7 @@ class Worker {
       semaphore.wait()
 
       guard let job = getFirstJob() else { return }
-      job()
+      autoreleasepool { job() }
     }
   }
 
@@ -50,7 +52,7 @@ class Worker {
   private func getFirstJob() -> Job? {
     let job = locked {
       if canceled || queue.isEmpty { return nil as Job? }
-      return queue.removeFirst()
+      return queue.removeFirst().job
     }
 
     return job

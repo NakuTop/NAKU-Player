@@ -55,9 +55,13 @@ class PlaybackQualityPreferences {
 class PlaybackQualitySnapshot {
   const PlaybackQualitySnapshot(this.properties);
   final Map<String, String> properties;
-  static Future<PlaybackQualitySnapshot> read(NativePlayer player) async {
+  static Future<PlaybackQualitySnapshot> read(NativePlayer player) =>
+      probe(player.getProperty);
+
+  static Future<PlaybackQualitySnapshot> probe(
+      Future<String> Function(String) readProperty) async {
     final data = <String, String>{};
-    for (final key in const [
+    const fields = [
       'video-params/w',
       'video-params/h',
       'container-fps',
@@ -71,13 +75,14 @@ class PlaybackQualitySnapshot {
       'demuxer-cache-duration',
       'display-sync-active',
       'display-fps',
-    ]) {
+    ];
+    await Future.wait(fields.map((key) async {
       try {
-        data[key] = await player.getProperty(key);
+        data[key] = await readProperty(key).timeout(const Duration(milliseconds: 650));
       } catch (_) {
         /* Not available on every output. */
       }
-    }
+    }));
     return PlaybackQualitySnapshot(data);
   }
 

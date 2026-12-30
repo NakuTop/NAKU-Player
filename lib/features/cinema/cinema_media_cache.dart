@@ -171,6 +171,7 @@ class CinemaCacheSession {
   );
 
   bool closed = false, buffering = false, prefetching = false;
+  bool _warmManifestOnly = false;
   bool _backgroundPrefetchAllowed;
   @visibleForTesting
   bool get prefetchHasForegroundWaiter =>
@@ -269,6 +270,9 @@ class CinemaCacheSession {
     }
     cache._sessions.remove(id);
     cache._protectionRevision++;
+    // A speculative manifest miss never registered a segment or touched
+    // the disk. A foreground interruption must not trigger a full sweep.
+    if (_warmManifestOnly) return;
     // Fragment writes already maintain the running budget. Avoid walking
     // every poster and segment on the critical path of an immediate reopen.
     if (NakuDevice.isTV && cache.diskFiles != null &&
@@ -554,6 +558,23 @@ class CinemaMediaCache extends ChangeNotifier {
     r'\.(?:key|m3u8|vtt|srt|ass)$',
     caseSensitive: false,
   ).hasMatch(uri.path);
+  // Several CDNs return an HTML challenge or a JSON error with HTTP 200.
+  // Refuse obvious error documents without demanding any particular binary
+  // header (encrypted payloads and byte ranges have no reliable magic).
+  bool _errorBody(Uint8List data) {
+    final prefix = utf8
+        .decode(
+          Uint8List.sublistView(data, 0, min(128, data.length)),
+          allowMalformed: true,
+        )
+        .trimLeft()
+        .toLowerCase();
+    return prefix.startsWith('<!doctype html') ||
+        prefix.startsWith('<html') ||
+        prefix.startsWith('{"error"') ||
+        prefix.startsWith('{"code"');
+  }
+
   Future<File?> _fetch(
     CinemaCacheSession session,
     _Segment segment, {
@@ -606,6 +627,7 @@ class CinemaMediaCache extends ChangeNotifier {
         if (session.closed ||
             token.isCancelled ||
             data.isEmpty ||
+            _errorBody(data) ||
             (segment.range != null &&
                 (bounds == null ||
                     data.length !=
@@ -957,6 +979,12 @@ class CinemaMediaCache extends ChangeNotifier {
       }
       final range = request.headers.value('range');
       var storeKey = key;
+      final contentType = upstream.headers.value('content-type')?.toLowerCase();
+      if (contentType != null &&
+          (contentType.startsWith('text/html') ||
+              contentType.startsWith('application/json'))) {
+        cache = false;
+      }
       if (range == null && upstream.statusCode != 200) cache = false;
       if (range != null) {
         final bounds = RegExp(r'^bytes=(\d+)-(\d+)$').firstMatch(range);
@@ -1054,6 +1082,7 @@ class CinemaMediaCache extends ChangeNotifier {
     Uri base,
     String text, {
     bool allowsVideoPreview = false,
+    int? prefixSegments,
   }) {
     final lines = text.split('\n'), out = <String>[], segments = <_Segment>[];
     final uriAttribute = RegExp(r'URI="([^"]+)"');
@@ -1081,6 +1110,11 @@ class CinemaMediaCache extends ChangeNotifier {
         out.add(session._localURL(uri, manifest: master));
         if (!master && !live && duration > 0) {
           segments.add(_Segment(uri, time, duration, range));
+          // A speculative reader never serves this rewritten playlist.
+          // Avoid creating thousands of local URLs for only two segments.
+          if (prefixSegments != null && segments.length >= prefixSegments) {
+            break;
+          }
         }
         time += duration;
         duration = 0;
@@ -1117,23 +1151,24 @@ class CinemaMediaCache extends ChangeNotifier {
     return out.join('\n');
   }
 
-  Future<void> _prefetch(
+  Future<File?> _prefetch(
     CinemaCacheSession session, {
     int? seconds,
     int? maxSegments,
     int? byteLimit,
   }) async {
+    File? first;
     if (session.prefetching ||
         _background > 0 ||
         session.closed ||
         session.buffering ||
         !session.backgroundPrefetchAllowed ||
         !preferences.enabled) {
-      return;
+      return first;
     }
     if (session._lastPrefetchAt != null &&
         DateTime.now().difference(session._lastPrefetchAt!).inSeconds < 4) {
-      return;
+      return first;
     }
     session._lastPrefetchAt = DateTime.now();
     session.prefetching = true;
@@ -1147,34 +1182,37 @@ class CinemaMediaCache extends ChangeNotifier {
               session.buffering ||
               !session.backgroundPrefetchAllowed ||
               !preferences.enabled) {
-            return;
+            return first;
           }
           if (segment.start + segment.duration < session.position) continue;
           if (segment.start >
-                  session.position +
-                      (seconds ??
-                          CinemaPlaybackBufferPolicy(
-                            session.playbackRate,
-                          ).prefetchSeconds(preferences.forwardSeconds))) {
+              session.position +
+                  (seconds ??
+                      CinemaPlaybackBufferPolicy(
+                        session.playbackRate,
+                      ).prefetchSeconds(preferences.forwardSeconds))) {
             break;
           }
           // One background request at a time; no new traffic while playback
           // has a pending request. Pausing remains eligible for prefetch.
-          if (_foreground > 0) return;
-          if ((session.position - startPosition).abs() > 30) return;
-          if (maxSegments != null && segments >= maxSegments) return;
+          if (_foreground > 0) return first;
+          if (maxSegments != null && !_cacheable(segment.uri)) return first;
+          if ((session.position - startPosition).abs() > 30) return first;
+          if (maxSegments != null && segments >= maxSegments) return first;
           final remaining = remainingBytes;
-          if (remaining != null && remaining <= 0) return;
+          if (remaining != null && remaining <= 0) return first;
           final file = remaining == null
               ? await _fetch(session, segment)
               : await _fetch(session, segment, byteLimit: remaining);
+          if (segments == 0) first = file;
           segments++;
           if (remaining != null) {
-            if (file == null) return;
+            if (file == null) return first;
             remainingBytes = remaining - await file.length();
           }
         }
       }
+      return first;
     } finally {
       session.prefetching = false;
       _notify();
@@ -1190,26 +1228,99 @@ class CinemaMediaCache extends ChangeNotifier {
     CinemaMediaRoutingPolicy routingPolicy =
         CinemaMediaRoutingPolicy.configured,
   }) async {
-    if (!preferences.enabled || preferences.nextSeconds == 0) return;
-    final opened = await open(
+    await tryWarmNext(
       url,
       headers,
+      cancel: cancel,
       titleKey: titleKey,
+      playingSize: playingSize,
       routingPolicy: routingPolicy,
     );
-    if (opened == null) return;
-    final session = opened.session;
-    session._timer?.cancel();
+  }
+
+  // Match the active raster, never use the size label as proof of quality.
+  // Repeated audio groups can point to one video playlist. For multiple
+  // equivalent encodes use the same bandwidth ordering as the player.
+  // Distinct codec families or dynamic ranges need foreground negotiation.
+  CinemaHlsVariant? _warmVariant(
+    List<CinemaHlsVariant> variants,
+    ({int width, int height})? size,
+  ) {
+    if (size == null || size.width <= 0 || size.height <= 0) return null;
+    final matching = variants
+        .where(
+          (v) =>
+              v.width == size.width &&
+              v.height == size.height &&
+              v.uri.userInfo.isEmpty,
+        )
+        .toList();
+    if (matching.isEmpty) return null;
+    if (matching.every((v) => v.uri == matching.first.uri)) {
+      return matching.first;
+    }
+    final first = matching.first;
+    if (matching.any(
+      (v) =>
+          v.codec != first.codec ||
+          v.videoRange.toUpperCase() != first.videoRange.toUpperCase() ||
+          v.codecs.toLowerCase() != first.codecs.toLowerCase(),
+    )) {
+      return null;
+    }
+    return cinemaPreferredHlsVariant(matching);
+  }
+
+  /// True only when the first media segment can be reused after closing
+  /// this speculative session. A manifest alone is not a warm episode.
+  Future<bool> tryWarmNext(
+    String url,
+    Map<String, String> headers, {
+    CancelToken? cancel,
+    String? titleKey,
+    ({int width, int height})? playingSize,
+    CinemaMediaRoutingPolicy routingPolicy =
+        CinemaMediaRoutingPolicy.configured,
+  }) async {
+    bool unavailable() =>
+        _disposed ||
+        cancel?.isCancelled == true ||
+        !preferences.enabled ||
+        preferences.nextSeconds <= 0 ||
+        _foreground > 0 ||
+        _background > 0 ||
+        (_historyKeys != null && titleKey == null);
+    if (unavailable()) return false;
+    CinemaCacheSession? warming;
+    Timer? deadline;
     final token = cancel ?? CancelToken();
-    unawaited(token.whenCancel.then((_) => session.close()));
-    final deadline = Timer(
-      const Duration(seconds: 6),
-      () => token.cancel('下一集预热已到时限'),
-    );
+    File? first;
     try {
+      final opened = await open(
+        url,
+        headers,
+        titleKey: titleKey,
+        routingPolicy: routingPolicy,
+      );
+      if (opened == null) return false;
+      final session = opened.session;
+      warming = session;
+      session._warmManifestOnly = true;
+      session._timer?.cancel();
+      unawaited(token.whenCancel.then((_) => session.close()));
+      deadline = Timer(
+        const Duration(seconds: 6),
+        () => token.cancel('下一集预热已到时限'),
+      );
+      final visited = <Uri>{};
       var uri = Uri.parse(url);
       for (var i = 0; i < 4; i++) {
-        if (token.isCancelled || _foreground > 0 || _background > 0) return;
+        if (unavailable() ||
+            token.isCancelled ||
+            session.closed ||
+            !visited.add(uri)) {
+          return false;
+        }
         // Foreground reads can preempt even the next episode's manifest.
         session._token = token;
         _background++;
@@ -1217,7 +1328,7 @@ class CinemaMediaCache extends ChangeNotifier {
         try {
           document = await session._transport.document(
             uri,
-            headers,
+            session.headers,
             cancel: token,
             rememberVOD: Platform.isMacOS && titleKey != null,
           );
@@ -1225,39 +1336,47 @@ class CinemaMediaCache extends ChangeNotifier {
           _background--;
           if (identical(session._token, token)) session._token = null;
         }
+        if (unavailable() || token.isCancelled || session.closed) return false;
         uri = document.uri;
+        visited.add(uri);
         final text = document.text;
-        if (!text.trimLeft().startsWith('#EXTM3U')) return;
-        final variants = cinemaHlsVariants(text, uri);
-        if (variants.isNotEmpty) {
-          final matching = variants
-              .where(
-                (candidate) =>
-                    playingSize != null &&
-                    candidate.width == playingSize.width &&
-                    candidate.height == playingSize.height,
-              )
-              .singleOrNull;
-          if (matching == null) return;
-          uri = matching.uri;
+        if (!text.trimLeft().startsWith('#EXTM3U')) return false;
+        if (text.contains('#EXT-X-STREAM-INF:')) {
+          final variant = _warmVariant(
+            cinemaHlsVariants(text, uri),
+            playingSize,
+          );
+          if (variant == null) return false;
+          uri = variant.uri;
           continue;
         }
-        _rewrite(session, uri, text);
-        await _prefetch(
+        if (!text.contains('#EXT-X-ENDLIST')) return false;
+        _rewrite(session, uri, text, prefixSegments: 2);
+        session._warmManifestOnly = false;
+        first = await _prefetch(
           session,
           seconds: preferences.nextSeconds,
           maxSegments: 2,
           byteLimit: 16 * 1024 * 1024,
         );
-        return;
+        break;
       }
     } catch (_) {
-      /* Warmup failure cannot interrupt current playback. */
+      return false;
     } finally {
-      deadline.cancel();
-      await session.close();
+      deadline?.cancel();
+      try {
+        await warming?.close();
+      } on FileSystemException {
+        first = null;
+      }
       if (!token.isCancelled && cancel == null) token.cancel();
     }
+    // Quota pressure or a history change may have retired the file during
+    // session teardown. Leave a later idle interval free to try again.
+    if (first == null || cancel?.isCancelled == true) return false;
+    final cached = await first.stat();
+    return cached.type == FileSystemEntityType.file && cached.size > 0;
   }
 
   // Start with two maximum-size segments of headroom. One serialized

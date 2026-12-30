@@ -5336,6 +5336,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (_section == _Section.settings) {
       if (_showSourceManager) return _sourceManager(wide);
       return CinemaSettingsPage(
+        store: _store,
         navigationPreferences: _navigationPreferences,
         platform: Platform.isAndroid
             ? TargetPlatform.android

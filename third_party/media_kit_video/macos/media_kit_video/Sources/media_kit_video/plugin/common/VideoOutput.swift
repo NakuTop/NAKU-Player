@@ -38,7 +38,11 @@ public class VideoOutput: NSObject {
   private var height: Int64?
   private var texture: ResizableTextureProtocol!
   private var textureId: Int64 = -1
-  private var publishedSize: CGSize = .zero
+  private var publishedSize: CGSize = .zero // render worker
+  private var announcedSize: CGSize = .zero // platform thread
+  private let presentationLock = NSLock()
+  private var pendingSize: CGSize?
+  private var presentationScheduled = false
   private var currentSize: CGSize = CGSize.zero
   private var disposed: Bool = false
 
@@ -101,8 +105,11 @@ public class VideoOutput: NSObject {
   public func setSize(width: Int64?, height: Int64?) {
     worker.enqueue {
       guard !self.disposed else { return }
+      guard self.width != width || self.height != height else { return }
       self.width = width
       self.height = height
+      // A paused player may never request another frame on its own.
+      if self.currentSize != .zero { self._updateCallback() }
     }
   }
 
@@ -111,6 +118,7 @@ public class VideoOutput: NSObject {
     // which pending render jobs may still need for texture notifications.
     worker.enqueue {
       self.disposed = true
+      self.cancelPresentation()
       self.texture?.dispose()
       self.disposeTextureId {
         self.worker.cancel()
@@ -173,7 +181,14 @@ public class VideoOutput: NSObject {
     textureUpdateCallback(textureId, CGSize(width: 0, height: 0))
   }
 
+  private func cancelPresentation() {
+    presentationLock.lock()
+    pendingSize = nil
+    presentationLock.unlock()
+  }
+
   private func disposeTextureId(completion: @escaping () -> Void = {}) {
+    cancelPresentation()
     let registry_ = self.registry
     let textureId_ = self.textureId
     textureId = -1
@@ -187,7 +202,7 @@ public class VideoOutput: NSObject {
   }
 
   public func updateCallback() {
-    worker.enqueue {
+    worker.enqueue(frame: true) {
       self._updateCallback()
     }
   }
@@ -196,13 +211,11 @@ public class VideoOutput: NSObject {
     guard !disposed else { return }
     let size = videoSize
 
-    if size.width == 0 || size.height == 0 {
-      return
-    }
+    guard size.width > 0, size.height > 0 else { return }
 
     if currentSize != size {
+      cancelPresentation()
       currentSize = size
-
       texture.resize(size)
       publishedSize = .zero
     }
@@ -214,41 +227,48 @@ public class VideoOutput: NSObject {
     texture.render(size)
     // A positive resize completes Flutter's first-frame future. Publish the
     // size only once this texture can supply a pixel buffer at that size.
-    let publishSize = publishedSize != size
-    if publishSize {
+    if publishedSize != size {
       guard let buffer = texture.copyPixelBuffer() else { return }
       buffer.release()
       publishedSize = size
     }
-    DispatchQueue.main.sync { [weak self] in
-      guard let that = self, that.textureId >= 0 else { return }
-      if publishSize {
-        that.textureUpdateCallback(that.textureId, size)
+    present(size)
+  }
+
+  // Keep at most one announcement pending. A stalled UI (e.g. live window
+  // resize) must not stall mpv or leave a backlog of stale notifications.
+  private func present(_ size: CGSize) {
+    let id = textureId
+    guard id >= 0 else { return }
+    presentationLock.lock()
+    let shouldSchedule = !presentationScheduled
+    presentationScheduled = true
+    pendingSize = size
+    presentationLock.unlock()
+    guard shouldSchedule else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.presentationLock.lock()
+      let latest = self.pendingSize
+      self.pendingSize = nil
+      self.presentationScheduled = false
+      self.presentationLock.unlock()
+      guard let latest = latest else { return }
+      if self.announcedSize != latest {
+        self.announcedSize = latest
+        self.textureUpdateCallback(id, latest)
       }
-      // Textures must be marked as available from the main thread
-      that.registry.textureFrameAvailable(that.textureId)
+      self.registry.textureFrameAvailable(id)
     }
   }
 
-    private var videoSize: CGSize {
-        // fixed size
-        if width != nil && height != nil {
-            let params = MPVHelpers.getVideoOutParams(handle)
-            guard params.dw > 0 && params.dh > 0 else { return .zero }
-            return CGSize(
-                width: Double(width!),
-                height: Double(height!)
-            )
-        }
-        
-        let params = MPVHelpers.getVideoOutParams(handle)
-        return CGSize(
-            width: Double(width ?? (params.rotate == 0 || params.rotate == 180
-                                    ? params.dw
-                                    : params.dh)),
-            height: Double(height ?? (params.rotate == 0 || params.rotate == 180
-                                      ? params.dh
-                                      : params.dw))
-        )
+  private var videoSize: CGSize {
+    let params = MPVHelpers.getVideoOutParams(handle)
+    guard params.dw > 0, params.dh > 0 else { return .zero }
+    let sideways = params.rotate % 180 != 0
+    return CGSize(
+      width: Double(width ?? (sideways ? params.dh : params.dw)),
+      height: Double(height ?? (sideways ? params.dw : params.dh))
+    )
   }
 }

@@ -4,42 +4,29 @@ import OpenGL.GL3
 
 public class TextureGLContext {
   private let context: CGLContextObj
-  private let renderBuffer: GLuint
   public let frameBuffer: GLuint
   public let texture: CVOpenGLTexture
   public let pixelBuffer: CVPixelBuffer
 
-  init(
+  init?(
     context: CGLContextObj,
     textureCache: CVOpenGLTextureCache,
     size: CGSize
   ) {
+    guard size.width > 0, size.height > 0, size.width <= 16384, size.height <= 16384,
+      CGLSetCurrentContext(context) == kCGLNoError else { return nil }
+    defer { CGLSetCurrentContext(nil) }
+    guard let pixelBuffer = OpenGLHelpers.createPixelBuffer(size),
+      let texture = OpenGLHelpers.createTexture(textureCache, pixelBuffer),
+      let frameBuffer = OpenGLHelpers.createFrameBuffer(texture: texture) else { return nil }
     self.context = context
-
-    self.pixelBuffer = OpenGLHelpers.createPixelBuffer(size)
-
-    self.texture = OpenGLHelpers.createTexture(
-      textureCache,
-      pixelBuffer
-    )
-
-    self.renderBuffer = OpenGLHelpers.createRenderBuffer(
-      context,
-      size
-    )
-
-    self.frameBuffer = OpenGLHelpers.createFrameBuffer(
-      context: context,
-      renderBuffer: renderBuffer,
-      texture: texture,
-      size: size
-    )
+    self.pixelBuffer = pixelBuffer
+    self.texture = texture
+    self.frameBuffer = frameBuffer
   }
 
   deinit {
-    OpenGLHelpers.deletePixeBuffer(context, pixelBuffer)
-    OpenGLHelpers.deleteTexture(context, texture)
-    OpenGLHelpers.deleteRenderBuffer(context, renderBuffer)
+    // CoreVideo owns the GL texture name. Delete only our framebuffer.
     OpenGLHelpers.deleteFrameBuffer(context, frameBuffer)
   }
 }

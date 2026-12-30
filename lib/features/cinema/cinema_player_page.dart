@@ -1,4 +1,5 @@
 import 'cinema_mac_playback.dart';
+import 'cinema_mac_controls.dart';
 import 'cinema_cloud_read_hints.dart';
 import 'mini/mini_client.dart';
 import 'cinema_player_inspector.dart';
@@ -1982,8 +1983,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       defaultTargetPlatform == TargetPlatform.macOS &&
       !NakuDevice.isTV &&
       widget.mobileControls != true;
-  bool get _usesMacCinemaLayout =>
-      _usesMacDesktopPlayer && MediaQuery.sizeOf(context).width >= 980;
+  // Keep the same surface mounted while resizing through desktop widths.
+  bool get _usesMacCinemaLayout => _usesMacDesktopPlayer;
   Timer? _volumeSaveTimer;
   final _volumePersistence = CinemaVolumePersistence();
   bool _pip = false, _pipChanging = false;
@@ -5626,158 +5627,189 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
-  Widget _macPlaybackOptions() {
+  Widget _macBar(_CinemaPlayback? playback) {
+    final enabled = !_loading || _recoveryTimer != null;
+    final skip = _preferences.buttonSkipSeconds;
+    final h = playback?.height ?? 0;
+    final w = playback?.width ?? 0;
+    return CinemaMacControls(
+      key: const ValueKey('cinema-mac-controls'),
+      volume: playback?.player.stream.volume,
+      initialVolume: _volume,
+      onVolume: playback == null ? null : _setVolume,
+      unmuted: _audibleVolume > 0 ? _audibleVolume : 100,
+      transport: _playPauseButton(),
+      options: KeyedSubtree(key: _macOptionsAnchor, child: _macPlaybackOptions()),
+      speed: _speedControl(),
+      fullscreen: _fullscreen,
+      onFullscreen: _toggleFullscreen,
+      onPip: _togglePip,
+      skip: skip,
+      onBack: playback == null ? null : () => _seekBy(-skip),
+      onForward: playback == null ? null : () => _seekBy(skip),
+      onPrevious: enabled && _adjacentEpisode(-1) != null ? () => _changeEpisode(-1) : null,
+      onNext: enabled && _hasNext ? () => _changeEpisode(1) : null,
+      onTracks: playback == null ? null : _showTracks,
+      tracksLabel: _usesNASPlayback ? '外挂字幕 / 播放器音轨' : '字幕与音轨',
+      onDanmaku: playback?.danmaku == null ? null : _showDanmaku,
+      onQuality: _showQuality,
+      resolution: w > 0 && h > 0 ? '$w × $h' : '',
+    );
+  }
+
+  Widget _macPlaybackOptions() => IconButton(
+    key: const ValueKey('cinema-mac-playback-options'),
+    tooltip: '播放选项',
+    icon: const Icon(Icons.tune_rounded),
+    onPressed: _openMacOptions,
+  );
+
+  Future<void> _openMacOptions() async {
     final playback = _playback;
-    return IconButton(
-      key: const ValueKey('cinema-mac-playback-options'),
-      tooltip: '播放选项',
-      icon: const Icon(Icons.tune_rounded),
-      onPressed: () async {
-        final action = await showCinemaPlayerPanel<VoidCallback>(
-          context: context,
-          title: '播放选项',
-          builder: (panel) {
-            Widget entry(String label, IconData icon, VoidCallback? action) =>
-                ListTile(
-                  leading: Icon(icon, size: 19),
-                  title: Text(label),
-                  enabled: action != null,
-                  trailing: const Icon(Icons.chevron_right, size: 17),
-                  onTap: action == null
+    final action = await showCinemaPlayerPanel<VoidCallback>(
+      context: context,
+      title: '播放选项',
+      builder: (panel) {
+        Widget entry(String label, IconData icon, VoidCallback? action) =>
+            ListTile(
+              leading: Icon(icon, size: 19),
+              title: Text(label),
+              enabled: action != null,
+              trailing: const Icon(Icons.chevron_right, size: 17),
+              onTap: action == null
+                  ? null
+                  : () => Navigator.pop(panel, action),
+            );
+        final controller = playback?.danmaku;
+        return ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
+          children: [
+            if (playback != null)
+              StreamBuilder<double>(
+                stream: playback.player.stream.rate,
+                initialData: _rate,
+                builder: (_, snapshot) {
+                  final rate = snapshot.data ?? _rate;
+                  final lower = defaultPlaySpeedList
+                      .where((r) => r < rate)
+                      .lastOrNull;
+                  final higher = defaultPlaySpeedList
+                      .where((r) => r > rate)
+                      .firstOrNull;
+                  VoidCallback? change(double? value) => value == null
                       ? null
-                      : () => Navigator.pop(panel, action),
-                );
-            final controller = playback?.danmaku;
-            return ListView(
-              shrinkWrap: true,
-              padding: const EdgeInsets.fromLTRB(8, 8, 8, 12),
-              children: [
-                if (playback != null)
-                  StreamBuilder<double>(
-                    stream: playback.player.stream.rate,
-                    initialData: _rate,
-                    builder: (_, snapshot) {
-                      final rate = snapshot.data ?? _rate;
-                      final lower = defaultPlaySpeedList
-                          .where((r) => r < rate)
-                          .lastOrNull;
-                      final higher = defaultPlaySpeedList
-                          .where((r) => r > rate)
-                          .firstOrNull;
-                      VoidCallback? change(double? value) => value == null
-                          ? null
-                          : () {
-                              if (identical(_playback, playback)) {
-                                unawaited(_setRate(value));
-                              }
-                            };
-                      return Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
+                      : () {
+                          if (identical(_playback, playback)) {
+                            unawaited(_setRate(value));
+                          }
+                        };
+                  return Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(left: 16),
+                        child: Text('播放速度'),
+                      ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          const Padding(
-                            padding: EdgeInsets.only(left: 16),
-                            child: Text('播放速度'),
+                          IconButton(
+                            tooltip: '减慢',
+                            onPressed: change(lower),
+                            icon: const Icon(Icons.remove),
                           ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              IconButton(
-                                tooltip: '减慢',
-                                onPressed: change(lower),
-                                icon: const Icon(Icons.remove),
-                              ),
-                              TextButton(
-                                onPressed: change(1),
-                                child: Text('$rate×'),
-                              ),
-                              IconButton(
-                                tooltip: '加快',
-                                onPressed: change(higher),
-                                icon: const Icon(Icons.add),
-                              ),
-                            ],
+                          TextButton(
+                            onPressed: change(1),
+                            child: Text('$rate×'),
+                          ),
+                          IconButton(
+                            tooltip: '加快',
+                            onPressed: change(higher),
+                            icon: const Icon(Icons.add),
                           ),
                         ],
-                      );
-                    },
-                  ),
-                if (controller != null)
-                  ListenableBuilder(
-                    listenable: controller,
-                    builder: (_, _) => SwitchListTile.adaptive(
-                      title: const Text('显示弹幕'),
-                      secondary: const Icon(Icons.comment_outlined, size: 19),
-                      value: controller.enabled,
-                      onChanged: controller.setEnabled,
-                    ),
-                  ),
-                entry(
-                  '字幕与音轨',
-                  Icons.subtitles_outlined,
-                  playback == null ? null : _showTracks,
-                ),
-                entry(
-                  '画质',
-                  Icons.high_quality_outlined,
-                  playback == null && !_usesNASPlayback ? null : _showQuality,
-                ),
-                entry(
-                  '弹幕设置',
-                  Icons.tune,
-                  playback == null ? null : _showDanmaku,
-                ),
-                const Divider(height: 12),
-                ExpansionTile(
-                  title: const Text('更多工具'),
-                  leading: const Icon(Icons.more_horiz),
-                  children: [
-                    entry(
-                      '场景书签',
-                      Icons.bookmarks_outlined,
-                      playback == null ? null : _showScenes,
-                    ),
-                    entry(
-                      '在线搜索字幕',
-                      Icons.search,
-                      playback == null ? null : _showOnlineSubtitles,
-                    ),
-                    entry(
-                      '超分辨率',
-                      Icons.auto_awesome_outlined,
-                      () => _showSuperResolutionOptions(
-                        trigger: _macOptionsAnchor,
                       ),
-                    ),
-                    entry(
-                      '保存截图',
-                      Icons.photo_camera_outlined,
-                      playback == null ? null : _screenshot,
-                    ),
-                    if (NakuDevice.canDownload && widget.offlinePaths == null)
-                      entry('下载选集', Icons.download_outlined, _downloadCurrent),
-                    entry(
-                      'NAS 用户配对',
-                      Icons.people_outline,
-                      () =>
-                          showCinemaSyncSheet(context, coordinator: _together),
-                    ),
-                    if (widget.offlinePaths == null && !_usesNASPlayback)
-                      entry('播放线路测速', Icons.network_check, () {
-                        _showSourcePicker();
-                        _probeRoutes();
-                      }),
-                    if (_canRetryDirect)
-                      entry('启用视频直连并重试', Icons.refresh, _retryDirect),
-                  ],
+                    ],
+                  );
+                },
+              ),
+            if (controller != null)
+              ListenableBuilder(
+                listenable: controller,
+                builder: (_, _) => SwitchListTile.adaptive(
+                  title: const Text('显示弹幕'),
+                  secondary: const Icon(Icons.comment_outlined, size: 19),
+                  value: controller.enabled,
+                  onChanged: controller.setEnabled,
                 ),
+              ),
+            entry(
+              '字幕与音轨',
+              Icons.subtitles_outlined,
+              playback == null ? null : _showTracks,
+            ),
+            entry(
+              '画质',
+              Icons.high_quality_outlined,
+              playback == null && !_usesNASPlayback ? null : _showQuality,
+            ),
+            entry(
+              '弹幕设置',
+              Icons.tune,
+              playback == null ? null : _showDanmaku,
+            ),
+            entry('画中画', Icons.picture_in_picture_alt_outlined, _togglePip),
+            const Divider(height: 12),
+            ExpansionTile(
+              title: const Text('更多工具'),
+              leading: const Icon(Icons.more_horiz),
+              children: [
+                entry(
+                  '场景书签',
+                  Icons.bookmarks_outlined,
+                  playback == null ? null : _showScenes,
+                ),
+                entry(
+                  '在线搜索字幕',
+                  Icons.search,
+                  playback == null ? null : _showOnlineSubtitles,
+                ),
+                entry(
+                  '超分辨率',
+                  Icons.auto_awesome_outlined,
+                  () => _showSuperResolutionOptions(
+                    trigger: _macOptionsAnchor,
+                  ),
+                ),
+                entry(
+                  '保存截图',
+                  Icons.photo_camera_outlined,
+                  playback == null ? null : _screenshot,
+                ),
+                if (NakuDevice.canDownload && widget.offlinePaths == null)
+                  entry('下载选集', Icons.download_outlined, _downloadCurrent),
+                entry(
+                  'NAS 用户配对',
+                  Icons.people_outline,
+                  () =>
+                      showCinemaSyncSheet(context, coordinator: _together),
+                ),
+                if (widget.offlinePaths == null && !_usesNASPlayback)
+                  entry('播放线路测速', Icons.network_check, () {
+                    _showSourcePicker();
+                    _probeRoutes();
+                  }),
+                if (_canRetryDirect)
+                  entry('启用视频直连并重试', Icons.refresh, _retryDirect),
               ],
-            );
-          },
+            ),
+          ],
         );
-        if (mounted && !_closing) action?.call();
       },
     );
+    if (mounted && !_closing && identical(_playback, playback)) action?.call();
   }
 
   String get _subtitleEpisodeName {
@@ -6663,7 +6695,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       paused: !state.playing && !state.buffering,
       economy: prefs.pauseEconomy,
       hidden: _windowControls.hidden || _backgroundPaused,
-      atRisk: playback.supplyForecast.atRisk,
+      atRisk: playback.supplyForecast.draining,
       preferredSeconds: prefs.forwardSeconds,
       supplyRatio: lease.supplyRatio,
       rate: state.rate,
@@ -6857,6 +6889,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       'video-ready(width=${playback.width},height=${playback.height})',
     );
     _loadTimer?.cancel();
+    if (Platform.isMacOS) {
+      unawaited(playback.sampleMpv().then((_) {
+        if (!_isCurrent(generation) || !identical(_playback, playback)) return;
+        playback.updateVideoLoad(playback.player.state.playing,
+            hidden: _windowControls.hidden || _backgroundPaused);
+      }));
+    }
     playback.watchdogTimer = Timer.periodic(
       Duration(seconds: original == null ? 3 : 2),
       (_) {
@@ -6950,7 +6989,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
         if (original != null) {
           var depletedWithBackup = false;
-          if (Platform.isMacOS && !_pinnedOriginalVersion &&
+          if (Platform.isMacOS &&
               playback.firstFrameRendered && !playback.completed) {
             final elapsed = playback.presentationClock.elapsed;
             final forecast = playback.supplyForecast;
@@ -6961,7 +7000,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             final localSeconds = (_originalLease?.reserveBytes ?? 0) ~/
                 math.max(1, ((_originalLease?.startup?.mediaMbps ?? 0)*125000).ceil());
             final drive = _quarkPlaybackOnly && _macCloud(original.edition);
-            if (forecast.atRisk && (!drive || MacPlaybackBudget.mayPrepare(
+            if (!_pinnedOriginalVersion && forecast.atRisk && (!drive || MacPlaybackBudget.mayPrepare(
                   pinned: _pinnedOriginalVersion,
                   metered: power.metered,
                   constrained: power.lowPowerMode || power.thermalPressure || playback.memoryLimited,
@@ -6983,7 +7022,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 });
               }
             }
-            depletedWithBackup = depleted && _originalRace?.hasSustainableBackup == true;
+            depletedWithBackup = !_pinnedOriginalVersion && depleted &&
+                _originalRace?.hasSustainableBackup == true;
           }
           if (_originalRace != null && playback.reserveLimit != null) {
             playback.originalProgress.sampleOriginal(
@@ -8523,6 +8563,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
 
   Future<void> _warmNext(_CinemaPlayback playback, int generation) async {
     if (_original != null) return;
+    if (Platform.isMacOS &&
+        (playback.warmMisses >= 4 ||
+            playback.presentationClock.elapsed < playback.nextWarmRetry)) {
+      return;
+    }
     if (_source.id == cinemaNASSource.id) return;
     if (playback.pauseCache?.conserving == true) return;
     if (NakuDevice.isTV && !_tvBackgroundAllowed(playback)) return;
@@ -8557,8 +8602,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     playback.nextWarmup = token;
     playback.warmedNext = true;
     _ownOptionalProbe(token);
+    var warmed = false;
     try {
-      await _cache.warmNext(
+      warmed = await _cache.tryWarmNext(
         episode.url,
         _source.headers,
         cancel: token,
@@ -8576,7 +8622,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       // It only owns this playback's token, never another episode's warmup.
       if (identical(playback.nextWarmup, token)) {
         playback.nextWarmup = null;
-        if (token.isCancelled) playback.warmedNext = false;
+        if (token.isCancelled || Platform.isMacOS && !warmed) {
+          playback.warmedNext = false;
+          playback.nextWarmRetry = playback.presentationClock.elapsed +
+              Duration(seconds: 8 << math.min(playback.warmMisses++, 3));
+        }
       }
     }
   }
@@ -9112,6 +9162,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     'speed3': () => _setRate(3),
     'speedup': () => _changeSpeed(1),
     'speeddown': () => _changeSpeed(-1),
+    'mac-options': _openMacOptions,
+    'mac-source': () async {
+      if (_canChooseSource) await _showSourcePicker();
+    },
+    'mac-tracks': _showTracks,
+    'mac-comments': () async {
+      final comments = _playback?.danmaku;
+      if (comments != null) await comments.setEnabled(!comments.enabled);
+    },
     'episodes': _showEpisodes,
     'pip': _togglePip,
     'together': () => showCinemaSyncSheet(context, coordinator: _together),
@@ -9505,6 +9564,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     'forward': ['Media Fast Forward'],
                     'rewind': ['Media Rewind'],
                   }
+                : _usesMacDesktopPlayer
+                ? macCinemaBindings(_preferences.shortcuts)
                 : _preferences.shortcuts,
             actions: _keyboardActions,
             longPressActions: {
@@ -9663,7 +9724,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ColoredBox(
                 color: const Color(0xFF09090B),
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(48, 28, 48, 48),
+                  padding: box.maxWidth < 760
+                      ? const EdgeInsets.fromLTRB(16, 18, 16, 32)
+                      : const EdgeInsets.fromLTRB(48, 28, 48, 48),
                   child: _mainColumn(includeVideo: false),
                 ),
               ),
@@ -9704,7 +9767,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               ),
           ],
         ),
-        if (includeVideo) _playbackTools(),
+        if (includeVideo || MediaQuery.sizeOf(context).width < 980) _playbackTools(),
       ] else if (includeVideo && Platform.isAndroid && !NakuDevice.isTV)
         Wrap(
           spacing: 8,
@@ -10334,6 +10397,26 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                         ),
                 ),
                 if (macDesktop) ...[
+                  if (wide && _usesNASPlayback && _nasOptions != null)
+                    SizedBox(
+                      width: 376, height: 44,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: CinemaNASInlinePlaybackControls(
+                          key: ValueKey('nas-bottom:$_nasReference'),
+                          onPlayerTracks: _showTracks,
+                          options: _nasOptions!,
+                          resolution: _nasResolution ?? _nasOptions!.defaultProfile,
+                          audio: _nasAudio,
+                          subtitle: _nasSubtitle,
+                          enabled: !_closing,
+                          bitrate: playback?.nasSession?.bitrate ?? 0,
+                          onApply: (choice) => unawaited(
+                            _applyNASPlaybackChoice(choice),
+                          ),
+                        ),
+                      ),
+                    ),
                   if (_canChooseEpisode)
                     IconButton(
                       tooltip: '选集',
@@ -10438,31 +10521,35 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                               children: [
                                 Text(
                                   _time(snapshot.data ?? Duration.zero),
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: Color(0xFFBBBBBB),
+                                  style: TextStyle(
+                                    fontSize: macDesktop ? 12 : 11,
+                                    color: const Color(0xFFBBBBBB),
                                   ),
                                 ),
-                                const Spacer(),
+                                if (!macDesktop) const Spacer(),
                                 CinemaBufferStatus(
                                   monitor: playback.bufferMonitor,
+                                  compact: macDesktop,
                                   capacity: _preferences.bufferSize,
                                   rate: _rate,
                                   routeLabel: () =>
                                       playback.cacheSession?.networkRoute ?? '',
                                 ),
-                                const Spacer(),
+                                if (!macDesktop) const Spacer(),
                                 Text(
                                   _time(playback.duration),
-                                  style: const TextStyle(
-                                    fontSize: 11,
-                                    color: Color(0xFFBBBBBB),
+                                  style: TextStyle(
+                                    fontSize: macDesktop ? 12 : 11,
+                                    color: const Color(0xFFBBBBBB),
                                   ),
                                 ),
                               ],
                             ),
                           ),
                         ),
+                      if (macDesktop)
+                        _macBar(playback)
+                      else
                       SizedBox(
                         height: 44,
                         child: Padding(
@@ -10572,53 +10659,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                   ),
                                 ),
                               ),
-                              if (Platform.isMacOS && !_pip)
-                                StreamBuilder<double>(
-                                  stream: playback?.player.stream.volume,
-                                  initialData: _volume,
-                                  builder: (_, snapshot) {
-                                    final volume = (snapshot.data ?? _volume)
-                                        .clamp(0.0, 100.0);
-                                    return Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        IconButton(
-                                          tooltip: volume > 0 ? '静音' : '取消静音',
-                                          onPressed: playback == null
-                                              ? null
-                                              : () => _setVolume(
-                                                  volume > 0
-                                                      ? 0
-                                                      : (_audibleVolume > 0
-                                                            ? _audibleVolume
-                                                            : 100),
-                                                ),
-                                          icon: Icon(
-                                            volume > 0
-                                                ? Icons.volume_up_rounded
-                                                : Icons.volume_off_rounded,
-                                          ),
-                                        ),
-                                        SizedBox(
-                                          width: (constraints.maxWidth * .14)
-                                              .clamp(48.0, 104.0),
-                                          child: Slider(
-                                            key: const ValueKey(
-                                              'cinema-fixed-volume',
-                                            ),
-                                            value: volume,
-                                            max: 100,
-                                            semanticFormatterCallback: (v) =>
-                                                '音量 ${v.round()}%',
-                                            onChanged: playback == null
-                                                ? null
-                                                : _setVolume,
-                                          ),
-                                        ),
-                                      ],
-                                    );
-                                  },
-                                ),
                               Expanded(
                                 child: Align(
                                   alignment: Alignment.centerRight,
@@ -11833,16 +11873,29 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       message: title,
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final compact =
-              constraints.maxWidth <
-              MediaQuery.textScalerOf(context).scale(14) * 19;
+          final scale = MediaQuery.textScalerOf(context);
+          var compact = constraints.maxWidth < scale.scale(14) * 19 ||
+              _usesMacDesktopPlayer && MediaQuery.sizeOf(context).width < 520;
           final episode = _playingEpisodeName;
+          const heading = TextStyle(fontSize: 14, color: Colors.white);
+          if (!compact && _usesMacDesktopPlayer && _showPlaying &&
+              episode.isNotEmpty && constraints.maxWidth < scale.scale(14) * title.length) {
+            final measure = TextPainter(
+              text: TextSpan(text: title, style: DefaultTextStyle.of(context).style.merge(heading)),
+              textDirection: Directionality.of(context),
+              textScaler: scale,
+              maxLines: 1,
+              ellipsis: '…',
+            )..layout(maxWidth: constraints.maxWidth);
+            compact = measure.didExceedMaxLines;
+            measure.dispose();
+          }
           return Text(
             compact && _showPlaying && episode.isNotEmpty ? episode : title,
             key: ValueKey(_usesMacDesktopPlayer ? 'mac-now-playing' : 'mobile-now-playing'),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 14, color: Colors.white),
+            style: heading,
           );
         },
       ),
@@ -12679,33 +12732,40 @@ class _CinemaPlayback {
   double? sourceFps;
   int counterEpoch = 0;
   Future<void> sampleMpv() async {
-    if (_readingDrops || player is CinemaTVNativePlayer) return;
+    if (_readingDrops || player is CinemaTVNativePlayer || _disposal != null) return;
     final epoch = counterEpoch;
     _readingDrops = true;
     try {
       final engine = player.platform;
       if (engine is! NativePlayer) return;
-      if (Platform.isMacOS && firstFrameRendered && _software == null && width > 0) {
+      final now = presentationClock.elapsed;
+      final size = (width, height);
+      final inspect = Platform.isMacOS && firstFrameRendered &&
+          profile.due(now, width, height);
+      Future<String?> read(String property) async {
         try {
-          final decoder = await engine.getProperty('hwdec-current')
-              .timeout(const Duration(milliseconds: 300));
-          if (epoch != counterEpoch || _disposal != null) return;
-          _software = decoder.isEmpty || decoder == 'no';
+          return await engine.getProperty(property)
+              .timeout(const Duration(milliseconds: 500));
         } catch (_) {
-          _software = false;
+          return null;
         }
       }
       final counters = await Future.wait([
-        engine.getProperty('frame-drop-count'),
-        engine.getProperty('decoder-frame-drop-count'),
-        if (sourceFps == null) engine.getProperty('container-fps'),
-      ]).timeout(const Duration(milliseconds: 700));
-      if (epoch != counterEpoch) return;
-      if (counters.length > 2) sourceFps = double.tryParse(counters[2]);
-      mpvDropped =
-          (int.tryParse(counters[0]) ?? 0) + (int.tryParse(counters[1]) ?? 0);
-    } catch (_) {
-      mpvDropped = null;
+        read('frame-drop-count'),
+        read('decoder-frame-drop-count'),
+        if (inspect) ...[read('hwdec-current'), read('video-params/gamma')],
+        if (sourceFps == null || inspect) read('container-fps'),
+      ]);
+      if (epoch != counterEpoch || _disposal != null || size != (width,height)) return;
+      if (inspect) profile.accept(now, counters[2], counters[3]);
+      if (counters.length > (inspect ? 4 : 2)) {
+        final fps = double.tryParse(counters.last ?? '');
+        if(fps != null && fps.isFinite && fps > 0) sourceFps = fps;
+      }
+      final displayed = int.tryParse(counters[0] ?? '');
+      final decoded = int.tryParse(counters[1] ?? '');
+      mpvDropped = displayed == null && decoded == null
+          ? null : (displayed ?? 0) + (decoded ?? 0);
     } finally {
       _readingDrops = false;
     }
@@ -12736,10 +12796,10 @@ class _CinemaPlayback {
       presentationClock.elapsed - memoryAlert! < const Duration(seconds: 45);
   final videoLoad = MacVideoLoad();
   PlaybackQualityPreferences? quality;
-  bool? _software;
+  final profile = MacDecoderProfile();
   bool _settingQuality = false;
   bool? _appliedMotion, _appliedScaling;
-  bool _colorRead = false;
+  Duration _qualityRetry = Duration.zero;
   void updateVideoLoad(bool advancing, {required bool hidden}) {
     final preferences = quality;
     if (preferences == null || _settingQuality || !firstFrameRendered ||
@@ -12758,7 +12818,7 @@ class _CinemaPlayback {
           hidden,
       overloaded: pressure.reduceOverlay,
       stable: pressure.stable,
-      softwareUhd: _software == true && (width >= 3840 || height >= 2160),
+      softwareUhd: profile.software == true && (width >= 3840 || height >= 2160),
     );
     final motion = MacPlaybackBudget.motion(
       requested: preferences.smoothMotion,
@@ -12773,7 +12833,9 @@ class _CinemaPlayback {
       smoothMotion: _appliedMotion ?? preferences.smoothMotion,
       fineScaling: _appliedScaling ?? preferences.fineScaling,
     );
-    if (_colorRead &&
+    if (presentationClock.elapsed < _qualityRetry) return;
+    final output = profile.pendingOutput;
+    if (output.isEmpty &&
         previous.smoothMotion == motion &&
         previous.fineScaling == scaling) {
       return;
@@ -12792,25 +12854,27 @@ class _CinemaPlayback {
           for (final e in next.entries)
             if (before[e.key] != e.value) e.key: e.value,
         };
-        if (!_colorRead && width > 0 && height > 0) {
-          _colorRead = true;
-          try {
-            final transfer = await native
-                .getProperty('video-params/gamma')
-                .timeout(const Duration(milliseconds: 400));
-            changes.addAll(MacPlaybackBudget.outputFor(transfer));
-          } catch (_) {
-            // Unknown transfer functions keep the default output path.
-          }
-        }
+        changes.addAll(output);
+        var failed = false;
+        var colorFailed = false;
         for (final entry in changes.entries) {
           if (_disposal != null) return;
           try {
-            await native.setProperty(entry.key, entry.value);
+            await native.setProperty(entry.key, entry.value)
+                .timeout(const Duration(milliseconds: 500));
           } catch (_) {
-            // A missing optional filter cannot cause a source failover.
+            if (output.containsKey(entry.key)) {
+              colorFailed = true;
+            } else {
+              failed = true;
+            }
           }
         }
+        if (!colorFailed) profile.applied(output);
+        if (colorFailed || failed) {
+          _qualityRetry = presentationClock.elapsed + const Duration(seconds: 8);
+        }
+        if (failed) return;
         _appliedMotion = motion;
         _appliedScaling = scaling;
       } finally {
@@ -12836,7 +12900,7 @@ class _CinemaPlayback {
                   !power.thermalPressure &&
                   !pressure.holdPrefetch &&
                   !player.state.buffering &&
-                  !supplyForecast.atRisk &&
+                  !supplyForecast.draining &&
                   player.state.buffer - position > const Duration(seconds: 14);
             },
     ),
@@ -12895,6 +12959,8 @@ class _CinemaPlayback {
     minimumReserve: const Duration(seconds: 20),
   );
   bool warmedNext = false;
+  Duration nextWarmRetry = Duration.zero;
+  int warmMisses = 0;
   CancelToken? nextWarmup;
   CancelToken? standbyProbe;
   Duration nextStandbyCheck = Duration.zero;

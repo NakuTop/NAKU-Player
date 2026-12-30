@@ -542,6 +542,18 @@ class CinemaCloudPrefetch {
       _running++;
       unawaited(_load(block));
     }
+    // The decoder can hold a full horizon for minutes while paused. This
+    // is backpressure, not a slow network. Sample only time with a live
+    // transfer, leaving the separate repair cooldown on wall-clock time.
+    if (_guarded) {
+      if (_running == 0) {
+        _period.stop();
+        _startup.stop();
+      } else {
+        _period.start();
+        _startup.start();
+      }
+    }
   }
 
   // One isolated straggler can hold back megabytes already delivered by
@@ -604,6 +616,9 @@ class CinemaCloudPrefetch {
         tail,
         block.used - initial,
       );
+      // Account for the missing suffix exactly once. Overlapping bytes
+      // already arrived on the primary, even when that stream lost the race.
+      _received += length - (block.used - initial);
       block.used = block.data.length;
       block.done = true;
       block.signal();
@@ -629,6 +644,10 @@ class CinemaCloudPrefetch {
         block.data.setRange(block.used, block.used + part.length, part);
         block.used += part.length;
         _received += part.length;
+        // Progress cancels a pending gap, not a repair already in flight.
+        // Otherwise the next unrelated completion can start a duplicate
+        // transfer just as the original lane resumes.
+        if (_guarded) block.checked = false;
         block.signal();
         if (adaptiveLead && mediaRead && _pacedWindow == 0) {
           if (firstMs == -1) {
@@ -701,8 +720,13 @@ class CinemaCloudPrefetch {
               (!block.checked || adaptiveLead) &&
               mediaRead &&
               playing()) {
+            // A single late slice here holds back the demuxer after a
+            // start or seek. Require two completed neighbours, a spare lane
+            // and the strong entity validator as for any other gap.
+            const startupGap = Duration(milliseconds: 300);
+            final leading = _guarded && _delivered - _from < 128 << 10;
             await block.more().timeout(
-              gapTimeout,
+              leading && startupGap < gapTimeout ? startupGap : gapTimeout,
               onTimeout: () {
                 _fastPeriods = 0;
                 block.checked = true;

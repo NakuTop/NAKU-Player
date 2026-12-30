@@ -487,7 +487,7 @@ class _Cache extends CinemaMediaCache {
   final warmups = <_Warmup>[];
 
   @override
-  Future<void> warmNext(
+  Future<bool> tryWarmNext(
     String url,
     Map<String, String> headers, {
     CancelToken? cancel,
@@ -498,7 +498,7 @@ class _Cache extends CinemaMediaCache {
   }) {
     final request = _Warmup(url, cancel!);
     warmups.add(request);
-    return request.finished.future;
+    return request.finished.future.then((_) => true);
   }
 
   void finish() {
@@ -4303,6 +4303,8 @@ void main() {
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       await mount(tester, {'defaultVolume': 80.0}, renderToolbar: true,
           viewport: Size(width, 800));
+      await snapshotRecommendation(tester, 'mac-transport-$width',
+          target: find.byType(CinemaPlayerPage));
       final volume = find.byKey(const ValueKey('cinema-fixed-volume'));
       expect(volume.hitTestable(), findsOneWidget);
       final previous = backends.last.state.volume;

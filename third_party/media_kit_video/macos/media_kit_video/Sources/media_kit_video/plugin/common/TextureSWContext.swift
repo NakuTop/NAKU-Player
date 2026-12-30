@@ -5,36 +5,18 @@ import Foundation
 public class TextureSWContext {
   public let pixelBuffer: CVPixelBuffer
 
-  init(size: CGSize) {
-    self.pixelBuffer = TextureSWContext.createPixelBuffer(size)
-  }
-
-  deinit {
-    TextureSWContext.disposePixelBuffer(pixelBuffer)
-  }
-
-  private static func createPixelBuffer(_ size: CGSize) -> CVPixelBuffer {
-    let attrs =
-      [
-        kCVPixelBufferMetalCompatibilityKey: true
-      ] as CFDictionary
-
-    var pixelBuffer: CVPixelBuffer?
-    let cvret = CVPixelBufferCreate(
-      kCFAllocatorDefault,
-      Int(size.width),
-      Int(size.height),
-      kCVPixelFormatType_32BGRA,
-      attrs,
-      &pixelBuffer
-    )
-    assert(cvret == kCVReturnSuccess, "CVPixelBufferCreate")
-
-    return pixelBuffer!
-  }
-
-  private static func disposePixelBuffer(_ pixelBuffer: CVPixelBuffer) {
-    // 'CVPixelBufferRelease' is unavailable: Core Foundation objects are
-    // automatically memory managed
+  init?(size: CGSize) {
+    guard size.width > 0, size.height > 0, size.width <= 16384, size.height <= 16384 else { return nil }
+    let attrs: [CFString: Any] = [
+      kCVPixelBufferMetalCompatibilityKey: true,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+      kCVPixelBufferBytesPerRowAlignmentKey: 64,
+    ]
+    var buffer: CVPixelBuffer?
+    guard CVPixelBufferCreate(
+      kCFAllocatorDefault, Int(size.width), Int(size.height),
+      kCVPixelFormatType_32BGRA, attrs as CFDictionary, &buffer
+    ) == kCVReturnSuccess, let buffer = buffer else { return nil }
+    self.pixelBuffer = buffer
   }
 }

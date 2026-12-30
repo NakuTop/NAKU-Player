@@ -326,7 +326,11 @@ class CinemaSupplyForecast {
   final _samples = ListQueue<({Duration t, Duration pos, Duration ahead})>();
   Duration? _emptySince;
   double? secondsToEmpty;
-  bool get atRisk => secondsToEmpty != null && secondsToEmpty! <= 10;
+  // A longer lead is for throttling auxiliary traffic only. Cutting over
+  // still requires an actual sustained stall with a prepared same-item backup.
+  bool get draining => secondsToEmpty != null && secondsToEmpty! <= 20;
+  bool get atRisk => draining && secondsToEmpty! <= 10 &&
+      _samples.isNotEmpty && _samples.last.ahead < const Duration(seconds: 9);
   void reset() {
     _samples.clear();
     _emptySince = null;
@@ -368,7 +372,7 @@ class CinemaSupplyForecast {
     final gained = (position + ahead - base.pos - base.ahead).inMilliseconds;
     secondsToEmpty = null;
     if (ms >= 4500 &&
-        ahead < const Duration(seconds: 9) &&
+        ahead < const Duration(seconds: 20) &&
         base.ahead - ahead > const Duration(milliseconds: 1600)) {
       final drain = rate - (gained / ms).clamp(0, rate);
       if (drain > 0.25) secondsToEmpty = ahead.inMilliseconds / (1000 * drain);

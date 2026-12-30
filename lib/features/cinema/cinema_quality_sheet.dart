@@ -123,7 +123,13 @@ class _CinemaQualitySheetState extends State<CinemaQualitySheet> {
                           '暂无数据',
                     ),
                     ('编码', _snapshot?.properties['video-codec'] ?? '暂无数据'),
-                    ('硬件解码', _snapshot?.properties['hwdec-current'] ?? '暂无数据'),
+                    ('解码方式', switch(_snapshot?.properties['hwdec-current']) {
+                      null || '' => '正在检测',
+                      'no' => '软件解码',
+                      'videotoolbox' => 'VideoToolbox 硬解',
+                      'videotoolbox-copy' => 'VideoToolbox 硬解 · 回读',
+                      final name => name,
+                    }),
                     (
                       '传递函数',
                       _snapshot?.properties['video-params/gamma'] ?? '暂无数据',
@@ -134,6 +140,11 @@ class _CinemaQualitySheetState extends State<CinemaQualitySheet> {
                             'demuxer-cache-duration',
                             suffix: ' 秒',
                           ) ??
+                          '暂无数据',
+                    ),
+                    (
+                      '解码丢帧',
+                      _snapshot?.number('decoder-frame-drop-count', digits: 0) ??
                           '暂无数据',
                     ),
                     (

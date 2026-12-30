@@ -1,3 +1,5 @@
+import Darwin
+
 #if SWIFT_PACKAGE
   import Mpv
 #endif
@@ -30,23 +32,17 @@ public class MPVVideoOutParams {
     var dh: Int64 = 0
     var rotate: Int64 = 0
 
-    var kptr = map.keys!
-    var vptr = map.values!
-    for _ in 0 ..< map.num {
-      let key = String(cString: kptr.pointee!)
-      let value: mpv_node = vptr.pointee
-
-      kptr = kptr.successor()
-      vptr = vptr.successor()
-
-      if value.format == MPV_FORMAT_INT64 {
-        if key == "dw" {
-          dw = value.u.int64
-        } else if key == "dh" {
-          dh = value.u.int64
-        } else if key == "rotate" {
-          rotate = value.u.int64
-        }
+    // Avoid bridging the entire property map to Swift strings every frame.
+    guard map.num > 0, let keys = map.keys, let values = map.values else { return .empty }
+    for i in 0..<Int(map.num) {
+      let value = values[i]
+      guard value.format == MPV_FORMAT_INT64, let key = keys[i] else { continue }
+      if strcmp(key, "dw") == 0 {
+        dw = value.u.int64
+      } else if strcmp(key, "dh") == 0 {
+        dh = value.u.int64
+      } else if strcmp(key, "rotate") == 0 {
+        rotate = value.u.int64
       }
     }
 

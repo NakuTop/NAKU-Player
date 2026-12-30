@@ -32,9 +32,7 @@ public class TextureSW: NSObject, FlutterTexture, ResizableTextureProtocol {
 
     super.init()
 
-    DispatchQueue.main.async {
-      self.initMPV()
-    }
+    initMPV()
   }
 
   deinit {
@@ -47,36 +45,28 @@ public class TextureSW: NSObject, FlutterTexture, ResizableTextureProtocol {
   }
 
   public func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
-    let textureContext = textureContexts.current
-    if textureContext == nil {
-      return nil
-    }
-
-    return Unmanaged.passRetained(textureContext!.pixelBuffer)
+    textureContexts.readCurrent { Unmanaged.passRetained($0.pixelBuffer) }
   }
 
   private func initMPV() {
-    let api = UnsafeMutableRawPointer(
-      mutating: (MPV_RENDER_API_TYPE_SW as NSString).utf8String
-    )
-    var params: [mpv_render_param] = [
-      mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: api),
-      mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-    ]
-
-    MPVHelpers.checkError(
-      media_kit_mpv_render_context_create(&renderContext, handle, &params)
-    )
-
+    let status = MPV_RENDER_API_TYPE_SW.withCString { api in
+      var params = [
+        mpv_render_param(type: MPV_RENDER_PARAM_API_TYPE, data: UnsafeMutableRawPointer(mutating: api)),
+        mpv_render_param(),
+      ]
+      return media_kit_mpv_render_context_create(&renderContext, handle, &params)
+    }
+    guard status >= 0, renderContext != nil else {
+      NSLog("TextureSW: renderer creation failed (%d)", status)
+      return
+    }
     media_kit_mpv_render_context_set_update_callback(
       renderContext,
-      { (ctx) in
-        let that = unsafeBitCast(ctx, to: TextureSW.self)
-        DispatchQueue.main.async {
-          that.updateCallback()
-        }
+      { ctx in
+        guard let ctx = ctx else { return }
+        Unmanaged<TextureSW>.fromOpaque(ctx).takeUnretainedValue().updateCallback()
       },
-      UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+      Unmanaged.passUnretained(self).toOpaque()
     )
   }
 
@@ -99,14 +89,12 @@ public class TextureSW: NSObject, FlutterTexture, ResizableTextureProtocol {
   private func createPixelBuffer(_ size: CGSize) {
     disposePixelBuffer()
 
-    textureContexts.reinit(
-      objects: [
-        TextureSWContext(size: size),
-        TextureSWContext(size: size),
-        TextureSWContext(size: size),
-      ],
-      skipCheckArgs: true
-    )
+    let surfaces = (0..<3).compactMap { _ in TextureSWContext(size: size) }
+    guard surfaces.count == 3 else {
+      NSLog("TextureSW: pixel buffer allocation failed")
+      return
+    }
+    textureContexts.reinit(objects: surfaces)
   }
 
   private func disposePixelBuffer() {
@@ -114,48 +102,39 @@ public class TextureSW: NSObject, FlutterTexture, ResizableTextureProtocol {
   }
 
   public func render(_ size: CGSize) {
-    guard renderContext != nil else { return }
-    let textureContext = textureContexts.nextAvailable()
-    if textureContext == nil {
+    guard let renderContext = renderContext, let surface = textureContexts.nextAvailable()
+    else { return }
+    let pixelBuffer = surface.pixelBuffer
+    guard CVPixelBufferLockBaseAddress(pixelBuffer, []) == kCVReturnSuccess else {
+      textureContexts.recycle(surface)
       return
     }
-
-    CVPixelBufferLockBaseAddress(
-      textureContext!.pixelBuffer,
-      CVPixelBufferLockFlags(rawValue: 0)
-    )
-    defer {
-      CVPixelBufferUnlockBaseAddress(
-        textureContext!.pixelBuffer,
-        CVPixelBufferLockFlags(rawValue: 0)
-      )
+    let status = writeFrame(renderContext, pixelBuffer)
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+    if status >= 0 {
+      textureContexts.pushAsReady(surface)
+    } else {
+      textureContexts.recycle(surface)
     }
+  }
 
-    var ssize: [Int32] = [Int32(size.width), Int32(size.height)]
-    let format: String = "bgr0"
-    var pitch: Int = CVPixelBufferGetBytesPerRow(textureContext!.pixelBuffer)
-    let buffer = CVPixelBufferGetBaseAddress(textureContext!.pixelBuffer)
-
-    // pointers
-    let ssizePtr = ssize.withUnsafeMutableBytes {
-      $0.baseAddress?.assumingMemoryBound(to: Int32.self)
+  private func writeFrame(_ renderContext: OpaquePointer, _ pixelBuffer: CVPixelBuffer) -> CInt {
+    guard let buffer = CVPixelBufferGetBaseAddress(pixelBuffer) else { return -1 }
+    var dimensions = [Int32(CVPixelBufferGetWidth(pixelBuffer)), Int32(CVPixelBufferGetHeight(pixelBuffer))]
+    var pitch = CVPixelBufferGetBytesPerRow(pixelBuffer)
+    return dimensions.withUnsafeMutableBytes { data in
+      "bgr0".withCString { format in
+        withUnsafeMutablePointer(to: &pitch) { pitchPtr in
+          var params = [
+            mpv_render_param(type: MPV_RENDER_PARAM_SW_SIZE, data: data.baseAddress),
+            mpv_render_param(type: MPV_RENDER_PARAM_SW_FORMAT, data: UnsafeMutableRawPointer(mutating: format)),
+            mpv_render_param(type: MPV_RENDER_PARAM_SW_STRIDE, data: pitchPtr),
+            mpv_render_param(type: MPV_RENDER_PARAM_SW_POINTER, data: buffer),
+            mpv_render_param(),
+          ]
+          return media_kit_mpv_render_context_render(renderContext, &params)
+        }
+      }
     }
-    let formatPtr = UnsafeMutablePointer(
-      mutating: (format as NSString).utf8String
-    )
-    let pitchPtr = withUnsafeMutablePointer(to: &pitch) { $0 }
-    let bufferPtr = buffer!.assumingMemoryBound(to: UInt8.self)
-
-    var params: [mpv_render_param] = [
-      mpv_render_param(type: MPV_RENDER_PARAM_SW_SIZE, data: ssizePtr),
-      mpv_render_param(type: MPV_RENDER_PARAM_SW_FORMAT, data: formatPtr),
-      mpv_render_param(type: MPV_RENDER_PARAM_SW_STRIDE, data: pitchPtr),
-      mpv_render_param(type: MPV_RENDER_PARAM_SW_POINTER, data: bufferPtr),
-      mpv_render_param(type: MPV_RENDER_PARAM_INVALID, data: nil),
-    ]
-
-    media_kit_mpv_render_context_render(renderContext, &params)
-
-    textureContexts.pushAsReady(textureContext!)
   }
 }

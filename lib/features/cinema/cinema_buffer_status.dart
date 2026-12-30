@@ -124,26 +124,45 @@ class CinemaBufferStatus extends StatelessWidget {
     required this.capacity,
     required this.rate,
     this.routeLabel,
+    this.compact = false,
   });
   final CinemaBufferMonitor monitor;
   final int capacity;
   final double rate;
   final String Function()? routeLabel;
+  final bool compact;
   @override
   Widget build(
     BuildContext context,
   ) => ValueListenableBuilder<CinemaBufferSnapshot>(
     valueListenable: monitor,
     builder: (context, snapshot, _) => Flexible(
+      fit: compact ? FlexFit.tight : FlexFit.loose,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12),
-        child: Text(
-          '${routeLabel?.call().isNotEmpty == true ? '自动${routeLabel!()} · ' : ''}${snapshot.label(capacity, rate)}',
-          key: const ValueKey('cinema-buffer-status'),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 10, color: Color(0xffb3b0b5)),
-        ),
+        child: compact
+            ? Tooltip(
+                message:
+                    '${routeLabel?.call().isNotEmpty == true ? '${routeLabel!()} · ' : ''}${snapshot.label(capacity, rate)}',
+                child: Text(
+                  '可播 ${(snapshot.mediaSeconds / (rate > 0 ? rate : 1)).round()} 秒',
+                  textAlign: TextAlign.center,
+                  key: const ValueKey('cinema-buffer-status'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Color(0xffc4c4c8),
+                  ),
+                ),
+              )
+            : Text(
+                '${routeLabel?.call().isNotEmpty == true ? '自动${routeLabel!()} · ' : ''}${snapshot.label(capacity, rate)}',
+                key: const ValueKey('cinema-buffer-status'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 10, color: Color(0xffb3b0b5)),
+              ),
       ),
     ),
   );

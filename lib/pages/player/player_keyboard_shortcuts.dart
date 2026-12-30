@@ -164,7 +164,10 @@ class _PlayerKeyboardShortcutsState extends State<PlayerKeyboardShortcuts>
   }
 
   bool _shouldHandleShortcut(LogicalKeyboardKey key) {
-    if (widget.isBlocked?.call() ?? false) {
+    // Leave menu and window commands to the OS, including during a hold.
+    final keys = HardwareKeyboard.instance;
+    if (keys.isMetaPressed || keys.isControlPressed || keys.isAltPressed ||
+        (widget.isBlocked?.call() ?? false)) {
       return false;
     }
 

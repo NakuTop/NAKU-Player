@@ -25,7 +25,7 @@ class CinemaRollingReserve {
   RandomAccessFile? _file;
   bool _disabled = false, _closed = false;
   Future<void> _tail = Future.value();
-  Future<void>? _closing;
+  Future<void>? _closing, _checking;
   int get count => _owners.length;
   // Reserve at most one eighth (up to 60 MiB) for a short reverse seek.
   // The currently consumed window is never recalled to make room.
@@ -61,21 +61,38 @@ class CinemaRollingReserve {
     }
   }
 
+  // The platform free-space query can take a second. Never hold the
+  // shared file cursor while it runs: seeks into existing slots are valid
+  // even when the next speculative allocation has to be denied.
+  Future<void> _checkSpace() async {
+    try {
+      final free = await _freeBytes().timeout(const Duration(seconds: 1));
+      if (!_closed && free >= _freeFloor + (64 << 20)) {
+        _untilCheck = 64 << 20;
+      } else {
+        _disabled = true;
+      }
+    } on Exception {
+      _disabled = true;
+    }
+  }
+
   Future<int?> store(Object owner, Uint8List bytes) async {
     if (full || bytes.length != _blockSize) return null;
+    if (_available.isEmpty && _untilCheck < _blockSize) {
+      await (_checking ??= _checkSpace().whenComplete(() => _checking = null));
+      if (full) return null;
+    }
     return _run<int?>(() async {
       if (full) return null;
       try {
         if (_available.isEmpty) {
-          if (_untilCheck < _blockSize) {
-            final free = await _freeBytes().timeout(const Duration(seconds: 1));
-            if (_closed || free < _freeFloor + (64 << 20)) {
-              _disabled = true;
-              return null;
-            }
-            _untilCheck = 64 << 20;
+          // A concurrently queued spill may have used the last checked
+          // bytes. Decline this speculative write until the next check.
+          if (_untilCheck < _blockSize ||
+              _reserved + _blockSize > _totalLimit) {
+            return null;
           }
-          if (full || _reserved + _blockSize > _totalLimit) return null;
           _reserved += _blockSize;
           _untilCheck -= _blockSize;
           _available.add(_allocated++);
@@ -97,14 +114,25 @@ class CinemaRollingReserve {
     });
   }
 
-  Future<Uint8List> load(int slot, Object owner) => _run(() async {
+  Future<Uint8List> load(
+    int slot,
+    Object owner, {
+    int offset = 0,
+    int? length,
+  }) => _run(() async {
     if (_closed || !identical(_owners[slot], owner)) {
       throw const HttpException('预读区间已切换');
     }
+    final count = length ?? _blockSize - offset;
+    if (offset < 0 || count <= 0 || count > _blockSize - offset) {
+      throw const HttpException('预读区间无效');
+    }
+    // Short seeks and thumbnail probes should not allocate and read an
+    // entire 3 MiB segment just to return a small subrange.
     final file = _file!;
-    await file.setPosition(slot * _blockSize);
-    final data = await file.read(_blockSize);
-    if (data.length != _blockSize) throw const HttpException('预读区间不完整');
+    await file.setPosition(slot * _blockSize + offset);
+    final data = await file.read(count);
+    if (data.length != count) throw const HttpException('预读区间不完整');
     return data;
   });
 

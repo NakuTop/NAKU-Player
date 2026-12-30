@@ -230,3 +230,58 @@ class MacSeekGate {
     _timer = null;
   }
 }
+
+/// The renderer may expose a size before mpv has negotiated its decoder or
+/// transfer function. Never interpret a failed property read as hardware.
+class MacDecoderProfile {
+  (int, int)? _size;
+  Duration _next = Duration.zero;
+  String? decoder, transfer;
+  bool? get software => decoder == null ? null : decoder == 'no';
+  bool _mapped = false;
+  bool get mapped => _mapped;
+  int _misses = 0;
+  bool due(Duration now, int width, int height) {
+    if (width <= 0 || height <= 0) return false;
+    if (_size != (width, height)) {
+      _size = (width, height);
+      decoder = transfer = null;
+      _misses = 0;
+      _next = now;
+    }
+    return now >= _next;
+  }
+
+  void accept(Duration now, String? engine, String? gamma) {
+    String? known(String? s) => switch (s?.trim().toLowerCase()) {
+      null || '' || 'unknown' || 'auto' || 'unavailable' || 'n/a' => null,
+      final value => value,
+    };
+    final hw = known(engine), trc = known(gamma);
+    decoder = hw ?? decoder;
+    transfer = trc ?? transfer;
+    if (hw != null && trc != null) {
+      _misses = 0;
+      _next = now + const Duration(seconds: 20);
+    } else {
+      _next = now + Duration(seconds: 1 << math.min(_misses++, 4));
+    }
+  }
+
+  Map<String, String> get pendingOutput {
+    if (transfer == null) return const {};
+    final output = MacPlaybackBudget.outputFor(transfer!);
+    if (output.isNotEmpty == _mapped) return const {};
+    return output.isNotEmpty
+        ? output
+        : const {
+            'target-prim': 'auto',
+            'target-trc': 'auto',
+            'tone-mapping': 'auto',
+          };
+  }
+
+  void applied(Map<String, String> output) {
+    if (output.isNotEmpty) _mapped = output['target-trc'] == 'srgb';
+  }
+}
