@@ -3,8 +3,8 @@ Place config.json alongside this file, e.g.
 {"repos":["NakuTop/NAKU-Player"],"projects":["src/naku"],"outputs":["src/naku/outputs"]}
 Globs are relative to home. Run without flags for inspection, --apply for cleanup.
 Run once after a verified production release. Do not schedule polling. Only local files are touched.
-Stable GitHub releases authorize matching old assets. Keep 12 releases per
-installer family for local delta creation. Rebuildable caches expire separately
+Stable GitHub releases authorize matching old assets. Keep the latest base per
+channel. Fetch older bases from GitHub and verify SHA-256 when needed. Rebuildable caches expire separately
 after 24 hours of inactivity, including abandoned builds. See last-report.json.
 """
 import argparse, fcntl, hashlib, json, os, re, shutil, subprocess, time
@@ -26,13 +26,17 @@ def published(rows):
             n = a['name'].lower()
             if not n.startswith(('naku','007naku')) or not n.endswith(('.apk','.zip','.dmg','.delta','.gdiff.gz','.exe')):
                 continue
-            family = re.sub(r'\d+(?:\.\d+)*', '#', n)
-            versions = seen.setdefault(family, set())
-            versions.add(r['tag_name'])
+            if a['state'] != 'uploaded' or not a['size']:
+                continue
             key = (a['name'], a['size'], a.get('digest'))
-            if len(versions) <= (1 if n.endswith(('.delta','.gdiff.gz')) else 12):
+            family = re.sub(r'\d+(?:\.\d+)*', '#', n)
+            if n.startswith('nakuplayer-') and '-macos-' in n and n.endswith('.zip'):
+                family = 'player-mac'
+            auxiliary = (n.endswith(('.delta','.gdiff.gz','-source.zip','-delta-setup.exe'))
+                         or (n.endswith('.dmg') and n.startswith(('nakuplayer-', 'naku-mini-server-'))))
+            if not auxiliary and seen.setdefault(family, r['tag_name']) == r['tag_name']:
                 protected.add(key)
-            elif a['state']=='uploaded' and a['size'] and a.get('digest'):
+            elif a.get('digest'):
                 removable.add(key)
     return removable, protected
 
@@ -79,19 +83,21 @@ def packages(cfg):
             dirs[:] = [d for d in dirs if not d.startswith('.') and not d.endswith(('.app','.framework','dSYM','bundle'))]
             for name in names.intersection(files):
                 f = Path(base)/name
-                if safe(f) and f.is_file() and f.stat().st_mtime < time.time()-DAY:
+                if safe(f) and f.is_file():
                     with f.open('rb') as stream:
                         digest = 'sha256:'+hashlib.file_digest(stream,'sha256').hexdigest()
                     if (name,f.stat().st_size,digest) in eligible:
-                        yield f
+                        yield f, digest
 
 def busy():
     return any(Path(x.strip()).name.lower() in {'cargo','rustc','swift','swiftc','swift-frontend','xcodebuild','xcbuildservice','gradle','gradlew','dart','dartvm','flutter','hdiutil','codesign','binarydelta','generate_appcast'} for x in run('ps','-axo','comm=').splitlines())
 
-def idle(p, opened):
+def idle(p, opened, age=DAY):
     if not safe(p) or not p.exists() or any(f==str(p) or f.startswith(str(p)+'/') for f in opened):
         return False
-    cutoff = time.time()-DAY
+    if not age:
+        return p.is_file()
+    cutoff = time.time()-age
     if p.stat().st_mtime >= cutoff:
         return False
     if p.is_dir():
@@ -115,10 +121,21 @@ def main():
             opened = [s[1:] for s in run('lsof','-nP','-Fn','-u',str(os.getuid())).splitlines() if s.startswith('n/')]
             if not opened:
                 raise RuntimeError('lsof')
-            for p in candidates:
-                if idle(p,opened) and not busy() and safe(p):
+            for candidate in candidates:
+                if group is packages:
+                    p, expected = candidate
+                else:
+                    p = candidate
+                if idle(p,opened,0 if group is packages else DAY) and not busy() and safe(p):
                     if apply:
-                        if p.is_dir():
+                        if group is packages:
+                            with p.open('rb') as stream:
+                                if 'sha256:'+hashlib.file_digest(stream,'sha256').hexdigest() != expected:
+                                    continue
+                                if not os.path.samestat(os.fstat(stream.fileno()),p.lstat()):
+                                    continue
+                                p.unlink()
+                        elif p.is_dir():
                             shutil.rmtree(p)
                         else:
                             p.unlink()
