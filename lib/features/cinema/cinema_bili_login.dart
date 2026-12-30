@@ -17,7 +17,12 @@ Future<void> showBiliLogin(BuildContext context) async {
 }
 
 class CinemaBiliLogin extends StatefulWidget {
-  const CinemaBiliLogin({super.key, required this.account});
+  const CinemaBiliLogin({
+    super.key,
+    required this.account,
+    this.closeOnSave = false,
+  });
+  final bool closeOnSave;
   final CinemaBiliAccount account;
   @override
   State<CinemaBiliLogin> createState() => _CinemaBiliLoginState();
@@ -93,6 +98,10 @@ class _CinemaBiliLoginState extends State<CinemaBiliLogin> {
           case BiliScan.cancelled:
             return;
           case BiliScan.signedIn:
+            if (widget.closeOnSave && ModalRoute.isCurrentOf(context) == true) {
+              Navigator.pop(context);
+              return;
+            }
             setState(() => _ticket = null);
         }
       } on BiliSignInError catch (e) {

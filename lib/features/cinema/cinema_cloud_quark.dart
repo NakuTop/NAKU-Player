@@ -238,7 +238,10 @@ class CinemaQuarkDrive {
     return body['data'];
   }
 
-  static Future<bool> signedIn() async {
+  static Future<bool> signedIn() async => await sessionStatus() == true;
+
+  // null means no authoritative response. A network error is not a logout.
+  static Future<bool?> sessionStatus() async {
     final client = cloudClient();
     try {
       final data = await _api(
@@ -246,9 +249,11 @@ class CinemaQuarkDrive {
         'member',
         connected: true,
       ).timeout(const Duration(seconds: 7));
-      return data is Map && data.isNotEmpty;
+      return data is Map && data.isNotEmpty ? true : null;
+    } on QuarkRequestError catch (e) {
+      return e.code == 401 || e.code == 31001 ? false : null;
     } catch (_) {
-      return false;
+      return null;
     } finally {
       client.close(force: true);
     }
