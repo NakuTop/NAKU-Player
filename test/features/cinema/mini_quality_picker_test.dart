@@ -26,6 +26,7 @@ class _Drive extends CinemaCloudIndex {
   final bool uhd, legacy;
   final release = Completer<void>();
   int broadened = 0;
+  Duration renewDelay = Duration.zero;
   String resolution = '1920×1080';
   @override
   bool get supportsOtherQualities => !legacy;
@@ -45,6 +46,9 @@ class _Drive extends CinemaCloudIndex {
       if (!explicit) throw StateError('expected an explicit request');
       broadened++;
       await release.future;
+      if (broadened > 1 && renewDelay > Duration.zero) {
+        await Future<void>.delayed(renewDelay);
+      }
     } else if (!uhd) {
       share?.call(
         CloudShare('夸克', '', Uri.parse('mini-media:directory'), '')
@@ -120,15 +124,31 @@ void main() {
       final chosen = lookup.selectCloudEdition(row!)!;
       expect(lookup.selectCloudEdition(row), isNull);
       expect(lookup.tvCloudSelection, isNull);
-      final fresh = await lookup.renewTVAlternative(
+      drive.renewDelay = const Duration(seconds: 12);
+      final refresh = lookup.renewTVAlternative(
         chosen,
         current: () => true,
       );
+      await tester.pump();
+      await tester.pump(drive.renewDelay);
+      final fresh = await refresh;
       expect(fresh?.edition.hash, chosen.edition.hash);
       expect(
         fresh?.edition.online?.miniTicket,
         isNot(chosen.edition.online?.miniTicket),
       );
+      final abort = Completer<void>();
+      final pending = lookup.renewTVAlternative(
+        chosen,
+        current: () => true,
+        cancelled: abort.future,
+      );
+      await tester.pump();
+      abort.complete();
+      await tester.pump();
+      expect(await pending, isNull);
+      await tester.pump(drive.renewDelay);
+      drive.renewDelay = Duration.zero;
       drive.resolution = '1280×720';
       expect(
         await lookup.renewTVAlternative(chosen, current: () => true),

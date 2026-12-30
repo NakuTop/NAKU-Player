@@ -308,6 +308,7 @@ class _Discovery extends DoubanRepository {
   _Discovery({this.includeTop250 = false});
   final bool includeTop250;
   final kinds = <DoubanKind>[];
+  bool offline = false;
 
   @override
   Future<DoubanCharts> charts({required CancelToken cancelToken}) async =>
@@ -373,6 +374,7 @@ class _Discovery extends DoubanRepository {
     CancelToken? cancelToken,
   }) async {
     kinds.add(kind);
+    if (offline) throw const SocketException('no network');
     return DoubanResultPage(
       items: [
         DoubanTitle(
@@ -619,6 +621,7 @@ void main() {
     CinemaMediaProbe? probe,
     bool enableSearchDiscovery = false,
     CinemaSearchDiscoveryRepository? searchDiscovery,
+    Stream<void>? tvNetworkAvailable,
     CinemaOriginalSearch? originalSearch,
     Widget Function(CinemaPlayerPage)? playerPageBuilder,
   }) async {
@@ -644,6 +647,7 @@ void main() {
               home: CinemaHomePage(
                 store: store,
                 repository: repository,
+                tvNetworkAvailable: tvNetworkAvailable,
                 detailMediaProbe: probe,
                 catalogDiscovery: discovery,
                 doubanThemeCatalog: DoubanThemeCatalog(),
@@ -702,6 +706,32 @@ void main() {
     }
     fail('Missing TV destination $destination');
   }
+
+  testWidgets('TV recovers an empty catalogue once when connectivity returns',
+      (tester) async {
+    final network = StreamController<void>.broadcast();
+    addTearDown(network.close);
+    discovery.offline = true;
+    await mount(tester, tvNetworkAvailable: network.stream);
+    expect(find.text('片库暂时未能加载'), findsOneWidget);
+    final before = discovery.kinds.length;
+    discovery.offline = false;
+    network..add(null)..add(null);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    // The fixture lacks artwork, so the placeholder also contains its title.
+    expect(find.text(_movie.title), findsWidgets);
+    expect(find.text('片库暂时未能加载'), findsNothing);
+    final recovered = discovery.kinds.length;
+    expect(recovered, before + 1);
+    network.add(null);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 2));
+    expect(discovery.kinds.length, recovered);
+    await clean(tester);
+    expect(network.hasListener, isFalse);
+  });
 
   testWidgets(
     'TV header keeps Mine then Screensaver and removes unrelated destinations',

@@ -10,6 +10,7 @@ import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_archive_index.dart';
 import 'cinema_cloud_index.dart';
+import 'mini/mini_cloud_client.dart' show MiniCloudClient;
 import 'cinema_models.dart';
 import 'cinema_original_engine.dart';
 import 'cinema_original_match.dart';
@@ -394,8 +395,10 @@ class OriginalLookup extends ChangeNotifier {
   /// A far seek or server restart can invalidate an old handle. Renew only
   /// the exact manually chosen bytes, without changing either visible list.
   Future<OriginalSelection?> renewTVAlternative(
-    OriginalSelection selected, {required bool Function() current}
-  ) async {
+    OriginalSelection selected, {
+    required bool Function() current,
+    Future<void>? cancelled,
+  }) async {
     final service = _cloudIndex, scope = selected.matches.work;
     final file = selected.edition;
     if (service == null || !_pairedTV || !canBroadenCloud ||
@@ -413,7 +416,10 @@ class OriginalLookup extends ChangeNotifier {
       match.complete((edition: next, matches: OriginalMatches(scope, [next])));
     }, current: live, supplemental: true, explicit: true).catchError((_) {})
       .whenComplete(() { if (!match.isCompleted) match.complete(null); }));
-    return match.future.timeout(const Duration(seconds: 8), onTimeout: () {
+    cancelled?.then((_) {
+      if (!match.isCompleted) match.complete(null);
+    });
+    return match.future.timeout(MiniCloudClient.searchBudget, onTimeout: () {
       if (!match.isCompleted) match.complete(null);
       return null;
     });
@@ -877,24 +883,30 @@ class OriginalLookup extends ChangeNotifier {
     T? Function(OriginalMatches?) select, {
     Duration? budget,
     bool playback = false,
+    bool whileCloudBusy = false,
+    Future<void>? cancelled,
   }) async {
+    bool finished() =>
+        whileCloudBusy ? !cloudBusy : (playback ? playbackDone : done);
     final current = select(playback ? playbackMatches : matches);
-    if (current != null || (playback ? playbackDone : done)) return current;
+    if (current != null || finished()) return current;
     if (budget != null && budget <= Duration.zero) return null;
     final result = Completer<T?>();
     void changed() {
       final next = select(playback ? playbackMatches : matches);
-      if ((next != null || (playback ? playbackDone : done)) &&
-          !result.isCompleted) {
+      if ((next != null || finished()) && !result.isCompleted) {
         result.complete(next);
       }
     }
 
     addListener(changed);
     try {
+      final pending = cancelled == null
+          ? result.future
+          : Future.any<T?>([result.future, cancelled.then<T?>((_) => null)]);
       return budget == null
-          ? await result.future
-          : await result.future.timeout(budget, onTimeout: () => null);
+          ? await pending
+          : await pending.timeout(budget, onTimeout: () => null);
     } finally {
       removeListener(changed);
     }

@@ -107,7 +107,24 @@ class _PairedIndex extends CinemaCloudIndex {
       void Function()? updated,void Function(String)? unavailable,bool explicit=false,
       bool supplemental=false, Iterable<CloudShare> directories=const []}) async {
     coordinates.add(work.episode);
+    if (mode == 'next-retry' && work.episode == 2 &&
+        coordinates.where((e) => e == 2).length == 1) {
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      unavailable?.call('Mac mini');
+      return;
+    }
     if (mode == 'missing' || mode.startsWith('catalogue')) return;
+    if (mode.endsWith('late-renew') && coordinates.length == 2) {
+      await Future<void>.delayed(const Duration(seconds: 12));
+    }
+    if (mode == 'bounded-retry') {
+      if (coordinates.length == 1) {
+        await Future<void>.delayed(const Duration(seconds: 20));
+        unavailable?.call('Mac mini');
+        return;
+      }
+      await release.future;
+    }
     if ((mode == 'detail-error' || mode == 'handoff-transient') && coordinates.length == 1) {
       if (mode == 'handoff-transient') {
         await Future<void>.delayed(const Duration(milliseconds: 600));
@@ -115,16 +132,17 @@ class _PairedIndex extends CinemaCloudIndex {
       unavailable?.call('Mac mini');
       return;
     }
-    if (mode == 'late-second') {
+    if (mode == 'late-second' || mode.endsWith('late-sibling')) {
       found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
         OriginalTransport.cloud, Uri.parse('mini-media:first'),
-        miniTicket: 'opaque-1', source: '夸克'), size: 8000000000));
-      await Future<void>.delayed(const Duration(seconds: 5));
+        miniTicket: mode == 'panel-late-sibling' ? 'first-ticket' : 'opaque-1', source: '夸克'),
+        size: mode == 'panel-late-sibling' ? 9000000000 : 8000000000));
+      await Future<void>.delayed(Duration(seconds: mode.endsWith('late-sibling') ? 10 : 5));
     }
     if (mode=='skip' || mode=='late' || mode=='cold') {
       await release.future;
     }
-    if (mode == 'alternate' && current()) {
+    if ((mode == 'alternate' || mode.endsWith('-sibling-open')) && current()) {
       found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
         OriginalTransport.cloud, Uri.parse('mini-media:second'),
         miniTicket: 'other-ticket', source: '夸克'), size: 18000000000));
@@ -181,7 +199,19 @@ class _PairedMini extends CinemaMiniClient {
       prepareToken = cancel;
       await prepareGate!.future;
     }
-    if (index.mode == 'late-second' && opened.isEmpty) {
+    if (index.mode.endsWith('-sibling-open')) {
+      if (opened.isEmpty) {
+        opened.add(selection.matches.work.episode);
+        throw const FormatException('first unavailable');
+      }
+      stage(OriginalStartupPhase.requestingVideo);
+      await Future<void>.delayed(const Duration(seconds: 6));
+      if (index.mode != 'idle-sibling-open') {
+        stage(OriginalStartupPhase.readingVideo);
+      }
+      await Future<void>.delayed(const Duration(seconds: 6));
+    }
+    if ((index.mode == 'late-second' || index.mode.endsWith('late-sibling')) && opened.isEmpty) {
       opened.add(selection.matches.work.episode);
       throw const FormatException('first unavailable');
     }
@@ -196,9 +226,12 @@ class _PairedMini extends CinemaMiniClient {
     if (index.mode == 'alternate' && opened.length == 1) {
       throw const FormatException('file unavailable');
     }
-    expectSync(selection.edition.online?.miniTicket,
-        index.mode == 'alternate' ? 'other-ticket' : 'opaque-${index.coordinates.length}');
-    if (index.mode=='expired' || index.mode=='renew' && opened.length==1) {
+    if (!index.mode.endsWith('-sibling-open')) {
+      expectSync(selection.edition.online?.miniTicket,
+          index.mode == 'alternate' ? 'other-ticket' : 'opaque-${index.coordinates.length}');
+    }
+    if (index.mode == 'expired' ||
+        (index.mode == 'renew' || index.mode == 'late-renew') && opened.length == 1) {
       throw const MiniTicketExpired();
     }
     if(index.mode=='denied') return null;
@@ -208,7 +241,7 @@ class _PairedMini extends CinemaMiniClient {
         if (index.mode == 'seek-hd-only') {
           throw const MiniOutputFailed(mode: 'hevc');
         }
-        if (index.mode == 'seek-expired' && index.coordinates.length == 1) {
+        if ((index.mode == 'seek-expired' || index.mode == 'seek-late-renew') && index.coordinates.length == 1) {
           throw const MiniTicketExpired();
         }
       }
@@ -2147,13 +2180,69 @@ void main() {
     return edition;
   }
 
+  for (final manual in [false, true]) {
+    testWidgets('TV Mini next episode keeps a rendered original, manual=$manual',
+        (tester) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final mini = _PairedMini('next-retry');
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        NakuDevice.isTV = wasTV;
+        mini.dispose();
+      });
+      final engine = _OriginalFixture();
+      final search = CinemaOriginalSearch(identity: (_) async => [], get: (_) async => null);
+      await mount(tester, {'autoPlay': true}, autoBest: !manual,
+        viewport: const Size(1280, 720),
+        initialEpisode: 0,
+        selectedTitle: CinemaTitle(
+          id: _title.id, sourceId: _title.sourceId, routes: _title.routes,
+          title: 'Coastal Lights 第一季', category: '欧美剧', year: '2024',
+        ),
+        miniClient: mini, originalSearch: search, originalEngine: engine,
+        probe: fullHDProbe(),
+        playerFactory: (config) {
+          final uhd = !manual || backends.isNotEmpty;
+          final backend = _Backend(config, videoWidth: uhd ? 3840 : 1920,
+              videoHeight: uhd ? 2160 : 1080);
+          backends.add(backend);
+          return _Player(backend);
+        },
+      );
+      await tester.pumpAndSettle();
+      if (manual) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump();
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'TV episodes');
+        final file = await showYiYiOriginal(tester);
+        await tester.tap(file);
+        await tester.pumpAndSettle();
+      }
+      expect(mini.opened, [1]);
+      expect(backends.last.opened?.uri, 'http://127.0.0.1:9812/drive.mp4');
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaTrackNext);
+      for (int i = 0; i < 50; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+      expect(mini.index.coordinates, [1, 2, 2]);
+      expect(mini.opened, [1, 2]);
+      expect(mini.requests.last.position, Duration.zero);
+      expect(engine.attempts, isEmpty);
+      expect(backends.last.opened?.uri, 'http://127.0.0.1:9812/drive.mp4');
+    });
+  }
+
   for (final output in ['remux', 'direct', 'hevc', 'hd']) {
     final forced = output == 'hevc' || output == 'hd';
     for (final action in [
       'clock-reset',
       if (!forced) ...[
         'failed', 'expired', 'far', 'near', 'superseded', 'cancel', 'first-frame-failed',
-        'hd-only', 'paused',
+        'hd-only', 'paused', 'late-renew',
       ],
       if (output == 'direct') '3901',
     ]) {
@@ -2162,7 +2251,8 @@ void main() {
         NakuDevice.isTV = true;
         debugDefaultTargetPlatformOverride = TargetPlatform.android;
         final mini = _PairedMini('seek-$action')..timelineMode = output;
-        mini.index.includeOtherEditionOnRefresh = action == 'expired';
+        final refresh = action == 'expired' || action == 'late-renew';
+        mini.index.includeOtherEditionOnRefresh = refresh;
         const channel = MethodChannel('test/tv-mini-timeline');
         final events = StreamController<dynamic>.broadcast();
         final calls = <MethodCall>[];
@@ -2319,6 +2409,13 @@ void main() {
           expect(mini.requests, hasLength(1));
           await tester.sendKeyEvent(LogicalKeyboardKey.select);
           await pump(12);
+          if (action == 'late-renew') {
+            await tester.pump(const Duration(seconds: 9));
+            expect(players.last, same(active));
+            expect(mini.closedWindows, isNot(contains(resume)));
+            await tester.pump(const Duration(seconds: 3));
+            await pump(15);
+          }
           if (superseded || cancel) {
             expect(mini.requests.last.position, far);
             final token = mini.prepareToken!;
@@ -2335,10 +2432,10 @@ void main() {
           expect(mini.requests.map((r) => r.position), [
             resume,
             if (action != 'near') far,
-            if (action == 'expired') far,
+            if (refresh) far,
             if (superseded) latest,
           ]);
-          if (action == 'expired') {
+          if (refresh) {
             expect(mini.requests.map((r) => r.ticket), [
               'opaque-1', 'opaque-1', 'opaque-2',
             ]);
@@ -2388,13 +2485,21 @@ void main() {
     }
   }
 
-  for (final mode in ['paired', 'renew', 'reordered', 'expired', 'denied', 'cancel', 'advancing', 'alternate']) {
+  for (final mode in [
+    'paired', 'renew', 'reordered', 'expired', 'denied', 'cancel', 'advancing',
+    'alternate', 'late-renew', 'panel-late-sibling', 'cancel-late-sibling',
+  ]) {
     testWidgets('TV Mini manual source picker switches Yi Yi: $mode', (tester) async {
       final wasTV = NakuDevice.isTV;
       NakuDevice.isTV = true;
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
-      final mini = _PairedMini(mode == 'reordered' ? 'renew' : mode);
-      mini.index.includeOtherEditionOnRefresh = mode == 'reordered';
+      final cancelWaiting = mode == 'cancel-late-sibling';
+      final mini = _PairedMini(switch (mode) {
+        'reordered' => 'renew',
+        'cancel-late-sibling' => 'panel-late-sibling',
+        _ => mode,
+      });
+      mini.index.includeOtherEditionOnRefresh = mode == 'reordered' || mode == 'late-renew';
       if (mode == 'cancel' || mode == 'advancing') mini.prepareGate = Completer<void>();
       addTearDown(() {
         NakuDevice.isTV = wasTV;
@@ -2468,30 +2573,43 @@ void main() {
       for (var tick = 0; tick < 50; tick++) {
         await tester.pump(const Duration(milliseconds: 100));
       }
+      final renewed = mode == 'renew' || mode == 'reordered' ||
+          mode == 'expired' || mode == 'late-renew';
+      if (mode == 'late-renew' || mode == 'panel-late-sibling' || cancelWaiting) {
+        expect(backends.single, same(regular));
+        expect(regular.disposed, isFalse);
+        if (cancelWaiting) {
+          expect(find.text('播放线路'), findsOneWidget);
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await tester.pump();
+        }
+        for (var i = 0; i < 100; i++) {
+          await tester.pump(const Duration(milliseconds: 100));
+        }
+      }
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump();
-
-      final renewed = mode == 'renew' || mode == 'reordered' || mode == 'expired';
       expect(mini.index.coordinates, renewed ? [null, null] : [null]);
       expect(mini.requests.map((r) => r.ticket), [
-        'opaque-1',
+        if (mode == 'panel-late-sibling' || cancelWaiting) 'first-ticket',
+        if (!cancelWaiting) 'opaque-1',
         if (renewed) 'opaque-2',
         if (mode == 'alternate') 'other-ticket',
       ]);
-      expect(mini.requests.map((r) => r.hash).toSet(), hasLength(mode == 'alternate' ? 2 : 1));
+      expect(mini.requests.map((r) => r.hash).toSet(), hasLength(mode == 'alternate' || mode == 'panel-late-sibling' ? 2 : 1));
       expect(mini.requests.map((r) => r.position), everyElement(position));
       expect(mini.lastSelection?.matches.work.imdbId, 'tt0244316');
       expect(engine.attempts, isEmpty);
       expect(probe.calls, before, reason: 'never re-probe the playing HD route');
       final resume = mode == 'advancing' ? advanced : position;
-      if (['paired', 'renew', 'reordered', 'advancing', 'alternate'].contains(mode)) {
+      if (['paired', 'renew', 'reordered', 'advancing', 'alternate', 'late-renew', 'panel-late-sibling'].contains(mode)) {
         expect(find.text('播放线路'), findsNothing);
         expect(backends, hasLength(2));
         expect(regular.disposed, isTrue);
         expect(backends.last.opened?.uri, 'http://127.0.0.1:9812/drive.mp4');
         expect(backends.last.opened?.start, resume);
       } else {
-        expect(find.text('播放线路'), mode == 'cancel' ? findsNothing : findsOneWidget);
+        expect(find.text('播放线路'), mode == 'cancel' || cancelWaiting ? findsNothing : findsOneWidget);
         expect(backends.single, same(regular));
         expect(regular.disposed, isFalse);
         expect(regular.opened, same(media));
@@ -2500,6 +2618,80 @@ void main() {
       expect(backends.last.state.position, resume);
       await unmount(tester);
       debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
+  for (final scenario in [
+    'discovery', 'handoff-transient', 'late', 'late-sibling', 'reading-sibling-open',
+    'idle-sibling-open', 'missing', 'denied', 'skip', 'late-renew', 'bounded-retry',
+  ]) {
+    testWidgets('TV Mini default watch from detail: $scenario', (tester) async {
+      final wasTV = NakuDevice.isTV;
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      NakuDevice.isTV = true;
+      final mini = _PairedMini(scenario);
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        NakuDevice.isTV = wasTV;
+        mini.dispose();
+      });
+      final search = CinemaOriginalSearch(identity: (_) async => [], get: (_) async => null);
+      const movie = CinemaTitle(
+        id: 'feature', sourceId: 'fixture', title: 'Coastal Lights',
+        category: '电影', year: '2024', imdbId: 'tt1234567',
+        routes: [CinemaRoute(name: 'mp4', episodes: [
+          CinemaEpisode(name: '正片', url: 'https://fixture.invalid/1.mp4'),
+        ])],
+      );
+      final lookup = search.findForMini(movie, '正片', mini.index);
+      await tester.pump();
+      lookup.handoffTVCloud();
+      lookup.stopUnusedCloudWork();
+      final fallback = const {
+        'idle-sibling-open', 'denied', 'missing', 'skip', 'bounded-retry',
+      }.contains(scenario);
+      await mount(tester, {}, autoBest: true, selectedTitle: movie,
+        qualityMode: CinemaPlaybackQuality.fullHD, miniClient: mini,
+        initialOriginalLookup: lookup, originalSearch: search,
+        originalEngine: _OriginalFixture(), probe: fullHDProbe(),
+        playerFactory: (config) {
+          final backend = _Backend(config, videoWidth: fallback ? 1920 : 3840,
+              videoHeight: fallback ? 1080 : 2160);
+          backends.add(backend);
+          return _Player(backend);
+        });
+      final ticks = scenario == 'bounded-retry' ? 280 : 145;
+      for (var i = 0; i < ticks; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+        if (i == 29 && scenario == 'discovery') mini.pairTV();
+        if (i == 4 && scenario == 'skip') {
+          await tester.tap(find.text('优先 1080p'));
+        }
+        if (i == 119 && (scenario == 'late' || scenario == 'skip')) {
+          mini.index.release.complete();
+        }
+        if (i == 265 && scenario == 'bounded-retry') mini.index.release.complete();
+      }
+      final opened = backends.map((b) => b.opened?.uri).toList();
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+      expect(opened, [fallback ? 'https://fixture.invalid/1.mp4'
+          : 'http://127.0.0.1:9812/drive.mp4']);
+      final retry = const {'handoff-transient', 'late-renew', 'bounded-retry'}.contains(scenario);
+      expect(mini.index.coordinates, retry ? [null, null] : [null]);
+      if (scenario == 'late-renew') {
+        expect(mini.requests.map((r) => r.ticket), ['opaque-1', 'opaque-2']);
+      }
+      if (scenario == 'bounded-retry') expect(mini.requests, isEmpty);
+      if (scenario.endsWith('sibling') || scenario.endsWith('sibling-open')) {
+        expect(mini.requests, hasLength(2));
+        expect(mini.requests.map((r) => r.hash).toSet(), hasLength(2));
+      }
+      if (scenario.endsWith('-sibling-open')) {
+        expect(mini.requests.map((r) => r.ticket), ['opaque-1', 'other-ticket']);
+      }
+      if (scenario == 'denied') expect(mini.requests, hasLength(1));
+      if (scenario == 'skip' || scenario == 'missing') expect(mini.requests, isEmpty);
     });
   }
 

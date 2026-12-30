@@ -212,16 +212,46 @@ class OriginalPlaybackRace {
   /// A healthy lease handed to the decoder never has a wait timer.
   final Duration? fallbackWindow;
   Timer? _fallback;
+  OriginalStartupPhase? _miniProgress;
+  bool _replacementTimedOut = false;
+  bool get replacementTimedOut => _replacementTimedOut;
   bool get closed => _closed;
 
-  void _waitForReplacement() {
-    final limit = fallbackWindow;
+  // Only a real first byte or a parsed track can renew a pending backup.
+  // Polls, directory entries and repeated stage notifications do not count.
+  // At most one extension per milestone for the whole replacement race.
+  void miniProgress(String hash, OriginalStartupPhase stage) {
+    if (_closed ||
+        _taker == null ||
+        _fallback == null ||
+        !_pending.containsKey(hash) ||
+        _miniProgress == OriginalStartupPhase.openingVideo ||
+        _miniProgress == stage) {
+      return;
+    }
+    // The host can spend 14 s sampling media or 24 s preparing a remux.
+    // Include time for the next authenticated status response.
+    final grace = switch (stage) {
+      OriginalStartupPhase.readingVideo => const Duration(seconds: 16),
+      OriginalStartupPhase.openingVideo => const Duration(seconds: 26),
+      _ => null,
+    };
+    if (grace == null) return;
+    _miniProgress = stage;
+    _fallback!.cancel();
+    _fallback = null;
+    _waitForReplacement(grace: grace);
+  }
+
+  void _waitForReplacement({Duration? grace}) {
+    final limit = grace ?? fallbackWindow;
     if (limit == null || _taker == null || _closed) return;
     _fallback ??= Timer(limit, () {
       if (_closed || _taker == null) return;
       if (_ready.isNotEmpty) {
         _advance(comparisonExpired: true);
       } else {
+        _replacementTimedOut = true;
         close();
       }
     });
@@ -383,6 +413,7 @@ class OriginalPlaybackRace {
       }
       _fallback?.cancel();
       _fallback = null;
+      _miniProgress = null;
       _comparison?.cancel();
       _comparison = null;
       final request = _taker!;
@@ -459,6 +490,7 @@ class OriginalPlaybackRace {
     if (_pending.isEmpty && _taker != null) {
       _fallback?.cancel();
       _fallback = null;
+      _miniProgress = null;
       final request = _taker!;
       _taker = null;
       request.complete(null);

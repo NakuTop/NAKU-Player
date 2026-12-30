@@ -236,6 +236,79 @@ void main() {
     },
   );
 
+  testWidgets('Mini replacement progress has two bounded milestones', (
+    tester,
+  ) async {
+    final f = _WarmupFixture(['first', 'replacement']);
+    final race = f.race(
+      deferStandby: true,
+      fallbackWindow: const Duration(seconds: 10),
+    );
+    final waiting = race.take();
+    f.fail('first');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    race.miniProgress('replacement', OriginalStartupPhase.readingVideo);
+    await tester.pump(const Duration(seconds: 12));
+    expect(race.closed, isFalse);
+    race.miniProgress('replacement', OriginalStartupPhase.openingVideo);
+    await tester.pump(const Duration(seconds: 25));
+    expect(race.closed, isFalse);
+    race.miniProgress('replacement', OriginalStartupPhase.openingVideo);
+    race.miniProgress('replacement', OriginalStartupPhase.readingVideo);
+    await tester.pump(const Duration(seconds: 1));
+    expect(await waiting, isNull);
+    expect(race.replacementTimedOut, isTrue);
+    expect(f.started['replacement']!.isCancelled, isTrue);
+    f.succeed('replacement');
+    await tester.pump();
+    expect(f.closed, ['replacement']);
+  });
+
+  testWidgets('stale Mini events and repeated requests do not buy extra time', (
+    tester,
+  ) async {
+    final f = _WarmupFixture(['first', 'replacement']);
+    final race = f.race(
+      deferStandby: true,
+      fallbackWindow: const Duration(seconds: 10),
+    );
+    final waiting = race.take();
+    f.fail('first');
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 9));
+    race.miniProgress('first', OriginalStartupPhase.openingVideo);
+    race.miniProgress('replacement', OriginalStartupPhase.requestingVideo);
+    await tester.pump(const Duration(seconds: 1));
+    expect(race.replacementTimedOut, isTrue);
+    expect(await waiting, isNull);
+  });
+
+  testWidgets('a Mini remux that reaches the decoder keeps its lease', (
+    tester,
+  ) async {
+    final f = _WarmupFixture(['first', 'replacement']);
+    final race = f.race(
+      deferStandby: true,
+      fallbackWindow: const Duration(seconds: 10),
+    );
+    final waiting = race.take();
+    f.fail('first');
+    await tester.pump();
+    race.miniProgress('replacement', OriginalStartupPhase.openingVideo);
+    await tester.pump(const Duration(seconds: 23));
+    f.succeed('replacement');
+    await tester.pump();
+    final selected = (await waiting)!;
+    await tester.pump(const Duration(minutes: 1));
+    expect(race.replacementTimedOut, isFalse);
+    expect(race.closed, isFalse);
+    race.close();
+    expect(f.closed, isEmpty);
+    await selected.stream.close();
+    expect(f.closed, ['replacement']);
+  });
+
   testWidgets('never throw away a warm file near the fallback boundary', (
     tester,
   ) async {

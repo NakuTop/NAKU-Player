@@ -91,6 +91,7 @@ import 'package:flutter/material.dart';
 import 'package:kazumi/bean/dialog/dialog_helper.dart';
 import 'package:flutter_modular/flutter_modular.dart';
 import 'package:cached_network_image/cached_network_image.dart';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -238,6 +239,7 @@ class CinemaHomePage extends StatefulWidget {
     this.ratingsRepository,
     this.artworkRepository,
     this.homeCache,
+    this.tvNetworkAvailable,
     this.watchTogether,
     this.enableWatchTogether = true,
     this.enableSearchDiscovery = true,
@@ -269,6 +271,7 @@ class CinemaHomePage extends StatefulWidget {
   final CinemaRatingsRepository? ratingsRepository;
   final CinemaDetailArtworkRepository? artworkRepository;
   final CinemaHomeCache? homeCache;
+  final Stream<void>? tvNetworkAvailable;
   final CinemaWatchTogether? watchTogether;
   final bool enableWatchTogether;
   final bool enableSearchDiscovery;
@@ -390,6 +393,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   final _tvHistoryFocus = FocusNode(debugLabel: 'tv-history-tab');
   Map<String, dynamic> _tvSession = {};
   Timer? _tvSessionTimer;
+  StreamSubscription<void>? _tvNetworkEvents;
+  Timer? _tvReconnect;
+  _CatalogState? _tvInterruptedBrowse;
   final _sectionSwipe = ValueNotifier<double>(0);
   int _sectionRevision = 0, _desktopSearchRevision = 0;
   bool _showSourceManager = false;
@@ -718,7 +724,13 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             state.error = snapshot.error;
             state.fetchedAt = snapshot.fetchedAt;
           });
-          if (!snapshot.loading) unawaited(_preloadRatings(section));
+          if (!snapshot.loading) {
+            if (identical(state, _tvInterruptedBrowse)) {
+              _tvInterruptedBrowse = null;
+              if (identical(state, _catalog)) _recoverTVCatalogue();
+            }
+            unawaited(_preloadRatings(section));
+          }
         });
         return controller;
       });
@@ -739,10 +751,51 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  // Only repair the visible failed grid. Network churn must never reset a
+  // search, interrupt the player or displace a usable cached page.
+  void _recoverTVCatalogue() {
+    bool visible() => mounted &&
+        NakuDevice.isTV && _isCatalog && !_searching &&
+        _tvDestination != _TVDestination.search &&
+        _tvDestination != _TVDestination.nas &&
+        _tvDestination != _TVDestination.mine &&
+        _items.isEmpty && ModalRoute.of(context)?.isCurrent == true &&
+        (WidgetsBinding.instance.lifecycleState == null ||
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+    if (!visible()) return;
+    final state = _catalog;
+    if (state.loading) {
+      _tvInterruptedBrowse = state;
+      return;
+    }
+    if (state.error == null || !state.initialized) return;
+    final generation = state.generation;
+    bool current() => visible() && identical(_catalog, state) &&
+        state.generation == generation && !state.loading && state.error != null;
+    _tvReconnect?.cancel();
+    _tvReconnect = Timer(const Duration(milliseconds: 650), () async {
+      if (!current()) return;
+      final network = CinemaMediaNetwork.instance;
+      if (network.tracksAndroid) {
+        await network.refresh(force: true);
+        if (!current()) return;
+        _health.networkChanged(network.revision);
+      }
+      await _browse(refresh: true);
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (NakuDevice.isTV && state == AppLifecycleState.resumed) {
+      _recoverTVCatalogue();
+    }
+  }
+
   @override
   void initState() {
     super.initState();
-    if (Platform.isMacOS) WidgetsBinding.instance.addObserver(this);
+    if (Platform.isMacOS || NakuDevice.isTV) WidgetsBinding.instance.addObserver(this);
     if (Platform.isAndroid) {
       final cast = CinemaLanCast.instance;
       if (NakuDevice.isTV) {
@@ -917,6 +970,15 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     unawaited(_readApplicationVersion());
     unawaited(_initialize());
     if (NakuDevice.isTV) {
+      final available = widget.tvNetworkAvailable ?? (Platform.isAndroid
+          ? Connectivity().onConnectivityChanged
+              .where((events) => events.any((v) => v != ConnectivityResult.none))
+              .map<void>((_) {})
+          : null);
+      _tvNetworkEvents = available?.listen(
+        (_) => _recoverTVCatalogue(),
+        onError: (Object _) {}, // Resume and the remote retry remain available.
+      );
       unawaited(_restoreTVSession());
       _tvSessionTimer = Timer.periodic(
         const Duration(seconds: 15),
@@ -1653,7 +1715,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   @override
   void dispose() {
-    if (Platform.isMacOS) WidgetsBinding.instance.removeObserver(this);
+    WidgetsBinding.instance.removeObserver(this);
+    _tvReconnect?.cancel();
+    unawaited(_tvNetworkEvents?.cancel());
     _previewProbeDelay?.cancel();
     _posterRead?.cancel('已离开片库');
     _clearTVFocus();

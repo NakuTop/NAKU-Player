@@ -15,6 +15,10 @@ import 'mini_recent_files.dart';
 /// One client per pairing epoch. It has no Quark cookie, download URL or
 /// access to Mac files. The opaque ticket is sent only in /mini/open.
 class MiniCloudClient extends CinemaCloudIndex {
+  // The Mini may publish another verified file until its 24 s query ends.
+  // Allow one more polling interval for delivery of that last response.
+  static const searchBudget = Duration(seconds: 25);
+
   MiniCloudClient(this._auth, this._host, this._epoch, {this.supportsOtherQualities = false})
     : super.quark(const CinemaCloudConfig(bundled: true, quark: true));
   @override
@@ -136,7 +140,7 @@ class MiniCloudClient extends CinemaCloudIndex {
     final client = miniHttp();
     final session = miniId();
     final watch = Stopwatch()..start();
-    bool live() => _active && current() && watch.elapsed.inSeconds < 25;
+    bool live() => _active && current() && watch.elapsed < searchBudget;
     var cursor = 0, polls = 0, retries = 0;
     String? failure;
     Future<MiniMap> call({bool first = false, bool stop = false}) => _auth

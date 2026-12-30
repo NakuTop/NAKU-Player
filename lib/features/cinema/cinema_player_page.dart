@@ -1,4 +1,5 @@
 import 'mini/mini_client.dart';
+import 'mini/mini_cloud_client.dart' show MiniCloudClient;
 import 'mini/mini_quality_picker.dart';
 import 'cinema_player_inspector.dart';
 import 'cinema_presentation_progress.dart';
@@ -633,6 +634,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     final base = lookup?.playbackMatches ?? _selectionOriginals;
     if (_tvAutoCloud && base != null) {
+      // Preserve the verified shortlist order from the detail page. Raw
+      // playbackMatches is insertion-ordered, so a late, lighter edition
+      // could lose an otherwise equal tie to a large unprepared one.
+      final current = lookup?.tvCloudSelection;
+      if (current != null) return current.matches;
       return OriginalMatches(base.work, [
         for (final e in base.editions)
           if (e.online?.miniTicket != null) e,
@@ -1326,6 +1332,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         try {
           void reportStage(OriginalStartupPhase next) {
               if (!identical(_originalRace, race) || cancel.isCancelled) return;
+              if (usingMini && remoteFile) race.miniProgress(hash, next);
               final now = clock.elapsed;
               final ms = (now - phaseStarted).inMilliseconds;
               if (next == OriginalStartupPhase.findingNodes) {
@@ -1531,7 +1538,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   ) async {
     // The Mini can publish a second verified file several seconds after
     // the first. Limit the aggregate wait for late results across all files.
-    final lateWait = Stopwatch();
+    final lateWait = monotonic.clock.stopwatch();
     while (_isCurrent(generation) && identical(_originalRace, race)) {
       final ready = await race.take();
       if (ready != null) return ready;
@@ -1546,11 +1553,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final waitingOnMini = lookup.cloudBusy &&
           (_tvAutoCloud || (_tvOnlineBackup != null && _miniEnabled));
       if (_tvOnlineBackup != null && !waitingOnMini) return null;
+      // The first member can fail before the Mini has finished inspecting
+      // the directory. Only wait on that job, never unrelated indexes.
+      if (_tvAutoCloud && !waitingOnMini) return null;
       lateWait.start();
       final next = await lookup.nextAvailable(
         (_) => _chooseOriginal(_playableOriginals, attempted: race.attempted),
         playback: true,
-        budget: waitingOnMini ? const Duration(seconds: 8) - lateWait.elapsed
+        whileCloudBusy: waitingOnMini,
+        budget: waitingOnMini ? MiniCloudClient.searchBudget - lateWait.elapsed
             : race.fallbackWindow == null ? null : const Duration(seconds: 2),
       );
       lateWait.stop();
@@ -3118,7 +3129,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     _refusedRoutes.clear();
     _attempts = CinemaFailoverAttempts();
-    final miniEligible = NakuDevice.isTV && automaticSelection &&
+    final stayOriginal = !initial &&
+        _original != null &&
+        (anchor.routeIndex == _routeIndex ||
+            _quarkPlaybackOnly && showPlaylist != null);
+    // The selected file belongs to the previous episode. Keep the Mini
+    // preference on episode changes, never its ticket or a manual HD route.
+    final continuingMini = stayOriginal &&
+        _selection?.key != anchor.key &&
+        _original?.edition.online?.miniTicket != null &&
+        _original?.edition.online?.miniSupplemental != true &&
+        widget.offlinePaths == null;
+    final miniEligible = NakuDevice.isTV && (automaticSelection || continuingMini) &&
         !(initial && widget.initialOriginal?.edition.online?.miniSupplemental == true) &&
         !widget.castHandoff && !anchor.title.isDirectMedia &&
         widget.store.extras['miniPlaybackMode'] != 'local' &&
@@ -3128,7 +3150,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (miniEligible && _miniClient.discovering) {
       final skip = _tvCloudSkip = Completer<void>();
       final wantsDrive = _qualityMode == CinemaPlaybackQuality.ultraHD ||
-          widget.initialOriginal != null;
+          widget.initialOriginal != null ||
+          initial && widget.initialOriginalLookup?.tvCloudSelection != null ||
+          !initial && _original?.edition.online?.miniTicket != null;
       setState(() => _phase = '正在连接 Mac mini');
       _discovering ??= _discoverRoutes();
       await _miniClient.waitForAttach(skip.future, wantsDrive
@@ -3141,10 +3165,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     final preferMini = miniEligible && !skipDrive && _miniEnabled &&
         _miniClient.cloud(widget.store.extras['miniPlaybackMode']) != null;
-    final stayOriginal = !initial &&
-        _original != null &&
-        (anchor.routeIndex == _routeIndex ||
-            _quarkPlaybackOnly && showPlaylist != null);
     final repeatOriginal = stayOriginal && _selection?.key == anchor.key
         ? _original
         : null;
@@ -3171,7 +3191,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final onlyOriginal = anchor.source.id == originalCatalogSource.id;
     final lookup = _originalLookup;
     // The paired Mini searches in parallel with the regular HD path. Ignore
-    // late arrivals once a route has started. Manual choices never enter here.
+    // late arrivals once a route has started. Respect a manually chosen route.
     Future<CinemaPlaybackCandidate?>? tvReserve;
     var cloudMiss = skipDrive;
     // A detail-page 4K button requests a quality, not the first edition
@@ -3179,9 +3199,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (preferMini && lookup != null) {
       final explicit4K = _qualityMode == CinemaPlaybackQuality.ultraHD ||
           requestedOriginal != null || stayOriginal;
+      // 开始观看 also transfers the live detail query, even with a ready
+      // regular route. Match the lifetime of the paired lookup in that case.
+      final detailHandoff =
+          initial && identical(lookup, widget.initialOriginalLookup);
+      final waitForMini = explicit4K || detailHandoff;
       requestedOriginal = null;
       _selectionOriginals = null;
-      final wait = Stopwatch()..start();
+      final wait = monotonic.clock.stopwatch()..start();
       final skip = _tvCloudSkip = Completer<void>();
       setState(() => _phase = '正在匹配夸克原画');
       _discovering ??= _discoverRoutes();
@@ -3196,6 +3221,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       bool retryTransient() {
         if (lookup.cloudBusy || lookup.tvCloudSelection != null ||
             skip.isCompleted || !lookup.cloudErrors.contains('Mac mini') ||
+            lookup.cloudErrors.any((name) => name != 'Mac mini') ||
             !_isCurrent(generation) || !identical(lookup, _originalLookup)) {
           return false;
         }
@@ -3209,19 +3235,27 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         return true;
       }
       final retried = retryTransient();
+      final initialWait = explicit4K
+          ? const Duration(seconds: 16)
+          : const Duration(milliseconds: 4500);
       var remote = await lookup.firstTVCloud(
         skip: skip.future,
-        budget: explicit4K ? const Duration(seconds: 16) : const Duration(milliseconds: 4500),
-        // A paired Mini can still be verifying a real file near the end
-        // of its 18 s lookup. Never extend a finished or skipped lookup.
-        busyGrace: explicit4K ? const Duration(seconds: 4) : const Duration(milliseconds: 6500),
+        budget: initialWait,
+        busyGrace: waitForMini
+            ? MiniCloudClient.searchBudget - initialWait
+            : const Duration(milliseconds: 6500),
       );
       if (!_isCurrent(generation)) return;
-      if (explicit4K && remote == null && !retried && retryTransient()) {
+      // One aggregate deadline. A late network failure must not turn into
+      // two full-length waits before we use the already measured HD route.
+      final remaining = MiniCloudClient.searchBudget - wait.elapsed;
+      if (waitForMini && remote == null && !retried &&
+          remaining > Duration.zero && retryTransient()) {
         setState(() => _phase = '正在重新匹配原画');
         remote = await lookup.firstTVCloud(
           skip: skip.future,
-          budget: const Duration(seconds: 12),
+          budget: remaining < initialWait ? remaining : initialWait,
+          busyGrace: remaining > initialWait ? remaining - initialWait : Duration.zero,
         );
         if (!_isCurrent(generation)) return;
       }
@@ -3230,7 +3264,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           'requested=$explicit4K skipped=$skipped '
           'available=${remote?.matches.editions.length ?? 0} '
           'busy=${lookup.cloudBusy} errors=${lookup.cloudErrors.length} '
-          'handoff=${identical(lookup, widget.initialOriginalLookup)} '
+          'handoff=$detailHandoff '
           'rank=${remote?.edition.online?.miniRank}');
       _skipTVCloud();
       if (!skipped && remote != null && _miniEnabled) {
@@ -8536,8 +8570,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         final skip = _tvCloudSkip = Completer<void>();
         setState(() => _phase = '正在恢复夸克原画');
         lookup.refreshCloud(explicit: true);
+        const recoveryWait = Duration(seconds: 8);
         final fresh = await lookup.firstTVCloud(
-          skip: skip.future, budget: const Duration(seconds: 8),
+          skip: skip.future,
+          budget: recoveryWait,
+          // During startup the ticket can expire before a decoder ever
+          // opened the file. Reuse the live query until the new grant arrives.
+          // Keep the shorter recovery for an interrupted, playing stream.
+          busyGrace: leased == null
+              ? MiniCloudClient.searchBudget - recoveryWait
+              : Duration.zero,
         );
         if (!_isCurrent(generation)) return;
         skippedDriveRecovery = skip.isCompleted;
@@ -8573,8 +8615,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _closeOriginalRace();
       if (recovering4K) {
         if (NakuDevice.isTV) {
-          final error = race?.lastFailure;
+          // A timeout cancels the outstanding file. Don't attribute that
+          // cancellation to a different file's earlier rejection.
+          final error = race?.replacementTimedOut == true ? null : race?.lastFailure;
           final reason = switch (error) {
+            null when race?.replacementTimedOut == true => 'backup-timeout',
             OriginalSupplyTooSlow() => 'supply',
             OriginalVideoRejected() => 'track',
             CinemaUhdProbeFailure() => error.diagnostic,
@@ -11813,22 +11858,34 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     if (file.online?.miniSupplemental == true) {
       final drive = _miniClient.cloud(widget.store.extras['miniPlaybackMode']);
       if (drive == null || !drive.supportsOtherQualities) return null;
-      return lookup.renewTVAlternative(original, current: current);
+      return lookup.renewTVAlternative(
+        original,
+        current: current,
+        cancelled: token.whenCancel,
+      );
     }
     OriginalSelection? renewed() {
       if (!current()) return null;
       final match = lookup.selectCloudEdition(file);
       final next = match?.edition.online?.miniTicket;
-      return next != null && next != ticket ? match : null;
+      return next != null && next != ticket && match?.edition.size == file.size
+          ? match
+          : null;
     }
     final existing = renewed();
     if (existing != null) return existing;
-    lookup.refreshCloud(explicit: true);
-    return Future.any<OriginalSelection?>([
-      lookup.nextAvailable((_) => renewed(), playback: true,
-          budget: const Duration(seconds: 8)),
-      token.whenCancel.then<OriginalSelection?>((_) => null),
-    ]);
+    // A rapid second seek may arrive during the first refresh. Join that
+    // request when it has already discarded the stale grant.
+    if (!lookup.cloudBusy || lookup.selectCloudEdition(file) != null) {
+      lookup.refreshCloud(explicit: true);
+    }
+    return lookup.nextAvailable(
+      (_) => renewed(),
+      playback: true,
+      whileCloudBusy: true,
+      cancelled: token.whenCancel,
+      budget: MiniCloudClient.searchBudget,
+    );
   }
 
   // A Mini lease can be rejected while the decoder is still playing a
@@ -12653,6 +12710,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _tvSourceHash = chosen.hash;
     status('Mac mini · 正在读取原画');
     final used = <String>{};
+    final pending = monotonic.clock.stopwatch();
     var renewed = false;
     var reason = '原画暂时不可读，保留当前播放';
     OriginalStream? stream;
@@ -12738,11 +12796,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         // A manually selected lower resolution is not an invitation to
         // silently swap back to 4K or a different cut.
         if (chosenAlternative != null) break;
-        final candidate = lookup.tvCloudSelection;
-        final next = candidate?.matches.editions.where((e) =>
-            e.hash != _original?.edition.hash && !used.contains(e.hash)).firstOrNull;
-        if (next == null) break;
-        selected = lookup.selectCloudEdition(next);
+        // Keep playing the current route while the same directory is being
+        // inspected. Never take a result for a closed panel or a new episode.
+        pending.start();
+        selected = await lookup.nextAvailable<OriginalSelection>((_) {
+          if (!live()) return null;
+          final next = lookup.tvCloudSelection?.matches.editions.where((e) =>
+              e.hash != _original?.edition.hash && !used.contains(e.hash)).firstOrNull;
+          return next == null ? null : lookup.selectCloudEdition(next);
+        }, playback: true, whileCloudBusy: true,
+            cancelled: token.whenCancel,
+            budget: MiniCloudClient.searchBudget - pending.elapsed);
+        pending.stop();
+        if (!live() || selected == null) break;
         status('Mac mini · 正在尝试其他原画版本');
       }
     } finally {

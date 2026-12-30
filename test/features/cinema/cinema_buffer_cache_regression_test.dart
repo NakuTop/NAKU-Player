@@ -74,6 +74,24 @@ class _ObservedTransport extends CinemaMediaTransport {
   }
 }
 
+// Test the ownership transition, not whether a busy runner can serve the
+// second request within 250 ms. Only the first reader has a short deadline.
+class _StaggeredReadersCache extends CinemaMediaCache {
+  _StaggeredReadersCache({required super.directory, required super.transport});
+  final firstJoined = Completer<void>();
+  final secondJoined = Completer<void>();
+
+  @override
+  Duration get prefetchAdoptionTimeout {
+    if (!firstJoined.isCompleted) {
+      firstJoined.complete();
+      return const Duration(milliseconds: 500);
+    }
+    if (!secondJoined.isCompleted) secondJoined.complete();
+    return const Duration(seconds: 3);
+  }
+}
+
 class _ReopenedSegmentTransport extends CinemaMediaTransport {
   _ReopenedSegmentTransport(this.data) : super(dio: Dio());
   final Uint8List data;
@@ -480,11 +498,11 @@ void main() {
       cache.dispose();
       cache.transport.dio.close(force: true);
       final transport = _ObservedTransport();
-      cache = CinemaMediaCache(
+      final readers = _StaggeredReadersCache(
         directory: directory,
         transport: transport,
-        prefetchAdoptionTimeout: const Duration(milliseconds: 500),
       );
+      cache = readers;
       gate = Completer<void>();
       started = Completer<void>();
       relayStarted = Completer<void>();
@@ -501,8 +519,11 @@ void main() {
         opened.session.backgroundPrefetchAllowed = true;
         await started!.future.timeout(const Duration(seconds: 2));
         final first = read(media);
-        await Future<void>.delayed(const Duration(milliseconds: 250));
+        await readers.firstJoined.future.timeout(const Duration(seconds: 2));
         final second = read(media);
+        await readers.secondJoined.future.timeout(const Duration(seconds: 2));
+        expect(relayStarted!.isCompleted, isFalse,
+            reason: 'Both readers must adopt the same request before timeout');
         // The first adopter times out and starts a direct relay while the second
         // still owns the original prefetch. The origin holds both responses.
         await relayStarted!.future.timeout(const Duration(seconds: 2));
