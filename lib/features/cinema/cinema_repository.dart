@@ -276,6 +276,16 @@ class CinemaRepository {
         }),
   );
 
+  // The spotlight may read an already warmed description without consuming
+  // the one-shot response intended for the detail route.
+  CinemaTitle? previewDetail(CinemaSource source, CinemaTitle title) {
+    if (source.id != title.sourceId || !source.enabled) return null;
+    final cached = _posterDetails[(source.id, _sourceIdentity(source), cinemaCatalogId(title.id))];
+    if (cached == null || !DateTime.now().isBefore(cached.until)) return null;
+    final rows = cinemaIsSeasonProjection(title) ? cached.rows.seasons : cached.rows.whole;
+    return rows.where((item) => item.id == title.id).firstOrNull;
+  }
+
   Future<void> warmDetail(CinemaSource source, CinemaTitle title) async {
     if (source.kind != CinemaSourceKind.maccms ||
         source.id != title.sourceId ||

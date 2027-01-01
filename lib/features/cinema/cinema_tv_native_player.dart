@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'cinema_subtitle_plain.dart';
+import 'cinema_tv_frame_captions.dart';
 import 'cinema_public_stream.dart';
 
 import 'package:flutter/foundation.dart';
@@ -88,6 +89,15 @@ class CinemaTVNativePlayer extends PlatformPlayer
   late final StreamSubscription<dynamic> _subscription;
   Completer<void> _firstFrame = Completer<void>();
   int _mediaEpoch = 0;
+  late final frameCaptions = CinemaTVFrameCaptions(
+    read: () => _channel.invokeMapMethod<String, dynamic>('captionProbe',
+        {'id': id, 'mediaEpoch': _mediaEpoch}),
+    mask: (hidden) {
+      if (_disposed || _stopped) return;
+      unawaited(_call('captionMask', {'mediaEpoch': _mediaEpoch, 'hidden': hidden})
+          .catchError((Object _) {}));
+    },
+  );
   bool _stopped = false;
   bool _disposed = false;
   double _captionBottomFraction = CinemaSubtitleAppearance.tvSafeBottomFraction;
@@ -384,6 +394,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     // The widget may already be awaiting the first open. Preserve that future,
     // but never let a previous open's frame or error finish a retry.
     if (_mediaEpoch > 0) _firstFrame = Completer<void>();
+    if (_mediaEpoch > 0) frameCaptions.reset();
     _mediaEpoch++;
     _stopped = false;
     _lastTrackRows = null;
@@ -610,6 +621,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     try {
       await _channel.invokeMethod<void>('dispose', {'id': id});
     } finally {
+      frameCaptions.dispose();
       diagnostics.dispose();
       await super.dispose();
     }

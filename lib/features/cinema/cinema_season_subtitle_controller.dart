@@ -145,6 +145,37 @@ class CinemaSeasonSubtitleController {
     return value;
   }
 
+  // Keep detection scoped to the current decoded video. A manually imported
+  // file or season choice wins even when restored from a prior session.
+  bool _autoText(CinemaExternalSubtitleState ext) {
+    if (_closed || !automaticEnabled || _pinned != null) return false;
+    if (ext.active.value) {
+      if (ext.origin != 'automatic') return false;
+      final profile = _seasonProfile();
+      return profile == null || !profile.manual || !profile.appliesTo(query.episode);
+    }
+    return !_manual && player.state.track.subtitle.id != 'no';
+  }
+
+  void sampleVideoCaptions(Duration clock) {
+    final native = player;
+    if (_closed || native is! CinemaTVNativePlayer ||
+        !native.state.playing || native.state.buffering) return;
+    final ext = cinemaExternalSubtitleState(native);
+    final start = native.state.position;
+    native.frameCaptions.tick(clock,
+      hasText: ext.active.value ? ext.text.value.isNotEmpty : native.state.subtitle.isNotEmpty,
+      automatic: _autoText(ext),
+      current: () => !_closed && native.state.playing && !native.state.buffering &&
+          (native.state.position-start).abs() < const Duration(seconds: 2) &&
+          _autoText(ext));
+  }
+
+  void _revealManual() {
+    final native = player;
+    if (native is CinemaTVNativePlayer) native.frameCaptions.showAdditional(true);
+  }
+
   // Track indices are valid only for one Media3 group. Keep the user's
   // explicit choice only while this exact file is open, including re-seeks.
   ({SubtitleTrack track, String? role})? _pinned;
@@ -156,6 +187,7 @@ class CinemaSeasonSubtitleController {
         track.data || track.uri || const {'auto', 'no'}.contains(track.id)) {
       return;
     }
+    _revealManual();
     _pinned = (track: track, role: native.trackRole('subtitle', track.id));
   }
 
@@ -258,6 +290,8 @@ class CinemaSeasonSubtitleController {
       await player.setSubtitleTrack(SubtitleTrack.no());
       return;
     }
+    final native = player;
+    if (native is CinemaTVNativePlayer) native.frameCaptions.showAdditional(false);
     _manual = false;
     _loaded = false;
     _pinned = null;
@@ -270,6 +304,7 @@ class CinemaSeasonSubtitleController {
   }
 
   Future<void> rememberCurrent({bool align = true}) async {
+    _revealManual();
     final inherit = await _primeSeasonFromCurrent();
     await _rememberFile(inheritToSeason: inherit);
     if (inherit) {
@@ -349,6 +384,7 @@ class CinemaSeasonSubtitleController {
     automaticEnabled = true;
     status.value = '已加载手动选择的字幕';
     final manualSession = cinemaExternalSubtitleState(player);
+    _revealManual();
     manualSession.origin = 'manual';
     manualSession.sourceLabel.value =
         '手动搜索 · ${selection.row['provider'] ?? '在线字幕'}';

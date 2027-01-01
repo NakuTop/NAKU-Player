@@ -906,6 +906,8 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
       );
 
   Widget _tvTracks(Tracks available, Track current, bool external) {
+    final native = widget.player;
+    final guard = native is CinemaTVNativePlayer ? native.frameCaptions : null;
     final session = cinemaExternalSubtitleState(widget.player);
     final tracks = available.subtitle.where(
       (t) => !['auto', 'no'].contains(t.id) && !session.ownsTrack(t),
@@ -915,16 +917,24 @@ class _CinemaTracksPanelState extends State<CinemaTracksPanel> {
       builder: (context, timing, _) => ListView(
         padding: const EdgeInsets.fromLTRB(24, 6, 24, 24),
         children: [
-          Text(
-            external
-                ? '当前：${session.title}'
-                : current.subtitle.id == 'no'
-                ? '字幕已关闭'
-                : current.subtitle.id == 'auto'
-                ? '当前：自动选择内嵌字幕'
-                : '当前：${current.subtitle.title ?? '内嵌字幕'}',
-            style: const TextStyle(fontSize: 18),
-          ),
+          if (guard != null && guard.confirmed)
+            CinemaTVAuxiliaryAction(
+              key: const ValueKey('tv-caption-layer'),
+              label: guard.hidden ? '同时显示播放器字幕' : '只看画面字幕',
+              subtitle: guard.hidden ? '已识别画面自带字幕' : '仅对当前视频生效',
+              onPressed: () => setState(() => guard.showAdditional(guard.hidden)),
+            ),
+          if (guard?.hidden != true)
+            Text(
+              external
+                  ? '当前：${session.title}'
+                  : current.subtitle.id == 'no'
+                  ? '字幕已关闭'
+                  : current.subtitle.id == 'auto'
+                  ? '当前：自动选择内嵌字幕'
+                  : '当前：${current.subtitle.title ?? '内嵌字幕'}',
+              style: const TextStyle(fontSize: 18),
+            ),
           const SizedBox(height: 12),
           CinemaTVAuxiliaryAction(
             key: const ValueKey('tv-online-subtitle-entry'),

@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.os.Looper
 import android.os.Bundle
@@ -152,6 +153,17 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 return
             }
             when (call.method) {
+                "captionMask" -> {
+                    if (call.argument<Number>("mediaEpoch")?.toInt() == session.mediaEpoch) {
+                        session.maskCaptions(call.argument<Boolean>("hidden") == true)
+                    }
+                    result.success(null)
+                    return
+                }
+                "captionProbe" -> {
+                    probeCaption(session, call.argument<Number>("mediaEpoch")?.toInt(), result)
+                    return
+                }
                 "screenshot" -> {
                     screenshot(id, call.argument<String>("format"), result)
                     return
@@ -191,6 +203,69 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         } catch (_: Exception) {
             // Never forward exception text, media URL, headers or NAS paths.
             result.error("TV_PLAYER_COMMAND", "电视播放器操作失败，请重试", null)
+        }
+    }
+
+    private var captionThread: HandlerThread? = null
+    private var captionProbeBusy = false
+
+    // Read only the decoder's Surface, never the window. Media3's SubtitleView,
+    // the Flutter SRT and comments are composited separately. A single sampled
+    // frame is transient and only geometry, evidence and a cue ID cross the bridge.
+    private fun probeCaption(session: Session, epoch: Int?, result: MethodChannel.Result) {
+        val view = surfaces[session.id]?.firstOrNull { it.visible() && it.hasOutput(session.player) }
+        val source = view?.view?.videoSurfaceView as? SurfaceView
+        val media = session.mediaEpoch
+        if (Build.VERSION.SDK_INT < 24 || captionProbeBusy || !foreground ||
+            (epoch != null && epoch != media) || !session.canProbeCaption() ||
+            view == null || source == null || source.width < 320 || source.height < 160) {
+            result.success(null)
+            return
+        }
+        val surface = source.holder.surface
+        val generation = view.surfaceGeneration
+        val scale = minOf(1f, 960f / source.width, 540f / source.height)
+        val width = (source.width * scale).toInt()
+        val height = (source.height * scale).toInt()
+        val thread = captionThread ?: HandlerThread("NAKU-caption", android.os.Process.THREAD_PRIORITY_BACKGROUND)
+            .also { it.start(); captionThread = it }
+        val worker = Handler(thread.looper)
+        captionProbeBusy = true
+        fun finish(evidence: Map<String, Any>?) {
+            handler.post {
+                captionProbeBusy = false
+                val current = !disposed && foreground && sessions[session.id] === session &&
+                    session.mediaEpoch == media && session.canProbeCaption() &&
+                    view.visible() && view.hasOutput(session.player, surface) &&
+                    view.surfaceGeneration == generation
+                result.success(if (current) evidence else null)
+            }
+        }
+        worker.post {
+            var frame: Bitmap? = null
+            try {
+                val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                frame = image
+                PixelCopy.request(surface, image, { status ->
+                    val evidence = try {
+                        if (status != PixelCopy.SUCCESS) null else {
+                            val rows = height * 2 / 5
+                            val pixels = IntArray(rows * width)
+                            image.getPixels(pixels, 0, width, 0, height - rows, width, rows)
+                            NakuTVBurnedCaption.detect(pixels, width, height)
+                        }
+                    } catch (_: OutOfMemoryError) { null }
+                      catch (_: RuntimeException) { null }
+                    finally { image.recycle() }
+                    finish(evidence)
+                }, worker)
+            } catch (_: OutOfMemoryError) {
+                frame?.recycle()
+                finish(null)
+            } catch (_: RuntimeException) {
+                frame?.recycle()
+                finish(null)
+            }
         }
     }
 
@@ -284,6 +359,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         var captionBottomFraction = .08f
         var captionTextFraction = .048f
         var captionRightFraction = 0f
+        var captionsMasked = false
+            private set
+        // Keep the selected track and cues alive. A manual choice can reveal
+        // the current text immediately without a decoder restart or seek.
+        fun maskCaptions(hidden: Boolean) {
+            if (captionsMasked == hidden) return
+            captionsMasked = hidden
+            surfaces[id]?.forEach { it.applyCaptionMask() }
+        }
         var firstFrame = false
         private var openedAtMs = 0L
         private var clockReported = false
@@ -300,7 +384,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         private var seekStops = 0
         private var seekRebufferBaseline = 0L
         var closed = false
-        private var mediaEpoch = 0
+        var mediaEpoch = 0
+            private set
+        fun canProbeCaption() = !closed && gate.active(mediaEpoch) &&
+            firstFrame && player.playbackState == Player.STATE_READY
         private var triedAudioFallback = false
         private val gate = NakuTVPlayerEvents.OutputGate()
         private var pendingFrameOutput: Any? = null
@@ -599,6 +686,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             backStartMs = startPositionMs
             mediaEpoch = call.argument<Number>("mediaEpoch")?.toInt() ?: (mediaEpoch + 1)
             firstFrame = false
+            maskCaptions(false)
             clockReported = false
             audioReported = false
             stableReported = false
@@ -1252,17 +1340,24 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         // Let PlayerView bind the Surface first, regardless of the order in
         // which Flutter creates the platform view and the native session.
+        var surfaceGeneration = 0
+            private set
         override fun surfaceCreated(holder: SurfaceHolder) {
+            surfaceGeneration++
             handler.post { if (ready) sessions[id]?.prepareIfReady() }
         }
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-        override fun surfaceDestroyed(holder: SurfaceHolder) = Unit
+        override fun surfaceDestroyed(holder: SurfaceHolder) { surfaceGeneration++ }
         fun hasOutput(player: Player, output: Any? = null): Boolean {
             if (!ready || !attached || view.player !== player) return false
             val surface = (view.videoSurfaceView as SurfaceView).holder.surface
             return surface.isValid && (output == null || output === surface)
         }
         fun visible(): Boolean = ready && attached && view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE
+        fun applyCaptionMask() {
+            view.subtitleView?.visibility = if (sessions[id]?.captionsMasked == true)
+                View.INVISIBLE else View.VISIBLE
+        }
         fun updateCaptions() {
             val subtitle = view.subtitleView ?: return
             val session = sessions[id]
@@ -1339,6 +1434,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         fun attach() {
             view.player = sessions[id]?.player
+            applyCaptionMask()
             sessions[id]?.prepareIfReady()
             updateCaptions()
             refreshCaptions()
@@ -1381,6 +1477,8 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     fun dispose() {
         if (disposed) return
         disposed = true
+        captionThread?.quitSafely()
+        captionThread = null
         surfaces.values.flatten().forEach { it.view.player = null }
         surfaces.clear()
         sessions.values.forEach { it.close() }

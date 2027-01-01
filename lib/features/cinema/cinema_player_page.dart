@@ -46,6 +46,7 @@ import 'cinema_file_captions.dart';
 import 'cinema_media_identity.dart' show cinemaTitleAliases;
 import 'cinema_live_subtitles.dart';
 import 'cinema_tv_native_player.dart';
+import 'cinema_tv_frame_captions.dart';
 import 'cinema_tv_response.dart';
 import 'cinema_tv_audio_tracks.dart';
 import 'cinema_external_subtitles.dart';
@@ -6412,6 +6413,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }),
       playback.player.stream.position.listen((position) {
         if (!current()) return;
+        if (NakuDevice.isTV && playback.firstFrameRendered &&
+            position > playback.position && !playback.completed) {
+          playback.subtitles?.sampleVideoCaptions(playback.presentationClock.elapsed);
+        }
         if (position > playback.position &&
             _playbackNotice != null &&
             playback.ready) {
@@ -10833,6 +10838,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final tvHUDClearance = mountTVHUD && !_tvSheetOpen
           ? math.max(CinemaTVControlSurface.subtitleClearance, _tvHUDHeight + 8)
           : 0.0;
+      final videoPlayer = playback?.player;
+      final frameCaptions = television && videoPlayer is CinemaTVNativePlayer
+          ? videoPlayer.frameCaptions
+          : null;
+      final captionUpdates = frameCaptions == null
+          ? widget.store
+          : Listenable.merge([widget.store, frameCaptions]);
+      double captionClearance() =>
+          frameCaptions?.value == TVCaptionPlacement.lifted
+          ? math.max(tvHUDClearance, constraints.maxHeight * .19)
+          : tvHUDClearance;
       final tvPanelClearance = television && _tvSheetOpen
           ? cinemaTVPanelRightClearance(constraints.maxWidth)
           : 0.0;
@@ -11479,12 +11495,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                       fit: StackFit.expand,
                                       children: [
                                         ListenableBuilder(
-                                          listenable: widget.store,
+                                          listenable: captionUpdates,
                                           builder: (context, _) => CinemaTVNativeVideo(
                                             key: ValueKey(playback),
                                             player: playback.player as CinemaTVNativePlayer,
                                             subtitleAppearance: _subtitleAppearance,
-                                            subtitleBottomInset: tvHUDClearance,
+                                            subtitleBottomInset: captionClearance(),
                                             subtitleRightInset: tvPanelClearance,
                                           ),
                                         ),
@@ -11542,14 +11558,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                       Positioned.fill(
                         right: tvPanelClearance,
                         child: ListenableBuilder(
-                          listenable: widget.store,
-                          builder: (context, _) =>
-                              CinemaExternalSubtitleOverlay(
-                                player: playback.player,
-                                appearance: _subtitleAppearance,
-                                television: NakuDevice.isTV,
-                                controlsClearance: tvHUDClearance,
-                              ),
+                          listenable: captionUpdates,
+                          builder: (context, _) {
+                            if (frameCaptions?.hidden == true) {
+                              return const SizedBox.shrink();
+                            }
+                            return CinemaExternalSubtitleOverlay(
+                              player: playback.player,
+                              appearance: _subtitleAppearance,
+                              television: television,
+                              controlsClearance: captionClearance(),
+                            );
+                          },
                         ),
                       ),
                     if (playback != null)

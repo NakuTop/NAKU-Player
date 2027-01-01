@@ -40,6 +40,7 @@ import 'cinema_navigation_island.dart';
 import 'cinema_navigation_preferences.dart';
 import 'cinema_tv_focus.dart';
 import 'cinema_tv_shelf.dart';
+import 'cinema_tv_spotlight.dart';
 import 'cinema_tv_comfort.dart';
 import 'cinema_tv_media_policy.dart';
 import 'cinema_tv_startup.dart';
@@ -388,6 +389,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   );
 
   final _tvSearchResultsNav = FocusNode(debugLabel: 'tv-search-results-nav');
+  final _tvSpotlight = ValueNotifier<TVSpotlightSelection?>(null);
+  final _tvSpotlightDetail = ValueNotifier<CinemaTitle?>(null);
   final _tvHomeFocus = FocusNode(debugLabel: 'tv-home-nav');
   final _tvFavoritesFocus = FocusNode(debugLabel: 'tv-favorites-tab');
   final _tvHistoryFocus = FocusNode(debugLabel: 'tv-history-tab');
@@ -615,6 +618,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           _loadingPosterDetail = true;
           try {
             await _repository.warmDetail(source, title);
+            if (mounted && _tvDestination == _TVDestination.home &&
+                _tvSpotlight.value?.work == title.key && !_previewCommitted) {
+              _tvSpotlightDetail.value = _repository.previewDetail(source, title);
+            }
           } catch (_) {
             // A focus preview must not fail the foreground selection.
           } finally {
@@ -1740,6 +1747,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     _tvSearchTab.dispose();
     _tvSubmitFocus.dispose();
     _tvSearchResultsNav.dispose();
+    _tvSpotlight.dispose();
+    _tvSpotlightDetail.dispose();
     _tvHomeFocus.dispose();
     _tvFavoritesFocus.dispose();
     _tvHistoryFocus.dispose();
@@ -4330,7 +4339,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   // on a 960×540 logical TV. The dedicated catalogue keeps its larger grid.
   int get _tvRailColumns {
     final screen = MediaQuery.sizeOf(context).width;
-    return (screen / 224).floor().clamp(3, 7);
+    return (screen / 174).round().clamp(6, 10);
   }
 
   double get _tvPosterWidth =>
@@ -4386,10 +4395,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   Widget _tvRailHeading(String heading, {bool shortcuts = false}) {
     final text = Text(
       heading,
-      style: const TextStyle(fontSize: 25, fontWeight: FontWeight.w600),
+      style: const TextStyle(fontSize: 21, fontWeight: FontWeight.w600),
     );
     return Padding(
-      padding: EdgeInsets.fromLTRB(_tvGutter, shortcuts ? 8 : 18, _tvGutter, 10),
+      padding: EdgeInsets.fromLTRB(_tvGutter, shortcuts ? 2 : 12, _tvGutter, 4),
       child: !shortcuts
           ? text
           : Row(
@@ -4454,8 +4463,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         : ((screen - 2 * _tvGutter + 24) / (screen >= 1220 ? 3 : 2) - 24)
             .clamp(326.0, 500.0);
     final height = history == null
-        ? width * 1.4 + MediaQuery.textScalerOf(context).scale(82)
-        : math.max(144.0, MediaQuery.textScalerOf(context).scale(104) + 40);
+        ? width * 1.24 + MediaQuery.textScalerOf(context).scale(71)
+        : math.max(120.0, MediaQuery.textScalerOf(context).scale(87) + 36);
     final variants = _catalogView.variants;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -4473,16 +4482,24 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             itemBuilder: (_, i) => SizedBox(
               key: ValueKey(titles[i].key),
               width: width,
-              child: _titleCard(
-                titles[i],
-                variants: variants[titles[i].key] ?? const [],
-                tvResumeCard: history?[i],
-                onOpen: history == null
-                    ? null
-                    : () => _openTitle(
-                        titles[i],
-                        resume: _store.historyFor(titles[i]),
-                      ),
+              child: Focus(
+                canRequestFocus: false,
+                onFocusChange: (active) {
+                  if (active && mounted) {
+                    _tvSpotlight.value = (work: titles[i].key, resume: history != null);
+                  }
+                },
+                child: _titleCard(
+                  titles[i],
+                  variants: variants[titles[i].key] ?? const [],
+                  tvResumeCard: history?[i],
+                  onOpen: history == null
+                      ? null
+                      : () => _openTitle(
+                          titles[i],
+                          resume: _store.historyFor(titles[i]),
+                        ),
+                ),
               ),
             ),
           ),
@@ -4492,6 +4509,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   }
 
   Widget _tvHome() {
+    // The first browse starts after the library and metadata caches load.
+    // A startup error may arrive before the catalogue publishes any snapshot.
+    final loading = _loading || (!_catalog.initialized && _error == null);
     final titles = _catalogView.visible
         .where(_tvTitleVisible)
         .take(16)
@@ -4506,7 +4526,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         )
         .take(12)
         .toList();
-    return CustomScrollView(
+    final shelf = CustomScrollView(
       key: const PageStorageKey('tv-home-content'),
       slivers: [
         if (history.isNotEmpty)
@@ -4524,7 +4544,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
           ),
         if (history.isEmpty && titles.isEmpty)
           SliverToBoxAdapter(child: _tvRailHeading('为你推荐', shortcuts: true)),
-        if (_loading && titles.isEmpty)
+        if (loading && titles.isEmpty)
           SliverToBoxAdapter(
             child: Semantics(
               liveRegion: true,
@@ -4566,7 +4586,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
               ),
             ),
           ),
-        if (titles.isEmpty && !_loading)
+        if (titles.isEmpty && !loading)
           SliverFillRemaining(
             hasScrollBody: false,
             child: _empty(
@@ -4581,6 +4601,40 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         const SliverToBoxAdapter(child: SizedBox(height: 24)),
       ],
     );
+    if (titles.isEmpty && history.isEmpty) return shelf;
+    final screen = MediaQuery.sizeOf(context);
+    final slot = (screen.height * (history.isEmpty && screen.height <= 600 ? .335 : .414)).clamp(152.0, 460.0);
+    return Stack(clipBehavior: Clip.none, children: [
+      Positioned(
+        top: 0, left: 0, right: 0, height: slot + 12,
+        child: ListenableBuilder(
+          listenable: Listenable.merge([_tvSpotlight,_tvSpotlightDetail,_ratings.changes]),
+          builder: (context, _) {
+            final wanted = _tvSpotlight.value;
+            var resume = wanted?.resume == true
+                ? history.where((h) => h.title.key == wanted?.work).firstOrNull : null;
+            final match = wanted?.resume == false
+                ? titles.where((t) => t.key == wanted?.work).firstOrNull : null;
+            if (match == null) resume ??= history.firstOrNull;
+            final title = resume?.title ?? match ?? titles.first;
+            final extra = _tvSpotlightDetail.value;
+            final private = title.isDirectMedia || title.sourceId == cinemaNASSource.id;
+            final online = !private && !_catalog.recalling && !CinemaPlayerPreferences.read().privateMode;
+            return CinemaTVSpotlight(
+              title:title, history:resume, gutter:_tvGutter,
+              extra:extra?.key == title.key ? extra : null,
+              repository:widget.artworkRepository,
+              identity:online ? _ratings.peek(title)?.identity ?? const RatingIdentity() : const RatingIdentity(),
+              online:online,
+              poster:()=> private || (title.poster.isEmpty && title.landscapePoster.isEmpty)
+                ? const SizedBox.shrink()
+                : _poster(title,null,null,_catalogView.variants[title.key]??const [],const SizedBox.shrink()),
+            );
+          },
+        ),
+      ),
+      Positioned.fill(top:slot,child:shelf),
+    ]);
   }
 
   Widget _tvCatalogue() {
@@ -6782,7 +6836,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                   size: 30,
                 ),
                 const SizedBox(height: 15),
-                Text(
+                Flexible(child: Text(
                   name,
                   maxLines: 4,
                   overflow: TextOverflow.ellipsis,
@@ -6791,7 +6845,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     color: CinemaTheme.muted,
                     fontSize: 13,
                   ),
-                ),
+                )),
               ],
             ),
           ),
@@ -6961,19 +7015,23 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       else if (title.sourceId != 'douban-discovery')
         _findSource(title.sourceId)?.name ?? title.category,
     ].where((s) => s.isNotEmpty).join(' · ');
+    // The spotlight already shows the year and genre. Keep enough space for
+    // the name and three scores in the compact recommendation row.
+    final recommendation = NakuDevice.isTV && !_searching &&
+        _tvDestination == _TVDestination.home && !_catalog.recalling;
     // Keep type and scores clear of the TV focus stroke.
     final labels = <Widget>[
-      const SizedBox(height: 10),
+      SizedBox(height: recommendation ? 6 : 10),
       Text(
         cinemaMediaBaseTitle(title.title),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          fontSize: NakuDevice.isTV ? 18 : 13,
+          fontSize: recommendation ? 16 : NakuDevice.isTV ? 18 : 13,
           fontWeight: FontWeight.w600,
         ),
       ),
-      if (metadata.isNotEmpty || desktop) ...[
+      if (!recommendation && (metadata.isNotEmpty || desktop)) ...[
         const SizedBox(height: 4),
         if (metadata.isEmpty)
           SizedBox(
@@ -7006,7 +7064,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     final captions = NakuDevice.isTV
         ? <Widget>[
             Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              padding: recommendation
+                  ? const EdgeInsets.fromLTRB(6, 0, 6, 6)
+                  : const EdgeInsets.fromLTRB(10, 0, 10, 10),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
