@@ -9985,35 +9985,32 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 ),
               ),
             ),
-          PlayerKeyboardShortcuts(
-            focusScopeNode: _playerFocus,
-            shortcuts: NakuDevice.isTV
-                ? const {
-                    'playorpause': ['Media Play Pause'],
-                    'forward': ['Media Fast Forward'],
-                    'rewind': ['Media Rewind'],
-                  }
-                : _preferences.shortcuts,
-            actions: _keyboardActions,
-            longPressActions: {
-              for (final direction in const {
-                'forward': 1,
-                'rewind': -1,
-              }.entries)
-                if (_playback?.keyboardTransport case final transport?)
-                  direction.key: PlayerLongPressShortcutActions(
-                    holdDelay: const Duration(milliseconds: 400),
-                    onRepeat: () => transport.hold(direction.value),
-                    onRelease: transport.release,
-                    onCancel: () => transport.release(cancel: true),
-                  ),
-            },
-            isBlocked: () =>
-                _closing ||
-                HardwareKeyboard.instance.isMetaPressed ||
-                HardwareKeyboard.instance.isControlPressed ||
-                HardwareKeyboard.instance.isAltPressed,
-          ),
+          // TV registers _tvRemoteKey as its sole early key handler. A
+          // second transport would commit again from a different clock.
+          if (!NakuDevice.isTV)
+            PlayerKeyboardShortcuts(
+              focusScopeNode: _playerFocus,
+              shortcuts: _preferences.shortcuts,
+              actions: _keyboardActions,
+              longPressActions: {
+                for (final direction in const {
+                  'forward': 1,
+                  'rewind': -1,
+                }.entries)
+                  if (_playback?.keyboardTransport case final transport?)
+                    direction.key: PlayerLongPressShortcutActions(
+                      holdDelay: const Duration(milliseconds: 400),
+                      onRepeat: () => transport.hold(direction.value),
+                      onRelease: transport.release,
+                      onCancel: () => transport.release(cancel: true),
+                    ),
+              },
+              isBlocked: () =>
+                  _closing ||
+                  HardwareKeyboard.instance.isMetaPressed ||
+                  HardwareKeyboard.instance.isControlPressed ||
+                  HardwareKeyboard.instance.isAltPressed,
+            ),
         ],
       ),
     ),

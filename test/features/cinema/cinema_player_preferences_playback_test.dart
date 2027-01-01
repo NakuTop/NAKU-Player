@@ -1,3 +1,4 @@
+import 'package:kazumi/pages/player/player_keyboard_shortcuts.dart';
 import 'package:kazumi/features/cinema/mini/mini_client.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_playback_preferences.dart';
@@ -7136,6 +7137,37 @@ void main() {
       },
     );
   }
+  testWidgets(
+    'TV media keys have only one transport with a custom step',
+    (tester) async {
+      final wasTV = NakuDevice.isTV;
+      NakuDevice.isTV = true;
+      addTearDown(() => NakuDevice.isTV = wasTV);
+      await tester.runAsync(
+        () => store.setExtra('tvPlaybackControlsV1', {'step': 15}),
+      );
+      await mount(tester, {'autoPlay': true}, initialPosition: 120);
+      // The desktop binding also subscribes to the early key event queue.
+      // It previously dispatched its own skip even after the TV handled it.
+      expect(find.byType(PlayerKeyboardShortcuts), findsNothing);
+      final player = backends.single;
+      final positions = <Duration>[];
+      final sub = player.stream.position.listen(positions.add);
+      addTearDown(sub.cancel);
+      for (final key in [
+        LogicalKeyboardKey.mediaFastForward,
+        LogicalKeyboardKey.mediaRewind,
+      ]) {
+        await tester.sendKeyEvent(key);
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+      expect(positions, [const Duration(seconds: 135), const Duration(seconds: 120)]);
+      await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlayPause);
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(player.state.playing, isFalse);
+      await unmount(tester);
+    },
+  );
   testWidgets(
     'TV remote holds preview locally and commit once on release',
     (tester) async {
