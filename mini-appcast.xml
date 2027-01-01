@@ -6,6 +6,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://raw.githubusercontent.com/NakuTop/NAKU-Player/main/mini-appcast.xml</link>
     <language>zh-CN</language>
     <item>
+      <title>NAKU 影音服务器 6.0.0</title>
+      <pubDate>Fri, 01 Jan 2027 05:01:58 GMT</pubDate>
+      <sparkle:version>25</sparkle:version>
+      <sparkle:shortVersionString>6.0.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <description>回退后接续已有缓存，暂停时继续预读。可查看缓存状态。搭配电视 6.0.0，按设备能力选择帧率、视频输出和音轨。</description>
+      <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.0.0/NAKU-Mini-Server-6.0.0-macOS-arm64.zip" length="84293424" type="application/octet-stream" sparkle:edSignature="Ng0CQW4IXbJOhQSphnY+tD5Fdj/CokGd/7YgTtt4sFxap3S/8XjB033DvRvhQ16zmThXaQuIh85gbaNRINBTCg=="></enclosure>
+      <sparkle:deltas>
+        <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.0.0/NAKU-Mini-25-24.delta" length="840866" type="application/octet-stream" sparkle:edSignature="A8Z4pKPcWPZu6zDefxx3ZtGK//jJz1o3tnkVho/xG8IVsCC6npRW+3hihdnGsLXHGECj9go2/Q15qE8v0EcECw==" sparkle:deltaFrom="24"></enclosure>
+      </sparkle:deltas>
+    </item>
+    <item>
       <title>NAKU 影音服务器 5.0.0</title>
       <pubDate>Tue, 29 Dec 2026 10:20:36 GMT</pubDate>
       <sparkle:version>24</sparkle:version>
@@ -20,6 +33,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: MwXztgM6fxys77R+SjFT5ZyLaa05wZHskFpgCbHChpgZxdfo6clhGO79Q1tz5Qc+ftRyxkQEtdmQVWTiy+0jAw==
-length: 1907
+edSignature: pBV1OgjxZUH0BlSxisr4C1gjdzdxucjJmBnVjBJHZV98GaFbpHeqW3GalCTkQoW1HUK9B118L2govwtPj3+2AA==
+length: 3141
 -->
