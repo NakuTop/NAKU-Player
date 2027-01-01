@@ -21,13 +21,14 @@ class _Worker extends CinemaPanSearch {
 }
 
 OriginalEdition _movie({
+  String identity = 'fixture',
   int size = 16000000000,
   bool verified = true,
   int? profile,
   CinemaVideoMetadata? inspected,
   Future<({String name, String text})?> Function()? subtitle,
 }) {
-  final id = Uri.parse('naku-cloud:fixture');
+  final id = Uri.parse('naku-cloud:$identity');
   final file = CloudMedia(
     id,
     CinemaQuarkDrive.service,
@@ -54,6 +55,7 @@ class _Index extends CinemaCloudIndex {
       );
 
   OriginalEdition? overrideMovie;
+  List<OriginalEdition> selected = [];
   final paused = <String, Completer<void>>{};
   final active = <String, bool Function()>{};
 
@@ -86,6 +88,12 @@ class _Index extends CinemaCloudIndex {
     }
     final gate = paused[name];
     if (gate != null) await gate.future;
+    if (selected.isNotEmpty) {
+      for (final file in selected) {
+        if (current()) found(file);
+      }
+      return;
+    }
     if (current()) found(overrideMovie ?? _movie());
   }
 }
@@ -104,6 +112,35 @@ MiniMap _request(String name, {int? season, String? date}) => {
 };
 
 void main() {
+  test('cached versions cannot crowd out the sixth fresh file or overflow old TVs', () async {
+    final index = _Index()
+      ..selected = [for (var i = 0; i < 3; i++) _movie(identity: 'old-$i')];
+    final directory = MiniCloudDirectory(index);
+    await directory.configure();
+    final peer = Object();
+    expect((await directory.query(peer, _request('Lights')))['files'], hasLength(3));
+    final target = _movie(identity: 'late', size: 16138438866, verified: false);
+    index.selected = [
+      ...index.selected,
+      for (var i = 0; i < 5; i++) _movie(identity: 'fresh-$i'),
+      target,
+    ];
+    final request = _request('Lights');
+    final first = await directory.query(peer, request);
+    expect(first['done'], isFalse);
+    expect(first['files'], hasLength(6));
+    final tail = {...request, 'cursor': 6};
+    final more = await directory.query(peer, tail);
+    expect(more['done'], isTrue);
+    expect(more['files'], hasLength(3));
+    expect((await directory.query(peer, tail))['files'], equals(more['files']));
+    final all = [...first['files'] as List, ...more['files'] as List];
+    expect(all.map((v) => v['hash']).toSet(), hasLength(9));
+    final hit = all.singleWhere((v) => v['hash'] == target.hash);
+    expect(directory.resolve(peer, hit['ticket'], hit['hash'])?.edition, same(target));
+    expect(directory.resolve(Object(), hit['ticket'], hit['hash']), isNull);
+  });
+
   test('Mini recomputes conversion preference for every TV and retained grant', () async {
     final directory = MiniCloudDirectory(_Index()
       ..overrideMovie = _movie(

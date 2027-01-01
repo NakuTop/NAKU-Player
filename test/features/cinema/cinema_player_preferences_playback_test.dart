@@ -148,6 +148,12 @@ class _PairedIndex extends CinemaCloudIndex {
         OriginalTransport.cloud, Uri.parse('mini-media:second'),
         miniTicket: 'other-ticket', source: '夸克'), size: 18000000000));
     }
+    if (mode == 'expired-missing' && coordinates.length > 1 && current()) {
+      found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
+        OriginalTransport.cloud, Uri.parse('mini-media:unrelated'),
+        miniTicket: 'unrelated', source: '夸克'), size: 9000000000));
+      return;
+    }
     if (includeOtherEditionOnRefresh && coordinates.length > 1 && current()) {
       // A smaller version may rank first, but it is not the user's choice.
       found(OriginalEdition.fromOnline('夸克原画', OriginalOnline(
@@ -224,6 +230,10 @@ class _PairedMini extends CinemaMiniClient {
       throw MiniOutputFailed(mode: mode);
     }
     opened.add(selection.matches.work.episode);
+    if (index.mode == 'read-closed' && opened.length == 1 ||
+        index.mode == 'read-twice' || index.mode == 'read-host-exhausted') {
+      throw MiniStreamResponse(recoveredAtHost: index.mode == 'read-host-exhausted');
+    }
     if (index.mode == 'alternate' && opened.length == 1) {
       throw const FormatException('file unavailable');
     }
@@ -231,7 +241,7 @@ class _PairedMini extends CinemaMiniClient {
       expectSync(selection.edition.online?.miniTicket,
           index.mode == 'alternate' ? 'other-ticket' : 'opaque-${index.coordinates.length}');
     }
-    if (index.mode == 'expired' ||
+    if (index.mode == 'expired' || index.mode == 'expired-missing' ||
         (index.mode == 'renew' || index.mode == 'late-renew') && opened.length == 1) {
       throw const MiniTicketExpired();
     }
@@ -2487,8 +2497,9 @@ void main() {
   }
 
   for (final mode in [
-    'paired', 'renew', 'reordered', 'expired', 'denied', 'cancel', 'advancing',
+    'paired', 'renew', 'reordered', 'expired', 'denied', 'cancel', 'advancing', 'window-advancing',
     'alternate', 'late-renew', 'panel-late-sibling', 'cancel-late-sibling',
+    'read-closed', 'read-twice', 'read-host-exhausted', 'expired-missing',
   ]) {
     testWidgets('TV Mini manual source picker switches Yi Yi: $mode', (tester) async {
       final wasTV = NakuDevice.isTV;
@@ -2501,7 +2512,9 @@ void main() {
         _ => mode,
       });
       mini.index.includeOtherEditionOnRefresh = mode == 'reordered' || mode == 'late-renew';
-      if (mode == 'cancel' || mode == 'advancing') mini.prepareGate = Completer<void>();
+      final window = mode == 'window-advancing';
+      if (window) mini.timelineMode = 'hevc';
+      if (mode == 'cancel' || mode == 'advancing' || window) mini.prepareGate = Completer<void>();
       addTearDown(() {
         NakuDevice.isTV = wasTV;
         debugDefaultTargetPlatformOverride = null;
@@ -2547,13 +2560,14 @@ void main() {
       final before = probe.calls.toList();
       await tester.tap(edition);
       const advanced = Duration(seconds: 141);
-      if (mode == 'advancing') {
+      if (mode == 'advancing' || window) {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 400));
         expect(regular.disposed, isFalse);
         await tester.tap(edition);
         await tester.pump();
         expect(mini.requests, hasLength(1));
+        expect(regular.state.playing, isTrue);
         await regular.seek(advanced);
         await tester.pump();
         mini.prepareGate!.complete();
@@ -2590,24 +2604,30 @@ void main() {
       }
       await tester.runAsync(() => Future<void>.delayed(Duration.zero));
       await tester.pump();
-      expect(mini.index.coordinates, renewed ? [null, null] : [null]);
+      expect(mini.index.coordinates, renewed || mode == 'expired-missing' ? [null, null] : [null]);
+      if (mode.startsWith('read-')) expect(mini.quickStarts, everyElement(true));
       expect(mini.requests.map((r) => r.ticket), [
         if (mode == 'panel-late-sibling' || cancelWaiting) 'first-ticket',
         if (!cancelWaiting) 'opaque-1',
+        if (window || mode == 'read-closed' || mode == 'read-twice') 'opaque-1',
         if (renewed) 'opaque-2',
         if (mode == 'alternate') 'other-ticket',
       ]);
       expect(mini.requests.map((r) => r.hash).toSet(), hasLength(mode == 'alternate' || mode == 'panel-late-sibling' ? 2 : 1));
-      expect(mini.requests.map((r) => r.position), everyElement(position));
+      expect(mini.requests.map((r) => r.position),
+          window ? orderedEquals([position, advanced]) : everyElement(position));
       expect(mini.lastSelection?.matches.work.imdbId, 'tt0244316');
       expect(engine.attempts, isEmpty);
       expect(probe.calls, before, reason: 'never re-probe the playing HD route');
-      final resume = mode == 'advancing' ? advanced : position;
-      if (['paired', 'renew', 'reordered', 'advancing', 'alternate', 'late-renew', 'panel-late-sibling'].contains(mode)) {
+      final resume = mode == 'advancing' || window ? advanced : position;
+      if (window || mode == 'read-closed' || ['paired', 'renew', 'reordered', 'advancing', 'alternate', 'late-renew', 'panel-late-sibling'].contains(mode)) {
         expect(find.text('播放线路'), findsNothing);
         expect(backends, hasLength(2));
         expect(regular.disposed, isTrue);
-        expect(backends.last.opened?.uri, 'http://127.0.0.1:9812/drive.mp4');
+        expect(backends.last.opened?.uri, window
+            ? 'http://127.0.0.1:9812/141/index.m3u8'
+            : 'http://127.0.0.1:9812/drive.mp4');
+        if (window) expect(mini.closedWindows, [position]);
         expect(backends.last.opened?.start, resume);
       } else {
         expect(find.text('播放线路'), mode == 'cancel' || cancelWaiting ? findsNothing : findsOneWidget);

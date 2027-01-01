@@ -158,6 +158,18 @@ class CloudOrigin implements CinemaRangeOrigin {
       ? null
       : jsonEncode([file.service.host, file.id.toString(), length, _version, _etag]);
 
+  // A CDN can drop several consecutive bodies while still returning 206.
+  // Re-resolve once per startup, across all concurrent ranges. Retain both
+  // validators; _refresh and range will reject any replacement object.
+  bool _renewedStartup = false;
+  bool renewStalledStartup() {
+    if (_renewedStartup || !canRepairGaps || _current == null ||
+        _pending != null || retryAfter > Duration.zero) return false;
+    _renewedStartup = true;
+    _current = null;
+    return true;
+  }
+
   CloudGrant? _current;
   Future<CloudGrant>? _pending;
   String? _version, _etag;

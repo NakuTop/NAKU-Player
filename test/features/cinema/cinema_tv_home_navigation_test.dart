@@ -1529,7 +1529,26 @@ void main() {
             hash: original == true ? '' : 'a' * 40,
           ),
         );
+        final alternate = watched.copyWith(
+          id: 'bili-BV1234567890',
+          sourceId: cinemaDirectSource.id,
+          routes: const [
+            CinemaRoute(name: 'B站', episodes: [
+              CinemaEpisode(
+                name: '正片',
+                url: 'https://www.bilibili.com/video/BV1234567890?cid=1',
+              ),
+            ]),
+          ],
+        );
         await tester.runAsync(() async {
+          await store.recordProgress(
+            title: alternate,
+            routeIndex: 0,
+            episodeIndex: 0,
+            positionSeconds: 10,
+            durationSeconds: 13380,
+          );
           await store.recordProgress(
             title: watched,
             routeIndex: 0,
@@ -1553,6 +1572,11 @@ void main() {
             return const SizedBox();
           },
         );
+        expect(
+          find.byKey(ValueKey('title-card:${alternate.key}')),
+          findsNothing,
+        );
+        expect(store.historyFor(alternate)?.positionSeconds, 10);
         await tester.tap(
           find.byKey(ValueKey('title-card:${watched.key}')).first,
         );

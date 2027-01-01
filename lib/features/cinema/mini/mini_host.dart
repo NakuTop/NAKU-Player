@@ -90,6 +90,7 @@ class _Lease {
   int? firstMediaRequestMs, firstMediaReplyMs;
   final started = Stopwatch()..start();
   MiniMap? failure;
+  OriginalMiniStartup? startup;
   bool get failed => failure != null;
   // Coalesce observers of this lease. Ready, phase change, failure and
   // cancellation all wake a pending check without polling the media reader.
@@ -145,6 +146,17 @@ MiniMap _readFailure(Object error) => switch (error) {
   SocketException() => {'reason': 'socket'},
   HttpException() => {'reason': 'stream-response'},
   _ => {'reason': 'payload'},
+};
+
+MiniMap miniStartupFields(OriginalMiniStartup? data, Object? reason) => {
+  if (data != null) ...{
+    'startupPhase': data.phase,
+    'startupHeadBytes': data.headBytes,
+    'startupRetries': data.retries,
+    'startupRenewals': data.renewals,
+    if (reason == 'stream-response' && data.exhausted)
+      'recoveryExhausted': true,
+  },
 };
 
 class MiniHostController extends ChangeNotifier {
@@ -388,7 +400,7 @@ class MiniHostController extends ChangeNotifier {
           .send(client, p.address, '/mini/attach', {
             'epoch': _epoch,
             'port': _server!.port,
-            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.0.0'),
+            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.1'),
             if (_cloud.enabled) 'quark': _cloudGeneration,
             if (_cloud.enabled) 'quarkQualities': 1,
           })
@@ -528,6 +540,7 @@ class MiniHostController extends ChangeNotifier {
         'stage': lease.stage.index,
         'failed': lease.failed,
         ...?lease.failure,
+        ...miniStartupFields(lease.startup, lease.failure?['reason']),
         'ready': lease.ready,
         'mode': lease.mode,
         if (lease.ready && stream != null) ...{
@@ -609,12 +622,17 @@ class MiniHostController extends ChangeNotifier {
       await miniPipe(
         request,
         await lease.client.openUrl(request.method, uri),
+        expectedLength: drive ? lease.stream!.servedLength : null,
+        onRetry: (attempt, reason) => debugPrint(
+          'Mini Quark media recover=$reason attempt=$attempt '
+          'state=${lease.stream?.miniReadState}',
+        ),
         reopen: !drive || request.method != 'GET' ? null : () {
           if (!p.live || lease.cancel.isCancelled ||
+              !identical(_peers[p.id], p) || !identical(p.auth, auth) ||
               !identical(_leases[parts[1]], lease) || lease.stream?.url != uri) {
             throw const FormatException();
           }
-          debugPrint('Mini Quark media result=resume');
           return lease.client.getUrl(uri);
         },
         onBytes: (count) {
@@ -639,7 +657,7 @@ class MiniHostController extends ChangeNotifier {
     }
   }
 
-  _MiniInput? _reuseDirectInput(_Lease next, {required bool sharedOnly}) {
+  Future<_MiniInput?> _reuseDirectInput(_Lease next, {required bool sharedOnly}) async {
     if (next.mode == 'direct') return null;
     // A torrent hash can represent a full season. Bind the entire selection,
     // including episode and broadcast identity, and the authenticated TV.
@@ -663,10 +681,32 @@ class MiniHostController extends ChangeNotifier {
         continue;
       }
       final input = active.input;
-      if (input != null) {
+      if (input == null) continue;
+      if (next.selection.edition.transport == OriginalTransport.cloud) {
+        // An FFmpeg standby probes the tail, seeks, then reads in bursts.
+        // Sharing the direct decoder's cursor would cancel its forward reader
+        // mid-GET. Share only immutable data from this exact authorized file.
+        if (next.releaseGrant == null ||
+            !identical(active.selection.matches, next.selection.matches) ||
+            !identical(active.selection.edition, next.selection.edition)) {
+          continue;
+        }
         input.users++;
-        return input;
+        try {
+          final fork = await input.stream.forkCloudSeek();
+          if (fork == null) return null;
+          debugPrint('Mini Quark output isolated reader mode=${next.mode}');
+          return _MiniInput(fork);
+        } on IOException {
+          // A speculative fallback can be skipped. A selected one can
+          // still open the file independently below.
+          return null;
+        } finally {
+          await input.release();
+        }
       }
+      input.users++;
+      return input;
     }
     return null;
   }
@@ -710,7 +750,12 @@ class MiniHostController extends ChangeNotifier {
 
     try {
       var selection = s.selection;
-      final shared = s.input = _reuseDirectInput(s, sharedOnly: sharedOnly);
+      final shared = await _reuseDirectInput(s, sharedOnly: sharedOnly);
+      if (s.cancel.isCancelled) {
+        await shared?.release();
+        return;
+      }
+      s.input = shared;
       if (sharedOnly && shared == null) throw const FormatException();
       if (shared == null &&
           selection.edition.transport == OriginalTransport.archive) {
@@ -752,6 +797,10 @@ class MiniHostController extends ChangeNotifier {
                   minimumReadBudget: const Duration(seconds: 14),
                   progressGrace: const Duration(seconds: 8),
                   measurePayload: true,
+                  miniStartup: (data) {
+                    s.startup = data;
+                    debugPrint('Mini Quark startup $data');
+                  },
                   allowSlow: miniAllowSlowStart(
                     selection.edition,
                     pinned: s.pinned,
@@ -819,8 +868,9 @@ class MiniHostController extends ChangeNotifier {
           seekBudget: selection.edition.transport == OriginalTransport.cloud
               ? const Duration(seconds: 51) - timer.elapsed
               : null,
-          seekProgressing: shared == null &&
-                  selection.edition.transport == OriginalTransport.cloud
+          // Cloud compatibility windows now have their own read counters,
+          // even when sharing verified data with an active direct lease.
+          seekProgressing: selection.edition.transport == OriginalTransport.cloud
               ? () {
                   final read = stream.readActivity;
                   return timer.elapsed < const Duration(seconds: 51) &&

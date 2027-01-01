@@ -26,23 +26,49 @@ const miniModes = <String, String>{
 bool miniAllowCompanion(OriginalOnline? online) =>
     online?.miniTicket == null || online!.miniRank < 2;
 
-// Ask for the actual container when a paired Mini has probed this file.
-// The host still enforces codec, size and color compatibility at open.
-// Keep explicit output modes and remembered failed-decoder workarounds.
+// A search hit isn't a playback probe. Current servers recheck the actual
+// track, colour and decoder limits in /open. Ask them for the indexed file
+// even when the search had not finished validating the directory entry.
+// Older hosts still need the conservative remux path on legacy televisions.
 String miniInitialOutput({
   required String mode,
   required bool legacy,
   required Duration start,
   required OriginalOnline? online,
   bool retryStarvedFile = false,
+  String? serverVersion,
 }) {
   if (mode != 'direct' || online == null || online.miniTicket == null) return mode;
   // Only after a real stall and a renewed grant for this exact file.
   // A sequential copy retains the original video; it is not an HD transcode.
   if (retryStarvedFile && online.kind == OriginalTransport.cloud) return 'remux';
-  if (online.kind == OriginalTransport.cloud && online.miniVerified) return 'direct';
+  final major = int.tryParse(serverVersion?.split('.').first ?? '') ?? 0;
+  if (online.kind == OriginalTransport.cloud &&
+      (online.miniVerified || major >= 5 && !online.miniRequiresConversion)) {
+    return 'direct';
+  }
   return legacy || start > Duration.zero ? 'remux' : 'direct';
 }
+
+// Direct streams are random access. EVENT streams guarantee coverage only
+// through the target supplied to /open, not the old decoder's later clock.
+int miniHandoffPosition({
+  required bool windowed,
+  required int requested,
+  required int current,
+}) => windowed || current < requested ? requested : current;
+
+// An indexed MKV can expose a virtual length after attachments are moved.
+// Older hosts advertise only the original length. Keep their validated
+// loopback route instead of handing the native span reader a guessed total.
+int? miniNativeLength({required bool mkv, required int raw, required Object? served}) {
+  if (raw <= 0) return null;
+  if (served == null) return mkv ? null : raw;
+  return served is int && served > 0 ? served : null;
+}
+
+bool miniMediaPayload(String method, String name) =>
+    method == 'GET' && (name == 'source' || name.endsWith('.m4s'));
 
 String? miniRetryMode(String? mode, {required bool decoder}) => switch (mode) {
   'direct' when !decoder => 'remux',
@@ -497,6 +523,15 @@ class MiniTicketExpired extends FormatException {
   const MiniTicketExpired() : super('原画播放凭据已失效');
 }
 
+// An authenticated check has closed the prior attempt. This is different
+// from losing the response to an open with unknown session state.
+class MiniStreamResponse extends HttpException {
+  const MiniStreamResponse({this.recoveredAtHost = false})
+      : super('服务器未能读取视频响应');
+
+  final bool recoveredAtHost;
+}
+
 class MiniOutputFailed extends FormatException {
   const MiniOutputFailed({this.mode}) : super('Mac mini 未能生成兼容视频');
 
@@ -527,7 +562,9 @@ class _NoVideo implements Exception {
     ),
     {'reason': 'timeout'} => TimeoutException('服务器读取原画超时'),
     {'reason': 'socket'} => const SocketException('服务器无法连接视频节点'),
-    {'reason': 'stream-response'} => const HttpException('服务器未能读取视频响应'),
+    {'reason': 'stream-response'} => MiniStreamResponse(
+      recoveredAtHost: row['recoveryExhausted'] == true,
+    ),
     // Older servers without a specific reason retain local fallback.
     _ => null,
   });
@@ -755,6 +792,23 @@ class _RemoteSession {
         continue;
       }
       final current = OriginalStartupPhase.values[row['stage']];
+      if (row['failed'] == true || row['ready'] == true) {
+        final reason = row['reason'];
+        final detail = const {'format','expired','timeout','socket','supply',
+          'output','stream-response','payload'}.contains(reason) ? reason :
+          row['ready'] == true ? 'ready' : 'unknown';
+        final actual = miniModes.containsKey(row['mode']) || row['mode'] == 'direct'
+            ? row['mode'] : 'unknown';
+        const phases = {'header', 'cluster', 'mp4-table', 'mp4-tail',
+          'mkv-cues', 'mkv-metadata', 'sample'};
+        final step = phases.contains(row['startupPhase']) ? row['startupPhase'] : '-';
+        int count(String name) => row[name] is int ? row[name] as int : -1;
+        debugPrint('NAKU-TV Mini prepare requested=$mode actual=$actual '
+            'read=$step head=${count("startupHeadBytes")} retries=${count("startupRetries")} '
+            'renewals=${count("startupRenewals")} '
+            'result=$detail stage=${current.name} ms=${watch.elapsedMilliseconds} '
+            'targetMs=${position.inMilliseconds} offsetMs=${row['offset'] is int ? row['offset'] : -1}');
+      }
       if (current != reported) {
         reported = current;
         stage(current);
@@ -787,10 +841,12 @@ class _RemoteSession {
         port: server.port,
         path: '/$token/$name',
       );
-      if (direct && file.length > 0) {
+      final span = miniNativeLength(mkv: name == 'video.mkv', raw: file.length,
+          served: row['servedLength']);
+      if (direct && span != null) {
         _native = MiniMediaGrants(
           local: url, remote: host.resolve('/media/$id/source'),
-          length: row['servedLength'] as int? ?? file.length,
+          length: span,
           auth: auth, epoch: epoch,
           onStart: () {
             if (_bytes == 0 && !_tvFirstMedia.isRunning) {
@@ -846,14 +902,18 @@ class _RemoteSession {
                 'range': miniRange(r),
               }),
             );
-            if (_pending++ == 0) _idle.reset();
-            _requests++;
+            // An EVENT manifest can refresh for minutes while the requested
+            // media is missing. Only video data should advance the watchdog.
+            final payload = miniMediaPayload(r.method, asset);
+            if (payload && _pending++ == 0) _idle.reset();
+            if (payload) _requests++;
             final requestIndex = _requests;
             try {
               await miniPipe(
                 r,
                 upstream,
                 onBytes: (n) {
+                  if (!payload) return;
                   if (n > 0 && _bytes == 0) _tvFirstMedia.stop();
                   if (watchRange != null && n > 0) {
                     if (rangeBytes == 0) {
@@ -881,7 +941,7 @@ class _RemoteSession {
               if (!closed) debugPrint('NAKU-TV Mini media interrupted=${e.runtimeType}');
               rethrow;
             } finally {
-              if (--_pending == 0) _slowIndex = false;
+              if (payload && --_pending == 0) _slowIndex = false;
             }
           }),
         ),

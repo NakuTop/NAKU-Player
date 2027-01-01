@@ -277,6 +277,8 @@ Future<void> miniPipe(
   HttpClientRequest upstream, {
   void Function(int)? onBytes,
   Future<HttpClientRequest> Function()? reopen,
+  int? expectedLength,
+  void Function(int attempt, String reason)? onRetry,
   Duration idle = const Duration(seconds: 24),
 }) async {
   upstream.followRedirects = false;
@@ -327,7 +329,82 @@ Future<void> miniPipe(
       uri.scheme == 'http' &&
       uri.host == '127.0.0.1' &&
       uri.hasPort;
-  final result = await send(upstream);
+  // Only the Mini knows the size of the decoder's immutable loopback
+  // object. A LAN relay, HLS, and unknown-length streams never replay a GET.
+  final verified = resumable && expectedLength != null && expectedLength > 0;
+  var repairs = 0;
+  var retriedEmpty = false;
+  _MiniReadFailure failure() => _MiniReadFailure(exhausted: verified);
+
+  Future<HttpClientRequest> resume(
+    String interval,
+    String reason, {
+    required bool empty,
+  }) async {
+    if (closed ||
+        repairs >= 2 ||
+        reopen == null ||
+        (empty && (!verified || retriedEmpty))) {
+      throw failure();
+    }
+    retriedEmpty = empty;
+    repairs++;
+    onRetry?.call(repairs, reason);
+    if (empty) {
+      // Let the failed source unwind instead of creating another lane at
+      // once. Recheck the lease *after* the delay, including after a seek.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (closed) throw failure();
+    }
+    final next = await reopen();
+    if (next.method != 'GET' || next.uri != uri || closed) {
+      next.abort();
+      throw failure();
+    }
+    next.followRedirects = false;
+    if (interval.isNotEmpty) next.headers.set('Range', interval);
+    return next;
+  }
+
+  Future<HttpClientResponse> receive(
+    HttpClientRequest next,
+    String interval,
+  ) async {
+    while (true) {
+      String reason;
+      try {
+        final reply = await send(next);
+        final status = reply.statusCode;
+        if (!verified ||
+            (status != 502 && status != 504) ||
+            reply.headers.value(HttpHeaders.retryAfterHeader) != null) {
+          return reply;
+        }
+        await reply.listen((_) {}).cancel();
+        reason = 'status-$status';
+      } on IOException {
+        if (!verified) rethrow;
+        reason = 'headers';
+      } on TimeoutException {
+        // Both the downstream HTTP watchdog and the TV decoder are waiting.
+        // A full idle interval has already elapsed. Don't double the wait.
+        if (!verified) rethrow;
+        throw failure();
+      }
+      next = await resume(interval, reason, empty: true);
+    }
+  }
+
+  final result = await receive(upstream, range);
+  final span = resumable ? _mediaSpan(result, range) : null;
+  if (verified &&
+      result.statusCode >= 200 &&
+      result.statusCode < 300 &&
+      span?.total != expectedLength) {
+    // Even a complete 200 response must not satisfy a nonzero Range.
+    await result.listen((_) {}).cancel();
+    throw failure();
+  }
   target.statusCode = result.statusCode;
   for (final header in [
     'content-type',
@@ -338,7 +415,11 @@ Future<void> miniPipe(
     final value = result.headers.value(header);
     if (value != null) target.headers.set(header, value);
   }
-  if (result.statusCode == 429 || result.statusCode == 503) {
+  if ((result.statusCode == 502 || result.statusCode == 504) &&
+      result.headers.value('X-Naku-Recovery') == 'exhausted') {
+    target.headers.set('X-Naku-Recovery', 'exhausted');
+  }
+  if (const {429, 502, 503, 504}.contains(result.statusCode)) {
     // The cloud reader sends a bounded delay, never forward arbitrary
     // provider metadata, signed links or cookie headers to the television.
     final seconds = int.tryParse(
@@ -349,7 +430,6 @@ Future<void> miniPipe(
     }
   }
   target.headers.set('Cache-Control', 'no-store');
-  final span = resumable ? _mediaSpan(result, range) : null;
   if (span == null || reopen == null) {
     await target.addStream(_mediaBody(result, idle, onBytes));
     return;
@@ -360,8 +440,8 @@ Future<void> miniPipe(
   Stream<List<int>> body() async* {
     var source = result;
     var offset = span.start;
-    final tag = result.headers.value('etag');
-    for (var attempt = 0; ; attempt++) {
+    var tag = result.headers.value('etag');
+    while (true) {
       final before = offset;
       try {
         await for (final part in _mediaBody(source, idle, null)) {
@@ -374,25 +454,26 @@ Future<void> miniPipe(
       } on IOException {
         // A truncated fixed-length response can arrive as an IO error or EOF.
       } on TimeoutException {
-        // The same idle deadline applies independently to each resumed body.
+        // One full watchdog interval without a first byte already consumes
+        // most of the TV read deadline. Don't spend it all over again.
+        if (verified && offset == before) throw failure();
       }
       if (closed || offset == span.end) return;
-      if (attempt >= 2 || offset == before) throw const _MiniReadFailure();
-      final next = await reopen();
-      if (next.method != 'GET' || next.uri != uri || closed) {
-        next.abort();
-        throw const _MiniReadFailure();
-      }
-      next.followRedirects = false;
+      final empty = offset == before;
       final remaining = 'bytes=$offset-${span.end - 1}';
-      next.headers.set('Range', remaining);
-      source = await send(next);
+      final next = await resume(
+        remaining,
+        empty ? 'empty' : 'partial',
+        empty: empty,
+      );
+      source = await receive(next, remaining);
+      tag ??= source.headers.value('etag');
       if (source.statusCode != HttpStatus.partialContent ||
           _mediaSpan(source, remaining) !=
               (start: offset, end: span.end, total: span.total) ||
           (tag != null && source.headers.value('etag') != tag)) {
         await source.listen((_) {}).cancel();
-        throw const _MiniReadFailure();
+        throw failure();
       }
     }
   }
@@ -417,7 +498,8 @@ Future<void> miniPipe(
 }
 
 class _MiniReadFailure implements Exception {
-  const _MiniReadFailure();
+  const _MiniReadFailure({this.exhausted = false});
+  final bool exhausted;
 }
 
 // end is exclusive. The original request and the response must agree on
@@ -530,6 +612,9 @@ Future<void> miniServe(HttpRequest request, Future<void> Function() f) async {
           ? HttpStatus.badGateway
           : HttpStatus.forbidden;
       if (transport) {
+        if (error is _MiniReadFailure && error.exhausted) {
+          output.headers.set('X-Naku-Recovery', 'exhausted');
+        }
         output.headers.removeAll(HttpHeaders.contentRangeHeader);
         output.contentLength = 0;
       }

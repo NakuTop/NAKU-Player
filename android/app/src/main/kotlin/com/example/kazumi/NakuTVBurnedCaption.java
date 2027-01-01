@@ -90,6 +90,36 @@ public final class NakuTVBurnedCaption {
             }
             right = x + 1;
         }
+        // A corner watermark can touch the end of an otherwise centred
+        // line. Only trim a strongly asymmetric wing when we can find a
+        // real gutter near the reflected edge. Keep all stroke, shape and
+        // alignment checks below, including for the shorter second line.
+        int skew = left + right - width;
+        if (Math.abs(skew) > width / 10 && left < width / 2 && right > width / 2) {
+            boolean trailing = skew > 0;
+            int centerEnd = width - (trailing ? left : right);
+            int gap = 0, bestDistance = h + 1, cut = -1;
+            int lo = Math.max(left, centerEnd - h - 3);
+            int hi = Math.min(right, centerEnd + h + 3);
+            for (int x = lo; x < hi; x++) {
+                gap = ink[x] < min ? gap + 1 : 0;
+                if (gap < Math.max(3, h / 4)) continue;
+                int distance = Math.abs(x - gap / 2 - centerEnd);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    cut = x - gap / 2;
+                }
+            }
+            if (cut > 0) {
+                if (trailing) {
+                    right = cut;
+                    while (right > left && ink[right - 1] < min) right--;
+                } else {
+                    left = cut;
+                    while (left < right && ink[left] < min) left++;
+                }
+            }
+        }
         int span = right - left;
         if (span < 3 * h || Math.abs(left + right - width) > width / 10) return null;
         int total = 0, full = 0, complex = 0, dense = 0;

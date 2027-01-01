@@ -275,6 +275,17 @@ typedef OriginalPeerSnapshot = ({
   double mbps,
 });
 
+/// Startup diagnostics contain only counters and fixed phases, never signed URLs.
+typedef OriginalMiniStartup = ({
+  String phase,
+  String outcome,
+  int elapsedMs,
+  int headBytes,
+  int retries,
+  int renewals,
+  bool exhausted,
+});
+
 /// Keep local callers' format-error contract, but let the Mini distinguish
 /// an expired read budget from a file that actually failed validation.
 class OriginalReadDeadline extends FormatException {
@@ -344,6 +355,7 @@ class OriginalStream {
   bool _measurePayload = false;
   Duration _resumeAt = Duration.zero;
   bool _allowSlow = false;
+  void Function(OriginalMiniStartup)? _miniStartup;
   bool Function(CinemaVideoMetadata)? _acceptsHeader;
   final Uri originalUrl;
   CinemaOriginalStreamView? _view;
@@ -977,6 +989,7 @@ class CinemaOriginalEngine {
     bool Function(CinemaVideoMetadata)? acceptsVideo,
     void Function(OriginalSelection)? onFailure,
     void Function()? onFirstBytes,
+    void Function(OriginalMiniStartup)? miniStartup,
     void Function(OriginalStartupPhase)? onStage,
   }) async {
     final choices = [
@@ -1056,6 +1069,7 @@ class CinemaOriginalEngine {
         lease._measurePayload = measurePayload || lease.archive!=null;
         lease._resumeAt = resumeAt;
         lease._allowSlow = allowSlow;
+        lease._miniStartup = miniStartup;
         lease._acceptsHeader = acceptsVideo;
         final video = await readOriginalHead(
           lease,
@@ -1209,6 +1223,24 @@ class CinemaOriginalEngine {
     final client =
         stream.archive?.client() ?? (HttpClient()..findProxy = (_) => 'DIRECT');
     final timer = Timer(remaining, () => client.close(force: true));
+    final site = stream.archive;
+    final mini = stream._miniStartup != null && site is CloudOrigin &&
+        site.file.segmented;
+    var phase = 'header';
+    var contiguous = 0, retries = 0, renewals = 0;
+    var exhausted = false;
+    void trace(String outcome) {
+      if (!mini) return;
+      stream._miniStartup?.call((
+        phase: phase,
+        outcome: outcome,
+        elapsedMs: readClock.elapsedMilliseconds,
+        headBytes: contiguous,
+        retries: retries,
+        renewals: renewals,
+        exhausted: exhausted,
+      ));
+    }
     unawaited(cancel.whenCancel.then((_) => client.close(force: true)));
     try {
       // Keep the alternate live while the winner starts delivering consecutive
@@ -1216,7 +1248,10 @@ class CinemaOriginalEngine {
       final n = min(384 * 1024, stream.file.length);
       if (n < 1) throw const FormatException('原画文件为空');
       final origin = stream.archive;
-      final fastHeader = stream._allowSlow &&
+      // A TV may select a directory hit before the optional probe completes.
+      // Give it the same bounded parallel header reads as a verified file;
+      // video track, format and real payload checks still run below.
+      final fastHeader = mini || stream._allowSlow &&
           origin is CloudOrigin &&
           origin.file.segmented &&
           origin.file.verifiedSize.isNotEmpty &&
@@ -1237,6 +1272,7 @@ class CinemaOriginalEngine {
           }
           // A grant can be valid and the body can still end early. Share one
           // retry between connect and read, retaining only contiguous bytes.
+          // A selected Mini may also refresh a repeatedly stalled CDN grant.
           // Every request goes through the same version and Content-Range checks.
           var offset = start;
           for (var attempt = 0; offset < end; attempt++) {
@@ -1254,8 +1290,11 @@ class CinemaOriginalEngine {
               if (offset == end) return;
               throw const HttpException('网盘首段读取不完整');
             } on Exception catch (error) {
+              if (mini && attempt >= 2 && error is HttpException) {
+                exhausted = true;
+              }
               if ((error is! IOException && error is! TimeoutException) ||
-                  attempt != 0 ||
+                  attempt >= (mini ? 2 : 1) ||
                   offset >= end ||
                   archive.retryAfter > Duration.zero ||
                   cancel.isCancelled ||
@@ -1263,6 +1302,19 @@ class CinemaOriginalEngine {
                   remaining - readClock.elapsed < const Duration(seconds: 2)) {
                 rethrow;
               }
+              if (attempt == 1) {
+                if (remaining - readClock.elapsed < const Duration(seconds: 4)) {
+                  rethrow;
+                }
+                if (archive.renewStalledStartup()) {
+                  renewals++;
+                  trace('renew');
+                } else if (renewals == 0) {
+                  exhausted = error is HttpException;
+                  rethrow;
+                }
+              }
+              if (++retries == 1) trace('retry');
               if (offset == start) {
                 await Future<void>.delayed(const Duration(milliseconds: 250));
               }
@@ -1418,6 +1470,7 @@ class CinemaOriginalEngine {
         }
         head.setAll(used, bytes);
         used += bytes.length;
+        contiguous = used;
         if (used >= nextInspection) {
           while (nextInspection <= used) {
             nextInspection *= 2;
@@ -1449,6 +1502,7 @@ class CinemaOriginalEngine {
         if (used != n) throw const FormatException('节点未送达完整首段');
         warmIndex();
       }
+      if (media != null) phase = 'cluster';
       final readFailure = await media;
       if (readFailure != null) throw readFailure;
       final leading = layout, first = cluster;
@@ -1472,6 +1526,7 @@ class CinemaOriginalEngine {
             until <= 5 << 20 &&
             remaining - readClock.elapsed > const Duration(seconds: 4)) {
           try {
+            phase = 'mkv-metadata';
             final bytes = await readRange(used, until, blockingHeader: true);
             prefix =
                 (BytesBuilder(copy: false)
@@ -1499,6 +1554,7 @@ class CinemaOriginalEngine {
           if (box.type == 0x6d6f6f76 && at + 16 > prefix.length &&
               at <= (active ? CloudReadHints.movieLimit : 8 << 20) &&
               !cancel.isCancelled) {
+            phase = 'mp4-table';
             final end = min(at + (64 << 10), stream.file.length);
             if (active && at - prefix.length > 256 << 10) {
               // This moov is before mdat. Retain only its missing suffix,
@@ -1544,6 +1600,7 @@ class CinemaOriginalEngine {
           ? cinemaMp4AfterMedia(prefix, stream.file.length)
           : null;
       if (afterMedia != null && !cancel.isCancelled) {
+        phase = 'mp4-tail';
         final room =
             remaining - readClock.elapsed - const Duration(milliseconds: 100);
         if (room > Duration.zero) {
@@ -1641,6 +1698,7 @@ class CinemaOriginalEngine {
           stream._resumeAt > Duration.zero &&
           !cancel.isCancelled &&
           !stream._closed) {
+        phase = 'mkv-cues';
         // Leave the usual media sampling window untouched. Index and Cluster
         // reads share one optional deadline, even when the peer stalls.
         final room =
@@ -1713,6 +1771,7 @@ class CinemaOriginalEngine {
         } else {
           stream._view = view;
           if (sampleMedia) {
+            phase = 'sample';
             final limit = stream.archive == null
                 ? const Duration(milliseconds: 1100)
                 : const Duration(seconds: 6);
@@ -1724,7 +1783,9 @@ class CinemaOriginalEngine {
             // and a real media read. Fill its own buffer during TV startup.
             final origin = stream.archive;
             final verifiedDrive = stream._allowSlow && origin is CloudOrigin &&
-                origin.file.verifiedSize.isNotEmpty && origin.file.segmented;
+                (origin.file.verifiedSize.isNotEmpty || mini &&
+                    (metadata.width >= 3840 || metadata.height >= 2160)) &&
+                origin.file.segmented;
             // A customer-approved higher size limit should not disable
             // Mini's seek/paused prefetch for the very largest files.
             final preload = const bool.fromEnvironment('NAKU_MINI') &&
@@ -1770,7 +1831,15 @@ class CinemaOriginalEngine {
           }
         }
       }
+      trace('ready');
       return metadata;
+    } catch (error) {
+      trace(error.runtimeType.toString());
+      if (mini && error is IOException &&
+          readClock.elapsed + const Duration(milliseconds: 100) >= remaining) {
+        throw const OriginalReadDeadline();
+      }
+      rethrow;
     } finally {
       timer.cancel();
       client.close(force: true);

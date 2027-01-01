@@ -425,7 +425,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       expect(tv.connected, true);
-      expect(tv.serverVersion, const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.0.0'));
+      expect(tv.serverVersion, const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.1'));
       expect(tv.cloud('local'), isNull);
       final drive = tv.cloud('auto')!;
       OriginalSelection? first;
@@ -512,6 +512,19 @@ void main() {
         final decoder = Platform.environment['NAKU_MINI_TEST_DECODER'];
         if (clip != null && decoder != null) {
           final prepared = clock.elapsedMilliseconds;
+          // An optional standby FFmpeg window may seek away while the direct
+          // decoder reads the tail and restarts. It must reuse the grant
+          // without taking over the primary cursor or opening a second file.
+          final beforeStandby = opened;
+          final standby = pass == 0 && helper.isNotEmpty
+              ? tv.open(
+                  _wrap(edition),
+                  CancelToken(),
+                  (_) {},
+                  mode: 'remux',
+                  sharedOnly: true,
+                )
+              : null;
           // Validate every byte independently of frame pacing and decoder
           // buffering. Include a second seek into the body near the end.
           for (final offset in [bytes.length * 3 ~/ 4, 0]) {
@@ -529,6 +542,16 @@ void main() {
               }
             }
             expect(cursor, bytes.length);
+          }
+          if (standby != null) {
+            final backup = await standby;
+            expect(backup?.miniMode, 'remux');
+            expect(opened, beforeStandby);
+            final req = await player.getUrl(backup!.url);
+            final playlist = await req.close();
+            expect(playlist.statusCode, 200);
+            expect(await playlist.transform(utf8.decoder).join(), contains('#EXTINF:'));
+            await backup.close();
           }
           for (final start in [0, 5, 1]) {
             final timer = Stopwatch()..start();

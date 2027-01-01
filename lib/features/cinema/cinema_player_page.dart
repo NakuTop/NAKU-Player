@@ -1161,6 +1161,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           _starvedMiniRelease == _miniHintKey(selection),
       mode: mode,
       legacy: CinemaTVMediaEnvironment.instance.preferServerDemux,
+      serverVersion: _miniClient.serverVersion,
       start: start,
       online: selection.edition.online,
     );
@@ -1179,9 +1180,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   }) async {
     final tried = <String>{};
     final client = _miniClient;
+    final file = selection.edition;
+    final online = file.online;
     final drive = client.cloud(widget.store.extras['miniPlaybackMode']);
     while (!cancel.isCancelled && _miniEnabled && tried.add(mode)) {
       try {
+        // Only an anonymous content identifier, never a ticket or share URL.
+        if (online?.miniTicket != null && file.hash.startsWith('web-')) {
+          final ident = RegExp(r'^web-([a-f0-9]{12})').firstMatch(file.hash)?.group(1);
+          debugPrint('NAKU-TV Mini open file=$ident size=${file.size} '
+              'probed=${online?.miniVerified} rank=${online?.miniRank} '
+              'mode=$mode pinned=$pinned targetMs=${position.inMilliseconds}');
+        }
         return await client.open(
           selection, cancel, stage,
           mode: mode, position: position, pinned: pinned,
@@ -6954,7 +6964,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _recordUhd(original, stable: false);
       }
       if (miniUnderfed) _starvedMiniRelease = _miniHintKey(original);
-      final waitingForData = cloudStarved || constrained || miniUnderfed ||
+      final awaitingMiniSegments = _originalLease?.miniOffset != null &&
+          read != null && read.bytes == 0;
+      final waitingForData = awaitingMiniSegments || cloudStarved || constrained || miniUnderfed ||
           decision == CinemaOriginalStartupTimeout.noProgress &&
           read != null &&
           read.pending > 0 &&
@@ -6962,7 +6974,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _logOriginal(
         playback.originalAttempt ?? 0,
         'decode',
-        'status=startup-timeout reason=${miniUnderfed ? 'mini-supply' : decision?.name ?? 'cloud-starvation'} '
+        'status=startup-timeout reason=${awaitingMiniSegments ? 'mini-no-segments' : miniUnderfed ? 'mini-supply' : decision?.name ?? 'cloud-starvation'} '
             'foregroundSeconds=${guard.foregroundSeconds}',
       );
       _fail(
@@ -12927,6 +12939,16 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final pending = monotonic.clock.stopwatch();
     var renewed = false;
     var reason = '原画暂时不可读，保留当前播放';
+    var hold = false;
+    var committed = false;
+    final revision = playing?.manualPlaybackRevision;
+    bool canResume() => hold && !committed && _isCurrent(generation) &&
+        identical(playing, _playback) && playing?.manualPlaybackRevision == revision;
+    Future<void> holdForWindow() async {
+      if (playing == null || hold || !_playWhenSwitchingSource || !live()) return;
+      hold = true;
+      await playing.player.pause();
+    }
     OriginalStream? stream;
     try {
       await CinemaTVMediaEnvironment.instance.refresh();
@@ -12940,7 +12962,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (file.online?.miniTicket == null || !used.add(file.hash)) break;
         final attempt = ++_nextOriginalAttempt;
         final manual = file.hash == chosen.hash;
-        final requested = Duration(seconds: handoffTime());
+        final mode = _miniInitialMode(current, Duration(seconds: handoffTime()));
+        // Keep playing during the first prepare. A cancelled or failed
+        // handoff must never interrupt the current route.
+        var requested = Duration(seconds: handoffTime());
         _logOriginal(attempt, 'panel', 'status=opening selected=$manual renewed=$renewed');
         try {
           stream = await _openMiniOriginal(
@@ -12952,13 +12977,47 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 _ => 'Mac mini · 正在连接原画',
               });
             },
-            mode: _miniInitialMode(current, requested),
+            mode: mode,
             position: requested,
             pinned: manual,
+            keepUhd: mode != 'hd',
           );
+          // A server may discover a decoder constraint during the actual
+          // probe. Rebase a promoted stream once instead of asking a short
+          // manifest for an unavailable timestamp, or replaying old dialogue.
+          if (live() && stream?.miniOffset != null && !hold &&
+              handoffTime() > requested.inSeconds) {
+            await holdForWindow();
+            if (!live()) return;
+            final effective = stream!.miniMode!;
+            _logOriginal(attempt, 'panel',
+                'status=rebase from=${requested.inSeconds} to=${handoffTime()} mode=$effective');
+            await stream.close();
+            stream = null;
+            if (!live()) return;
+            requested = Duration(seconds: handoffTime());
+            stream = await _openMiniOriginal(
+              current, token, (_) {}, mode: effective, position: requested,
+              pinned: manual, keepUhd: effective != 'hd',
+            );
+          }
         } catch (error) {
           if (!live()) return;
           _logOriginal(attempt, 'panel', 'status=failed reason=${error.runtimeType}');
+          if (manual && error is MiniStreamResponse) {
+            // The server finished this attempt. Reopening the same grant
+            // renews the cloud URL against the original file ID and size.
+            // Refreshing the directory here may drop that exact file.
+            if (!renewed && !error.recoveredAtHost) {
+              renewed = true;
+              status('Mac mini · 正在重连所选文件');
+              used.remove(file.hash);
+              selected = current;
+              continue;
+            }
+            reason = '所选原画读取中断，保留当前播放';
+            break;
+          }
           if (manual && !renewed && _renewableMiniFailure(error)) {
             renewed = true;
             status('Mac mini · 正在重新连接所选版本');
@@ -12981,8 +13040,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!live()) return;
         if (stream != null) {
           final ready = (selection: current, stream: stream);
-          final offset = handoffTime();
-          final play = _playWhenSwitchingSource;
+          final offset = miniHandoffPosition(
+            windowed: stream.miniOffset != null,
+            requested: requested.inSeconds,
+            current: handoffTime(),
+          );
+          final play = canResume() || _playWhenSwitchingSource;
+          committed = true;
           _logOriginal(attempt, 'panel', 'status=prepared resumeSeconds=$offset mode=${stream.miniMode}');
           _tvSourceWarmup = null;
           _tvSourceHash = null;
@@ -13009,7 +13073,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
         // A manually selected lower resolution is not an invitation to
         // silently swap back to 4K or a different cut.
-        if (chosenAlternative != null) break;
+        // A transport failure says nothing about other cuts. Do not select
+        // a sibling just because it ranked first in a refreshed directory.
+        if (chosenAlternative != null || manual && renewed) break;
         // Keep playing the current route while the same directory is being
         // inspected. Never take a result for a closed panel or a new episode.
         pending.start();
@@ -13033,6 +13099,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
       }
       await stream?.close();
+      if (canResume() && _tvSourceWarmup == null) {
+        await playing?.player.play().catchError((Object _) {});
+      }
     }
   }
 

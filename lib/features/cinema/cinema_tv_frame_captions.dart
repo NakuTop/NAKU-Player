@@ -19,6 +19,12 @@ class CinemaTVFrameCaptions extends ValueNotifier<TVCaptionPlacement> {
   bool _confirmed = false;
   bool get hidden => value == TVCaptionPlacement.original;
 
+  // After a convincing two-line cue, short gaps often mean that the
+  // external track is out of sync. Keep its reserved band and sample the
+  // next cues promptly, then fall back to the low-cost idle schedule.
+  bool get _pairPending =>
+      _hits.values.any((h) => h.pair && h.strong) && _misses < 14;
+
   void _place(TVCaptionPlacement next) {
     if (_closed || value == next) return;
     if (hidden != (next == TVCaptionPlacement.original)) {
@@ -72,11 +78,16 @@ class CinemaTVFrameCaptions extends ValueNotifier<TVCaptionPlacement> {
       _place(TVCaptionPlacement.original);
       return;
     }
-    if (!hasText || _reading || now < _next || _errors >= 4) return;
+    if (!hasText || _reading || now < _next || _errors >= 4 && _hits.isEmpty)
+      return;
     _next =
         now +
         Duration(
-          milliseconds: _misses >= 24
+          milliseconds: _errors >= 4
+              ? 12000
+              : _pairPending
+              ? 600
+              : _misses >= 24
               ? 15000
               : _misses >= 8
               ? 4700
@@ -98,11 +109,11 @@ class CinemaTVFrameCaptions extends ValueNotifier<TVCaptionPlacement> {
       if (_reports < 3 || (_reports < 10 && row != null && row['score'] != 0)) {
         _reports++;
         debugPrint(
-          "NAKU-TV captionProbe score=${row?['score']} pair=${row?['bilingual']}",
+          "NAKU-TV captionProbe score=${row?['score']} pair=${row?['bilingual']} top=${(row?['top'] as num?)?.toStringAsFixed(3)}",
         );
       }
       if (row == null) {
-        if (++_errors >= 2) _place(TVCaptionPlacement.normal);
+        if (++_errors >= 2 && !_pairPending) _place(TVCaptionPlacement.normal);
         return;
       }
       _errors = 0;
@@ -110,8 +121,11 @@ class CinemaTVFrameCaptions extends ValueNotifier<TVCaptionPlacement> {
       final top = (row['top'] as num?)?.toDouble() ?? 0;
       final id = row['fingerprint'];
       if (score < 60 || top < .65 || top >= .99 || id is! int || id == 0) {
-        if (++_misses >= 4) _place(TVCaptionPlacement.normal);
-        if (_misses >= 8) _hits.clear();
+        _misses++;
+        if (!_pairPending) {
+          if (_misses >= 4) _place(TVCaptionPlacement.normal);
+          if (_misses >= 8) _hits.clear();
+        }
         return;
       }
       _place(TVCaptionPlacement.lifted);
@@ -132,6 +146,7 @@ class CinemaTVFrameCaptions extends ValueNotifier<TVCaptionPlacement> {
       // alone may move our text up, but must not suppress dialogue.
       if ((pairs.length >= 2 && pairs.where((h) => h.strong).length >= 2) ||
           (pairs.length >= 3 && strong >= 1) ||
+          (strong >= 3 && pairs.any((h) => h.strong)) ||
           strong >= 4) {
         _confirmed = true;
         debugPrint(

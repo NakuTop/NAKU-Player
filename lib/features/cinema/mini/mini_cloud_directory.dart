@@ -340,24 +340,31 @@ class MiniCloudDirectory {
     }
     // A lost last reply can be replayed with the identical cursor.
     job.seen = miniNow;
+    // Deployed TVs accept at most six rows per reply. Keep their cursor
+    // stable, including when two batches finish in one event-loop turn.
+    final page = job.rows.skip(cursor).take(6).toList();
+    final last = job.done && cursor + page.length == job.rows.length;
     return {
-      'done': job.done,
+      'done': last,
       if (job.supplemental) 'otherQualities': true,
       if (job.done && job.rows.isEmpty && job.listingSize != null)
         'directorySize': job.listingSize,
-      if (job.done && job.reason != null) 'status': job.reason,
-      'files': job.rows.skip(cursor).toList(),
+      if (last && job.reason != null) 'status': job.reason,
+      'files': page,
       if (job.episodes.isNotEmpty) 'episodes': job.episodes.take(1024).toList(),
     };
   }
 
   Future<void> _search(_Lookup job) async {
+    // Warm reissues (0..3) are instant hints. Give the fresh lookup its
+    // own full six-result allowance, with no extra search or time budget.
+    final limit = job.rows.length + 6;
     bool current() =>
         enabled &&
         !job.done &&
         miniNow < job.deadline &&
         miniNow - job.seen < 11000 &&
-        job.rows.length < 6;
+        job.rows.length < limit;
     final shares = <CloudShare>[];
     final revisit = <CloudShare>[];
     final directoryHints = <CloudShare>[];

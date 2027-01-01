@@ -8,6 +8,7 @@ import 'package:kazumi/features/cinema/cinema_cloud_origin.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_read_hints.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
+import 'package:kazumi/features/cinema/mini/mini_host.dart' show miniStartupFields;
 
 import 'cinema_video_metadata_test.dart' show metadataBox, metadataMp4;
 
@@ -142,6 +143,8 @@ class _Cloud {
     Duration resumeAt = Duration.zero,
     Duration budget = const Duration(seconds: 7),
     CancelToken? token,
+    void Function(OriginalMiniStartup)? miniStartup,
+    bool changeVersion = false,
   }) async {
     final id = Uri.parse('naku-cloud:controlled-object');
     final media = CloudMedia(
@@ -150,7 +153,11 @@ class _Cloud {
       bytes.length,
       (_) async {
         grants++;
-        return (url: base, length: bytes.length, version: 'movie1');
+        return (
+          url: base,
+          length: bytes.length,
+          version: changeVersion && grants > 1 ? 'replacement' : 'movie1',
+        );
       },
       head: head,
       segmented: segmented,
@@ -169,6 +176,7 @@ class _Cloud {
       budget: budget,
       resumeAt: resumeAt,
       onFirstBytes: () => firstBytes++,
+      miniStartup: miniStartup,
     );
     addTearDown(ready.stream.close);
     return ready.stream;
@@ -517,6 +525,60 @@ void main() {
       expect(cloud.starts.where((a) => a == moov), hasLength(1));
     },
   );
+
+  for (final changed in [false, true]) {
+    test('Mini reissues a stalled header grant once, changed=$changed', () async {
+      final cloud = _Cloud(_movie());
+      final trace = <OriginalMiniStartup>[];
+      await cloud.serve((r, a, b) async {
+        if (cloud.grants == 1 && a < 20) return cloud.short(r, a, 10);
+        cloud.send(r, a, b);
+      });
+      final playback = cloud.open(
+        segmented: true,
+        miniStartup: trace.add,
+        changeVersion: changed,
+      );
+      if (changed) {
+        await expectLater(playback, throwsFormatException);
+        expect(cloud.starts, isNot(contains(20)));
+      } else {
+        final movie = await playback;
+        expect(movie.startup?.confirmed4K, isTrue);
+        expect(movie.startup?.mediaBytes, greaterThanOrEqualTo(64 << 10));
+        expect(cloud.starts, contains(20));
+        expect(cloud.starts.where((a) => a == 0), hasLength(1));
+        await cloud.verify(movie, 0);
+      }
+      expect(cloud.grants, 2);
+      expect(trace.where((v) => v.outcome == 'renew'), hasLength(1));
+      expect(trace.join(), isNot(contains('://')));
+      expect(cloud.ends.first, lessThanOrEqualTo(16 << 10));
+    });
+  }
+
+  test('Mini reports exhausted reads only for a failed HTTP startup', () async {
+    final cloud = _Cloud(_movie());
+    final trace = <OriginalMiniStartup>[];
+    await cloud.serve((r, a, b) async {
+      if (a < 40) return cloud.short(r, a, 10);
+      cloud.send(r, a, b);
+    });
+    await expectLater(
+      cloud.open(segmented: true, miniStartup: trace.add),
+      throwsA(isA<HttpException>()),
+    );
+    expect(cloud.grants, 2);
+    expect(miniStartupFields(trace.last, 'stream-response'), {
+      'startupPhase': 'header',
+      'startupHeadBytes': trace.last.headBytes,
+      'startupRetries': 2,
+      'startupRenewals': 1,
+      'recoveryExhausted': true,
+    });
+    expect(miniStartupFields(trace.last, 'timeout'), isNot(contains('recoveryExhausted')));
+    expect(miniStartupFields(null, 'stream-response'), isEmpty);
+  });
 
   test('limits consecutive header truncations to one resume', () async {
     final cloud = _Cloud(_movie());

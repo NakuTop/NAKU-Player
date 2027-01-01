@@ -59,6 +59,15 @@ public final class NakuTVBurnedCaptionTest {
         check((double) dual.get("top") > .86 && (double) dual.get("top") < .9 &&
                 (double) dual.get("bottom") > .94, "bounds relative to complete frame");
         check(probe().equals(dual), "frozen frame must not count as a new cue");
+        // A corner ticker extends inward, past the right gutter used for
+        // detecting the two lines. It must not become part of either row.
+        for (int j = 0; j < 2; j++) {
+            for (int x = 595; x < 850; x+=10) {
+                bar(x, Y + 21*j, 2, 14);
+                bar(x, Y + 21*j + 5, 7, 2);
+            }
+        }
+        check((boolean) probe().get("bilingual"), "two lines beside a ticker");
         clear();
         characters(WIDTH / 2 - 80, 8);
         Map<String, Object> single = probe();

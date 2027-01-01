@@ -50,6 +50,52 @@ void main() {
   }
 
   test(
+    'one strong bilingual cue keeps a safe band through brief gaps',
+    () async {
+      await sample(0, _row(10, top: .90));
+      for (int i = 1; i <= 9; i++) {
+        await sample(i, _row(0, score: 0, pair: false));
+      }
+      expect(captions.value, TVCaptionPlacement.lifted);
+      expect(captions.confirmed, isFalse);
+      await sample(10, _row(20, top: .91, pair: false));
+      await sample(11, _row(30, top: .90, pair: false));
+      expect(captions.confirmed, isTrue);
+      expect(masks, [true]);
+      captions.showAdditional(true);
+      expect(masks, [true, false]);
+    },
+  );
+
+  test(
+    'a lone opening credit cannot lock detection or accelerate probes forever',
+    () async {
+      await sample(0, _row(10, top: .91));
+      for (int i = 1; i <= 80; i++) {
+        await sample(i, _row(0, score: 0, pair: false));
+      }
+      expect(captions.value, TVCaptionPlacement.normal);
+      expect(reads, lessThan(40));
+      expect(masks, isEmpty);
+    },
+  );
+
+  test(
+    'a previously readable surface recovers from transient copy failures',
+    () async {
+      await sample(0, _row(1));
+      read = () => throw StateError('busy');
+      for (var i = 1; i <= 5; i++) {
+        tick(i);
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(captions.hidden, isFalse);
+      await sample(21, _row(2));
+      expect(captions.hidden, isTrue);
+    },
+  );
+
+  test(
     'normal dialogue stays in the safe band when the video has no text',
     () async {
       for (var n = 0; n < 5; n++) {

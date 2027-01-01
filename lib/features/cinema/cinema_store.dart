@@ -119,7 +119,13 @@ class CinemaStore extends ChangeNotifier {
   List<CinemaTitle> get favorites => List.unmodifiable(_favorites);
   // Keep the browsing window separate from the account snapshot. Falling off
   // this list is not a deletion, including on the next cold start.
-  List<CinemaHistory> get history => List.unmodifiable(_history.take(200));
+  List<CinemaHistory>? _tvHistoryCards;
+  List<CinemaHistory> get history {
+    if (!NakuDevice.isTV) return List.unmodifiable(_history.take(200));
+    return _tvHistoryCards ??= List.unmodifiable(
+      cinemaTVHistoryCards(_history.take(200).toList()),
+    );
+  }
 
   /// Include merged source identities so changing source does not orphan cache.
   Set<String> get historyCacheKeys => _historyDocuments.values
@@ -1056,6 +1062,7 @@ class CinemaStore extends ChangeNotifier {
   Future<void> flush() => _writeTail;
 
   void _notify() {
+    _tvHistoryCards = null;
     if (!_disposed) notifyListeners();
   }
 
