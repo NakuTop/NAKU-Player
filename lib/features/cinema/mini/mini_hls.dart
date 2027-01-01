@@ -3,6 +3,8 @@ import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
+import 'mini_output.dart';
+
 /// One authenticated TV session owns one helper and one private directory.
 /// The caller checks the TV token before dispatching requests to [serve].
 /// [position] is the requested movie time. A copied video can begin at an
@@ -140,6 +142,7 @@ class MiniHlsSession {
     required Uri origin,
     required Directory directory,
     required String mode,
+    MiniEncodePlan plan = const MiniEncodePlan(),
     Duration position = Duration.zero,
     String? executable,
     bool standby = false,
@@ -188,7 +191,7 @@ class MiniHlsSession {
     try {
       process = await Process.start(
         helper,
-        _arguments(origin, mode, position, standby),
+        _arguments(origin, mode, position, standby, plan),
         workingDirectory: cache.path,
         includeParentEnvironment: false,
       );
@@ -237,6 +240,7 @@ class MiniHlsSession {
         origin: origin,
         directory: directory,
         mode: mode,
+        plan: plan,
         position: position - lead,
         executable: helper,
         isCancelled: isCancelled,
@@ -255,6 +259,7 @@ class MiniHlsSession {
     String mode,
     Duration position,
     bool standby,
+    MiniEncodePlan plan,
   ) => [
     '-hide_banner',
     if (mode == 'remux' && position > Duration.zero) '-stdin' else '-nostdin',
@@ -289,7 +294,7 @@ class MiniHlsSession {
     '-map',
     '0:v:0',
     '-map',
-    '0:a:0?',
+    '0:a:${plan.audio}?',
     '-sn',
     '-dn',
     '-map_metadata',
@@ -300,9 +305,8 @@ class MiniHlsSession {
       '-c:v',
       'copy',
     ] else ...[
+      ...plan.filters(mode),
       if (mode == 'hd') ...[
-        '-vf',
-        'scale=w=min(1920\\,iw):h=min(1080\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2',
         '-c:v',
         'h264_videotoolbox',
         '-b:v',
@@ -316,22 +320,27 @@ class MiniHlsSession {
         '16M',
       ],
       '-pix_fmt',
-      'nv12',
+      plan.tenBit ? 'p010le' : 'nv12',
+      if (plan.tenBit) ...['-profile:v', 'main10'],
       '-allow_sw',
       '0',
       '-realtime',
       '1',
       '-g',
-      '48',
+      '${plan.gop}',
     ],
     '-c:a',
-    'aac',
-    '-b:a',
-    '192k',
-    '-ac',
-    '2',
-    '-ar',
-    '48000',
+    if (plan.copyAudio)
+      'copy'
+    else ...[
+      'aac',
+      '-b:a',
+      plan.channels == 6 ? '384k' : '192k',
+      '-ac',
+      '${plan.channels}',
+      '-ar',
+      '48000',
+    ],
     '-f',
     'hls',
     '-hls_time',

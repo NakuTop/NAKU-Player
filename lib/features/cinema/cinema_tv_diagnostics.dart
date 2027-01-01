@@ -155,10 +155,12 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
     this.action,
     this.original = false,
     this.offline = false,
+    this.miniSupply,
   });
   final CinemaTVDiagnostics diagnostics;
   final String Function()? action;
   final bool original, offline;
+  final String? Function(bool waiting)? miniSupply;
   @override
   Widget build(BuildContext context) => Material(
     color: const Color(0xED1C1C20),
@@ -177,7 +179,8 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(d.status, style: Theme.of(context).textTheme.titleMedium),
+                Text((d.status == '片源数据供应不足' ? miniSupply?.call(true) : null) ??
+                    d.status, style: Theme.of(context).textTheme.titleMedium),
                 if (d.recent.isNotEmpty) Text('刚才 · ${d.recent}'),
                 if (action != null)
                   Padding(
@@ -205,6 +208,7 @@ class CinemaTVPlaybackInfo extends StatelessWidget {
                 const SizedBox(height: 8),
                 if (d.aheadMs case final a?)
                   Text('可播缓冲  ${(a / 1000).toStringAsFixed(1)} 秒'),
+                if (miniSupply?.call(false) case final supply?) Text('Mini  $supply'),
                 if (d.drops case final v?) Text('本次采样掉帧  $v 帧'),
                 if (d.fps case final f?) Text('片源帧率  ${number(f)} fps'),
                 if (d.outputFps case final f?) Text('渲染输出  ${number(f)} fps'),

@@ -14,15 +14,34 @@ class CinemaMiniReserve {
   static const _freeFloor = 2 << 30;
   static const _totalLimit = 2 << 30;
   static int _reserved = 0;
+  // Wait only while another live file holds the remaining shared budget.
+  // An idle decoder cannot be relied on to issue a GET to wake this flow.
+  static final _waiting = <CinemaMiniReserve, void Function()>{};
+  void notifyOnCapacity(void Function() callback) {
+    if (blockReason == 'shared-limit') _waiting[this] = callback;
+  }
   int _allocated = 0, _untilCheck = 0;
   final _available = <int>[];
   final _owners = <int, Object>{};
   RandomAccessFile? _file;
-  bool _disabled = false, _closed = false;
+  String? _writeFailure;
+  bool _closed = false;
   Future<void> _tail = Future.value();
   Future<void>? _closing;
   int get count => _owners.length;
-  bool get full => _disabled || _closed || count >= _limit;
+  bool get full => blockReason != null;
+  bool get canRecycle => !_closed && _writeFailure == null;
+  String? get blockReason {
+    if (_closed) return 'closed';
+    if (_writeFailure != null) return _writeFailure;
+    if (count >= _limit) return 'disk-limit';
+    if (_available.isEmpty && _reserved + _blockSize > _totalLimit) {
+      return 'shared-limit';
+    }
+    return null;
+  }
+
+  bool owns(int slot, Object owner) => !_closed && identical(_owners[slot], owner);
 
   // Reads, slot reassignment and teardown share one file cursor. Calls
   // from concurrent metadata probes must not redirect a decoder read.
@@ -61,7 +80,7 @@ class CinemaMiniReserve {
           if (_untilCheck < _blockSize) {
             final free = await _freeBytes().timeout(const Duration(seconds: 1));
             if (_closed || free < _freeFloor + (64 << 20)) {
-              _disabled = true;
+              _writeFailure = free < 0 ? 'disk-unavailable' : 'disk-floor';
               return null;
             }
             _untilCheck = 64 << 20;
@@ -82,20 +101,22 @@ class CinemaMiniReserve {
       } on Exception {
         // Low space, a missing platform channel or an unwritable temp
         // directory leave all existing windows and normal RAM reads usable.
-        _disabled = true;
+        _writeFailure = 'disk-unavailable';
         return null;
       }
     });
   }
 
   Future<Uint8List> load(int slot, Object owner) => _run(() async {
-    if (_closed || !identical(_owners[slot], owner)) {
+    if (!owns(slot, owner)) {
       throw const HttpException('预读区间已切换');
     }
     final file = _file!;
     await file.setPosition(slot * _blockSize);
     final data = await file.read(_blockSize);
-    if (data.length != _blockSize) throw const HttpException('预读区间不完整');
+    if (!owns(slot, owner) || data.length != _blockSize) {
+      throw const HttpException('预读区间不完整');
+    }
     return data;
   });
 
@@ -109,8 +130,14 @@ class CinemaMiniReserve {
 
   Future<void> _close() async {
     _closed = true;
+    _waiting.remove(this);
     await _tail;
     _reserved -= _allocated * _blockSize;
+    if (_allocated > 0 && _waiting.isNotEmpty) {
+      for (final reserve in _waiting.keys.toList()) {
+        if (!reserve.full) _waiting.remove(reserve)?.call();
+      }
+    }
     _owners.clear();
     _available.clear();
     try {

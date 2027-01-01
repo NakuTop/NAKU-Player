@@ -628,7 +628,7 @@ class OriginalLookup extends ChangeNotifier {
     if (scope == null) return null;
     final files = cloudFiles.where((e) => e.online?.miniTicket != null).toList()
       ..sort((a, b) {
-        final rank = a.online!.miniRank.compareTo(b.online!.miniRank);
+        final rank = a.online!.miniPlaybackOrder.compareTo(b.online!.miniPlaybackOrder);
         return rank == 0 ? a.size.compareTo(b.size) : rank;
       });
     if (files.isEmpty) return null;
@@ -653,7 +653,7 @@ class OriginalLookup extends ChangeNotifier {
       if (best != null) {
         // Give a slow or unverified first hit one short chance to lose
         // to a measured alternative. A known good file still starts now.
-        if (!settled && cloudBusy && (best.edition.online?.miniRank ?? 0) > 0) {
+        if (!settled && cloudBusy && (best.edition.online?.miniPlaybackOrder ?? 0) > 0) {
           settle ??= Timer(const Duration(milliseconds: 480), () {
             settled = true;
             check();

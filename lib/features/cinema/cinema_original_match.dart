@@ -429,6 +429,7 @@ class OriginalOnline {
     this.miniTicket,
     this.miniRank = 0,
     this.miniVerified = false,
+    this.miniRequiresConversion = false,
     this.miniResolution = '',
     this.miniSupplemental = false,
     this.miniPart,
@@ -441,6 +442,10 @@ class OriginalOnline {
   // Opaque and session-local. Not part of identity, sync or history.
   final String? miniTicket;
   final int miniRank;
+  // Keep verified/slow flags independent of the hardware negotiation.
+  // Among equally healthy grants, start the one the TV can play natively.
+  final bool miniRequiresConversion;
+  int get miniPlaybackOrder => miniRank * 2 + (miniRequiresConversion ? 1 : 0);
   // Trust the paired Mini's track probe, never a release name or rank.
   final bool miniVerified;
   final String miniResolution;

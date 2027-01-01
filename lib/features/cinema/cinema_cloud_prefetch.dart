@@ -55,17 +55,23 @@ class CinemaMiniRangeFeedback {
       }
     }
     if (!saturated || limit >= _upper || high >= target * .9 ||
-        low <= 0 || low < high * .65) return null;
+        low <= 0 || low < high * .65) {
+      return null;
+    }
     // Only the Mini's active media reader reaches this controller. Near
     // realtime, try a small part of the normal host budget still unused by
     // the paced profile. No expansion on a very slow link, idle decoder,
     // large head-of-line gap, or a reader with comfortable headroom.
     final extended = limit >= _normal;
     if (extended && (target < 2 << 20 || rate < target * .54 ||
-        rate > target * .85 || low < target * .46)) return null;
+        rate > target * .85 || low < target * .46)) {
+      return null;
+    }
     _prior = (delivered, incoming);
     if (prior == null || incoming < prior.$2 * .8 || delivered < prior.$1 * .6 ||
-        rate < max(network, reader) * .88) return null;
+        rate < max(network, reader) * .88) {
+      return null;
+    }
     _original = limit;
     _baseline = rate;
     _trial = 2;
@@ -187,6 +193,33 @@ class CinemaCloudPrefetch {
   // one actively consumed high-bitrate object, never an initial fan-out.
   static const maxConnections = 256;
   static const maxAhead = 24 << 20;
+
+  // Share Mini's media lane budget across busy household readers. Keep
+  // granted requests intact on joins; only pace new dispatch. A paused
+  // reader at its waterline, an index or a completed seek takes no share.
+  static int _busyMiniReaders = 0;
+  void _acquire() {
+    if (_running++ == 0 && _selectedMini) _busyMiniReaders++;
+  }
+
+  void _release() {
+    if (--_running == 0 && _selectedMini && !_closed) _busyMiniReaders--;
+  }
+
+  // An outstanding getUrl may never settle after a socket pool closes.
+  // Wake the ordered consumer independently of individual lane futures.
+  void cancel() {
+    if (_closed) return;
+    _closed = true;
+    if (_selectedMini && _running > 0) _busyMiniReaders--;
+    if (_queue.isNotEmpty) _queue.first.signal();
+  }
+
+  int get _dispatchLimit {
+    if (!_selectedMini) return _limit;
+    final n = _busyMiniReaders + (_running == 0 ? 1 : 0);
+    return n <= 1 ? _limit : min(_limit, max(8, maxConnections ~/ n));
+  }
   final _queue = Queue<_Block>();
   bool _closed = false, _failed = false;
   int _running = 0, _next = 0, _from = 0, _delivered = 0;
@@ -249,7 +282,9 @@ class CinemaCloudPrefetch {
     // independent payloads until we have actually identified a paced link.
     _laneRates.clear();
     if (rate <= 0 || rate >= 64 << 10 ||
-        rate * _limit >= targetBytesPerSecond || _limit < 8) return;
+        rate * _limit >= targetBytesPerSecond || _limit < 8) {
+      return;
+    }
     if (_selectedMini) {
       miniProfile!._compact = true;
       _compactWindow();
@@ -491,10 +526,10 @@ class CinemaCloudPrefetch {
     // A timeout often fires while ALL lanes are in use or only one later
     // block has arrived. That is not a reason to miss repair forever.
     if (adaptiveLead && _queue.isNotEmpty && _queue.first.checked &&
-        !_queue.first.done && !_queue.first.repaired && _running < _limit) {
+        !_queue.first.done && !_queue.first.repaired && _running < _dispatchLimit) {
       unawaited(_repair(_queue.first));
     }
-    final cap = playing() ? _limit : min(_limit, 6);
+    final cap = playing() ? _dispatchLimit : min(_limit, 6);
     final boundary = min(horizon(), _end);
     final until = min(boundary, _delivered + maxAhead);
     // 8 KiB blocks exhaust a count-only queue on a single late reply.
@@ -514,7 +549,7 @@ class CinemaCloudPrefetch {
       final block = _Block(_next, end);
       _next = end;
       _queue.add(block);
-      _running++;
+      _acquire();
       unawaited(_load(block));
     }
   }
@@ -524,18 +559,20 @@ class CinemaCloudPrefetch {
   // expanding concurrency or treating a globally slow origin as a gap.
   Future<void> _repair(_Block block) async {
     if (_stopped || _failed || _repairing || block.done || block.repaired ||
-        _running >= _limit || _queue.isEmpty || !identical(_queue.first, block) ||
+        _running >= _dispatchLimit || _queue.isEmpty || !identical(_queue.first, block) ||
         !playing() || canRepairGap?.call() != true ||
         _queue.skip(1).where((b) => b.done && b.failure == null).take(2).length < 2 ||
         _repairAge.isRunning && _repairAge.elapsed < (adaptiveLead
-            ? const Duration(milliseconds: 1800) : const Duration(seconds: 4))) return;
+            ? const Duration(milliseconds: 1800) : const Duration(seconds: 4))) {
+      return;
+    }
     final initial = block.used;
     final length = block.data.length - initial;
     if (length <= 0 || length > (adaptiveLead ? 1 << 20 : 256 << 10)) return;
     _fastPeriods = _sustained = 0;
     _repairAge..reset()..start();
     _repairing = block.repaired = true;
-    _running++;
+    _acquire();
     try {
       final tail = Uint8List(length);
       var cursor = 0;
@@ -557,7 +594,7 @@ class CinemaCloudPrefetch {
     } on Exception {
       // The primary read still owns the response and its normal retries.
     } finally {
-      _running--;
+      _release();
       _repairing = false;
       _fill();
     }
@@ -609,7 +646,7 @@ class CinemaCloudPrefetch {
       _failed = true;
       block.failure = (error, trace);
     } finally {
-      _running--;
+      _release();
       block.done = true;
       block.signal();
       _fill();
@@ -668,7 +705,7 @@ class CinemaCloudPrefetch {
         }
       }
     } finally {
-      _closed = true;
+      cancel();
       _queue.clear();
       _period.stop();
     }

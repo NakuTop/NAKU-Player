@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'package:kazumi/features/cinema/mini/mini_output.dart';
+import 'package:kazumi/features/cinema/cinema_video_metadata.dart';
 import 'package:kazumi/features/cinema/mini/mini_client.dart' show miniInitialOutput, miniAllowCompanion;
 
 import 'package:flutter_test/flutter_test.dart';
@@ -23,6 +24,7 @@ OriginalEdition _movie({
   int size = 16000000000,
   bool verified = true,
   int? profile,
+  CinemaVideoMetadata? inspected,
   Future<({String name, String text})?> Function()? subtitle,
 }) {
   final id = Uri.parse('naku-cloud:fixture');
@@ -33,6 +35,7 @@ OriginalEdition _movie({
     (_) async => throw StateError('No network in this test'),
     segmented: true,
     dvProfile: profile,
+    inspectedVideo: inspected,
     localChineseSubtitle: subtitle,
     verifiedSize: verified ? '3840×2160' : '',
   );
@@ -101,6 +104,35 @@ MiniMap _request(String name, {int? season, String? date}) => {
 };
 
 void main() {
+  test('Mini recomputes conversion preference for every TV and retained grant', () async {
+    final directory = MiniCloudDirectory(_Index()
+      ..overrideMovie = _movie(
+        inspected: const CinemaVideoMetadata(3840, 2160, 'HEVC',
+            frameRate: 60000 / 1001, bitDepth: 10),
+      ));
+    await directory.configure();
+    final peer = Object();
+    for (final limit in [60, 30, null]) {
+      final result = await directory.query(peer, {
+        ..._request('Lights'),
+        if (limit != null)
+          'limits': {
+            'HEVC': [3840, 2160],
+            'rates': {
+              'HEVC': {'uhd10Rate': limit},
+            },
+          },
+      });
+      final row = (result['files'] as List).first as Map;
+      expect(row['verified'], true);
+      expect(row['slow'], false);
+      expect(row['conversion'] == true, limit == 30);
+      expect(row, isNot(contains('audio')));
+      expect(row, isNot(contains('name')));
+      expect(directory.resolve(peer, row['ticket'], row['hash']), isNotNull);
+    }
+  });
+
   test('a measured slow Mini direct file gets a single reader, then a bounded copy retry', () {
     OriginalOnline file(int rank) => OriginalOnline(
         OriginalTransport.cloud, Uri.parse('mini-media:one'),

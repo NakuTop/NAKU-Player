@@ -17,6 +17,7 @@ import 'mini_cloud_directory.dart';
 import '../cinema_caption_translation.dart';
 import 'mini_output.dart';
 import 'mini_wire.dart';
+import 'mini_supply.dart';
 
 typedef MiniOpener =
     Future<OriginalStream> Function(
@@ -218,6 +219,15 @@ class MiniHostController extends ChangeNotifier {
       .work
       .names
       .first;
+  String? get readout {
+    final active = _leases.values.where((s) =>
+        s.ready && s.mode == 'direct' && s.sentBytes > 0 && !s.failed).toList();
+    if (active.length != 1) return null;
+    final stream = active.single.stream;
+    return stream == null ? null :
+        miniSupplyLabel(stream.miniAheadBytes, stream.miniReadState);
+  }
+
   String get status {
     if (!running) return '服务已暂停';
     final active = _leases.values.where((s) => s.ready).lastOrNull;
@@ -378,7 +388,7 @@ class MiniHostController extends ChangeNotifier {
           .send(client, p.address, '/mini/attach', {
             'epoch': _epoch,
             'port': _server!.port,
-            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '5.0.0'),
+            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.0.0'),
             if (_cloud.enabled) 'quark': _cloudGeneration,
             if (_cloud.enabled) 'quarkQualities': 1,
           })
@@ -526,12 +536,13 @@ class MiniHostController extends ChangeNotifier {
             'sharedInput': true,
             if (lease.selection.edition.transport == OriginalTransport.cloud)
               'aheadBytes': stream.miniAheadBytes,
-            if (msg['present'] == true) if (stream.readActivity case final read?) ...{
+            if (msg['present'] == true || msg['supply'] == true) if (stream.readActivity case final read?) ...{
               'ageMs': lease.started.elapsedMilliseconds,
               'readBytes': read.bytes,
               'sentBytes': lease.sentBytes,
               'reserveBytes': stream.miniDiskBytes,
               'reusedBytes': stream.miniReusedBytes,
+              'readState': stream.miniReadState,
               'readLanes': stream.miniReadLanes,
               if (stream.firstPayloadMs != null) 'firstReadMs': stream.firstPayloadMs,
               if (lease.firstMediaReplyMs != null) 'firstServeMs': lease.firstMediaReplyMs,
@@ -541,6 +552,7 @@ class MiniHostController extends ChangeNotifier {
           },
           'id': stream.file.id,
           'length': stream.file.length,
+          'servedLength': stream.servedLength,
           'file': lease.selection.edition.transport == OriginalTransport.cloud
               ? 'Quark-${lease.selection.edition.online?.supplemental == true ? 'Original' : '4K'}.${const {'mp4','mkv','mov','m4v'}.contains(stream.file.path.split('.').last.toLowerCase()) ? stream.file.path.split('.').last.toLowerCase() : 'mkv'}'
               : stream.file.path,
@@ -621,7 +633,7 @@ class MiniHostController extends ChangeNotifier {
                 lease.confirmedRange =
                     reply != null &&
                     reply.startsWith('bytes $start-') &&
-                    reply.endsWith('/${lease.stream!.file.length}');
+                    reply.endsWith('/${lease.stream!.servedLength}');
               },
       );
     }
@@ -744,7 +756,8 @@ class MiniHostController extends ChangeNotifier {
                     selection.edition,
                     pinned: s.pinned,
                   ),
-                  acceptsVideo: (v) => s.policy.acceptsColor(v.dvProfile) && (selection.edition.transport == OriginalTransport.cloud
+                  acceptsVideo: (v) => s.policy.acceptsColor(v.dvProfile) &&
+                      s.policy.acceptsTransfer(v) && (selection.edition.transport == OriginalTransport.cloud
                       ? selection.edition.online?.supplemental == true
                           ? cinemaVerifiedQuarkSupplement(selection.edition.online?.cloud, v.width, v.height)
                           : QuarkFile.isOriginalFrame(v.width, v.height)
@@ -773,7 +786,10 @@ class MiniHostController extends ChangeNotifier {
         if (metadata != null) throw OriginalVideoRejected(metadata);
         throw const FormatException('当前设备不支持此色彩格式');
       }
-      s.mode = s.policy.decide(s.mode, metadata);
+      final sport = RegExp(r'(?:赛事直播|体育直播|足球联赛|篮球联赛|锦标赛|运动会|世界杯决赛|\b(?:UCL|NBA|F1|Formula 1|Premier League)\b)', caseSensitive: false);
+      s.mode = s.policy.decide(s.mode, metadata,
+          motion: selection.matches.work.names.any(sport.hasMatch),
+          mbps: stream.startup?.mediaMbps);
       // P5 has no compatible base. Never discard the Dolby configuration
       // by sending it through the generic remux or VideoToolbox path.
       if (profile == 5 && s.mode != 'direct') {
@@ -785,7 +801,12 @@ class MiniHostController extends ChangeNotifier {
           stream.enableMiniReserve(() async =>
               await _channel.invokeMethod<int>('reserveSpace') ?? -1);
         }
+        final plan = s.policy.encode(s.mode, metadata);
+        debugPrint('Mini output mode=${s.mode} inputFps=${metadata?.frameRate?.toStringAsFixed(3)} '
+            'cadence=${plan.cadence ?? "keep"} main10=${plan.tenBit} '
+            'audio=${plan.audio} copy=${plan.copyAudio} channels=${plan.channels}');
         final hls = await MiniHlsSession.start(
+          plan: plan,
           standby: sharedOnly,
           origin: stream.url,
           directory: Directory.systemTemp,

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'cinema_store.dart';
 import 'cinema_tv_focus.dart';
+import 'cinema_tv_auxiliary.dart';
 
 class CinemaTVComfort {
   CinemaTVComfort(Map<String, dynamic> extras)
@@ -17,6 +18,13 @@ class CinemaTVComfort {
   bool get restoreFocus => _data['focus'] != false;
   bool get phone => _data['remote'] != false;
   bool get adaptive => _data['adaptive'] != false;
+  MediaQueryData hudMedia(MediaQueryData base) => base.copyWith(
+    textScaler: _data['larger'] == true && base.textScaler.scale(16) < 20
+        ? const TextScaler.linear(1.25)
+        : base.textScaler,
+    highContrast: base.highContrast || _data['contrast'] == true,
+    disableAnimations: base.disableAnimations || _data['still'] == true,
+  );
 
   Duration preview(
     Duration from,
@@ -39,8 +47,9 @@ Future<void> showCinemaTVComfort(
   CinemaStore store,
 ) async {
   final prefs = CinemaTVComfort(store.extras);
-  await showDialog<void>(
-    context: context,
+  await showCinemaTVPanel<void>(
+    context,
+    title: '播放与遥控器',
     builder: (context) => StatefulBuilder(
       builder: (context, redraw) {
         Widget row(
@@ -66,8 +75,19 @@ Future<void> showCinemaTVComfort(
               },
               child: Row(
                 children: [
-                  Expanded(child: Text(label)),
-                  Text(options[value]!),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(options[value]!),
+                    ),
+                  ),
                   const Icon(Icons.chevron_right),
                 ],
               ),
@@ -76,31 +96,34 @@ Future<void> showCinemaTVComfort(
         }
 
         const toggle = {true: '开启', false: '关闭'};
-        return AlertDialog(
-          title: const Text('播放与遥控器'),
-          content: SizedBox(
-            width: 450,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  row('确认键', 'pause', prefs.confirmToggles, {
-                    false: '显示控制栏',
-                    true: '播放或暂停',
-                  }, first: true),
-                  row('左右快进退', 'step', prefs.step, {
-                    for (final s in [5, 10, 15, 30]) s: '$s 秒',
-                  }),
-                  row('控制栏停留', 'hide', prefs.hide, {
-                    for (final s in [3, 5, 8]) s: '$s 秒',
-                    0: '手动收起',
-                  }),
-                  row('记住焦点', 'focus', prefs.restoreFocus, toggle),
-                  row('投屏后允许手机遥控', 'remote', prefs.phone, toggle),
-                  row('卡顿时自动减负', 'adaptive', prefs.adaptive, toggle),
-                ],
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              row('确认键', 'pause', prefs.confirmToggles, {
+                false: '显示控制栏',
+                true: '播放或暂停',
+              }, first: true),
+              row('左右快进退', 'step', prefs.step, {
+                for (final s in [5, 10, 15, 30]) s: '$s 秒',
+              }),
+              row('控制栏停留', 'hide', prefs.hide, {
+                for (final s in [3, 5, 8]) s: '$s 秒',
+                0: '手动收起',
+              }),
+              row('记住焦点', 'focus', prefs.restoreFocus, toggle),
+              row('投屏后允许手机遥控', 'remote', prefs.phone, toggle),
+              row('卡顿时自动减负', 'adaptive', prefs.adaptive, toggle),
+              row('控制栏大字', 'larger', prefs._data['larger'] == true, toggle),
+              row(
+                '控制栏高对比度',
+                'contrast',
+                prefs._data['contrast'] == true,
+                toggle,
               ),
-            ),
+              row('减少控制栏动效', 'still', prefs._data['still'] == true, toggle),
+            ],
           ),
         );
       },

@@ -425,7 +425,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       expect(tv.connected, true);
-      expect(tv.serverVersion, '5.0.0');
+      expect(tv.serverVersion, const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.0.0'));
       expect(tv.cloud('local'), isNull);
       final drive = tv.cloud('auto')!;
       OriginalSelection? first;

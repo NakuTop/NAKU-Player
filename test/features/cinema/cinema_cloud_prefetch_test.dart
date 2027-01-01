@@ -7,6 +7,77 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_prefetch.dart';
 
 void main() {
+  test('Mini cancels the consumer while the remote request is still blocked', () async {
+    final entered = Completer<void>(), release = Completer<void>();
+    final stream = CinemaCloudPrefetch(
+      adaptiveLead: true,
+      mediaRead: true,
+      miniProfile: CinemaMiniRangeProfile(),
+      playing: () => true,
+      cancelled: () => false,
+      horizon: () => 1 << 20,
+      fetch: (a, b) async* {
+        if (!entered.isCompleted) entered.complete();
+        await release.future;
+        yield Uint8List(b - a);
+      },
+    );
+    final request = stream.read(0, 1 << 20).toList();
+    await entered.future.timeout(const Duration(seconds: 1));
+    try {
+      stream.cancel();
+      stream.cancel();
+      expect(await request.timeout(const Duration(seconds: 1)), isEmpty);
+    } finally {
+      release.complete();
+    }
+  });
+
+  test('Mini divides active dispatch fairly and restores the only reader', () async {
+    Future<List<int>> measure(int readers) async {
+      const length = 1 << 20;
+      final start = Completer<void>(), release = Completer<void>();
+      final counts = List.filled(readers, 0), peaks = List.filled(readers, 0);
+      Future<void> run(int index) async {
+        final stream = CinemaCloudPrefetch(
+          adaptiveLead: true,
+          mediaRead: true,
+          miniProfile: CinemaMiniRangeProfile(),
+          fastStart: true,
+          warmCapacity: 192,
+          playing: () => true,
+          cancelled: () => false,
+          horizon: () => length,
+          fetch: (a, b) async* {
+            counts[index]++;
+            peaks[index] = max(peaks[index], counts[index]);
+            try {
+              if (counts.every((n) => n > 0) && !start.isCompleted) start.complete();
+              await start.future;
+              yield Uint8List(1);
+              await release.future;
+              yield Uint8List(b - a - 1);
+            } finally {
+              counts[index]--;
+            }
+          },
+        );
+        await stream.read(0, length).drain<void>();
+      }
+      final tasks = Future.wait(List.generate(readers, run));
+      await start.future.timeout(const Duration(seconds: 2));
+      await Future<void>.delayed(Duration.zero);
+      final initial = peaks.toList();
+      release.complete();
+      await tasks;
+      expect(counts, everyElement(0));
+      return initial;
+    }
+
+    expect(await measure(2), [128, 128]);
+    expect(await measure(1), [192]);
+  });
+
   group('Mini paced range feedback', () {
     late CinemaMiniRangeFeedback feedback;
     setUp(() => feedback = CinemaMiniRangeFeedback());

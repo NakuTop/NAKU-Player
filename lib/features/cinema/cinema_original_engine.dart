@@ -312,6 +312,7 @@ class OriginalStream {
     this.miniRead,
     this.miniSlowIndex,
     this.miniAhead,
+    this.miniSupply,
     this.miniInterrupted,
     this.miniSharedInput = false,
     Duration? containerDuration,
@@ -321,12 +322,15 @@ class OriginalStream {
   final OriginalReadActivity Function()? miniRead;
   final bool Function()? miniSlowIndex;
   final Stream<int>? miniAhead;
+  final String? Function(bool waiting)? miniSupply;
   void enableMiniReserve(Future<int> Function() freeBytes) =>
       _view?.enableMiniReserve(freeBytes);
+  int get servedLength => _view?.servedLength ?? file.length;
   int get miniAheadBytes => _view?.miniAheadBytes ?? 0;
   int get miniReusedBytes => _view?.miniReusedBytes ?? 0;
   int get miniDiskBytes => _view?.miniDiskBytes ?? 0;
   int get miniReadLanes => _view?.miniReadLanes ?? 0;
+  String get miniReadState => _view?.miniReadState ?? 'inactive';
   // A confirmed lost Mini lease can precede decoder starvation by tens
   // of seconds. Normal close, pause and seeks do not emit this signal.
   final Future<void>? miniInterrupted;
@@ -1721,8 +1725,10 @@ class CinemaOriginalEngine {
             final origin = stream.archive;
             final verifiedDrive = stream._allowSlow && origin is CloudOrigin &&
                 origin.file.verifiedSize.isNotEmpty && origin.file.segmented;
+            // A customer-approved higher size limit should not disable
+            // Mini's seek/paused prefetch for the very largest files.
             final preload = const bool.fromEnvironment('NAKU_MINI') &&
-                verifiedDrive && stream.file.length <= 40000000000;
+                verifiedDrive && CinemaQuarkDrive.acceptsMedia(origin.file);
             final handoff = preload || verifiedDrive &&
                 (origin.file.slowAt != null || origin.file.supplemental);
             const recheck = Duration(milliseconds: 3300);

@@ -1,5 +1,15 @@
 import 'dart:typed_data';
 
+// Index is relative to all audio tracks (including disabled tracks), as
+// expected by FFmpeg 0:a:n. Container tags are never executable arguments.
+typedef CinemaAudioStream = ({
+  int index, String codec, String language, int channels,
+  bool original, bool primary, bool commentary,
+});
+
+double? _validRate(double value) =>
+    value.isFinite && value >= 1 && value <= 240 ? value : null;
+
 /// Read from the video header, never inferred from titles or bitrate.
 class CinemaVideoMetadata {
   const CinemaVideoMetadata(
@@ -8,6 +18,10 @@ class CinemaVideoMetadata {
     this.codec, {
     this.hevcLevelIdc,
     this.dvProfile,
+    this.frameRate,
+    this.bitDepth,
+    this.transfer,
+    this.audio = const [],
   });
   final int width, height;
   final String codec;
@@ -17,6 +31,11 @@ class CinemaVideoMetadata {
   // Null means no Dolby declaration. Zero means a Dolby sample entry
   // without a valid profile, so an HDR10 base cannot be assumed.
   final int? dvProfile;
+  final double? frameRate;
+  /// CICP transfer characteristics (16 = PQ, 18 = HLG).
+  final int? bitDepth, transfer;
+  final List<CinemaAudioStream> audio;
+
 }
 
 int? _hevcLevel(int idc) {
@@ -635,13 +654,14 @@ Future<CinemaVideoMetadata?> inspectOriginalMp4(
   }
 
   final head = walk(prefix, 0, size, 0);
-  if (head != null) return head;
+  if (head != null) return _mp4Tracks(head, prefix, size);
   final start = cinemaMp4AfterMedia(prefix, size);
   if (start == null || start < prefix.length) return null;
   final end = (start + (96 << 10)).clamp(0, size);
   final tail = await read(start, end);
   if (tail.length != end - start) return null;
-  return walk(tail, 0, size - start, 0);
+  final found = walk(tail, 0, size - start, 0);
+  return found == null ? null : _mp4Tracks(found, tail, size - start);
 }
 
 int? _dvProfile(Uint8List bytes, int start, int end) {
@@ -696,14 +716,20 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
       segment.start,
       segment.end,
     ).where((e) => e.id == 0x1654ae6b)) {
+      final audio = <CinemaAudioStream>[];
+      int audioIndex = 0;
+      CinemaVideoMetadata? video;
       for (final entry in _ebmlChildren(
         bytes,
         tracks.start,
         tracks.end,
       ).where((e) => e.id == 0xae)) {
         int type = 0, enabled = 1, width = 0, height = 0;
-        String codec = '';
-        int? dv;
+        String codec = '', language = '';
+        int channels = 0;
+        int? dv, bitDepth, transfer;
+        double? fps;
+        bool original = false, primary = true, commentary = false;
         _EbmlElement? config;
         for (final field in _ebmlChildren(bytes, entry.start, entry.end)) {
           if (field.id == 0x83) type = number(field.start, field.end);
@@ -712,15 +738,45 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
             codec = String.fromCharCodes(bytes, field.start, field.end);
           }
           if (field.id == 0x63a2) config = field;
+          if (field.id == 0x23e383) {
+            final ns = number(field.start, field.end);
+            if (ns > 0) fps = _validRate(1e9 / ns);
+          }
+          if (field.id == 0x88) primary = number(field.start, field.end) == 1;
+          if (field.id == 0x55ae) original = number(field.start, field.end) == 1;
+          if (field.id == 0x55af) commentary = number(field.start, field.end) == 1;
+          if ((field.id == 0x22b59c || field.id == 0x22b59d) &&
+              field.end - field.start <= 32) {
+            language = String.fromCharCodes(bytes, field.start, field.end);
+          }
+          if (field.id == 0xe1) {
+            for (final part in _ebmlChildren(bytes, field.start, field.end)) {
+              if (part.id == 0x9f) channels = number(part.start, part.end);
+            }
+          }
           if (field.id == 0x41e4) dv = _mergeDv(dv, _mkvDvProfile(bytes, field));
           if (field.id == 0xe0) {
             for (final p in _ebmlChildren(bytes, field.start, field.end)) {
               if (p.id == 0xb0) width = number(p.start, p.end);
               if (p.id == 0xba) height = number(p.start, p.end);
+              if (p.id == 0x55b0) {
+                for (final c in _ebmlChildren(bytes, p.start, p.end)) {
+                  if (c.id == 0x55ba) transfer = number(c.start, c.end);
+                  if (c.id == 0x55b2) bitDepth = number(c.start, c.end);
+                }
+              }
             }
           }
         }
-        if (type == 1 && enabled == 1 && _validSize(width, height)) {
+        if (type == 2) {
+          if (enabled == 1 && audioIndex < 64) {
+            audio.add((index: audioIndex, codec: codec, language: language,
+                channels: channels, original: original, primary: primary,
+                commentary: commentary));
+          }
+          audioIndex++;
+        }
+        if (video == null && type == 1 && enabled == 1 && _validSize(width, height)) {
           final name = switch (codec) {
             'V_MPEGH/ISO/HEVC' => 'HEVC',
             'V_MPEG4/ISO/AVC' => 'H.264',
@@ -728,10 +784,14 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
             'V_VP9' => 'VP9',
             _ => codec,
           };
-          return CinemaVideoMetadata(
+          video = CinemaVideoMetadata(
             width,
             height,
             name,
+            frameRate: fps,
+            bitDepth: bitDepth ?? _hevcDepth(bytes, config?.start, config?.end, name),
+            transfer: transfer,
+            audio: audio,
             dvProfile: dv,
             hevcLevelIdc: name == 'HEVC' && config != null
                 ? _hevcConfigLevel(bytes, config.start, config.end)
@@ -739,17 +799,26 @@ CinemaVideoMetadata? _matroska(Uint8List bytes) {
           );
         }
       }
+      if (video != null) return video;
     }
   }
   return null;
+}
+
+int? _hevcDepth(Uint8List bytes, int? start, int? end, String name) {
+  if (name != 'HEVC' || start == null || end == null ||
+      end - start < 23 || bytes[start] != 1) {
+    return null;
+  }
+  return 8 + (bytes[start + 17] & 7);
 }
 
 CinemaVideoMetadata? _mp4(Uint8List bytes) {
   final data = ByteData.sublistView(bytes);
   String tag(int offset) =>
       String.fromCharCodes(bytes.sublist(offset, offset + 4));
-  ({int? level, int? profile}) sampleConfig(int start, int end) {
-    int? level, profile;
+  ({int? level, int? profile, int? transfer, int? depth}) sampleConfig(int start, int end) {
+    int? level, profile, transfer, depth;
     // VisualSampleEntry has 78 bytes of fixed fields before child boxes.
     var at = start + 78;
     for (var i = 0; at + 8 <= end && i < 4096; i++) {
@@ -757,12 +826,16 @@ CinemaVideoMetadata? _mp4(Uint8List bytes) {
       if (box == null) break;
       if (box.type == 0x68766343) {
         level ??= _hevcConfigLevel(bytes, at + box.header, at + box.size);
+        depth ??= _hevcDepth(bytes, at + box.header, at + box.size, 'HEVC');
+      } else if (box.type == 0x636f6c72 && box.size >= box.header + 10 &&
+          const {'nclx','nclc'}.contains(tag(at + box.header))) {
+        transfer = data.getUint16(at + box.header + 6);
       } else if (_dvBox(box.type)) {
         profile = _mergeDv(profile, _dvProfile(bytes, at + box.header, at + box.size));
       }
       at += box.size;
     }
-    return (level: level, profile: profile);
+    return (level: level, profile: profile, transfer: transfer, depth: depth);
   }
 
   CinemaVideoMetadata? boxes(
@@ -808,6 +881,8 @@ CinemaVideoMetadata? _mp4(Uint8List bytes) {
             height,
             codec,
             hevcLevelIdc: codec == 'HEVC' ? config?.level : null,
+            transfer: config?.transfer,
+            bitDepth: config?.depth,
             dvProfile: config?.profile ??
                 (const {'dvh1','dvhe','dva1','dvav','dav1'}.contains(type) ? 0 : null),
           );
@@ -833,7 +908,8 @@ CinemaVideoMetadata? _mp4(Uint8List bytes) {
     return null;
   }
 
-  return boxes(0, bytes.length, 0);
+  final video = boxes(0, bytes.length, 0);
+  return video == null ? null : _mp4Tracks(video, bytes, bytes.length);
 }
 
 bool _validSize(int width, int height) =>
@@ -1228,4 +1304,80 @@ bool cinemaMkvStartsWithMedia(Uint8List bytes) {
     pos += size;
   }
   return false;
+}
+
+// Optional data inside the same bounded probe. Never fetch a large sample table
+// just to obtain fps. Missing or malformed metadata leaves the track usable.
+CinemaVideoMetadata _mp4Tracks(CinemaVideoMetadata video, Uint8List b, int size) {
+  final d = ByteData.sublistView(b);
+  final audio = <CinemaAudioStream>[];
+  double? fps;
+  int budget = 768;
+  Iterable<({int start, int end, String type})> children(int start, int end) sync* {
+    for (var at = start; at + 8 <= b.length && at + 8 <= end && budget-- > 0;) {
+      final box = cinemaMp4Box(b, at, end - at);
+      if (box == null) break;
+      yield (start: at + box.header, end: at + box.size,
+          type: String.fromCharCodes(b, at + 4, at + 8));
+      at += box.size;
+    }
+  }
+  final moov = children(0, size).where((e) => e.type == 'moov').firstOrNull;
+  if (moov == null) return video;
+  for (final track in children(moov.start, moov.end).where((e) => e.type == 'trak')) {
+    final media = children(track.start, track.end).where((e) => e.type == 'mdia').firstOrNull;
+    if (media == null) continue;
+    String language = '', kind = '', codec = '';
+    int scale = 0, channels = 0;
+    double? duration;
+    for (final part in children(media.start, media.end)) {
+      final pos = part.start, end = part.end.clamp(0, b.length);
+      if (part.type == 'hdlr' && pos + 12 <= end) {
+        kind = String.fromCharCodes(b, pos + 8, pos + 12);
+      } else if (part.type == 'mdhd' && pos < end && b[pos] <= 1) {
+        final time = pos + (b[pos] == 1 ? 20 : 12);
+        final lang = time + (b[pos] == 1 ? 12 : 8);
+        if (time + 4 <= end) scale = d.getUint32(time);
+        if (lang + 2 <= end) {
+          final code = d.getUint16(lang);
+          language = String.fromCharCodes([for (final n in [10,5,0]) ((code >> n) & 31) + 96]);
+        }
+      } else if (part.type == 'minf') {
+        final table = children(pos, part.end).where((e) => e.type == 'stbl').firstOrNull;
+        if (table == null) continue;
+        for (final item in children(table.start, table.end)) {
+          final at = item.start, limit = item.end.clamp(0, b.length);
+          if (item.type == 'stts' && at + 16 <= limit) {
+            // Use a bounded weighted cadence. A single truncated duration
+            // must never convert a low frame rate title to a high one.
+            final count = d.getUint32(at + 4);
+            int samples = 0;
+            double ticks = 0;
+            for (var i = 0; i < count && i < 512 && at + 16 + i * 8 <= limit; i++) {
+              final n = d.getUint32(at + 8 + i * 8), delta = d.getUint32(at + 12 + i * 8);
+              if (delta == 0) continue;
+              samples += n;
+              ticks += n.toDouble() * delta;
+            }
+            if (samples >= 2) duration = ticks / samples;
+          } else if (item.type == 'stsd' && at + 8 <= limit) {
+            final entry = children(at + 8, item.end).firstOrNull;
+            if (entry != null && entry.start + 18 <= limit && entry.start + 18 <= entry.end) {
+              codec = entry.type;
+              channels = d.getUint16(entry.start + 16);
+            }
+          }
+        }
+      }
+    }
+    if (kind == 'vide' && scale > 0 && duration != null) {
+      fps ??= _validRate(scale / duration);
+    } else if (kind == 'soun' && audio.length < 64) {
+      audio.add((index: audio.length, codec: codec, language: language,
+          channels: channels, primary: audio.isEmpty, original: false, commentary: false));
+    }
+  }
+  return CinemaVideoMetadata(video.width, video.height, video.codec,
+      hevcLevelIdc: video.hevcLevelIdc, dvProfile: video.dvProfile,
+      frameRate: fps, transfer: video.transfer, bitDepth: video.bitDepth, audio: audio);
 }

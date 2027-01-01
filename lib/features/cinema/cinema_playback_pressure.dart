@@ -117,3 +117,62 @@ class CinemaMiniExperience {
     _entries[hash] = (mode: mode, at: now);
   }
 }
+
+/// TV only. Buffer transitions can both occur between two watchdog samples.
+/// This gate only sheds new comments; it must never change the chosen movie,
+/// selected providers, saved density, or the decision to replace a stream.
+class CinemaTVCommentBudget {
+  Duration? _start, _lastStall, _healthy, _lastSample, _ignoreUntil;
+  bool _limited = false;
+  bool get limited => _limited;
+
+  void reset() {
+    _start = _lastStall = _healthy = _lastSample = _ignoreUntil = null;
+    _limited = false;
+  }
+
+  void seeking(Duration now) {
+    reset();
+    _ignoreUntil = now + const Duration(seconds: 1);
+  }
+
+  void buffering(Duration now, bool active) {
+    if (_ignoreUntil != null && now < _ignoreUntil!) return;
+    if (active) {
+      _start ??= now;
+      return;
+    }
+    final start = _start;
+    _start = null;
+    if (start == null || now - start < const Duration(milliseconds: 350)) {
+      return;
+    }
+    final previous = _lastStall;
+    _lastStall = now;
+    _healthy = null;
+    if (now - start >= const Duration(seconds: 2) ||
+        previous != null &&
+            start >= previous &&
+            start - previous <= const Duration(seconds: 12)) {
+      _limited = true;
+    }
+  }
+
+  // Require continuous healthy samples before restoring density. Time in a
+  // menu, in sleep or paused cannot count as successful playback.
+  void sample(Duration now, {required bool healthy}) {
+    final last = _lastSample;
+    _lastSample = now;
+    if (last != null &&
+        (now < last || now - last > const Duration(seconds: 6))) {
+      _healthy = null;
+    }
+    if (_start != null || !healthy) {
+      _healthy = null;
+      return;
+    }
+    if (_limited && now - (_healthy ??= now) >= const Duration(seconds: 12)) {
+      reset();
+    }
+  }
+}

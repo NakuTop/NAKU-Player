@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'cinema_subtitle_plain.dart';
 import 'cinema_public_stream.dart';
 
 import 'package:flutter/foundation.dart';
@@ -242,7 +243,11 @@ class CinemaTVNativePlayer extends PlatformPlayer
     var subtitle = before.subtitle;
     if (raw['cues'] case final List cues) {
       if (!listEquals(cues, subtitle)) {
-        subtitle = cues.whereType<String>().toList();
+        final plain = cues.whereType<String>()
+            .map(cinemaPlainSubtitleText)
+            .where((line) => line.isNotEmpty)
+            .toList();
+        if (!listEquals(plain, subtitle)) subtitle = plain;
       }
     }
     Tracks? nextTracks;

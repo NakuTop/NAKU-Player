@@ -31,6 +31,16 @@ public final class NakuTVPlayerEventsTest {
         return expected;
     }
     public static void main(String[] args) {
+        NakuTVPlayerEvents.SeekWindow seeks = new NakuTVPlayerEvents.SeekWindow();
+        check(seeks.accept(1, 40888, 1000), "first key");
+        check(!seeks.accept(1, 40888, 1123), "duplicate does not flush a warm decoder");
+        check(seeks.accept(1, 30888, 1124), "reverse can interrupt");
+        check(seeks.accept(1, 40888, 1126), "last intent wins");
+        check(seeks.accept(2, 40888, 1130), "new media");
+        check(seeks.accept(2, 40888, 1600), "real retry");
+        check("中文{注}hello".equals(NakuTVPlayerEvents.TEXT_OVERRIDE.matcher(
+            "{\\an8}中文{注}{\\pos(0,12)\\fs16}hello").replaceAll("")), "inline ASS tags");
+        check(!NakuTVPlayerEvents.TEXT_OVERRIDE.matcher("{\\example}").find(), "not a subtitle tag");
         check(NakuTVPlayerEvents.retainedBehind(5000, 13000, 5000) == 3000, "GOP margin");
         check(NakuTVPlayerEvents.retainedBehind(15000, 13000, 5000) == 0, "seek reset");
         check(NakuTVPlayerEvents.retainedBehind(0, 13000, 0) == 0, "no allocation");

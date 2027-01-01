@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'cinema_theme.dart';
 import 'cinema_tv_motion.dart';
 import 'cinema_tv_focus.dart';
+import 'cinema_tv_preview.dart';
 
 /// Remote arrows follow the rendered action rows, including controls that wrap.
 class CinemaTVControlNavigation extends StatefulWidget {
@@ -70,6 +71,29 @@ class _TVControlNavigationState extends State<CinemaTVControlNavigation> {
       }
     }
     return best;
+  }
+
+  @override
+  void didUpdateWidget(CinemaTVControlNavigation oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Route discovery can add/remove action buttons while the HUD is open.
+    // Move only a lost focus. Never steal it from a panel or the timeline.
+    final old = oldWidget.actions.indexWhere((node) => node.hasFocus);
+    if (old < 0 || widget.actions.contains(oldWidget.actions[old])) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          ModalRoute.of(context)?.isCurrent != true ||
+          widget.timeline.hasFocus ||
+          widget.actions.any((n) => n.hasFocus)) {
+        return;
+      }
+      final active = widget.actions
+          .where((n) => n.canRequestFocus && n.context?.mounted == true)
+          .toList();
+      if (active.isNotEmpty) {
+        active[old.clamp(0, active.length - 1)].requestFocus();
+      }
+    });
   }
 
   @override
@@ -194,6 +218,7 @@ class CinemaTVTimeline extends StatelessWidget {
     required this.duration,
     this.buffered = Duration.zero,
     this.miniAhead,
+    this.miniFileBytes,
     this.estimated = false,
     this.seekLimit,
     required this.preview,
@@ -205,6 +230,7 @@ class CinemaTVTimeline extends StatelessWidget {
   });
   final Duration position, duration, buffered;
   final Stream<int>? miniAhead;
+  final int? miniFileBytes;
   final Duration? seekLimit;
   final bool estimated;
   final CinemaTVSeekPreview preview;
@@ -244,8 +270,23 @@ class CinemaTVTimeline extends StatelessWidget {
           ? '总时长 ${estimated ? "约 " : ""}${time(duration)}'
           : '总时长 --:--';
       final bufferText = buffered > Duration.zero ? '已缓冲至 ${time(loaded)}' : '';
+      // The Mini reports *continuous* bytes at its own cursor. Estimate
+      // their media span from the average bitrate. It can overlap Media3's
+      // queue, so never add these bytes to the TV's buffered endpoint.
+      final bytes = miniFileBytes ?? 0;
+      final span =
+          ahead > 0 &&
+              known &&
+              !estimated &&
+              bytes > 0 &&
+              (ahead << 20) <= bytes
+          ? (duration.inMilliseconds * (ahead << 20) / bytes / 1000).floor()
+          : 0;
       final extra = ahead > 0 && !focused && !preview.active
-          ? 'Mini 预读 $ahead MiB' : '';
+          ? span >= 1
+                ? 'Mini 预读约 ${time(Duration(seconds: span))}'
+                : 'Mini 预读 $ahead MiB'
+          : '';
       final playText = preview.active ? '跳至 ${time(target)}' : time(target);
       const bufferedColor = Color(0xff8cbed7);
       double fraction(Duration at) => known
@@ -287,7 +328,7 @@ class CinemaTVTimeline extends StatelessWidget {
         if (bufferText.isNotEmpty)
           (bufferText, Alignment.center, bufferedColor),
         if (extra.isNotEmpty)
-          (extra, Alignment.center, bufferedColor),
+          (extra, Alignment.center, const Color(0xff96efd3)),
         (totalText, Alignment.centerRight, Colors.white),
       ];
       return Focus(
@@ -461,12 +502,14 @@ class CinemaTVQuickSeekFeedback extends StatelessWidget {
     super.key,
     required this.origin,
     required this.forward,
+    this.frame,
     required this.target,
     required this.duration,
     this.estimated = false,
   });
 
   final Duration origin, target, duration;
+  final MemoryImage? frame;
   final bool estimated, forward;
 
   @override
@@ -474,74 +517,81 @@ class CinemaTVQuickSeekFeedback extends StatelessWidget {
     final delta = target - origin;
     final known = duration.inMilliseconds > 0;
     return Center(
-      child: RepaintBoundary(
-        child: Container(
-          width: 328,
-          margin: const EdgeInsets.symmetric(horizontal: 24),
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-          decoration: BoxDecoration(
-            color: const Color(0xf0131418),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: CinemaTVButtons.line),
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(
-                      forward
-                          ? Icons.fast_forward_rounded
-                          : Icons.fast_rewind_rounded,
-                      size: 28,
-                      color: CinemaTheme.copper,
-                      semanticLabel: forward ? '快进' : '快退',
-                    ),
-                    const SizedBox(width: 6),
-                    Text(
-                      '${forward ? "+" : "−"}${CinemaTVTimeline.time(delta.abs())}',
-                      style: const TextStyle(
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: RepaintBoundary(
+          child: Container(
+            width: 328,
+            margin: const EdgeInsets.symmetric(horizontal: 24),
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            decoration: BoxDecoration(
+              color: const Color(0xf0131418),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: CinemaTVButtons.line),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (frame case final image?) ...[
+                  CinemaTVRecentStill(frame: image),
+                  const SizedBox(height: 10),
+                ],
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        forward
+                            ? Icons.fast_forward_rounded
+                            : Icons.fast_rewind_rounded,
+                        size: 28,
                         color: CinemaTheme.copper,
-                        fontSize: 19,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                        semanticLabel: forward ? '快进' : '快退',
                       ),
-                    ),
-                    const SizedBox(width: 16),
-                    Text(
-                      CinemaTVTimeline.time(target),
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 26,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                    if (known)
+                      const SizedBox(width: 6),
                       Text(
-                        '  /  ${estimated ? "约 " : ""}${CinemaTVTimeline.time(duration)}',
+                        '${forward ? "+" : "−"}${CinemaTVTimeline.time(delta.abs())}',
                         style: const TextStyle(
-                          color: Colors.white70,
-                          fontSize: 16,
+                          color: CinemaTheme.copper,
+                          fontSize: 19,
+                          fontFeatures: [FontFeature.tabularFigures()],
                         ),
                       ),
-                  ],
+                      const SizedBox(width: 16),
+                      Text(
+                        CinemaTVTimeline.time(target),
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 26,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                      if (known)
+                        Text(
+                          '  /  ${estimated ? "约 " : ""}${CinemaTVTimeline.time(duration)}',
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 16,
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-              ),
-              if (known) ...[
-                const SizedBox(height: 10),
-                LinearProgressIndicator(
-                  value: (target.inMilliseconds / duration.inMilliseconds)
-                      .clamp(0.0, 1.0),
-                  color: CinemaTheme.copper,
-                  backgroundColor: Colors.white24,
-                  borderRadius: BorderRadius.circular(3),
-                  stopIndicatorRadius: 0,
-                ),
+                if (known) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    value: (target.inMilliseconds / duration.inMilliseconds)
+                        .clamp(0.0, 1.0),
+                    color: CinemaTheme.copper,
+                    backgroundColor: Colors.white24,
+                    borderRadius: BorderRadius.circular(3),
+                    stopIndicatorRadius: 0,
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),
@@ -568,11 +618,16 @@ class CinemaTVActionRow extends StatelessWidget {
         fontWeight: FontWeight.w600,
       ),
     ),
-    side: const WidgetStatePropertyAll(BorderSide.none),
+    shape: const WidgetStatePropertyAll(StadiumBorder()),
+    side: WidgetStateProperty.resolveWith(
+      (states) => states.contains(WidgetState.focused)
+          ? const BorderSide(color: Color(0xff96efd3), width: 2)
+          : const BorderSide(color: Color(0x1affffff)),
+    ),
     backgroundColor: WidgetStateProperty.resolveWith((states) {
       if (states.contains(WidgetState.focused)) return CinemaTVButtons.focus;
       if (states.contains(WidgetState.pressed)) return CinemaTVButtons.selected;
-      return first ? CinemaTVButtons.surface : const Color(0xc41f2127);
+      return first ? const Color(0xff294449) : const Color(0xd6222c31);
     }),
   );
   static final _primary = _style(true);
@@ -662,14 +717,20 @@ class CinemaTVControlSurface extends StatelessWidget {
     builder: (_, value, child) =>
         Transform.translate(offset: Offset(0, 12 * (1 - value)), child: child),
     child: DecoratedBox(
-      decoration: const BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Colors.transparent, Color(0xC409090B), Color(0xF509090B)],
-          stops: [0, .13, 1],
-        ),
-      ),
+      decoration: MediaQuery.highContrastOf(context)
+          ? const BoxDecoration(color: Color(0xff071319))
+          : const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [
+                  Colors.transparent,
+                  Color(0xc408141b),
+                  Color(0xf5061016),
+                ],
+                stops: [0, .12, 1],
+              ),
+            ),
       child: Padding(
         padding: MediaQuery.sizeOf(context).width < 760
             ? const EdgeInsets.fromLTRB(14, 16, 14, 10)
@@ -949,4 +1010,22 @@ class _TVEpisodeTileState extends State<_TVEpisodeTile> {
       ),
     ),
   );
+}
+
+/// Keep the danmaku canvas at full video size. A resize would move existing
+/// messages or recreate the native canvas on every remote key press.
+class CinemaTVCommentClip extends CustomClipper<Rect> {
+  const CinemaTVCommentClip({required this.right, required this.bottom});
+  final double right, bottom;
+  @override
+  Rect getClip(Size size) => Rect.fromLTRB(
+    0,
+    0,
+    (size.width - right).clamp(0.0, size.width),
+    (size.height - bottom).clamp(0.0, size.height),
+  );
+
+  @override
+  bool shouldReclip(CinemaTVCommentClip oldClipper) =>
+      oldClipper.right != right || oldClipper.bottom != bottom;
 }

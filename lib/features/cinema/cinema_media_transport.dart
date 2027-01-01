@@ -1462,7 +1462,9 @@ class CinemaHlsVariant {
     this.codec = '',
     this.codecs = '',
     this.videoRange = '',
+    this.frameRate,
   ]);
+  final double? frameRate;
   final Uri uri;
   final int bitrate;
   final int? width, height;
@@ -1553,6 +1555,7 @@ List<CinemaHlsVariant> cinemaHlsVariants(String text, Uri base) {
         _cinemaHlsVideoCodec(lines[i]),
         RegExp(r'CODECS="([^"]+)"').firstMatch(lines[i])?[1] ?? '',
         RegExp(r'VIDEO-RANGE=([^,]+)').firstMatch(lines[i])?[1] ?? '',
+        double.tryParse(RegExp(r'FRAME-RATE=([0-9.]+)').firstMatch(lines[i])?[1] ?? ''),
       ),
     );
   }

@@ -186,6 +186,134 @@ void main() {
     return view;
   }
 
+  test('Mini enables paused prefetch after an omitted startup sample', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(29 * mib);
+    final view = await cloudView(origin, segmented: true, verifiedSize: '3840×2160');
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    view.enableMiniReserve(() async => 10 << 30);
+    expect(origin.requested, 0, reason: 'No prefetch before a media request');
+    final bytes = await _range(client, view.url, 'bytes=0-${mib - 1}').then(_collect);
+    expect(listEquals(bytes, Uint8List.sublistView(origin.data, 0, mib)), isTrue);
+    await _idle(view);
+    expect(view.miniReadState, 'eof');
+    expect(view.miniAheadBytes, 26 * mib);
+    expect(origin.requested, 29 * mib);
+  });
+
+  // The launch sample is intentionally interrupted. Compare increments
+  // only after the first settled position, when no request is in flight.
+  for (final jump in [10, 18, 32]) {
+    for (final small in [true, false]) {
+      test('Mini bridges a $jump MiB rewind during pause (small=$small)', () async {
+        const mib = 1 << 20, first = 80, length = 161;
+        final origin = await _Origin.start(length * mib);
+        final view = await cloudView(origin, segmented: true, verifiedSize: '3840×2160');
+        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        addTearDown(() => client.close(force: true));
+        await view.warmPlayback(
+          start: 0, length: 3 * mib, miniPreload: true, earlyHandoff: true,
+          timeout: const Duration(seconds: 3), requiredMbps: 14.764,
+        );
+        final budget = small ? 24 * mib : 1 << 30;
+        view.enableMiniReserve(() async => 10 << 30, maxBytes: budget);
+
+        Future<void> read(int from, int count) async {
+          final end = (from + count) * mib;
+          final bytes = await _range(client, view.url, 'bytes=${from * mib}-${end - 1}').then(_collect);
+          expect(listEquals(bytes, Uint8List.sublistView(origin.data, from * mib, end)), isTrue);
+        }
+
+        Future<void> pause(int from) async {
+          await read(from, 1);
+          final settled = small ? 'disk-limit' : 'eof';
+          final timer = Stopwatch()..start();
+          while (view.miniReadState != settled && timer.elapsed.inSeconds < 6) {
+            await Future<void>.delayed(const Duration(milliseconds: 20));
+          }
+          expect(view.miniReadState, settled);
+          expect(view.readActivity.pending, 0);
+          expect(view.miniAheadBytes, small ? 60 * mib : (length - from - 3) * mib);
+          expect(view.miniDiskBytes, lessThanOrEqualTo(budget));
+        }
+
+        await pause(first);
+        final position = first - jump;
+        final wire = origin.requested, accepted = view.readActivity.bytes;
+        final local = view.miniReusedBytes;
+        await pause(position);
+        final fetched = view.readActivity.bytes - accepted;
+        final reused = view.miniReusedBytes - local;
+        expect(fetched, origin.requested - wire);
+        expect(reused, greaterThanOrEqualTo(3 * mib));
+        expect(fetched + reused, view.miniAheadBytes + 3 * mib);
+        if (!small) {
+          // The old slots are reclaimed, not also counted as parked data.
+          expect(view.miniDiskBytes, lessThan((length - position - 24) * mib));
+        }
+        await read(first - 1, 5);
+        await view.close();
+        expect(view.miniReadState, 'closed');
+        expect(view.miniDiskBytes, 0);
+      });
+    }
+  }
+
+  test('Mini long seek inside a parked slot restores a live horizon', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(103 * mib);
+    final view = await cloudView(origin, segmented: true, verifiedSize: '3840×2160');
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    await view.warmPlayback(
+      start: 0, length: 3 * mib, miniPreload: true, earlyHandoff: true,
+      timeout: const Duration(seconds: 3), requiredMbps: 14.764,
+    );
+    view.enableMiniReserve(() async => 10 << 30);
+    Future<void> read(int from, int size) async {
+      final end = from + size;
+      final bytes = await _range(client, view.url, 'bytes=$from-${end - 1}').then(_collect);
+      expect(listEquals(bytes, Uint8List.sublistView(origin.data, from, end)), isTrue);
+    }
+
+    await read(0, mib);
+    await _idle(view);
+    expect(view.miniReadState, 'eof');
+    await read(63 * mib, mib);
+    final base = view.miniReusedBytes;
+    await read(12 * mib + 27, 4 * mib);
+    expect(view.miniReadState, isNot('inactive'));
+    expect(view.miniReusedBytes - base, greaterThanOrEqualTo(4 * mib));
+    await _idle(view);
+    expect(view.miniAheadBytes, greaterThanOrEqualTo(30 * mib));
+  });
+
+  test('Mini keeps a read horizon when a seek falls below the disk floor', () async {
+    const mib = 1 << 20;
+    final origin = await _Origin.start(144 * mib);
+    final view = await cloudView(origin, segmented: true, verifiedSize: '3840×2160');
+    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => client.close(force: true));
+    await view.warmPlayback(
+      start: 0, length: 3 * mib, miniPreload: true, earlyHandoff: true,
+      timeout: const Duration(seconds: 3), requiredMbps: 14.764,
+    );
+    var checks = 0;
+    view.enableMiniReserve(() async => ++checks == 1 ? 10 << 30 : 1024);
+    await _range(client, view.url, 'bytes=0-${mib - 1}').then(_collect);
+    await _idle(view);
+    expect(view.miniReadState, 'disk-floor');
+    final disk = view.miniDiskBytes;
+    expect(disk, greaterThan(0));
+    final bytes = await _range(client, view.url, 'bytes=${8 * mib}-${10 * mib - 1}').then(_collect);
+    expect(listEquals(bytes, Uint8List.sublistView(origin.data, 8 * mib, 10 * mib)), isTrue);
+    await _idle(view);
+    expect(view.miniReadState, 'disk-floor');
+    expect(view.miniDiskBytes, disk);
+    expect(checks, 2);
+  });
+
   test('Mini pause keeps reading beyond RAM, wraps the reserve and never re-fetches a hot seek', () async {
     const mib = 1 << 20, length = 115 * mib;
     final origin = await _Origin.start(length, pauseAt: 45 * mib + 17);
@@ -1305,7 +1433,10 @@ void main() {
         );
         expect(bytes.sublist(end), firstCluster);
         expect(origin.ranges, isEmpty);
-        final tail = await _range(client, view.url, 'bytes=-8').then(_collect);
+        expect(view.servedLength, origin.data.length + end - start);
+        final reply = await _range(client, view.url, 'bytes=-8');
+        expect(reply.headers.value('content-range'), endsWith('/${view.servedLength}'));
+        final tail = await _collect(reply);
         expect(tail, origin.data.sublist(end - 8, end));
         expect(origin.ranges, [(start: end - 8, end: end)]);
       } finally {

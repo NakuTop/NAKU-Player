@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'cinema_subtitle_plain.dart';
 import 'cinema_subtitle_appearance.dart';
 import 'cinema_subtitle_timing.dart';
 import 'cinema_subtitle_clock.dart';
@@ -24,26 +25,6 @@ int? _time(String value) {
               int.parse(match[3]!)) *
           1000 +
       int.parse(match[4]!.padRight(3, '0'));
-}
-
-String _plainAss(String text) {
-  var drawing = false;
-  final result = StringBuffer();
-  for (final part in RegExp(r'\{[^}]*\}|[^\{]+').allMatches(text)) {
-    final value = part[0]!;
-    if (value.startsWith('{')) {
-      final mode = RegExp(r'\\p(\d+)').firstMatch(value);
-      if (mode != null) drawing = int.parse(mode[1]!) > 0;
-    } else if (!drawing) {
-      result.write(value);
-    }
-  }
-  return result
-      .toString()
-      .replaceAll(r'\N', '\n')
-      .replaceAll(r'\n', '\n')
-      .replaceAll(r'\h', ' ')
-      .trim();
 }
 
 /// Normalize timed text for the Flutter text renderer; preserve both languages.
@@ -80,7 +61,10 @@ List<CinemaSubtitleCue> cinemaSubtitleCues(String source) {
             endIndex = columns.indexOf('end');
         if (startIndex < 0 || endIndex < 0) continue;
         final start = _time(values[startIndex]), end = _time(values[endIndex]);
-        final plain = _plainAss(values.skip(columns.length - 1).join(','));
+        final plain = cinemaPlainSubtitleText(
+          values.skip(columns.length - 1).join(','),
+          ass: true,
+        );
         if (start != null && end != null && end > start && plain.isNotEmpty) {
           cues.add(CinemaSubtitleCue(start, end, plain));
         }
@@ -96,14 +80,15 @@ List<CinemaSubtitleCue> cinemaSubtitleCues(String source) {
       if (pair.length != 2) continue;
       final start = _time(pair[0]),
           end = _time(pair[1].trim().split(RegExp(r'\s+')).first);
-      final plain = lines
+      final raw = lines
           .skip(index + 1)
           .join('\n')
+          .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
           .replaceAll(RegExp(r'<[^>]*>'), '')
           .replaceAll('&amp;', '&')
           .replaceAll('&lt;', '<')
-          .replaceAll('&gt;', '>')
-          .trim();
+          .replaceAll('&gt;', '>');
+      final plain = cinemaPlainSubtitleText(raw);
       if (start != null && end != null && end > start && plain.isNotEmpty) {
         cues.add(CinemaSubtitleCue(start, end, plain));
       }

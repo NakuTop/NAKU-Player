@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'cinema_video_metadata.dart';
 
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 
@@ -95,11 +96,13 @@ class CloudMedia {
     this.head,
     this.localChineseSubtitle,
     this.dvProfile,
+    this.inspectedVideo,
   });
   final CloudHead? head;
   // These stay attached to a single validated grant, never the catalogue.
   final Future<({String name, String text})?> Function()? localChineseSubtitle;
   final int? dvProfile;
+  final CinemaVideoMetadata? inspectedVideo;
   final String authorization;
   final String directorySize;
   // A parsed video track. Independent from provider metadata and speed.

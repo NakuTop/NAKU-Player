@@ -512,6 +512,8 @@ class _MiniDashboardState extends State<MiniDashboard> {
                     ? title
                     : '${_host.streamCount} 路视频',
               ),
+              if (_host.readout case final info?)
+                _row(Icons.bolt_rounded, '连续预读', info),
             ],
           ),
         ),

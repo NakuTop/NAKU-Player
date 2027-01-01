@@ -450,7 +450,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     if (at == null || CinemaPlayerPreferences.read().privateMode) return;
     // Match the short race used by firstTVCloud. A historical slow flag
     // is a ranking hint, not a reason to discard the only verified file.
-    if (!settled && lookup.cloudBusy && selected.edition.online!.miniRank > 0) {
+    if (!settled && lookup.cloudBusy && selected.edition.online!.miniPlaybackOrder > 0) {
       _focusSettle ??= Timer(const Duration(milliseconds: 480), () {
         if (identical(_focusDrive, lookup)) _driveCandidate(settled: true);
       });
@@ -792,9 +792,12 @@ class _CinemaHomePageState extends State<CinemaHomePage>
     }
   }
 
+  Object? _tvTrackPreferences() => _store.extras['trackPreferences'];
+
   @override
   void initState() {
     super.initState();
+    if (NakuDevice.isTV) CinemaMiniClient.instance.trackPreferences = _tvTrackPreferences;
     if (Platform.isMacOS || NakuDevice.isTV) WidgetsBinding.instance.addObserver(this);
     if (Platform.isAndroid) {
       final cast = CinemaLanCast.instance;
@@ -1715,6 +1718,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
 
   @override
   void dispose() {
+    if (NakuDevice.isTV &&
+        CinemaMiniClient.instance.trackPreferences == _tvTrackPreferences) {
+      CinemaMiniClient.instance.trackPreferences = null;
+    }
     WidgetsBinding.instance.removeObserver(this);
     _tvReconnect?.cancel();
     unawaited(_tvNetworkEvents?.cancel());
@@ -8049,9 +8056,18 @@ class _TitleDetailsState extends State<_TitleDetails> {
     CinemaMiniClient.instance.cancelPreview(owner: _previewOwner);
   }
 
+  // The default OK target should benefit from the same preparation as
+  // explicitly focusing Original. Never warm a different episode or run
+  // automatic media reads after the viewer has chosen a source.
+  bool get _previewingOriginal => _originalFocus?.hasFocus == true ||
+      (_tvPlayFocus?.hasFocus == true && !_variantChosen && !_routeChosen &&
+       widget.source.id != cinemaNASSource.id &&
+       !cinemaVarietyCategory(widget.title.category) &&
+       (widget.store.extras['miniPlaybackMode'] ?? 'auto') == 'auto');
+
   void _scheduleMiniDwell() {
     final selected = _originalLookup?.tvCloudSelection;
-    if (_disposing || _originalFocus?.hasFocus != true || selected == null ||
+    if (_disposing || !_previewingOriginal || selected == null ||
         !CinemaMiniClient.canPrepareResume(selected.edition)) {
       _stopMiniDwell();
       return;
@@ -8060,8 +8076,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
     if (_warmingTicket == ticket) return;
     _stopMiniDwell();
     _warmingTicket = ticket;
-    _miniDwell = Timer(const Duration(milliseconds: 320), () {
-      if (!mounted || _disposing || _originalFocus?.hasFocus != true ||
+    _miniDwell = Timer(Duration(milliseconds: _originalFocus?.hasFocus == true ? 260 : 520), () {
+      if (!mounted || _disposing || !_previewingOriginal ||
           ModalRoute.of(context)?.isCurrent != true ||
           WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
           _originalLookup?.tvCloudSelection?.edition.online?.miniTicket != ticket ||
@@ -8086,7 +8102,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _originalChanged() {
     if (!mounted || _disposing) return;
-    if (_originalFocus != null) _scheduleMiniDwell();
+    if (_originalFocus != null || _tvPlayFocus != null) _scheduleMiniDwell();
     final matches = _originalLookup?.playbackMatches;
     final anchor = _originalAnchor;
     if (matches != null &&
@@ -8250,6 +8266,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
     }
     if (NakuDevice.isTV && sameEpisode && !manual) {
       _originalLookup?.handoffTVCloud();
+      final preview = _originalLookup?.tvCloudSelection;
+      if (_warmingTicket != null && preview != null &&
+          preview.edition.online?.miniTicket == _warmingTicket &&
+          preview.matches.acceptsEpisode(label) &&
+          (original == null || original.edition.hash == preview.edition.hash)) {
+        CinemaMiniClient.instance.handoffPreview(_previewOwner, preview);
+      }
     }
     widget.onPlay(
       originalLibraryTitle(
@@ -9165,7 +9188,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
           key: const ValueKey('cinema-detail-primary-play'),
           autofocus: NakuDevice.isTV,
           focusNode: NakuDevice.isTV
-              ? _tvPlayFocus ??= FocusNode(debugLabel: 'TV play')
+              ? _tvPlayFocus ??= (FocusNode(debugLabel: 'TV play')
+                ..addListener(_scheduleMiniDwell))
               : null,
           style: NakuDevice.isTV
               ? CinemaTVButtons.style(primary: true).copyWith(

@@ -62,14 +62,36 @@ internal object NakuTVCapabilities {
         val mimes = mapOf("AVC" to "video/avc", "HEVC" to "video/hevc", "AV1" to "video/av01", "VP9" to "video/x-vnd.on2.vp9")
         val codecs = try { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.toList() } catch (_: Exception) { emptyList() }
         return mimes.mapNotNull { (name, mime) ->
-            val maximum = codecs.asSequence().filter { !it.isEncoder && hardware(it) && it.supportedTypes.any { type -> type.equals(mime, true) } }
+            val available = codecs.asSequence()
+                .filter { !it.isEncoder && hardware(it) && !it.name.endsWith(".secure") &&
+                    it.supportedTypes.any { type -> type.equals(mime, true) } }
                 .mapNotNull { info ->
-                    try {
-                        val capabilities = info.getCapabilitiesForType(mime).videoCapabilities ?: return@mapNotNull null
-                        sizes.firstOrNull { (width, height) -> capabilities.isSizeSupported(width, height) }
-                    } catch (_: Exception) { null }
-                }.maxByOrNull { it.first.toLong() * it.second }
-            maximum?.let { mapOf("codec" to name, "maxWidth" to it.first, "maxHeight" to it.second) }
+                    try { info.getCapabilitiesForType(mime) } catch (_: Exception) { null }
+                }.toList()
+            val video = available.mapNotNull { it.videoCapabilities }
+            val maximum = sizes.firstOrNull { (w, h) ->
+                video.any { runCatching { it.isSizeSupported(w, h) }.getOrDefault(false) }
+            } ?: return@mapNotNull null
+            // The size limit alone misses block-rate limits. Ask each real
+            // decoder about *both* rates at each output size, not a product of
+            // independent maxima. An empty answer means "not reported".
+            fun rate(w: Int, h: Int, candidates: List<MediaCodecInfo.VideoCapabilities>) =
+                listOf(120, 100, 60, 50, 48, 30, 25, 24).firstOrNull { fps ->
+                    candidates.any { cap ->
+                        runCatching { cap.areSizeAndRateSupported(w, h, fps.toDouble()) }
+                            .getOrDefault(false)
+                    }
+                } ?: 0
+            val main10 = if (name != "HEVC") emptyList() else available.filter { caps ->
+                caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus }
+            }.mapNotNull { it.videoCapabilities }
+            mapOf("codec" to name, "maxWidth" to maximum.first, "maxHeight" to maximum.second,
+                "uhdRate" to rate(3840, 2160, video), "hdRate" to rate(1920, 1080, video),
+                "uhd10Rate" to rate(3840, 2160, main10),
+                "hd10Rate" to rate(1920, 1080, main10),
+                "bitrate" to (video.maxOfOrNull { it.bitrateRange.upper } ?: 0))
         }
     }
 

@@ -12,6 +12,30 @@ public final class NakuTVPlayerEvents {
 
     public static final int TARGET_BUFFER_BYTES = 64 * 1024 * 1024;
 
+    /** Avoid resubmitting the same remote key to the decoder while it is
+     * flushing. The TV may route a media button via two input callbacks. */
+    static final class SeekWindow {
+        private long target = -1L, issued;
+        private int generation = -1;
+        boolean accept(int epoch, long position, long now) {
+            if (epoch == generation && target == position && now >= issued && now - issued <= 420L) {
+                return false;
+            }
+            generation = epoch;
+            target = position;
+            issued = now;
+            return true;
+        }
+    }
+
+    // Only remove text overrides, preserving Spanned text outside the
+    // matched block, ordinary braces, bitmap subtitles and positioned cues.
+    static final java.util.regex.Pattern TEXT_OVERRIDE = java.util.regex.Pattern.compile(
+        "\\{[ \\t]*\\\\+(?:fn|r(?=\\}|\\\\)|(?:pos|move|org|fad|fade|i?clip|t)\\s*\\(|" +
+        "(?:an|a|b|be|blur|i|u|s|[xy]?(?:bord|shad)|fe|fs|fsc[xy]|fsp|fr[xyz]?|fa[xy]|" +
+        "[1-4]?[ac]|alpha|k[oft]?|q|p|pbo)(?=[}\\\\&+.\\d \\t-]))[^{}\\r\\n]*\\}",
+        java.util.regex.Pattern.CASE_INSENSITIVE);
+
     // Keep the authored aspect and location unless a lower overlay needs
     // room. Both ASS and PGS cues can bypass Media3's default text inset.
     public static int captionLiftPx(int screenHeight, int cueHeight, float clearance, float bottom) {

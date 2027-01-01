@@ -16,6 +16,8 @@ void main() {
         expect(await cache.store(Object(), Uint8List(64)), isNull);
         expect(cache.count, 0);
         expect(cache.full, isTrue);
+        expect(cache.blockReason, free == null || free < 0 ? 'disk-unavailable' : 'disk-floor');
+        expect(cache.canRecycle, isFalse);
         await cache.close();
       }
     },
@@ -29,11 +31,15 @@ void main() {
     final y = (await cache.store(b, Uint8List(128)..fillRange(0, 128, 9)))!;
     expect(await cache.store(c, Uint8List(128)), isNull);
     expect(cache.full, isTrue);
+    expect(cache.blockReason, 'disk-limit');
+    expect(cache.owns(x, a), isTrue);
     final reads = await Future.wait([cache.load(x, a), cache.load(y, b)]);
     expect(reads.first, everyElement(7));
     expect(reads.last, everyElement(9));
     cache.release(x, a);
     expect(await cache.store(c, Uint8List(128)), x);
+    expect(cache.owns(x, a), isFalse);
+    expect(cache.owns(x, c), isTrue);
     await expectLater(cache.load(x, a), throwsException);
     cache.release(x, a);
     expect(await cache.load(x, c), everyElement(0));

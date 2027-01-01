@@ -280,7 +280,8 @@ class MiniCloudDirectory {
       if (broaden && (work.show != null || work.series && work.episode == null)) {
         throw const FormatException();
       }
-      job = _jobs[id] = _Lookup(peer, work, request['dolbyVision'] == true, broaden);
+      job = _jobs[id] = _Lookup(peer, work, request['dolbyVision'] == true,
+          broaden, MiniOutputPolicy(request['limits']));
       // The same paired TV may reopen a movie with only the localized
       // name. Reissue a fresh handle for a verified match without extending
       // the original approval. Always refresh in parallel.
@@ -318,7 +319,7 @@ class MiniCloudDirectory {
             ..episodes.addAll(g.episodes);
           _files[token] = fresh;
           job.episodes.addAll(g.episodes);
-          job.rows.add(fresh.row(token, translateBatch != null));
+          job.rows.add(fresh.row(token, translateBatch != null, job.policy));
           if (job.rows.length == 3) break;
         }
       }
@@ -420,7 +421,7 @@ class MiniCloudDirectory {
             }
           }
           firstMs ??= timer.elapsedMilliseconds;
-          job.rows.add(_files[token]!.row(token, translateBatch != null));
+          job.rows.add(_files[token]!.row(token, translateBatch != null, job.policy));
           job.wake();
         },
         current: current,
@@ -510,9 +511,14 @@ class _Grant {
   Future<_Caption?>? caption;
   bool translating = false;
   int dialogues = 0;
-  MiniMap row(String token, bool translate) {
+  MiniMap row(String token, bool translate, MiniOutputPolicy policy) {
     final edition = selection.edition, file = selection.edition.online!.cloud!;
+    final video = file.inspectedVideo;
     return {
+      // Only a routing hint crosses the LAN. The actual grant, decoder
+      // and capabilities are always rechecked at open, including retries.
+      if (video != null && (policy.decide('direct', video) != 'direct' ||
+          !policy.acceptsTransfer(video))) 'conversion': true,
       'ticket': token,
       'hash': edition.hash,
       'size': edition.size,
@@ -535,7 +541,8 @@ class _Grant {
 }
 
 class _Lookup {
-  _Lookup(this.peer, this.work, this.dolbyVision, this.supplemental);
+  _Lookup(this.peer, this.work, this.dolbyVision, this.supplemental, this.policy);
+  final MiniOutputPolicy policy;
   final bool supplemental;
   final bool dolbyVision;
   int incompatible = 0;

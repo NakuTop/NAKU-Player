@@ -638,6 +638,21 @@ void main() {
       expect(calls.where((c) => c.method == 'open'), isEmpty);
     },
   );
+  test('TV embedded cue bridge strips style tags before notifying Flutter', () async {
+    final history = <List<String>>[];
+    final watch = player.stream.subtitle.listen(history.add);
+    for (final cue in [r'{\an8}第一句\NLine {1}', r'{\fs24}第一句\NLine {1}']) {
+      events.add({'id': player.id, 'cues': [cue]});
+    }
+    await Future<void>.delayed(Duration.zero);
+    expect(history, [['第一句\nLine {1}']]);
+    expect(player.state.subtitle, ['第一句\nLine {1}']);
+    events.add({'id': player.id, 'cues': [r'{\an8}']});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.state.subtitle, isEmpty);
+    await watch.cancel();
+  });
+
   test(
     'duplicate metadata snapshots keep PlayerState identity and queue no unchanged streams',
     () async {

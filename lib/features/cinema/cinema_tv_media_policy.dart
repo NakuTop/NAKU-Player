@@ -154,6 +154,56 @@ class CinemaTVMediaEnvironment {
     return null;
   }
 
+  /// Send only codec limits. Never include network identity, device IDs or
+  /// the complete audio devices list. An absent limit means "unreported".
+  Map<String, dynamic> get playbackLimits {
+    final caps = _snapshot['decoderCapabilities'];
+    final display = _snapshot['displayCapabilities'];
+    final outputs = _snapshot['audioOutputs'];
+    // A connected HDMI sink may not be the active output. Negotiate 5.1
+    // only if every advertised route explicitly has enough channels.
+    final surround = outputs is List && outputs.isNotEmpty && outputs.every((device) {
+      final counts = device is Map ? device['channelCounts'] : null;
+      return counts is List && counts.whereType<int>().any((n) => n >= 6);
+    });
+    return {
+      if (display is Map && display['known'] == true) ...{
+        'hdr10': display['hdr10'] == true, 'hlg': display['hlg'] == true,
+      },
+      'channels': surround ? 6 : 2,
+      'dolbyVision': supportsDolbyVision,
+      for (final name in const ['AVC','HEVC','AV1','VP9'])
+        if (sizeFor(name) case final size?) name: [size.width, size.height],
+      if (caps is List)
+        'rates': {
+          for (final row in caps.whereType<Map>())
+            if (const {'AVC','HEVC','AV1','VP9'}.contains(row['codec']))
+              row['codec'] as String: {
+                for (final k in const ['hdRate','uhdRate','hd10Rate','uhd10Rate','bitrate'])
+                  if (row[k] is int && row[k] > 0) k: row[k],
+              },
+        },
+    };
+  }
+
+  bool _supportsRate(String codec, int? w, int? h, double? rate, {int? depth}) {
+    if (w == null || h == null || w <= 0 || h <= 0 || rate == null ||
+        !rate.isFinite || rate < 1 || rate > 240) {
+      return true;
+    }
+    final name = codec.toUpperCase().replaceAll('H.264','AVC').replaceAll('H.265','HEVC');
+    final caps = _snapshot['decoderCapabilities'];
+    if (caps is! List) return true;
+    final key = w > 1920 || h > 1088 ? 'uhd' : 'hd';
+    for (final row in caps.whereType<Map>()) {
+      if (row['codec'] != name) continue;
+      final ten = row['${key}10Rate'];
+      final max = depth == 10 && ten is int && ten > 0 ? ten : row['${key}Rate'];
+      return max is! int || max < 1 || rate <= max + 0.01;
+    }
+    return true;
+  }
+
   bool supports(CinemaMediaProbeResult result) {
     if (!available ||
         result.codec.isEmpty ||
@@ -205,12 +255,26 @@ class CinemaTVMediaEnvironment {
     final size = sizeFor(codec);
     final w = int.tryParse('${row['width']}') ?? 0;
     final h = int.tryParse('${row['height']}') ?? 0;
+    final label = (row['frame_rate'] ?? row['frameRate'] ?? '').toString().split('/');
+    final fps = (double.tryParse(label.first) ?? 0) /
+        (label.length == 2 ? double.tryParse(label.last) ?? 1 : 1);
+    if (!_supportsRate(codec, w, h, fps)) return false;
     return size == null ? codec == 'AVC' && w <= 1920 && h <= 1088
         : w <= size.width && h <= size.height;
   }
 
   bool supportsOriginalVideo(CinemaVideoMetadata video) {
     if (video.dvProfile == 5 && !supportsDolbyVision) return false;
+    if (!_supportsRate(video.codec, video.width, video.height, video.frameRate,
+        depth: video.bitDepth)) {
+      return false;
+    }
+    final display = _snapshot['displayCapabilities'];
+    if (display is Map && display['known'] == true &&
+        (video.dvProfile == null || !supportsDolbyVision)) {
+      if (video.transfer == 16 && display['hdr10'] != true) return false;
+      if (video.transfer == 18 && display['hlg'] != true) return false;
+    }
     final codecs = _snapshot['decoderCapabilities'];
     if (!available ||
         codecs is! List ||
@@ -253,6 +317,8 @@ class CinemaTVMediaEnvironment {
       final size = sizeFor(codec);
       if (size == null || (size.width < 3840 && size.height < 2160)) return -1;
     }
+    final hint = RegExp(r'(?:^|[^0-9])(?:2160p|4k[ ._-]?)?(50|60|59[.]94)(?:fps|p\b)').firstMatch(name);
+    if (hint != null && !_supportsRate(codec, 3840, 2160, double.tryParse(hint[1]!))) return 1;
     final display = _snapshot['displayCapabilities'];
     final dv = RegExp(r'(?:\bdv\b|dovi|dolby[ ._-]*vision)').hasMatch(name);
     if (dv &&
@@ -277,6 +343,9 @@ class CinemaTVMediaEnvironment {
   /// Manifest hints eliminate unsupported DV-only variants before a speed
   /// measurement can prefer them. The native renderer validates actual tracks.
   bool supportsVariant(CinemaHlsVariant variant) {
+    if (!_supportsRate(variant.codec, variant.width, variant.height, variant.frameRate)) {
+      return false;
+    }
     if (!supports(
       CinemaMediaProbeResult(
         ok: true,

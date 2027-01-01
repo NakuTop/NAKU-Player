@@ -150,6 +150,7 @@ class MiniCloudClient extends CinemaCloudIndex {
           'cursor': cursor,
           if (supplemental) 'otherQualities': true,
           if (first) 'work': miniWork(work),
+          if (first) 'limits': CinemaTVMediaEnvironment.instance.playbackLimits,
           if (first)
             'dolbyVision':
                 CinemaTVMediaEnvironment.instance.supportsDolbyVision,
@@ -265,6 +266,7 @@ class MiniCloudClient extends CinemaCloudIndex {
               source: '夸克',
               miniTicket: ticket as String,
               miniVerified: row['verified'] == true,
+              miniRequiresConversion: row['conversion'] == true,
               miniResolution: resolution,
               miniPart: part as int?,
               miniSupplemental: supplemental,

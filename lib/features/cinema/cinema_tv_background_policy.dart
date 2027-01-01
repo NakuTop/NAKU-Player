@@ -9,6 +9,11 @@ class CinemaTVBackgroundPolicy {
     this.stableFor = const Duration(seconds: 8),
     this.progressGap = const Duration(seconds: 3),
   });
+  /// Only for small local operations (thumbnail, metadata). Never authorize
+  /// extra video downloads with the lightweight budget.
+  CinemaTVBackgroundPolicy.lightweight()
+      : this(minimumReserve: const Duration(seconds: 7),
+             stableFor: const Duration(seconds: 4));
   final Duration minimumReserve, stableFor, progressGap;
   Duration? _healthySince, _lastProgressAt, _lastAt, _lastPosition;
   bool allowed = false;

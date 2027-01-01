@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'cinema_subtitle_plain.dart';
 import 'cinema_external_subtitles.dart';
 
 /// Translation runs on the playback device or its paired media server.
@@ -50,7 +51,7 @@ class CinemaCaptionTranslation {
         return false;
       }
       for (var i = 0; i < values.length; i++) {
-        final translated = values[i].replaceAll(RegExp(r'\s+'), ' ').trim();
+        final translated = cinemaPlainSubtitleText(values[i]).replaceAll(RegExp(r'\s+'), ' ').trim();
         if (translated.isEmpty || translated.contains('-->')) return false;
         translations[batch[i]] = translated;
       }

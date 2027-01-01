@@ -9,7 +9,8 @@ import '../cinema_original_match.dart';
 import '../cinema_original_stream_view.dart' show OriginalSupplyTooSlow;
 import '../cinema_video_metadata.dart' show CinemaVideoMetadata;
 import 'mini_wire.dart';
-import 'mini_output.dart';
+import 'mini_supply.dart';
+import 'mini_media_grants.dart';
 import '../cinema_tv_media_policy.dart';
 
 const miniModes = <String, String>{
@@ -59,6 +60,7 @@ typedef _Endpoint = ({
 class CinemaMiniClient extends ChangeNotifier {
   CinemaMiniClient({bool loopback = false}) : _loopback = loopback;
   static final instance = CinemaMiniClient();
+  Object? Function()? trackPreferences;
   final bool _loopback;
   MiniAuth? _auth;
   Uri? _host;
@@ -271,6 +273,14 @@ class CinemaMiniClient extends ChangeNotifier {
     previous?.release();
   }
 
+  // Transfer only the exact prepared selection. A late dispose or blur
+  // callback on the departing detail panel must not tear down its reader.
+  void handoffPreview(Object owner, OriginalSelection selected) {
+    final slot = _preview;
+    if (slot != null && identical(slot.owner, owner) &&
+        slot.matches(selected, slot.position)) slot.owner = null;
+  }
+
   static bool canPrepareResume(OriginalEdition edition) {
     final online = edition.online;
     return online != null && online.miniVerified && online.miniTicket != null &&
@@ -413,6 +423,7 @@ class CinemaMiniClient extends ChangeNotifier {
         pinned,
         sharedOnly,
         canRetry: current,
+        preferences: trackPreferences?.call(),
       );
       if (cancel.isCancelled || session.closed) throw const FormatException();
       if (remoteFile && current() && stream.startup?.confirmed4K == true) {
@@ -544,9 +555,33 @@ class _RemoteSession {
   HttpServer? local;
   int _requests = 0, _bytes = 0, _pending = 0;
   int _lastAge = 0, _readAtSample = 0, _sentAtSample = 0, _tvAtSample = 0;
+  MiniMediaGrants? _native;
   final _tvFirstMedia = Stopwatch();
   final _legacySample = Stopwatch()..start();
+  int _ahead = 0, _pendingOrigin = 0, _originIdle = 0;
+  final _observed = Stopwatch();
+  String? _reader;
+  int? _sampleAtRequest;
+  void _noteSupply(MiniMap row) {
+    if (row['aheadBytes'] is! int) return;
+    _ahead = row['aheadBytes'];
+    _pendingOrigin = row['inFlight'] is int ? row['inFlight'] : 0;
+    _originIdle = row['idleMs'] is int ? row['idleMs'] : 0;
+    _reader = _readerState(row['readState']);
+    _sampleAtRequest = _requests;
+    _observed..reset()..start();
+  }
+  String? _supply(bool waiting) {
+    if (!_observed.isRunning || closed || _sampleAtRequest != _requests ||
+        _observed.elapsed.inSeconds > 20) return null;
+    if (waiting) return miniWaitReason(ahead: _ahead, originIdle: _originIdle,
+        pending: _pendingOrigin, reading: _pending > 0,
+        localIdle: _idle.elapsedMilliseconds, state: _reader,
+        sampleAge: _observed.elapsedMilliseconds);
+    return miniSupplyLabel(_ahead, _reader);
+  }
   void _sampleSupply(MiniMap row) {
+    _noteSupply(row);
     final age = row['ageMs'], origin = row['readBytes'], lan = row['sentBytes'];
     if (age is! int || origin is! int || lan is! int) {
       final elapsed = _legacySample.elapsedMilliseconds;
@@ -571,6 +606,8 @@ class _RemoteSession {
         'readIdleMs=${row['idleMs'] is int ? row['idleMs'] : -1} readPending=${row['inFlight'] is int ? row['inFlight'] : -1} '
         'tvIdleMs=${_idle.elapsedMilliseconds} tvPending=$_pending '
         'aheadMiB=${_mib(row['aheadBytes'])} diskMiB=${_mib(row['reserveBytes'])} '
+        'reuseMiB=${_mib(row['reusedBytes'])} '
+        'reader=${_readerState(row['readState'])} '
         'lanes=${row['readLanes'] is int ? row['readLanes'] : 0}');
     _lastAge = age;
     _readAtSample = origin;
@@ -578,6 +615,8 @@ class _RemoteSession {
     _tvAtSample = _bytes;
   }
 
+  static String _readerState(Object? state) => state is String &&
+      RegExp(r'^[a-z-]{1,18}$').hasMatch(state) ? state : 'unknown';
   final _idle = Stopwatch()..start();
   static int _mib(Object? count) =>
       count is int && count > 0 && count <= 2 << 30 ? count >> 20 : 0;
@@ -593,9 +632,10 @@ class _RemoteSession {
       var reserve = 0;
       try {
         final reply = await auth.send(control, host, '/mini/check', {
-          'epoch': epoch, 'session': id,
+          'epoch': epoch, 'session': id, 'supply': true,
         }).timeout(const Duration(seconds: 3));
         if (reply['ready'] == true && request == _requests) {
+          _noteSupply(reply);
           reserve = _mib(reply['aheadBytes']);
         }
       } catch (_) {
@@ -669,7 +709,9 @@ class _RemoteSession {
     bool pinned,
     bool sharedOnly, {
     required bool Function() canRetry,
+    Object? preferences,
   }) async {
+    final language = preferences is Map ? preferences['audioLanguage'] : null;
     final reply = await _call('open', {
       if (pinned) 'pinned': true,
       if (sharedOnly) 'sharedOnly': true,
@@ -678,10 +720,9 @@ class _RemoteSession {
       } else
         'selection': miniSelection(selection),
       'limits': {
-        'dolbyVision': CinemaTVMediaEnvironment.instance.supportsDolbyVision,
-        for (final name in MiniOutputPolicy.codecs)
-          if (CinemaTVMediaEnvironment.instance.sizeFor(name) case final size?)
-            name: [size.width, size.height],
+        ...CinemaTVMediaEnvironment.instance.playbackLimits,
+        if (language is String && RegExp(r'^[a-z]{2,3}$').hasMatch(language))
+          'audioLanguage': language,
       },
       'mode': mode,
       'position': position.inMilliseconds,
@@ -746,6 +787,33 @@ class _RemoteSession {
         port: server.port,
         path: '/$token/$name',
       );
+      if (direct && file.length > 0) {
+        _native = MiniMediaGrants(
+          local: url, remote: host.resolve('/media/$id/source'),
+          length: row['servedLength'] as int? ?? file.length,
+          auth: auth, epoch: epoch,
+          onStart: () {
+            if (_bytes == 0 && !_tvFirstMedia.isRunning) {
+              _tvFirstMedia.start();
+              _legacySample.reset();
+            }
+            if (_pending++ == 0) _idle.reset();
+            return ++_requests;
+          },
+          onProgress: (_, added, done, status) {
+            if (added > 0) {
+              if (_bytes == 0) _tvFirstMedia.stop();
+              _bytes += added;
+              _idle.reset();
+            }
+            if (done && --_pending == 0) _slowIndex = false;
+            if (status == 403 && miniNow - _lastProbe >= 2000) {
+              _lastProbe = miniNow;
+              unawaited(_heartbeat());
+            }
+          },
+        )..register();
+      }
       server.listen(
         (r) => unawaited(
           miniServe(r, () async {
@@ -829,6 +897,7 @@ class _RemoteSession {
         miniMode: output,
         miniInterrupted: _interrupted.future,
         miniSharedInput: direct && row['sharedInput'] == true,
+        miniSupply: direct ? _supply : null,
         miniAhead: direct && row['aheadBytes'] is int ? _watchAhead() : null,
         miniSlowIndex: direct && name == 'video.mkv' && row['slowIndex'] is bool
             ? _decoderIndex
@@ -865,8 +934,10 @@ class _RemoteSession {
           await close();
           return;
         }
+        final request = _requests;
         final reply = await _call('check', {'present': true});
-        if (reply['ready'] == true) _sampleSupply(reply);
+        if (closed) return;
+        if (reply['ready'] == true && request == _requests) _sampleSupply(reply);
         if (reply['ready'] != true || reply['failed'] == true) throw const FormatException();
         contact();
         return;
@@ -888,6 +959,7 @@ class _RemoteSession {
   Future<void> close() async {
     if (closed) return;
     closed = true;
+    _native?.close();
     timer?.cancel();
     release();
     control.close(force: true);

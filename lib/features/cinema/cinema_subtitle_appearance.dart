@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:media_kit_video/media_kit_video.dart';
+import 'cinema_subtitle_plain.dart';
 
 /// Flutter renders media-kit text subtitles. Configure that renderer rather
 /// than setting mpv font properties which do not affect the Flutter overlay.
@@ -22,6 +23,7 @@ class CinemaSubtitleAppearance {
     );
   }
   static const tvSafeBottomFraction = .08;
+  static const tvMaxCueFraction = .32;
   static const tvDefaultTextFraction = .048;
   final double fontSize, bottom;
 
@@ -31,6 +33,27 @@ class CinemaSubtitleAppearance {
     final safe = height * tvSafeBottomFraction;
     return math.max(safe + bottom - 24, math.max(safe, controlsClearance));
   }
+
+  // External, live and embedded captions share the same safe band. Move the
+  // whole band with the controls so a translated second line is never under
+  // a scrolling comment. On very short TVs fit the text above the real HUD.
+  double tvCueBottom(double height, {double controlsClearance = 0}) => math
+      .max(
+        controlsClearance,
+        math.min(
+          height * .45,
+          tvBottomInset(height, controlsClearance: controlsClearance),
+        ),
+      )
+      .clamp(0.0, height);
+
+  double tvCaptionBand(double height, {double controlsClearance = 0}) =>
+      math.min(
+        height,
+        tvCueBottom(height, controlsClearance: controlsClearance) +
+            height * tvMaxCueFraction +
+            4,
+      );
 
   TextStyle tvTextStyle(double size) => TextStyle(
     fontFamily: 'MI_Sans_Regular',
@@ -73,34 +96,36 @@ class CinemaTVSubtitleText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (text.isEmpty) return const SizedBox.shrink();
+    final plain = cinemaPlainSubtitleText(text);
+    if (plain.isEmpty) return const SizedBox.shrink();
     return IgnorePointer(
       child: LayoutBuilder(
         builder: (context, bounds) {
           final width = bounds.maxWidth * .91;
           final height = bounds.maxHeight;
-          final bottom = appearance.tvBottomInset(
+          final bottom = appearance.tvCueBottom(
             height,
             controlsClearance: controlsClearance,
           );
           return Align(
             alignment: Alignment.bottomCenter,
             child: Padding(
-              padding: EdgeInsets.only(
-                bottom: bottom.clamp(0.0, height * .45).toDouble(),
-              ),
+              padding: EdgeInsets.only(bottom: bottom),
               child: RepaintBoundary(
                 child: ConstrainedBox(
                   constraints: BoxConstraints(
                     maxWidth: width,
-                    maxHeight: height * .32,
+                    maxHeight: math.min(
+                      height - bottom,
+                      height * CinemaSubtitleAppearance.tvMaxCueFraction,
+                    ),
                   ),
                   child: FittedBox(
                     fit: BoxFit.scaleDown,
                     child: ConstrainedBox(
                       constraints: BoxConstraints(maxWidth: width),
                       child: Text(
-                        text,
+                        plain,
                         textAlign: TextAlign.center,
                         softWrap: true,
                         style: appearance.tvTextStyle(

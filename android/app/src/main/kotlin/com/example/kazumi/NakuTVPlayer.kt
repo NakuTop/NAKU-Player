@@ -88,6 +88,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     MethodChannel.MethodCallHandler, EventChannel.StreamHandler, Application.ActivityLifecycleCallbacks {
     private val messenger = engine.dartExecutor.binaryMessenger
     private val channel = MethodChannel(messenger, "naku/tv-player")
+    private val miniRanges = MethodChannel(messenger, "naku/mini-ranges")
     private val events = EventChannel(messenger, "naku/tv-player/events")
     private val handler = Handler(Looper.getMainLooper())
     private val sessions = mutableMapOf<Int, Session>()
@@ -200,7 +201,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             result.success(null)
             return
         }
-        val bitmap = Bitmap.createBitmap(surface.width, surface.height, Bitmap.Config.ARGB_8888)
+        val preview = format == "image/jpeg-preview"
+        val scale = if (preview) minOf(1f, 224f / surface.width, 126f / surface.height) else 1f
+        val bitmap = try {
+            Bitmap.createBitmap(maxOf(1, (surface.width * scale).toInt()),
+                maxOf(1, (surface.height * scale).toInt()), Bitmap.Config.ARGB_8888)
+        } catch (_: OutOfMemoryError) {
+            result.success(null)
+            return
+        }
         val output = if (format == "image/png") Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
         try {
             PixelCopy.request(surface, bitmap, { status ->
@@ -211,7 +220,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     Thread({
                         val bytes = try {
                             java.io.ByteArrayOutputStream().use { stream ->
-                                if (bitmap.compress(output, 92, stream)) stream.toByteArray() else null
+                                if (bitmap.compress(output, if (preview) 72 else 92, stream)) stream.toByteArray() else null
                             }
                         } catch (_: RuntimeException) {
                             null
@@ -277,6 +286,11 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         var captionRightFraction = 0f
         var firstFrame = false
         private var openedAtMs = 0L
+        private var clockReported = false
+        private var audioReported = false
+        private var stableReported = false
+        private var firstRolling = 0L
+        private var firstPosition = 0L
         @Volatile private var seekStartedMs = 0L
         private var rebufferAtMs = 0L
         private var rebufferTotalMs = 0L
@@ -489,7 +503,12 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             retry()
         }
 
+        private val seekWindow = NakuTVPlayerEvents.SeekWindow()
         fun seek(positionMs: Long) {
+            if (!seekWindow.accept(mediaEpoch, positionMs, SystemClock.elapsedRealtime())) {
+                Log.i("NAKU-TV", "session=$mediaEpoch seekCoalesced=true")
+                return
+            }
             if (!indexedMini) peerReserve.reset()
             originalResume.cancel()
             startPositionMs = positionMs
@@ -535,7 +554,17 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             require(uri.scheme in setOf("http", "https", "file", "content"))
             val headers = call.argument<Map<String, String>>("headers") ?: emptyMap()
             val proxyArgs = call.argument<Map<String, Any?>>("proxy")
-            val client = if (proxyArgs == null) http else {
+            val fastPath = call.argument<Boolean>("indexedMini") == true &&
+                call.argument<Boolean>("originalPlayback") == true &&
+                uri.scheme == "http" && uri.host == "127.0.0.1" &&
+                uri.port > 0 && uri.pathSegments.size == 2 &&
+                uri.lastPathSegment in setOf("video.mp4", "video.mkv")
+            val client = if (fastPath) {
+                http.newBuilder().proxy(Proxy.NO_PROXY)
+                    .followRedirects(false).followSslRedirects(false)
+                    .retryOnConnectionFailure(false)
+                    .addInterceptor(NakuMiniRange(miniRanges, handler, url)).build()
+            } else if (proxyArgs == null) http else {
                 val scheme = proxyArgs["scheme"] as? String ?: throw IllegalArgumentException()
                 val host = proxyArgs["host"] as? String ?: throw IllegalArgumentException()
                 val port = (proxyArgs["port"] as? Number)?.toInt() ?: 0
@@ -570,6 +599,10 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             backStartMs = startPositionMs
             mediaEpoch = call.argument<Number>("mediaEpoch")?.toInt() ?: (mediaEpoch + 1)
             firstFrame = false
+            clockReported = false
+            audioReported = false
+            stableReported = false
+            firstRolling = 0L
             openedAtMs = SystemClock.elapsedRealtime()
             seekStartedMs = 0L
             rebufferAtMs = 0L
@@ -696,6 +729,17 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             diagnosticTime = now
             val counters = player.videoDecoderCounters
             counters?.ensureUpdated()
+            if (!stableReported && firstFrame) {
+                if (phase != "playing") {
+                    firstRolling = 0L
+                } else if (firstRolling == 0L) {
+                    firstRolling = now
+                    firstPosition = player.currentPosition
+                } else if (now - firstRolling >= 1000L && player.currentPosition > firstPosition + 300L) {
+                    stableReported = true
+                    Log.i("NAKU-TV", "session=$mediaEpoch rollingMs=${now - openedAtMs} audio=$audioReported aheadMs=${player.totalBufferedDuration}")
+                }
+            }
             if (indexedMini && seekTrialMs != 0L) {
                 if (phase != "playing") {
                     stableFromMs = 0L
@@ -791,6 +835,13 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             Log.i("NAKU-TV", "droppedFrames=$droppedFrames elapsedMs=$elapsedMs total=${this.droppedFrames}")
             emit(mapOf("droppedFrames" to this.droppedFrames))
         }
+        override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+            if (!audioReported && !closed && eventTime.realtimeMs >= openedAtMs && gate.active(mediaEpoch)) {
+                audioReported = true
+                Log.i("NAKU-TV", "session=$mediaEpoch audioClockMs=${eventTime.realtimeMs - openedAtMs}")
+            }
+        }
+
         override fun onAudioTrackInitialized(eventTime: AnalyticsListener.EventTime,
             audioTrackConfig: AudioSink.AudioTrackConfig) {
             Log.i("NAKU-TV", "audio-encoding=${audioTrackConfig.encoding} sampleRate=${audioTrackConfig.sampleRate} channels=${audioTrackConfig.channelConfig} offload=${audioTrackConfig.offload} tunneling=${audioTrackConfig.tunneling}")
@@ -856,7 +907,15 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             refreshTicker()
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { emit(); refreshTicker() }
-        override fun onIsPlayingChanged(isPlaying: Boolean) { emit(); refreshTicker() }
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (isPlaying && !clockReported && !closed && gate.active(mediaEpoch)) {
+                clockReported = true
+                Log.i("NAKU-TV", "session=$mediaEpoch playingMs=${SystemClock.elapsedRealtime() - openedAtMs}")
+            }
+            if (!isPlaying) firstRolling = 0L
+            emit()
+            refreshTicker()
+        }
         override fun onIsLoadingChanged(isLoading: Boolean) { emit() }
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,
             newPosition: Player.PositionInfo, reason: Int) {
@@ -981,6 +1040,17 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
         override fun onCues(cueGroup: CueGroup) {
             surfaces[id]?.forEach { it.positionCaptions(cueGroup) }
+            // PlayerView also receives the raw group. Apply the correction
+            // after its listener, and only if this is still the current cue.
+            if (cueGroup.cues.any { cue ->
+                    cue.text?.let { it.contains('{') && NakuTVPlayerEvents.TEXT_OVERRIDE.matcher(it).find() } == true
+                }) {
+                handler.post {
+                    if (!closed && sessions[id] === this && player.currentCues === cueGroup) {
+                        surfaces[id]?.forEach { it.refreshCaptions() }
+                    }
+                }
+            }
             if (peerPlayback && !loggedCue && cueGroup.cues.isNotEmpty()) {
                 val bitmap = cueGroup.cues.any { it.bitmap != null }
                 val han = cueGroup.cues.any { it.text?.any { ch -> ch.code in 0x3400..0x9fff } == true }
@@ -1248,10 +1318,24 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         // Redraw the current Media3 group, including bitmap cues, when a
         // SurfaceView is shown again between two subtitle events. Never
         // replay text from an earlier position or a detached session.
-        private fun refreshCaptions() {
+        fun refreshCaptions() {
             val current = sessions[id]?.player ?: return
             if (view.player !== current) return
-            view.subtitleView?.setCues(current.currentCues.cues)
+            val cues = current.currentCues.cues.mapNotNull { cue ->
+                val text = cue.text ?: return@mapNotNull cue
+                if (!text.contains('{')) return@mapNotNull cue
+                val match = NakuTVPlayerEvents.TEXT_OVERRIDE.matcher(text)
+                if (!match.find()) return@mapNotNull cue
+                val clean = android.text.SpannableStringBuilder()
+                var start = 0
+                do {
+                    clean.append(text, start, match.start())
+                    start = match.end()
+                } while (match.find())
+                clean.append(text, start, text.length)
+                if (clean.isBlank()) null else cue.buildUpon().setText(clean).build()
+            }
+            view.subtitleView?.setCues(cues)
         }
         fun attach() {
             view.player = sessions[id]?.player

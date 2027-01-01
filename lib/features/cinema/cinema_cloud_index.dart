@@ -514,6 +514,7 @@ class CinemaCloudIndex {
               authorization: auth,
               head: inspectedFile?.head,
               dvProfile: inspectedFile?.video?.dvProfile,
+              inspectedVideo: inspectedFile?.video,
               localChineseSubtitle: inspectedFile?.localChineseSubtitle,
               segmented: service == CinemaQuarkDrive.service && label == '夸克',
               selectionLimitGB:

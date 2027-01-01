@@ -7360,6 +7360,76 @@ void main() {
 
   }
 
+  testWidgets('TV More retains focus across nested remote menus', (tester) async {
+    final wasTV = NakuDevice.isTV;
+    NakuDevice.isTV = true;
+    addTearDown(() => NakuDevice.isTV = wasTV);
+    await mount(tester, {'autoPlay': true}, viewport: const Size(960, 540),
+        selectedTitle: yiYi, autoBest: false);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('tv-more')));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(find.text('正常速度'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('正常速度'), findsNothing);
+    expect(Focus.of(tester.element(find.text('播放速度'))).hasFocus, isTrue);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('播放速度'), findsNothing);
+    expect(Focus.of(tester.element(find.text('更多'))).hasFocus, isTrue);
+    await unmount(tester);
+  });
+
+  testWidgets('TV original looks up the matching 1080p route without probing Mini',
+      (tester) async {
+    final wasTV = NakuDevice.isTV;
+    NakuDevice.isTV = true;
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final mini = _PairedMini('paired');
+    final probe = _Probe()..immediate = (_) => tvMeasuredHD;
+    addTearDown(() {
+      NakuDevice.isTV = wasTV;
+      debugDefaultTargetPlatformOverride = null;
+      mini.dispose();
+      probe.transport.dio.close(force: true);
+    });
+    await mount(
+      tester, {'autoPlay': true}, viewport: const Size(1280, 720),
+      autoBest: false, selectedTitle: yiYi, miniClient: mini,
+      originalEngine: _OriginalFixture(),
+      originalSearch: CinemaOriginalSearch(
+        identity: (_) async => [], get: (_) async => null,
+      ),
+      probe: probe,
+      playerFactory: (config) {
+        final b = _Backend(config,
+            videoWidth: backends.isEmpty ? 1920 : 3840,
+            videoHeight: backends.isEmpty ? 1080 : 2160);
+        backends.add(b);
+        return _Player(b);
+      },
+    );
+    await tester.pumpAndSettle();
+    final edition = await showYiYiOriginal(tester);
+    await tester.tap(edition);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('画质与片源'));
+    await tester.pumpAndSettle();
+    probe.calls.clear();
+    await tester.tap(find.text('查找 1080p'));
+    await tester.pumpAndSettle();
+    expect(probe.calls, [yiYiRegularUrl]);
+    expect(find.textContaining('1920 × 1080'), findsOneWidget);
+    expect(backends.last.opened!.uri, contains('127.0.0.1'));
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('TV manual regular failure never retries a stale original mode',
       (tester) async {
     final wasTV = NakuDevice.isTV;
