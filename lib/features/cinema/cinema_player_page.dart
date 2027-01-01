@@ -6425,7 +6425,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         if (!current()) return;
         if (NakuDevice.isTV && playback.firstFrameRendered &&
             position > playback.position && !playback.completed) {
-          playback.subtitles?.sampleVideoCaptions(playback.presentationClock.elapsed);
+          // Use the actual decoded timeline. Manual Mini selections have
+          // neither a route race nor the standard startup stopwatch.
+          playback.subtitles?.sampleVideoCaptions(position);
         }
         if (position > playback.position &&
             _playbackNotice != null &&
@@ -6745,6 +6747,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       playback.fatalErrorTimer = null;
     }
     _releaseMiniBackup();
+    if (NakuDevice.isTV) playback.presentationClock.start();
     setState(() => playback.firstFrameRendered = true);
     if (playback.ready) {
       _finishOriginalStartup(playback);

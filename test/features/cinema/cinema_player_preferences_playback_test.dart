@@ -2255,7 +2255,7 @@ void main() {
         'failed', 'expired', 'far', 'near', 'superseded', 'cancel', 'first-frame-failed',
         'hd-only', 'paused', 'late-renew',
       ],
-      if (output == 'direct') '3901',
+      if (output == 'direct') ...['3901', 'caption-resume'],
     ]) {
       testWidgets('TV Mini timeline Yi Yi $output $action', (tester) async {
         final wasTV = NakuDevice.isTV;
@@ -2272,6 +2272,11 @@ void main() {
             .map((call) => call.arguments as Map);
         messenger.setMockMethodCallHandler(channel, (call) async {
           calls.add(call);
+          if (call.method == 'captionProbe' && action == 'caption-resume') {
+            final sequence = native('captionProbe').length;
+            if (sequence == 1) return null;
+            return {'score': 92, 'bilingual': true, 'top': .86, 'fingerprint': sequence};
+          }
           if (call.method == 'pause' || call.method == 'play') {
             events.add({'id': call.arguments['id'], 'playing': call.method == 'play'});
           }
@@ -2384,7 +2389,21 @@ void main() {
         expect(native('open'), hasLength(2));
         await frame(resume, zeroFrame: action == '3901');
         final active = players.last;
-        if (action == '3901') {
+        if (action == 'caption-resume') {
+          final ext = cinemaExternalSubtitleState(active);
+          ext.select('1\n00:37:17,000 --> 00:37:28,000\n自动字幕\n', 'auto.srt', 'auto', 0);
+          ext.origin = 'automatic';
+          // Position advances independently of the startup stopwatch after a
+          // direct handoff. A busy surface at first must not disable later cues.
+          for (final sec in [1, 2, 3]) {
+            events.add({'id': active.id, 'playing': true,
+              'positionMs': resume.inMilliseconds + 1000 * sec});
+            await pump(2);
+          }
+          expect(native('captionProbe'), hasLength(3));
+          expect(active.frameCaptions.hidden, isTrue);
+          expect(native('captionMask').last['hidden'], isTrue);
+        } else if (action == '3901') {
           // Media3 can advance through the opening seconds before it decides
           // the direct file is unseekable and asks for a server window.
           await tester.pump(const Duration(milliseconds: 1300));
