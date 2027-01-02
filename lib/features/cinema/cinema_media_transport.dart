@@ -27,7 +27,7 @@ bool get cinemaAndroidMedia =>
 class _PreparedPlayback {
   final openings = <String, _TVOpening>{};
   final documents =
-      <String, ({DateTime expires, Uri base, String text, bool probeOnly})>{};
+      <String, ({DateTime expires, Uri base, String text, Set<int>? probePositions})>{};
   final segments =
       <
         String,
@@ -412,6 +412,7 @@ class CinemaMediaTransport {
     String? range,
     bool metadata = false,
     bool prepareManifest = false,
+    int probePosition = 0,
     bool rememberVOD = false,
     Duration timeout = const Duration(seconds: 20),
   }) async {
@@ -475,7 +476,7 @@ class CinemaMediaTransport {
             expires: DateTime.now().add(ttl),
             base: resolved,
             text: text,
-            probeOnly: prepareManifest && !rememberVOD,
+            probePositions: prepareManifest && !rememberVOD ? {probePosition} : null,
           );
         }
       }
@@ -499,16 +500,20 @@ class CinemaMediaTransport {
   ({String text, Uri uri})? _startupVod(
     Uri uri,
     Map<String, String> headers, {
-    required bool recheckProbe,
+    required int? probePosition,
   }) {
     final doc = _prepared.documents[_resourceKey(uri, headers)];
-    // A previous probe may have read a low or failed VOD before the origin
-    // replaced it. Preserve that handoff for playback, but re-read the playlist
-    // in the next Android race. Verified HD samples are reused separately.
-    if (doc == null || recheckProbe && doc.probeOnly ||
+    if (doc == null ||
         !DateTime.now().isBefore(doc.expires) ||
         !doc.text.contains('#EXT-X-ENDLIST') ||
         doc.text.contains('#EXT-X-KEY:') || doc.text.contains('#EXT-X-MAP:')) {
+      return null;
+    }
+    // Reuse the short-lived index across seeks, but a fresh Android race at
+    // an already sampled position must escape an inconclusive playlist.
+    final positions = doc.probePositions;
+    if (probePosition != null && positions != null &&
+        (positions.length >= 32 || !positions.add(probePosition))) {
       return null;
     }
     return (text: doc.text, uri: doc.base);
@@ -1198,7 +1203,9 @@ class CinemaMediaProbe {
         stage = CinemaMediaStage.playlist;
         for (var depth = selectedVariants.length; depth < 4; depth++) {
           final prepared = tvStartup && !token.isCancelled
-              ? transport._startupVod(target, headers, recheckProbe: _androidRegular)
+              ? transport._startupVod(
+                  target, headers, probePosition: _androidRegular ? atSeconds : null,
+                )
               : null;
           final String manifest;
           if (prepared != null) {
@@ -1214,6 +1221,7 @@ class CinemaMediaProbe {
               partial: true,
               metadata: true,
               prepareManifest: true,
+              probePosition: atSeconds,
             );
             target = document.uri;
             manifest = utf8.decode(document.bytes).replaceFirst('\uFEFF', '');

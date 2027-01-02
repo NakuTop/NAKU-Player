@@ -165,6 +165,24 @@ void main() {
         );
       }
 
+      test(
+        'seek shares a VOD index but a recheck refreshes that position',
+        () async {
+          final item = url('staleLow.m3u8').toString();
+          Future<CinemaMediaProbeResult> at(int seconds) =>
+              probe.measureAt(item, {}, hls: true, positionSeconds: seconds);
+          expect((await at(1)).height, 650);
+          expect((await at(8)).height, 650);
+          expect(requests['staleLow.m3u8'], 1);
+          expect(requests['staleLow-0.ts'], 1);
+          expect(requests['staleLow-1.ts'], 1);
+          recovered = true;
+          expect((await at(8)).exactFullHD, isTrue);
+          expect(requests['staleLow.m3u8'], 2);
+          expect(requests['fixed-1.ts'], 1);
+        },
+      );
+
       for (final route in ['staleLow', 'staleFail']) {
         test(
           'next race refreshes $route including a changed VOD document',
