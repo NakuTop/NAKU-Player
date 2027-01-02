@@ -79,6 +79,7 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
   required bool Function(CinemaMediaProbeResult) supported,
   double playbackRate = 1,
 }) {
+  final contenders = <CinemaPlaybackCandidate>[];
   CinemaPlaybackCandidate? best;
   var stable = false;
   for (final c in candidates) {
@@ -92,6 +93,7 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
     }
     final prev = best == null ? null : results[best.key];
     final sustainable = cinemaSustainableStartup(r, playbackRate: playbackRate);
+    if (sustainable) contenders.add(c);
     if (prev == null ||
         sustainable && !stable ||
         sustainable == stable &&
@@ -102,7 +104,118 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
       stable = sustainable;
     }
   }
+  // Do not delay startup for this tie-break. Compare actual segment density
+  // only within one codec and the same scene, never download Mbps or a
+  // playlist label. Anchor all margins to the fastest stable route.
+  if (best == null || contenders.length < 2) return best;
+  final first = results[best.key]!;
+  final scene = first.sampledRange;
+  if (scene == null || !const {'H.264', 'HEVC', 'AV1'}.contains(first.codec)) {
+    return best;
+  }
+  double density(CinemaMediaProbeResult r) {
+    final range = r.sampledRange;
+    if (range == null ||
+        r.codec != first.codec ||
+        r.routeMs > first.routeMs + 80 ||
+        r.sampleBytes <= 0 ||
+        r.segmentBytes < r.sampleBytes ||
+        (scene.start - range.start).abs() > .25 ||
+        (scene.end - range.end).abs() > .25)
+      return 0;
+    final duration = range.end - range.start;
+    if (!duration.isFinite || duration < 1) return 0;
+    final bps = 8 * r.segmentBytes / duration;
+    if (bps < 100000 ||
+        bps > 500000000 ||
+        (r.startupMbps ?? 0) * 1000000 <
+            cinemaTVStartupBitrate(r) * 1.6 * playbackRate)
+      return 0;
+    return bps;
+  }
+
+  final baseline = density(first);
+  if (baseline == 0) return best;
+  var highest = baseline;
+  for (final candidate in contenders) {
+    final sample = results[candidate.key]!;
+    final rate = density(sample);
+    if (rate >= baseline * 1.3 &&
+        (rate > highest ||
+            rate == highest && sample.routeMs < results[best!.key]!.routeMs)) {
+      best = candidate;
+      highest = rate;
+    }
+  }
   return best;
+}
+
+/// The detail card, foreground race and in-player comparison use one
+/// ordering. An exact raster with insufficient bandwidth cannot beat a
+/// lower resolution that can actually sustain the selected playback rate.
+CinemaPlaybackCandidate? cinemaAndroidRegularWinner(
+  Iterable<CinemaPlaybackCandidate> candidates,
+  Map<String, CinemaMediaProbeResult> results, {
+  required bool Function(CinemaMediaProbeResult) supported,
+  double playbackRate = 1,
+  bool fullHDOnly = false,
+}) {
+  final options = candidates.where((c) {
+    final r = results[c.key];
+    return r != null &&
+        r.ok &&
+        r.confirmedQualityTier < 2160 &&
+        cinemaCandidateQuality(c) >= 0 &&
+        supported(r);
+  }).toList();
+  bool stable(CinemaMediaProbeResult r) =>
+      cinemaSustainableStartup(r, playbackRate: playbackRate);
+  final exact = cinemaFastestFullHD(
+    options,
+    results,
+    supported: stable,
+    playbackRate: playbackRate,
+  );
+  if (exact != null) return exact;
+  final measured = options.where(
+    (c) => results[c.key]!.confirmedQualityTier > 0,
+  );
+  if (!fullHDOnly) {
+    final fallback = cinemaBestRegularCandidate(
+      measured,
+      results: results,
+      supported: stable,
+    );
+    if (fallback != null) return fallback;
+  }
+  final provisional = cinemaFastestFullHD(
+    options,
+    results,
+    supported: (_) => true,
+    playbackRate: playbackRate,
+  );
+  if (fullHDOnly || provisional != null) return provisional;
+  return cinemaBestRegularCandidate(measured, results: results) ??
+      cinemaBestRegularCandidate(
+        options,
+        results: results,
+        supported: stable,
+      ) ??
+      cinemaBestRegularCandidate(options, results: results);
+}
+
+/// Only wait for a close challenger when there is pending work. A slow
+/// discovery tail must not consume the entire connection deadline.
+Duration cinemaAndroidComparisonGrace(
+  CinemaMediaProbeResult leader, {
+  double playbackRate = 1,
+}) {
+  final window = cinemaFullHDComparisonWindow(
+    leader,
+    playbackRate: playbackRate,
+  );
+  if (window == Duration.zero) return const Duration(milliseconds: 85);
+  return Duration(milliseconds: (leader.routeMs ~/ 2).clamp(135, 260));
 }
 
 /// Select a regular stream by the measured video first. A master-playlist label

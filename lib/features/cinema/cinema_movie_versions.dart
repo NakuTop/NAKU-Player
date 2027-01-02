@@ -68,28 +68,52 @@ CinemaTitle cinemaNormalizeMovieDubs(CinemaTitle title) {
   return changed ? title.copyWith(routes: routes) : title;
 }
 
+final _nonFilmCategory = RegExp(
+  '连续剧|电视剧|国产剧|欧美剧|香港剧|韩国剧|日本剧|台湾剧|泰国剧|海外剧|动漫|综艺|解说|影评',
+);
+final _filmCategory = RegExp(
+  '电影|電影|动画片|動畫片|动作片|喜剧片|爱情片|科幻片|恐怖片|剧情片|战争片|悬疑片|犯罪片|奇幻片|冒险片|惊悚片',
+);
+final _singleEdition = RegExp(
+  r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
+  caseSensitive: false,
+);
+
+// A provider may concatenate the format, resolution, audio and subtitle
+// labels. Match the entire name, retaining every episode number and cut.
+final _editionSeparators = RegExp(r'[\s.·_()（）【】\[\]-]+');
+final _splitNumber = RegExp(r'\d[\s.·_()（）【】\[\]-]+\d');
+final _fullFilm = RegExp(
+  r'^(?:正片|(?:正片)?(?:(?:FHD|HD|BD|DVD|SD|UHD|蓝光|超清|高清)(?:720P?|1080P?|2160P?|4K|高清)?|720P?|1080P?|2160P?|4K))'
+  r'版?(?:(?:国语|粤语|英语|日语|韩语|原声|国粤双语)版?)?'
+  r'(?:中字|中文字幕|中英双字|中英字幕|简体中字|繁体中字|双语字幕)?$',
+  caseSensitive: false,
+);
+final _specialRoute = RegExp(
+  r'预告|花絮|彩蛋|特辑|解说|剪辑|加长|删减|[上中下][集部篇]|第[一二三四五六七八九十0-9]+[集部话]'
+  r'|(?:part|disc|cd|episode|ep)[\s._-]*[0-9]|trailer|deleted scenes|extended cut',
+  caseSensitive: false,
+);
+
 bool cinemaHasMovieVersions(CinemaTitle title, int route) {
   if (route < 0 || route >= title.routes.length) return false;
   if (!title.category.contains('动漫电影') &&
-      RegExp(
-        '连续剧|电视剧|国产剧|欧美剧|香港剧|韩国剧|日本剧|台湾剧|泰国剧|海外剧|动漫|综艺|解说|影评',
-      ).hasMatch(title.category)) {
+      _nonFilmCategory.hasMatch(title.category)) {
     return false;
   }
-  final episodes = title.routes[route].episodes;
-  // Only explicit full-film edition labels; never numbered episodes or parts.
-  return episodes.isNotEmpty &&
-      episodes.every(
-        (episode) =>
-            _filmLanguages.hasMatch(episode.name.trim()) &&
-                RegExp(
-                  r'电影|電影|^(?:动画|動畫|动作|喜剧|科幻|爱情|恐怖|剧情)片$',
-                ).hasMatch(title.category) ||
-            RegExp(
-              r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
-              caseSensitive: false,
-            ).hasMatch(episode.name.trim()),
-      );
+  final road = title.routes[route];
+  if (road.episodes.isEmpty || _specialRoute.hasMatch(road.name)) return false;
+  final film = _filmCategory.hasMatch(title.category);
+  return road.episodes.every((episode) {
+    final label = episode.name.trim();
+    return _singleEdition.hasMatch(label) ||
+        film &&
+            (_filmLanguages.hasMatch(label) ||
+                !_splitNumber.hasMatch(label) &&
+                    _fullFilm.hasMatch(
+                      label.replaceAll(_editionSeparators, ''),
+                    ));
+  });
 }
 
 int cinemaPreferredEpisode(CinemaTitle title, int route) {

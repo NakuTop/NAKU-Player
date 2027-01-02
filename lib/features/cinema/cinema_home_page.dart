@@ -7865,6 +7865,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           cinemaScopedPlaybackTitle(widget.title),
           widget.resume!,
         );
+  AppLifecycleListener? _detailLifecycle;
   late final _comparison = CinemaDetailComparison(
     title: widget.title,
     source: widget.source,
@@ -7876,7 +7877,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     preferFullHD:
         _compactQuality ||
         (NakuDevice.isTV && widget.source.id != cinemaNASSource.id),
-    fastStart: Platform.isMacOS || Platform.isAndroid,
+    fastStart: Platform.isMacOS || cinemaAndroidMedia,
     initialRoute: _initialResume?.routeIndex ?? 0,
     initialEpisode: _initialResume?.episodeIndex ?? 0,
     historyEpisode: widget.historyEpisode,
@@ -8277,7 +8278,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             recommendation?.title.key == title.key &&
             recommendation?.routeIndex == route &&
             recommendation?.episodeIndex == episode
-        ? _comparison.results[recommendation!.key]
+        ? _comparison.playbackSample(recommendation!)
         : null;
     final matches = original?.matches ?? _originalLookup?.playbackMatches;
     final label = cinemaEpisodeLookupLabel(
@@ -8609,6 +8610,13 @@ class _TitleDetailsState extends State<_TitleDetails> {
   void initState() {
     super.initState();
     _comparison.addListener(_comparisonChanged);
+    if (cinemaAndroidMedia && widget.source.id != cinemaNASSource.id) {
+      // Refresh only the network identity on resume. An unchanged network
+      // preserves the measurements and the user's manual selection.
+      _detailLifecycle = AppLifecycleListener(
+        onResume: () => unawaited(_comparison.start(forceNetworkRefresh: true)),
+      );
+    }
     if (NakuDevice.isTV) CinemaMiniClient.instance.addListener(_miniPairingChanged);
     if (CinemaProgramme.instance.accepts(widget.title)) {
       _officialMain = CinemaProgramme.instance.restore(widget.title);
@@ -8904,6 +8912,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
     _boardDwell?.cancel();
     _publicLookup?.close();
     _extraCatalogue?.close();
+    _detailLifecycle?.dispose();
     _comparison.removeListener(_comparisonChanged);
     _comparison.dispose();
     _artworkRatings.changes.removeListener(_onArtworkIdentityChanged);
@@ -9496,7 +9505,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   String _qualityLabel(int tier, CinemaMediaProbeResult? sample) => switch (tier) {
-    1080 when NakuDevice.isTV && sample != null && !sample.exactFullHD =>
+    1080 when cinemaAndroidMedia && sample != null && !sample.exactFullHD =>
       '${sample.width}×${sample.height}',
     0 => '待检测',
     2160 => '4K',

@@ -57,6 +57,112 @@ CinemaMediaProbeResult result(double speed, {bool ok = true}) =>
     CinemaMediaProbeResult(ok: ok, elapsedMs: 20, firstByteMs: 10, mbps: speed);
 
 void main() {
+  test(
+    'near-simultaneous Full HD only compares matching media, never CDN speed or hints',
+    () {
+      final first = candidate(0),
+          richer = candidate(2),
+          late = candidate(0, juliang: false);
+      CinemaMediaProbeResult sample(
+        int ms,
+        int bytes, {
+        double start = 30,
+        String codec = 'H.264',
+        double speed = 24,
+        int? declared,
+      }) => CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: ms,
+        mbps: speed,
+        width: 1920,
+        height: 1080,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+        codec: codec,
+        sampleBytes: 262144,
+        segmentBytes: bytes,
+        bitrate: declared,
+        sampledRange: (start: start, end: start + 4),
+      );
+      CinemaPlaybackCandidate? pick(CinemaMediaProbeResult second) =>
+          cinemaFastestFullHD(
+            [late, richer, first],
+            {
+              first.key: sample(150, 1500000),
+              richer.key: second,
+              late.key: sample(250, 4500000),
+            },
+            supported: (_) => true,
+          );
+      expect(pick(sample(210, 3000000)), richer);
+      expect(pick(sample(210, 3000000, codec: 'HEVC')), first);
+      expect(pick(sample(210, 3000000, start: 70)), first);
+      expect(pick(sample(210, 3000000, speed: 8.1)), first);
+      expect(pick(sample(210, 1800000, speed: 80)), first);
+      expect(pick(sample(210, 0, declared: 9000000)), first);
+      expect(pick(sample(231, 3000000)), first);
+    },
+  );
+
+  test(
+    'Android respects playback rate, measured raster and speed in that order',
+    () {
+      final hd = candidate(0),
+          alternate = candidate(2),
+          low = candidate(2, juliang: false);
+      CinemaMediaProbeResult sample(int height, double mbps, int elapsed) =>
+          CinemaMediaProbeResult(
+            ok: true,
+            width: height == 720 ? 1280 : 1920,
+            height: height,
+            bitrate: height == 720 ? 2000000 : 6000000,
+            mbps: mbps,
+            elapsedMs: elapsed,
+            qualityEvidence: CinemaQualityEvidence.videoHeader,
+          );
+      final results = {
+        low.key: sample(720, 50, 20),
+        hd.key: sample(1080, 10, 80),
+        alternate.key: sample(1080, 20, 125),
+      };
+      CinemaPlaybackCandidate? best(double rate) => cinemaAndroidRegularWinner(
+        [low, hd, alternate],
+        results,
+        playbackRate: rate,
+        supported: (_) => true,
+      );
+      expect(best(1), hd);
+      expect(best(2), alternate);
+      results[alternate.key] = sample(1080, 1, 10);
+      expect(best(2), low);
+      results[alternate.key] = sample(800, 55, 20);
+      expect(best(1), hd);
+    },
+  );
+
+  test(
+    'Android startup rejects stale throughput and backward clock changes',
+    () {
+      final now = DateTime.utc(2027, 1, 1);
+      final sample = CinemaMediaProbeResult(
+        ok: true,
+        elapsedMs: 50,
+        sampledAt: now,
+      );
+      expect(
+        sample.freshForStartup(now.add(const Duration(seconds: 11))),
+        isTrue,
+      );
+      expect(
+        sample.freshForStartup(now.add(const Duration(seconds: 12))),
+        isFalse,
+      );
+      expect(
+        sample.freshForStartup(now.subtract(const Duration(seconds: 1))),
+        isFalse,
+      );
+    },
+  );
+
   test('standby diversity uses measured media hosts and preserves mirrors', () {
     final active = candidate(0),
         alias = candidate(2),

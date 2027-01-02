@@ -535,10 +535,12 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
   final accepts = supported ?? CinemaTVMediaEnvironment.instance.supports;
   bool stable(CinemaMediaProbeResult r) =>
       accepts(r) && cinemaSustainableStartup(r, playbackRate: playbackRate, television: true);
-  // Varying sample sizes and cached manifests make total response time a
-  // poor proxy for sustained delivery. Compare throughput within the same
-  // verified tier, then use actual response time to break ties.
-  CinemaPlaybackCandidate? bestHD, backupHD;
+  // Only compare startup time after confirming this decoder can sustain
+  // the exact raster. If all sources are marginal keep the largest reserve.
+  final bestHD = cinemaFastestFullHD(options, results,
+      supported: stable, playbackRate: playbackRate);
+  if (bestHD != null) return bestHD;
+  CinemaPlaybackCandidate? backupHD;
   double bestReserve = -1;
   for (final option in options) {
     final result = results[option.key];
@@ -561,16 +563,8 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
       }
       continue;
     }
-    if (!result.exactFullHD) continue;
-    final prior = results[bestHD?.key];
-    if (prior == null ||
-        result.startupMbps! > prior.startupMbps! ||
-        result.startupMbps == prior.startupMbps && result.routeMs < prior.routeMs) {
-      bestHD = option;
-    }
   }
-  return bestHD ??
-      cinemaBestRegularCandidate(
+  return cinemaBestRegularCandidate(
         options,
         results: results,
         supported: (r) => stable(r) && r.confirmedQualityTier > 0,

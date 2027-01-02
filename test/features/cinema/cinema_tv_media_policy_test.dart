@@ -197,7 +197,9 @@ void main() {
       results[choices[1].key] = full;
     }
     results[choices[0].key] = sample(1080, 21, 250);
-    expect(selected(), 0);
+    expect(selected(), 1, reason: 'Both sustain 1080p. The 180ms route starts sooner.');
+    results[choices[0].key] = sample(1080, 21, 180);
+    expect(selected(), 0, reason: 'More reserve wins identical startup time.');
     results[choices[0].key] = sample(800, 4, 80);
     results[choices[1].key] = sample(1080, 5, 90);
     expect(selected(), 2);

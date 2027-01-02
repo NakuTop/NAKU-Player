@@ -37,7 +37,8 @@ class CinemaTVStartup {
              preferFullHD: true,
              allowHlsVariantFallback: true,
              cache: CinemaMediaProbe.sharedResults,
-             mediaReadBudget: CinemaMediaReadBudget(),
+             supportsVariant: NakuDevice.isTV ? CinemaTVMediaEnvironment.instance.supportsVariant : null,
+             mediaReadBudget: CinemaMediaReadBudget.androidStartup(),
            ),
        catalogue = CinemaPlaybackCatalogue(
          title: anchor.title,
