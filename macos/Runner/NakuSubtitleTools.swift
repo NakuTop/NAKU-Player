@@ -111,6 +111,18 @@ final class NakuSubtitleTools {
         }
         return
       }
+      if call.method == "captionBand" {
+        guard let args = call.arguments as? [String: Any],
+              let data = (args["pixels"] as? FlutterStandardTypedData)?.data,
+              let width = args["width"] as? Int, let height = args["height"] as? Int else {
+          result(nil); return
+        }
+        DispatchQueue.global(qos: .utility).async {
+          let mark = try? captionBand(data, width: width, height: height)
+          DispatchQueue.main.async { result(mark) }
+        }
+        return
+      }
       guard let args = call.arguments as? FlutterStandardTypedData,
             args.data.count <= 16 * 1024 * 1024 else {
         result(FlutterError(code: "input", message: "分析片段无效或过大", details: nil)); return
@@ -234,5 +246,42 @@ final class NakuSubtitleTools {
         && (0.30...0.70).contains(rect.midX) && rect.width >= 0.16
         && rect.width >= rect.height * 1.8
     }
+  }
+
+  // Input contains only the lower third of a video-only frame. Keep OCR
+  // entirely on device and return a process-local hash, never dialogue.
+  static func captionBand(_ bytes: Data, width: Int, height: Int) throws -> [String: Any]? {
+    guard (160...1440).contains(width), (36...1440).contains(height),
+          bytes.count == width * height, bytes.count <= 1024 * 1024,
+          let source = CGDataProvider(data: bytes as CFData),
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8,
+                              bitsPerPixel: 8, bytesPerRow: width,
+                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+                              provider: source, decode: nil, shouldInterpolate: false,
+                              intent: .defaultIntent) else { return nil }
+    let request = VNRecognizeTextRequest()
+    request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+    request.recognitionLevel = .accurate
+    request.usesLanguageCorrection = false
+    try VNImageRequestHandler(cgImage: image).perform([request])
+    let rows = (request.results ?? []).compactMap { observation -> (CGRect, String, Float)? in
+      let rect = observation.boundingBox
+      guard (0.29...0.71).contains(rect.midX), (0.03...0.33).contains(rect.height),
+            rect.width >= rect.height * CGFloat(height) / CGFloat(width) * 1.5,
+            let text = observation.topCandidates(1).first, text.confidence >= 0.5 else { return nil }
+      return (rect, text.string, text.confidence)
+    }
+    for (rect, text, confidence) in rows.sorted(by: { $0.0.midY < $1.0.midY }) {
+      let chinese = text.unicodeScalars.filter { (0x3400...0x9FFF).contains(Int($0.value)) }
+      guard chinese.count >= (confidence >= 0.65 ? 3 : 6) else { continue }
+      let paired = rows.contains { below, line, _ in
+        let gap = rect.midY - below.midY
+        return gap >= rect.height * 0.55 && gap <= rect.height * 2.4 &&
+          abs(rect.midX - below.midX) < 0.16 &&
+          line.unicodeScalars.filter { (65...90).contains($0.value) || (97...122).contains($0.value) }.count >= 3
+      }
+      return ["id": String(chinese).hashValue, "y": Double(rect.midY), "pair": paired]
+    }
+    return nil
   }
 }

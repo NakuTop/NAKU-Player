@@ -13,6 +13,8 @@ import 'cinema_cloud_match.dart';
 import 'cinema_cloud_quark.dart';
 import 'cinema_pan_search.dart';
 import 'cinema_original_match.dart';
+import 'package:kazumi/services/storage/storage.dart';
+import 'cinema_detail_cloud_warmup.dart';
 
 part 'cinema_cloud_season_library.dart';
 
@@ -117,6 +119,7 @@ class CloudShare {
   final seasonEpisodes = <int>{};
   final mediaIds = <Uri>{};
   bool fromSeasonLibrary = false;
+  bool played = false;
   String episodeRange(int? season) {
     if (season == null || seasonEpisodes.length < 2) return '';
     final sorted = seasonEpisodes.toList()..sort();
@@ -297,7 +300,7 @@ class CloudDirectoryHints {
     );
   }
   void clear() => _recent.clear();
-  void remember(OriginalWork work, CloudShare hit, DateTime now) {
+  void remember(OriginalWork work, CloudShare hit, DateTime now, {bool exact = false}) {
     if (hit.link.scheme != 'https' ||
         hit.link.port != 443 ||
         hit.link.userInfo.isNotEmpty ||
@@ -311,8 +314,8 @@ class CloudDirectoryHints {
     }
     final key = _key(
       work,
-      pack: (work.series && work.show == null && hit.seasonEpisodes.length > 1) ||
-          cloudSeasonDirectory(hit.localWork ?? work, hit.title),
+      pack: !exact && ((work.series && work.show == null && hit.seasonEpisodes.length > 1) ||
+          cloudSeasonDirectory(hit.localWork ?? work, hit.title)),
     );
     _expire(now);
     final previous = _recent[key]?.values ?? const <CloudShare>[];
@@ -357,6 +360,36 @@ class CinemaCloudIndex {
   final CinemaPanSearch worker;
   final _hints = CloudDirectoryHints();
   final _supplementalHints = CloudDirectoryHints();
+  // Probe results often arrive after the best version starts playing. They
+  // must not evict the directory that actually reached the first frame.
+  final _displayed = CloudDirectoryHints();
+
+  static bool get privateSession {
+    try {
+      return GStorage.getSetting(SettingsKeys.privateMode);
+    } catch (_) {
+      // Never speculate or save watch-derived hints before settings load.
+      return true;
+    }
+  }
+
+  bool get _private => Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI') &&
+      identical(this, instance) && privateSession;
+
+  void rememberDisplayed(OriginalWork work, OriginalEdition edition, Iterable<CloudShare> shares) {
+    final file = edition.online?.cloud;
+    if (file == null || !quarkOnly || _config?.quark != true || _private ||
+        work.show != null || file.service != CinemaQuarkDrive.service ||
+        file.manualOnly || file.supplemental || file.verifiedSize.isEmpty ||
+        !CinemaQuarkDrive.acceptsMedia(file)) {
+      return;
+    }
+    final hit = shares.where((h) => h.mediaIds.contains(file.id)).firstOrNull;
+    if (hit == null) return;
+    final now = DateTime.now();
+    _displayed.remember(work, hit, now, exact: true);
+    unawaited(_library?.markDisplayed(work, hit, now));
+  }
   final CloudSeasonLibrary? _library;
   static final instance = CinemaCloudIndex.quark(null, const CinemaPanSearch(),
       Platform.isMacOS ? CloudSeasonLibrary(CloudSeasonLibrary.localFile) : null);
@@ -370,8 +403,10 @@ class CinemaCloudIndex {
     return _config ??= loaded;
   }
   void configure(CinemaCloudConfig value) {
+    CinemaDetailCloudWarmup.clear();
     CloudReadHints.instance.clear();
     _hints.clear();
+    _displayed.clear();
     _supplementalHints.clear();
     if (!value.quark) unawaited(_library?.clear());
     _config = value;
@@ -396,7 +431,8 @@ class CinemaCloudIndex {
     // to a previously configured endpoint or to another drive.
     if (supplemental && (!stored.quark || work.show != null)) return;
     final hints = supplemental ? _supplementalHints : _hints;
-    final library = supplemental ? null : _library;
+    final private = _private;
+    final library = supplemental || private ? null : _library;
     final config = quarkOnly || supplemental
         ? CinemaCloudConfig(
             bundled: stored.bundled,
@@ -423,8 +459,10 @@ class CinemaCloudIndex {
       final quality = (b.lower?.width ?? 0).compareTo(a.lower?.width ?? 0);
       return quality != 0 ? quality : b.rank.compareTo(a.rank);
     });
+    final played = !private && !supplemental && config.quark && optedIn
+        ? _displayed.recall(work, DateTime.now()) : const <CloudShare>[];
     final useDirectory = builtin ||
-        (optedIn && config.quark && (library != null || revisit.isNotEmpty));
+        (optedIn && config.quark && (played.isNotEmpty || library != null || revisit.isNotEmpty));
     if ((!useDirectory && !config.enabled) || !current()) return;
     final names = cloudQueryNames(work, supplemental: supplemental);
     if (names.isEmpty) return;
@@ -558,7 +596,8 @@ class CinemaCloudIndex {
           hit.link,
           hit.code,
           connected: config.quark,
-          reopening: hit.fromSeasonLibrary,
+          reopening: hit.fromSeasonLibrary || hit.played,
+          played: hit.played,
           supplemental: supplemental,
           requestedWork: hit.localWork ?? work,
           listingTitle: hit.title,
@@ -632,7 +671,7 @@ class CinemaCloudIndex {
             updated?.call();
             if (file.resolve case final resolve?) {
               if (!file.slow && verifiedTarget(file)) responsive++;
-              if (useDirectory && config.quark) {
+              if (useDirectory && config.quark && !private && !_private) {
                 final now=DateTime.now();
                 hints.remember(work, hit, now);
                 unawaited(library?.remember(work, hit, now));
@@ -754,7 +793,10 @@ class CinemaCloudIndex {
             hit.provider, hit.title, hit.link, hit.code,
             level: hit.level, rank: hit.rank, localWork: hit.localWork,
           )));
-          use(hints.recall(work, now));
+          if (!private) {
+            use(played.map((hit) => hit..played = true));
+            use(hints.recall(work, now));
+          }
           if (library != null) {
             final saved = await library.recall(work,now)
                 .timeout(const Duration(milliseconds:180),onTimeout:()=> <CloudShare>[]);

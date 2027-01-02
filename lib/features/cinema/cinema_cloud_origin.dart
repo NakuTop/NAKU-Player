@@ -150,10 +150,27 @@ class CloudOrigin implements CinemaRangeOrigin {
       _etag != null && RegExp(r'^"[^"\x00-\x20\x7f]+"$').hasMatch(_etag!);
 
   // The current grant and its strong HTTP validator must both be known.
-  String? get indexIdentity => !canRepairGaps || _current == null ||
-          file.id.hasQuery || file.id.hasFragment || file.id.userInfo.isNotEmpty
+  String? get indexIdentity => indexIdentityFor(file.id);
+  String? indexIdentityFor(Uri id) => !canRepairGaps || _current == null ||
+          id.hasQuery || id.hasFragment || id.userInfo.isNotEmpty
       ? null
-      : jsonEncode([file.service.host, file.id.toString(), length, _version, _etag]);
+      : jsonEncode([file.service.host, id.toString(), length, _version, _etag]);
+
+  // Repeatedly short bodies may still have valid 206 headers. Replace the
+  // delivery URL only, never the expected object version or strong validator.
+  // Concurrent slices share one renewal and the provider's back-off.
+  final _stallRenewal = Stopwatch();
+  bool renewStalledGrant() {
+    if (!canRepairGaps || _current == null || _pending != null ||
+        retryAfter > Duration.zero ||
+        _stallRenewal.isRunning &&
+            _stallRenewal.elapsed < const Duration(seconds: 30)) {
+      return false;
+    }
+    _stallRenewal..reset()..start();
+    _current = null;
+    return true;
+  }
 
   CloudGrant? _current;
   Future<CloudGrant>? _pending;
@@ -336,7 +353,7 @@ class CloudOrigin implements CinemaRangeOrigin {
           break;
         }
         if (response.statusCode == 429 ||
-            response.statusCode == 503 &&
+            response.statusCode >= 500 &&
                 headers.value(HttpHeaders.retryAfterHeader) != null) {
           _coolDown(headers, limited: true);
           throw const FormatException('网盘暂时限制读取');

@@ -104,6 +104,48 @@ class CinemaOriginalStreamView {
   double? get supplyRatio => _supplyRatio;
   int _reserveLimit = 0;
   int get diskAllocation => _reserve?.allocatedBytesHere ?? 0;
+  bool _constrained = false;
+  int get _activeWindows =>
+      _constrained ? min(_playbackWindows, 3) : _playbackWindows;
+
+  void setReadPressure(bool constrained) {
+    if (_closed || !_keepSeeks || constrained == _constrained) return;
+    _constrained = constrained;
+    final reader = _forward;
+    if (reader != null && reader._selected) {
+      // Do not revoke data in flight. Advance into the smaller allowance
+      // as the decoder consumes existing contiguous bytes.
+      reader._limit = _activeWindows;
+      if (!constrained) reader._wake();
+    }
+    if (constrained) {
+      _previewPermit = null;
+      _makeRoom(0);
+    }
+  }
+
+  // A socket belongs to its old interface/proxy, but validated memory/disk
+  // windows belong to the object. Drain an active Range normally, retiring
+  // only idle sockets. The next Range (including a retry) uses the new pool.
+  int _networkEpoch = 0;
+  void networkChanged() {
+    if (_closed || !Platform.isMacOS || !_segmented || _television) return;
+    _networkEpoch++;
+    _cloudLanes = null;
+    _supplyRatio = null;
+    _previewPermit = null;
+    final old = _segmentClient;
+    if (old == null) return;
+    _segmentClient = null;
+    _clients.remove(old);
+    old.close(force: false);
+    final reader = _forward;
+    if (reader == null || reader._done || reader.cancelled) return;
+    final next = segmentedCloudClient(_directClient())
+      ..maxConnectionsPerHost = CinemaCloudPrefetch.maxConnections;
+    reader.client = _segmentClient = next;
+    _clients.add(next);
+  }
 
   /// Only the winning decoder can extend the window. A pause, thermal event
   /// or quota change can stop the next spill without dropping readable data.
@@ -132,7 +174,7 @@ class CinemaOriginalStreamView {
   int _previewGeneration = -1;
   bool _prefilling = false;
   void armPreview(bool Function()? stillWanted) {
-    _previewPermit = _keepSeeks && !_closed ? stillWanted : null;
+    _previewPermit = _keepSeeks && !_closed && !_constrained ? stillWanted : null;
     _previewGeneration = _decoderGeneration;
   }
 
@@ -645,7 +687,7 @@ class CinemaOriginalStreamView {
     // Fill the first hole while the demuxer consumes the preceding bytes.
     // Use the single existing pool and the same RAM/disk horizon.
     _beginForward(resume, resume + _mediaBudget, stop);
-    _forward!.at(resume, advance: true, windows: _playbackWindows);
+    _forward!.at(resume, advance: true, windows: _activeWindows);
   }
 
   int _nextBoundary(int start, int end) {
@@ -663,6 +705,19 @@ class CinemaOriginalStreamView {
     return end;
   }
 
+  bool _makeRoom(int size) {
+    final budget = _keepSeeks && !_constrained ? 4 * _mediaBudget : _mediaBudget;
+    while (_mediaBytes + size > budget || _mediaReads.length >= 8) {
+      final stale = _mediaReads.values
+          .where((window) => !window.loading)
+          .firstOrNull;
+      if (stale == null) return false;
+      _mediaReads.remove(stale.start);
+      _mediaBytes -= stale.data.length;
+    }
+    return true;
+  }
+
   _OriginalMediaWindow? _reserveMediaWindow(
     int start,
     int end, {
@@ -676,15 +731,7 @@ class CinemaOriginalStreamView {
       return null;
     }
     final size = end - start;
-    final budget = _keepSeeks ? 4 * _mediaBudget : _mediaBudget;
-    while (_mediaBytes + size > budget || _mediaReads.length >= 8) {
-      final stale = _mediaReads.values
-          .where((window) => !window.loading)
-          .firstOrNull;
-      if (stale == null) return null;
-      _mediaReads.remove(stale.start);
-      _mediaBytes -= stale.data.length;
-    }
+    if (!_makeRoom(size)) return null;
     final window = retained ?? _OriginalMediaWindow(start, end, loading);
     _mediaReads[start] = window;
     _mediaBytes += size;
@@ -715,7 +762,7 @@ class CinemaOriginalStreamView {
     );
     // A speculative candidate can hold just its two probe windows until
     // the playback decoder selects it. It never gets a disk reservation.
-    if (_adaptiveRead && selected) flow._limit = _playbackWindows;
+    if (_adaptiveRead && selected) flow._limit = _activeWindows;
     if (_newReserve != null) {
       // Do not let a fleeting seek evict the previous playhead or spend
       // the entire disk allowance. RAM reads and decoding start immediately.
@@ -846,9 +893,9 @@ class CinemaOriginalStreamView {
     } finally {
       if (reading) _pendingReads--;
       flow.finish();
-      if (!identical(client, _segmentClient)) {
-        _clients.remove(client);
-        client.close(force: true);
+      if (!identical(flow.client, _segmentClient)) {
+        _clients.remove(flow.client);
+        flow.client.close(force: true);
       }
     }
   }
@@ -916,8 +963,9 @@ class CinemaOriginalStreamView {
   }) async* {
     if (_segmented && end - start > 64 << 10) {
       client.maxConnectionsPerHost = CinemaCloudPrefetch.maxConnections;
+      final epoch = _networkEpoch;
       final reader = CinemaCloudPrefetch(
-        fetch: (a, b) => _readSequential(client, a, b, disconnected),
+        fetch: (a, b) => _readSequential(client, a, b, disconnected, forward),
         horizon: () => forward?.horizon ?? end,
         cancelled: () => _closed || disconnected(),
         playing: () => forward != null && (_manualRead || forward._limit > 2),
@@ -933,6 +981,7 @@ class CinemaOriginalStreamView {
         // The selected stream reads ahead during decoder setup. Avoid opening hundreds
         // of small requests based only on a slow discovery sample.
         adaptiveLead: _adaptiveRead && forward != null,
+        constrained: _keepSeeks ? () => _constrained : null,
         measuredRamp:
             Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI'),
         verifiedCapacity: forward == null ? 0 : _cloudLanes ?? 0,
@@ -956,7 +1005,9 @@ class CinemaOriginalStreamView {
                 final seconds = min(rate, arriving) < required ? 28 : 20;
                 final windows = (1 + (seconds * required / _mediaBudget).ceil())
                     .clamp(3, 8);
-                if (windows > forward._limit) forward._limit = windows;
+                if (!_constrained && windows > forward._limit) {
+                  forward._limit = windows;
+                }
               },
         warmCapacity:
             _cloudLanes ??
@@ -968,7 +1019,10 @@ class CinemaOriginalStreamView {
                 ? (_cloudTarget / (10 << 10)).ceil().clamp(8, 192)
                 : 8),
         onCapacity: (n) {
-          if (forward != null && identical(_forward, forward)) _cloudLanes = n;
+          if (epoch == _networkEpoch && forward != null &&
+              identical(_forward, forward) && !_constrained) {
+            _cloudLanes = n;
+          }
         },
       );
       yield* reader.read(start, end);
@@ -1036,17 +1090,19 @@ class CinemaOriginalStreamView {
     HttpClient client,
     int start,
     int end,
-    bool Function() disconnected,
-  ) async* {
+    bool Function() disconnected, [
+    _OriginalForwardRead? forward,
+  ]) async* {
     var offset = start;
     var retries = 0;
     while (offset < end && !_closed && !disconnected()) {
       final before = offset;
+      final pool = forward?.client ?? client;
       try {
         final stop = _archive == null || _highBitrateCloud
             ? end
             : min(end, offset + _archiveBlock);
-        final response = await _requestRange(client, offset, stop);
+        final response = await _requestRange(pool, offset, stop);
         if (disconnected() || _closed) {
           await response.listen((_) {}).cancel();
           return;
@@ -1072,7 +1128,11 @@ class CinemaOriginalStreamView {
         }
       } on StateError {
         if (_closed || disconnected()) return;
-        rethrow;
+        // A network change can retire a pool while the signed URL is still
+        // resolving. Only that specific stale client is eligible for retry.
+        if (forward == null || identical(pool, forward.client) || retries >= 2) {
+          rethrow;
+        }
       } on TimeoutException {
         if (_closed || disconnected()) return;
         if (retries >= 2) rethrow;
@@ -1092,6 +1152,11 @@ class CinemaOriginalStreamView {
       }
       if (offset == end) return;
       if (retries >= 2) throw const HttpException('原画分段读取不完整');
+      if (retries == 1 && _keepSeeks && forward != null &&
+          !disconnected() && !_closed && identical(_forward, forward)) {
+        // Use the last existing retry, never extend the decoder deadline.
+        (_archive as CloudOrigin).renewStalledGrant();
+      }
       retries++;
     }
   }
@@ -1435,7 +1500,7 @@ class CinemaOriginalStreamView {
         var contiguous = flow?.at(
           original,
           advance: !_segmented || playing,
-          windows: playing ? _playbackWindows : 2,
+          windows: playing ? _activeWindows : 2,
         );
         // Explicit short probes (indexes, attachments, thumbnails) must not
         // cancel playback. A distant playback seek must retire the old reader.
@@ -1514,7 +1579,7 @@ class CinemaOriginalStreamView {
           if (stop - original > _mediaBudget) {
             contiguous = _beginForward(original, original + _mediaBudget, stop);
             flow = _forward;
-            flow!.at(original, advance: true, windows: _playbackWindows);
+            flow!.at(original, advance: true, windows: _activeWindows);
             if (_highBitrateCloud || _segmented) {
               // Keep headers uncommitted until the first byte so a rejected
               // range can still report Retry-After. Feed the demuxer as soon
@@ -1731,7 +1796,7 @@ class _OriginalForwardRead {
   _OriginalMediaWindow get head => _windows.first;
   int _limit = 2;
   final int end;
-  final HttpClient client;
+  HttpClient client;
   Completer<void>? _demand;
   bool cancelled = false;
   bool sampledResume = false;
@@ -1836,9 +1901,13 @@ class _OriginalForwardRead {
       if (_windows[i].onDisk) _past.add(_windows[i]);
     }
     if (index > 0) {
-      // Keep the nearest preceding RAM window on every advance. The
-      // opening and disk-backed windows have their own existing owners.
-      retainBehind?.call(_windows[index - 1]);
+      // A large in-cache seek can skip several completed RAM windows.
+      // Remember the adjacent ranges in LRU order, without copying them.
+      if (retainBehind != null) {
+        for (var i = max(0, index - 3); i < index; i++) {
+          retainBehind!(_windows[i]);
+        }
+      }
       _windows.removeRange(0, index);
     }
     final grown = _limit < windows;

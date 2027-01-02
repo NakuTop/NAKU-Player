@@ -140,11 +140,12 @@ class CloudSeasonLibrary {
 
   static int _rank(Map row, int? episode) {
     final bucket = row['sizeClass'];
+    final displayed = row['displayed'] == (episode ?? 0) ? 20000 : 0;
     if (episode == null) {
       final small = bucket is int && bucket >= 0 && bucket < 1000
           ? 1000 - bucket
           : 0;
-      return (row['cropped'] == true ? 0 : 1000) + small;
+      return displayed + (row['cropped'] == true ? 0 : 1000) + small;
     }
     final members = row['episodes'];
     if (members is! List) return 0;
@@ -152,7 +153,7 @@ class CloudSeasonLibrary {
         .whereType<int>()
         .where((n) => n > 0 && n < 10000)
         .toSet();
-    return (known.contains(episode) ? 10000 : 0) + known.length;
+    return displayed + (known.contains(episode) ? 10000 : 0) + known.length;
   }
 
   // Keep different versions when available. A second mirror of the same
@@ -177,7 +178,26 @@ class CloudSeasonLibrary {
     return ordered;
   }
 
-  Future<void> remember(OriginalWork work, CloudShare hit, DateTime now) async {
+  Future<void> markDisplayed(OriginalWork work, CloudShare hit, DateTime now) {
+    if (!hit.fromSeasonLibrary) return remember(work,hit,now,displayed:true);
+    // Keep the persisted title, aliases and IDs. A reopened directory may
+    // have been found from a weaker, partially populated identity.
+    return _run((file) async {
+      final rows = await _read(file,now);
+      final keys = work.keys.map(_hash).toSet();
+      final old = rows.where((row) => row['directory']==hit.link.pathSegments.last &&
+          _sameWork(row, work, keys)).firstOrNull;
+      if (old == null) return;
+      old['displayed'] = work.episode ?? 0;
+      old['at'] = now.millisecondsSinceEpoch;
+      rows.remove(old);
+      rows.insert(0, old);
+      await _write(file,rows);
+    });
+  }
+
+  Future<void> remember(OriginalWork work, CloudShare hit, DateTime now,
+      {bool displayed = false}) async {
     final link = hit.link;
     final scope = hit.localWork ?? work;
     // Genre lists often contain '/' and made a verified movie disappear
@@ -269,6 +289,12 @@ class CloudSeasonLibrary {
       final rows = await _read(file, now);
       final keys = work.keys.map(_hash).toSet();
       bool same(Map row) => _sameWork(row, work, keys);
+      final old = rows.where((r) => r['directory'] == entry['directory'] && same(r)).firstOrNull;
+      if (displayed) {
+        entry['displayed'] = work.episode ?? 0;
+      } else if (old?['displayed'] is int) {
+        entry['displayed'] = old!['displayed'];
+      }
       rows.removeWhere((r) => r['directory'] == entry['directory'] && same(r));
       rows.insert(0, entry);
       final peers = rows.where(same).toList();
@@ -281,18 +307,23 @@ class CloudSeasonLibrary {
         rows.removeWhere((r) => same(r) && !keep.contains(r));
       }
       if (rows.length > _maxEntries) rows.length = _maxEntries;
-      // Never generate a file our own reader will reject.
-      var bytes = utf8.encode(jsonEncode(rows));
-      while (bytes.length > _maxBytes && rows.isNotEmpty) {
-        rows.length = rows.length * 3 ~/ 4;
-        bytes = utf8.encode(jsonEncode(rows));
-      }
-      await file.parent.create(recursive: true);
-      final tmp = File('${file.path}.$pid.tmp');
-      await tmp.writeAsBytes(bytes, flush: true);
-      await tmp.rename(file.path);
+      await _write(file, rows);
     });
   }
+
+  Future<void> _write(File file, List<Map> rows) async {
+    // Never generate a file our own reader will reject.
+    var bytes = utf8.encode(jsonEncode(rows));
+    while (bytes.length > _maxBytes && rows.isNotEmpty) {
+      rows.length = rows.length * 3 ~/ 4;
+      bytes = utf8.encode(jsonEncode(rows));
+    }
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.$pid.tmp');
+    await tmp.writeAsBytes(bytes, flush: true);
+    await tmp.rename(file.path);
+  }
+
 
   Future<List<CloudShare>> recall(OriginalWork work, DateTime now) async {
     if (!_eligible(work)) return [];
@@ -342,7 +373,7 @@ class CloudSeasonLibrary {
           level: hint.level,
           rank: _rank(r, work.episode),
           localWork: scope,
-        );
+        )..played = r['displayed'] == (work.episode ?? 0);
       }
     });
     return _ranked(

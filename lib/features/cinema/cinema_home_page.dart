@@ -7203,6 +7203,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _originalChanged() {
     if (!mounted || _disposing) return;
+    if (Platform.isMacOS && !NakuDevice.isTV) {
+      _originalLookup?.warmDetail(
+        _supportedOriginal,
+        resume: (widget.resume?.positionSeconds ?? 0) > 0,
+      );
+    }
     final matches = _originalLookup?.playbackMatches;
     final anchor = _originalAnchor;
     if (matches != null &&

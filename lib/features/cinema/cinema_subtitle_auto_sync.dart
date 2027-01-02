@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
 import 'cinema_external_subtitles.dart';
+import 'cinema_mac_caption_guard.dart';
 import 'cinema_subtitle_timing.dart';
 import 'cinema_subtitle_clip_match.dart';
 import 'package:kazumi/services/player/native_playback_setup.dart';
@@ -733,6 +734,38 @@ class CinemaSubtitleAutoSync extends ChangeNotifier {
     }
     super.dispose();
   }
+}
+
+/// Raw video only. Do not let mpv's own subtitle, the Flutter overlay or
+/// a temporary loss of frames count towards on-picture subtitle evidence.
+Future<CinemaCaptionMark?> cinemaMacCaptionMark(Player player) async {
+  final native = player.platform;
+  if (!Platform.isMacOS || native is! NativePlayer) return null;
+  final state = player.state;
+  final width = state.videoParams.w ?? state.width ?? 0;
+  final height = state.videoParams.h ?? state.height ?? 0;
+  if (width < 320 || height < 160 || width * height > 4096 * 2304) return null;
+  // An asynchronously queued mpv screenshot must not hold the player lock
+  // across a seek, pause, disposal, or the native Vision request.
+  final raw = await native
+      .screenshot(
+        format: null,
+        synchronized: false,
+        includeLibassSubtitles: false,
+      )
+      .timeout(const Duration(milliseconds: 1500));
+  if (raw == null) return null;
+  final band = cinemaCaptionBand(raw, width, height);
+  if (band == null) return null;
+  final row = await _tools
+      .invokeMapMethod<String, dynamic>('captionBand', band)
+      .timeout(const Duration(seconds: 2));
+  if (row == null || row['id'] is! int || row['y'] is! num) return null;
+  return (
+    id: row['id'] as int,
+    y: (row['y'] as num).toDouble(),
+    pair: row['pair'] == true,
+  );
 }
 
 Future<bool> cinemaHasBurnedChinese(

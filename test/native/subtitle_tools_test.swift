@@ -31,3 +31,27 @@ var metadata = try JSONSerialization.jsonObject(with: Data(contentsOf: URL(fileU
 metadata["speech"] = [UInt8](speech)
 try JSONSerialization.data(withJSONObject: metadata).write(to: URL(fileURLWithPath: args[3]))
 print("Native WebRTC VAD and Vision OCR passed; \(speech.count) frames, \(speech.filter { $0 == 1 }.count) voiced")
+
+func band(_ line: String, _ second: String = "", x: CGFloat? = nil) throws -> [String: Any]? {
+  let pixels = NSMutableData(length: 1280 * 240)!
+  let bitmap = CGContext(data: pixels.mutableBytes, width: 1280, height: 240,
+                         bitsPerComponent: 8, bytesPerRow: 1280,
+                         space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)!
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: false)
+  for (text, size, y) in [(line, CGFloat(36), CGFloat(65)), (second, 25, 24)] {
+    let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: size), .foregroundColor: NSColor.white]
+    let center = (1280 - (text as NSString).size(withAttributes: attrs).width) / 2
+    (text as NSString).draw(at: NSPoint(x: x ?? center, y: y), withAttributes: attrs)
+  }
+  NSGraphicsContext.restoreGraphicsState()
+  return try NakuSubtitleTools.captionBand(pixels as Data, width: 1280, height: 240)
+}
+let pair = try band("明天清晨我们坐火车出发", "We leave by train tomorrow morning.")
+check(pair?["pair"] as? Bool == true, "bilingual pair identified")
+check(try band("明天清晨我们坐火车出发")?["id"] as? Int == pair?["id"] as? Int, "same Han cue")
+check(try band("山上的积雪还没有融化")?["id"] as? Int != pair?["id"] as? Int, "changed cue")
+check(try band("角落的标记", x: 5) == nil, "reject corner text")
+check(try band("Tomorrow morning") == nil, "reject English only")
+check(try NakuSubtitleTools.captionBand(Data(), width: 1280, height: 240) == nil, "reject truncated frame")
+print("Bilingual, watermark and caption identity passed")

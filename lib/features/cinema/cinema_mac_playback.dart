@@ -4,6 +4,18 @@ import 'dart:math' as math;
 /// Only the unconsumed part of the media budget is available for disk spill.
 /// Committed rewind slots are reusable. Never spend the quota a second time.
 abstract final class MacPlaybackBudget {
+  static bool previewMayFetch({
+    required bool hidden,
+    required bool paused,
+    required Duration ahead,
+    required bool draining,
+    required bool restricted,
+  }) =>
+      !hidden &&
+      !draining &&
+      !restricted &&
+      (paused || ahead > const Duration(seconds: 14));
+
   static const mib = 1 << 20;
 
   // Preserve more RAM for decoder surfaces and playback windows on large
@@ -149,6 +161,11 @@ class MacVideoLoad {
 class MacRouteExperience {
   static final shared = MacRouteExperience();
   final _entries = <(int, String), ({int ms, DateTime time})>{};
+  // Different routes from one provider can use unrelated CDNs. Store a
+  // process-local opaque label, never a signed episode URL or viewing history.
+  static String routeId(String provider, String route) =>
+      '${provider.length}:$provider:${route.trim().toLowerCase().hashCode}';
+
   void record(
     int? network,
     String source,
@@ -283,5 +300,49 @@ class MacDecoderProfile {
 
   void applied(Map<String, String> output) {
     if (output.isNotEmpty) _mapped = output['target-trc'] == 'srgb';
+  }
+}
+
+/// A path change invalidates transport measurements but is not a playback
+/// failure. Wait for a real gap, without resetting the grace period for every
+/// interface notification in the same network transition.
+class MacNetworkHandoff {
+  Duration? _changed, _blocked;
+  Duration _last = Duration.zero;
+  Duration _cooldown = Duration.zero;
+  bool get pending => _changed != null;
+
+  void changed(Duration now, Duration position) {
+    if (now < _cooldown || pending) return;
+    _changed = now;
+    _last = position;
+  }
+
+  void cancel() {
+    _changed = _blocked = null;
+  }
+
+  bool needsReopen(
+    Duration now,
+    Duration position, {
+    required bool buffering,
+    required bool playIntent,
+  }) {
+    final changed = _changed;
+    if (changed == null) return false;
+    if (!playIntent || now - changed >= const Duration(seconds: 30)) {
+      cancel();
+      return false;
+    }
+    if (!buffering || position != _last) {
+      _blocked = null;
+      _last = position;
+      return false;
+    }
+    _blocked ??= now;
+    if (now - _blocked! < const Duration(seconds: 2)) return false;
+    cancel();
+    _cooldown = now + const Duration(seconds: 30);
+    return true;
   }
 }

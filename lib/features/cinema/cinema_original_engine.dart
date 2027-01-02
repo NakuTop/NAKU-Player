@@ -341,6 +341,8 @@ class OriginalStream {
   double? get supplyRatio => _view?.supplyRatio;
   void armPreview(bool Function()? permission) => _view?.armPreview(permission);
   int get diskAllocation => _view?.diskAllocation ?? 0;
+  void networkChanged() => _view?.networkChanged();
+  void setReadPressure(bool constrained) => _view?.setReadPressure(constrained);
   void setReserve(Future<int> Function() freeBytes, int bytes) =>
       _view?.setReserve(freeBytes, bytes);
   bool get hasPrimedMedia => _view != null || miniMode != null;
@@ -1194,13 +1196,17 @@ class CinemaOriginalEngine {
       final n = min(384 * 1024, stream.file.length);
       if (n < 1) throw const FormatException('原画文件为空');
       final origin = stream.archive;
+      // A user can select a directory entry before discovery has read its
+      // header. Concurrency is safe here, qualification still requires the
+      // actual media track and a contiguous sample below.
+      final macCloud = Platform.isMacOS &&
+          !const bool.fromEnvironment('NAKU_MINI') &&
+          !NakuDevice.isTV && origin is CloudOrigin && origin.file.segmented;
       final fastHeader = stream._allowSlow &&
-          origin is CloudOrigin &&
-          origin.file.segmented &&
-          origin.file.verifiedSize.isNotEmpty &&
-          (Platform.isMacOS && !const bool.fromEnvironment('NAKU_MINI') ||
-              origin.file.slowAt != null ||
-              origin.file.supplemental);
+          origin is CloudOrigin && origin.file.segmented &&
+          (macCloud || origin.file.verifiedSize.isNotEmpty &&
+              (origin.file.slowAt != null || origin.file.supplemental));
+      var renewed = false;
       // Use the same destination-keyed tunnel policy for the header, Cues
       // and media ranges. Do not override a user's proxy with direct retries.
       if (origin is CloudOrigin && origin.file.segmented &&
@@ -1234,13 +1240,21 @@ class CinemaOriginalEngine {
               throw const HttpException('网盘首段读取不完整');
             } on Exception catch (error) {
               if ((error is! IOException && error is! TimeoutException) ||
-                  attempt != 0 ||
+                  attempt >= (macCloud ? 2 : 1) ||
                   offset >= end ||
                   archive.retryAfter > Duration.zero ||
                   cancel.isCancelled ||
                   stream._closed ||
                   remaining - readClock.elapsed < const Duration(seconds: 2)) {
                 rethrow;
+              }
+              if (attempt == 1) {
+                if (remaining - readClock.elapsed < const Duration(seconds: 4)) {
+                  rethrow;
+                }
+                // At most one extra chance per slice, on a refreshed grant.
+                if (!renewed && !archive.renewStalledGrant()) rethrow;
+                renewed = true;
               }
               if (offset == start) {
                 await Future<void>.delayed(const Duration(milliseconds: 250));
@@ -1376,14 +1390,17 @@ class CinemaOriginalEngine {
         layout ??= cinemaMkvLeadingAttachments(prefix, stream.file.length);
         final leading = layout;
         if (leading != null) {
-          media ??=
-              readRange(
-                leading.end,
-                min(stream.file.length, leading.end + (128 << 10)),
-              ).then<Object?>((bytes) {
-                cluster = bytes;
-                return null;
-              }, onError: (Object error) => error);
+          final end = min(stream.file.length, leading.end + (128 << 10));
+          if (macCloud && media == null) {
+            cluster = CloudReadHints.instance.takeCluster(
+              origin.indexIdentity, leading.end, end, DateTime.now(),
+            );
+            if (cluster != null) return;
+          }
+          media ??= readRange(leading.end, end).then<Object?>((bytes) {
+            cluster = bytes;
+            return null;
+          }, onError: (Object error) => error);
           return;
         }
       }
@@ -1698,15 +1715,17 @@ class CinemaOriginalEngine {
             final requiredMbps = durationUs > 0
                 ? stream.file.length * 8 / durationUs
                 : null;
-            // The manual cloud route already has a real track and a speed
-            // sample from discovery. Preserve the full test for auto races.
+            // A manual file with a measured UHD track may enter the same
+            // scheduler even if discovery was incomplete. Auto races still
+            // require their normal full throughput sample.
             final origin = stream.archive;
             final adaptive = Platform.isMacOS && origin is CloudOrigin &&
-                origin.file.segmented && origin.file.verifiedSize.isNotEmpty;
-            final handoff = stream._allowSlow &&
+                origin.file.segmented && (origin.file.verifiedSize.isNotEmpty ||
+                    macCloud && (metadata.width >= 3840 || metadata.height >= 2160));
+            final handoff = stream._allowSlow && (adaptive ||
                 origin is CloudOrigin && origin.file.verifiedSize.isNotEmpty &&
-                origin.file.segmented &&
-                (adaptive || origin.file.slowAt != null || origin.file.supplemental);
+                    origin.file.segmented &&
+                    (origin.file.slowAt != null || origin.file.supplemental));
             const recheck = Duration(milliseconds: 3300);
             stream._startupSample = await view.warmPlayback(
               start: offset,

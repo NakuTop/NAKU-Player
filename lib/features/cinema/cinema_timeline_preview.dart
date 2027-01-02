@@ -137,9 +137,14 @@ class CinemaTimelineFrames {
     }
   }
 
-  void trim() {
+  // Keep completed thumbnails, but do not retain a second decoder while hidden.
+  void suspend() {
     ++_epoch;
     _retire();
+  }
+
+  void trim() {
+    suspend();
     _frames.clear();
     _retryAfter.clear();
   }

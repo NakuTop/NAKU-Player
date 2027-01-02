@@ -1,3 +1,4 @@
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 
 /// Keep transport centred and the two most-used corners stable. Never put a
@@ -22,12 +23,14 @@ class CinemaMacControls extends StatelessWidget {
     required this.onNext,
     required this.onTracks,
     this.tracksLabel = '字幕与音轨',
+    this.playing,
     required this.onDanmaku,
     required this.onQuality,
     required this.resolution,
   });
 
   final Stream<double>? volume;
+  final Stream<bool>? playing;
   final double initialVolume, unmuted;
   final ValueChanged<double>? onVolume;
   final Widget transport, options, speed;
@@ -89,7 +92,10 @@ class CinemaMacControls extends StatelessWidget {
   );
 
   @override
-  Widget build(BuildContext context) => SizedBox(
+  Widget build(BuildContext context) =>
+      _TransportSurface(playing: playing, child: _buttons(context));
+
+  Widget _buttons(BuildContext context) => SizedBox(
     height: 44,
     child: LayoutBuilder(
       builder: (context, box) {
@@ -130,6 +136,12 @@ class CinemaMacControls extends StatelessWidget {
                           onPressed: onQuality,
                           style: TextButton.styleFrom(
                             foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            textStyle: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
                           ),
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
@@ -148,7 +160,16 @@ class CinemaMacControls extends StatelessWidget {
                   skip == 10 ? Icons.replay_10_rounded : Icons.replay_rounded,
                   onBack,
                 ),
-              SizedBox.square(dimension: 44, child: transport),
+              SizedBox.square(
+                dimension: 44,
+                child: DecoratedBox(
+                  decoration: const BoxDecoration(
+                    color: Color(0x20ffffff),
+                    shape: BoxShape.circle,
+                  ),
+                  child: transport,
+                ),
+              ),
               if (skipPair)
                 _action(
                   '快进 $skip 秒',
@@ -204,4 +225,42 @@ Map<String, List<String>> macCinemaBindings(
       if (!existing.containsKey(entry.key) && !reserved.contains(entry.value))
         entry.key: [entry.value],
   };
+}
+
+/// Blur only a stationary frame. An actively playing 4K texture should
+/// never need a second GPU pass across the width of the player.
+class _TransportSurface extends StatelessWidget {
+  const _TransportSurface({required this.playing, required this.child});
+  final Stream<bool>? playing;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(22));
+    final surface = DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xbb292b31), Color(0xd4191a1e)],
+        ),
+        border: Border.all(color: const Color(0x27ffffff)),
+      ),
+      child: child,
+    );
+    return StreamBuilder<bool>(
+      stream: playing,
+      initialData: true,
+      builder: (context, snapshot) => ClipRRect(
+        borderRadius: radius,
+        child: BackdropFilter(
+          enabled:
+              snapshot.data == false && !MediaQuery.highContrastOf(context),
+          filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+          child: surface,
+        ),
+      ),
+    );
+  }
 }

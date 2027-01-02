@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:kazumi/features/cinema/cinema_external_subtitles.dart';
+import 'package:kazumi/features/cinema/cinema_mac_caption_guard.dart';
 import 'package:kazumi/features/cinema/cinema_online_subtitles.dart';
 import 'package:kazumi/features/cinema/cinema_season_subtitle_controller.dart';
 import 'package:kazumi/features/cinema/cinema_store.dart';
@@ -199,6 +200,7 @@ void main() {
     bool playing = false,
     bool automateMissing = false,
     bool originalPlayback = false,
+    Future<CinemaCaptionMark?> Function()? captionReader,
     List<SubtitleTrack> tracks = const [],
     Future<({String name, String text})?> Function()? localChineseSubtitle,
     bool Function()? canResume,
@@ -209,6 +211,7 @@ void main() {
       player: player,
       automateMissing: automateMissing,
       originalPlayback: originalPlayback,
+      captionReader: captionReader,
       localChineseSubtitle: localChineseSubtitle,
       store: store,
       seriesIdentity: series,
@@ -457,6 +460,71 @@ void main() {
             isFalse,
           );
           expect((current.player as _Player).pauses, 0);
+        },
+      );
+    }
+  }, skip: !Platform.isMacOS);
+
+  group('macOS picture captions', () {
+    for (final source in [
+      'companion',
+      'cached',
+      'embedded',
+      'online',
+      'season',
+    ]) {
+      test(
+        'keeps only one layer with $source, manual choices still win',
+        () async {
+          if (source == 'season') await seed();
+          if (source == 'cached') {
+            final first = controller(
+              3,
+              originalPlayback: true,
+              localChineseSubtitle: () async =>
+                  (name: 'AHS.S10E03.Chs.srt', text: _line3),
+            );
+            await first.load();
+            await first.flush();
+            first.close();
+          }
+          var copies = 0;
+          final ctrl = controller(
+            3,
+            originalPlayback: true,
+            playing: true,
+            tracks: source == 'embedded' ? [fullChinese] : [],
+            localChineseSubtitle: source == 'companion'
+                ? () async => (name: 'AHS.S10E03.Chs.srt', text: _line3)
+                : null,
+            client: _Client()..rows = [_row(3)],
+            captionReader: () async => (id: ++copies, y: .41, pair: true),
+          );
+          await ctrl.load();
+          final player = ctrl.player as _Player;
+          final ext = cinemaExternalSubtitleState(player);
+          for (int second in [1, 3]) {
+            final time = Duration(seconds: second);
+            player._state = player.state.copyWith(
+              position: time,
+              track: source == 'embedded'
+                  ? const Track(subtitle: fullChinese)
+                  : null,
+            );
+            ext.updatePosition(const Duration(seconds: 1));
+            ctrl.sampleVideoCaptions(time);
+            await Future<void>.delayed(Duration.zero);
+          }
+          if (source == 'season') {
+            expect(copies, 0);
+            expect(ext.pictureCaptions, isFalse);
+            return;
+          }
+          expect(ext.pictureCaptions, isTrue);
+          expect(ext.text.value, isEmpty);
+          ctrl.beginManualSelection();
+          expect(ext.pictureCaptions, isFalse);
+          if (source != 'embedded') expect(ext.text.value, isNotEmpty);
         },
       );
     }

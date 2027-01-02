@@ -155,17 +155,7 @@ class CinemaExternalSubtitleState {
       final native = player.platform as NativePlayer;
       native.release.add(close);
       if (Platform.isMacOS && native.configuration.libass) {
-        // The app draws timed external cues, including calibrated offsets.
-        // Only native streams (e.g. PGS) need mpv to draw subtitles too.
-        active.addListener(() {
-          if (!_closed) {
-            unawaited(
-              native
-                  .setProperty('sub-visibility', active.value ? 'no' : 'yes')
-                  .catchError((Object _) {}),
-            );
-          }
-        });
+        active.addListener(_syncTrackVisibility);
       }
     }
     if (player.platform is NativePlayer ||
@@ -201,6 +191,37 @@ class CinemaExternalSubtitleState {
         }),
       );
     }
+  }
+
+  final _pictureBand = ValueNotifier<double>(0);
+  void reservePictureBand(double fraction) {
+    if (!_closed) _pictureBand.value = fraction;
+  }
+
+  bool _pictureCaptions = false;
+  bool get pictureCaptions => _pictureCaptions;
+
+  // Visibility belongs to this playback only. Keep the selected file, timing,
+  // and track intact so manual overrides can immediately reveal them.
+  void setPictureCaptions(bool value) {
+    if (_closed || _pictureCaptions == value) return;
+    _pictureCaptions = value;
+    _syncTrackVisibility();
+    _update();
+  }
+
+  void _syncTrackVisibility() {
+    if (_closed || !Platform.isMacOS) return;
+    final native = player.platform;
+    if (native is! NativePlayer || !native.configuration.libass) return;
+    unawaited(
+      native
+          .setProperty(
+            'sub-visibility',
+            active.value || _pictureCaptions ? 'no' : 'yes',
+          )
+          .catchError((Object _) {}),
+    );
   }
 
   final Player player;
@@ -245,6 +266,7 @@ class CinemaExternalSubtitleState {
     String title = '在线字幕',
     String language = 'zh',
   }) {
+    setPictureCaptions(false);
     _normalized = normalized;
     origin = 'manual';
     sourceLabel.value = '手动加载 · 本地文件或链接';
@@ -299,6 +321,10 @@ class CinemaExternalSubtitleState {
 
   void _update() {
     if (_closed || !active.value) return;
+    if (_pictureCaptions) {
+      text.value = '';
+      return;
+    }
     final at = timing.value.subtitleTime(_position).inMilliseconds;
     final lines = <String>{};
     for (final cue in _cues) {
@@ -342,6 +368,7 @@ class CinemaExternalSubtitleState {
       } on FileSystemException {
         /* Never recursively delete a directory with unexpected content. */
       }
+      _pictureBand.dispose();
       active.dispose();
       text.dispose();
       timing.dispose();
@@ -460,8 +487,10 @@ class CinemaExternalSubtitleOverlay extends StatelessWidget {
             controlsClearance: controlsClearance,
           )
         : IgnorePointer(
-            child: Align(
-              alignment: Alignment.bottomCenter,
+            child: ValueListenableBuilder<double>(
+              valueListenable: cinemaExternalSubtitleState(player)._pictureBand,
+              builder: (_, band, child) =>
+                  Align(alignment: Alignment(0, 1 - 2 * band), child: child),
               child: Padding(
                 padding: EdgeInsets.fromLTRB(16, 0, 16, appearance.bottom),
                 child: RepaintBoundary(

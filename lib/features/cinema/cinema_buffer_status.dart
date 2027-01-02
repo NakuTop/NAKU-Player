@@ -14,6 +14,13 @@ class CinemaBufferSnapshot {
   final int bytes;
   final double mediaSeconds, bytesPerSecond;
   final bool idle;
+  // Missing cache metrics (including local files) do not indicate a stall.
+  String playableLabel(double rate) {
+    final seconds = mediaSeconds / (rate.isFinite && rate > 0 ? rate : 1);
+    if (!seconds.isFinite || seconds < 1) return '';
+    return '可播 ${seconds.floor()} 秒';
+  }
+
   String label(int capacity, double rate) {
     final seconds = (mediaSeconds / (rate > 0 ? rate : 1)).round();
     final downloaded =
@@ -52,8 +59,22 @@ class CinemaBufferMonitor extends ValueNotifier<CinemaBufferSnapshot> {
     }
   }
 
+  bool _visible = true;
+  bool get visible => _visible;
+  void setVisible(bool visible) {
+    if (_closed || _visible == visible) return;
+    _visible = visible;
+    if (visible) {
+      _startIfObserved();
+    } else {
+      _timer?.cancel();
+      _timer = null;
+    }
+  }
+
   void _startIfObserved() {
     if (!_ready ||
+        !_visible ||
         !hasListeners ||
         _timer != null ||
         _closed ||
@@ -68,7 +89,8 @@ class CinemaBufferMonitor extends ValueNotifier<CinemaBufferSnapshot> {
   }
 
   Future<void> sample() async {
-    if (_closed || _reading || player.platform is! NativePlayer) return;
+    if (_closed || !_visible || _reading || player.platform is! NativePlayer)
+      return;
     _reading = true;
     try {
       final native = player.platform as NativePlayer;
@@ -145,7 +167,7 @@ class CinemaBufferStatus extends StatelessWidget {
                 message:
                     '${routeLabel?.call().isNotEmpty == true ? '${routeLabel!()} · ' : ''}${snapshot.label(capacity, rate)}',
                 child: Text(
-                  '可播 ${(snapshot.mediaSeconds / (rate > 0 ? rate : 1)).round()} 秒',
+                  snapshot.playableLabel(rate),
                   textAlign: TextAlign.center,
                   key: const ValueKey('cinema-buffer-status'),
                   maxLines: 1,
@@ -166,4 +188,66 @@ class CinemaBufferStatus extends StatelessWidget {
       ),
     ),
   );
+}
+
+/// Short cache refills need no interruption to the picture.
+class CinemaMacBuffering extends StatefulWidget {
+  const CinemaMacBuffering({super.key});
+  @override
+  State<CinemaMacBuffering> createState() => _CinemaMacBufferingState();
+}
+
+class _CinemaMacBufferingState extends State<CinemaMacBuffering> {
+  late final Timer _delay;
+  bool _show = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _delay = Timer(const Duration(milliseconds: 420), () {
+      setState(() => _show = true);
+    });
+  }
+
+  @override
+  void dispose() {
+    _delay.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_show) return const SizedBox.shrink();
+    return const IgnorePointer(
+      child: Center(
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: Color(0xd91b1c20),
+            shape: StadiumBorder(side: BorderSide(color: Color(0x32ffffff))),
+          ),
+          child: Padding(
+            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                SizedBox.square(
+                  key: ValueKey('cinema-buffering-indicator'),
+                  dimension: 14,
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                ),
+                SizedBox(width: 9),
+                Text(
+                  '正在缓冲',
+                  style: TextStyle(fontSize: 13, color: Colors.white),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

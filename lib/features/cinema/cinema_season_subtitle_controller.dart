@@ -11,6 +11,7 @@ import 'cinema_subtitle_sync_preferences.dart';
 import 'cinema_subtitle_timing.dart';
 import 'cinema_media_identity.dart';
 import 'cinema_macos_subtitles.dart';
+import 'cinema_mac_caption_guard.dart';
 import 'cinema_tv_native_player.dart' show CinemaTVNativePlayer;
 import 'cinema_saved_subtitle.dart';
 import 'cinema_season_subtitle_prefetch.dart';
@@ -37,6 +38,7 @@ class CinemaSeasonSubtitleController {
     this.originalNames = const [],
     this.onMovieRuntime,
     this.localChineseSubtitle,
+    this.captionReader,
     this.year = '',
     this.mediaRelease = '',
     this.canResume,
@@ -127,6 +129,69 @@ class CinemaSeasonSubtitleController {
   bool _checkingTracks = false, _checkAgain = false;
   Future<void>? _loading;
 
+  final Future<CinemaCaptionMark?> Function()? captionReader;
+  CinemaMacCaptionGuard? _captionGuard;
+  bool _seasonManual = false;
+  bool _bitmap = false;
+
+  void _restoreCaptionChoice() {
+    _captionGuard?.close();
+    _captionGuard = null;
+    if (originalPlayback && cinemaMacSubtitles) {
+      cinemaExternalSubtitleState(player).setPictureCaptions(false);
+    }
+  }
+
+  /// Called from real position events after the first rendered video frame.
+  /// All automatic subtitle paths converge here, including cached and late
+  /// embedded tracks. Never disable a saved choice or a manual season rule.
+  void sampleVideoCaptions(Duration position) {
+    if (_closed ||
+        _manual ||
+        !originalPlayback ||
+        !_loaded ||
+        !automaticEnabled ||
+        _seasonManual ||
+        !cinemaMacSubtitles) {
+      return;
+    }
+    final session = cinemaExternalSubtitleState(player);
+    if (session.pictureCaptions) return;
+    final revision = _revision;
+    bool current() {
+      if (!_current(revision) ||
+          !automaticEnabled ||
+          _seasonManual ||
+          !player.state.playing ||
+          player.state.buffering ||
+          (player.state.position - position).abs() >
+              const Duration(seconds: 3)) {
+        return false;
+      }
+      return session.active.value
+          ? session.origin == 'automatic'
+          : _embeddedId != null &&
+                _embeddedId == player.state.track.subtitle.id;
+    }
+
+    final guard = _captionGuard ??= CinemaMacCaptionGuard(
+      captionReader ?? () => cinemaMacCaptionMark(player),
+      reserve: session.reservePictureBand,
+    );
+    guard.tick(
+      position,
+      dialogue: session.active.value
+          ? session.text.value.isNotEmpty
+          : _bitmap || player.state.subtitle.any((text) => text.isNotEmpty),
+      current: current,
+      confirmed: () {
+        session.setPictureCaptions(true);
+        autoSync?.cancel();
+        status.value = '已保留画面自带中文字幕';
+      },
+    );
+  }
+
   CinemaSeasonSubtitleProfile? _seasonProfile() {
     if (query.type != 'series') return null;
     final value = preferences.read(seriesIdentity, query.season);
@@ -204,6 +269,7 @@ class CinemaSeasonSubtitleController {
       await player.setSubtitleTrack(SubtitleTrack.no());
       return;
     }
+    _restoreCaptionChoice();
     _manual = false;
     _loaded = false;
     automaticEnabled = true;
@@ -275,6 +341,7 @@ class CinemaSeasonSubtitleController {
   }
 
   void beginManualSelection() {
+    _restoreCaptionChoice();
     autoSync?.cancel();
     _manual = true;
     _watchTracks = null;
@@ -421,6 +488,10 @@ class CinemaSeasonSubtitleController {
     await flushCinemaSubtitleTiming(preferences.store);
     if (!_current(revision)) return;
     final cachedProfile = _seasonProfile();
+    _seasonManual =
+        cachedProfile != null &&
+        cachedProfile.manual &&
+        cachedProfile.appliesTo(query.episode);
     try {
       var saved = await _saved.read();
       if (saved != null &&
@@ -538,15 +609,8 @@ class CinemaSeasonSubtitleController {
       notice('已保存字幕未能恢复，可手动搜索或导入');
     }
     if (!_current(revision)) return;
-    // OCR and the companion-file read are independent and used to cost
-    // up to two consecutive timeouts. Neither may delay the first frame.
-    Future<bool>? burned;
-    if (cinemaMacSubtitles && originalPlayback && cachedProfile == null) {
-      burned = cinemaHasBurnedChinese(
-        player,
-        isCurrent: () => _current(revision) && !_loaded,
-      );
-    }
+    // On Mac originals, sample the decoded frame during actual automatic
+    // dialogue. Searching a companion must not wait for an opening sequence.
     if (cinemaMacSubtitles &&
         originalPlayback &&
         localChineseSubtitle != null &&
@@ -632,13 +696,12 @@ class CinemaSeasonSubtitleController {
         notice(chinese.isNotEmpty ? '已选用片源内置中文字幕' : '片源已有字幕，保留内置轨道');
         return;
       }
-      if (cachedProfile == null) {
+      if (cachedProfile == null && !(cinemaMacSubtitles && originalPlayback)) {
         notice('正在检查画面字幕…');
-        if (await (burned ??
-            cinemaHasBurnedChinese(
-              player,
-              isCurrent: () => _current(revision),
-            ))) {
+        if (await cinemaHasBurnedChinese(
+          player,
+          isCurrent: () => _current(revision),
+        )) {
           if (!_current(revision)) return;
           _loaded = true;
           notice('画面疑似已有中文字幕，已避免叠加；需要时可手动搜索');
@@ -792,6 +855,13 @@ class CinemaSeasonSubtitleController {
         continue;
       }
       if (!_current(revision)) return false;
+      _bitmap = const {
+        'hdmv_pgs_subtitle',
+        'dvd_subtitle',
+        'dvb_subtitle',
+        'xsub',
+        'pgssub',
+      }.contains(track.codec);
       _embeddedId = track.id;
       _loaded = true;
       notice('已选用片源内置中文字幕');
@@ -1182,6 +1252,7 @@ class CinemaSeasonSubtitleController {
   void close() {
     if (_closed) return;
     _closed = true;
+    _captionGuard?.close();
     _watchTracks = null;
     autoSync?.cancel();
     _revision++;

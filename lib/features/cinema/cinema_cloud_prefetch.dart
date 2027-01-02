@@ -142,6 +142,7 @@ class CinemaCloudPrefetch {
     this.verifiedCapacity = 0,
     this.mediaRead = false,
     this.canRepairGap,
+    this.constrained,
     this.gapTimeout = const Duration(milliseconds: 950),
   });
 
@@ -169,6 +170,7 @@ class CinemaCloudPrefetch {
   /// Decoder media only. Header and cue probes must retain their own budget.
   final bool mediaRead;
   final bool Function()? canRepairGap;
+  final bool Function()? constrained;
   final Duration gapTimeout;
   bool _repairing = false;
   // The rate sampling interval resets after 2–3.5 seconds. A four-second
@@ -510,6 +512,12 @@ class CinemaCloudPrefetch {
     return offset < 128 << 10 ? 32 << 10 : _slice;
   }
 
+  // Keep already requested bytes, but stop feeding an enlarged parallel
+  // queue while the Mac is under pressure. This caps repair lanes as well.
+  int get _dispatchLimit => constrained?.call() == true
+      ? min(_coldCap, _limit)
+      : _limit;
+
   void _fill() {
     if (_stopped || _failed) return;
     // Revisit the blocked head before assigning the next freed lane.
@@ -520,10 +528,10 @@ class CinemaCloudPrefetch {
         _queue.first.checked &&
         !_queue.first.done &&
         !_queue.first.repaired &&
-        _running < _limit) {
+        _running < _dispatchLimit) {
       unawaited(_repair(_queue.first));
     }
-    final cap = playing() ? _limit : min(_limit, 6);
+    final cap = playing() ? _dispatchLimit : min(_dispatchLimit, 6);
     final boundary = min(horizon(), _end);
     final until = min(boundary, _delivered + maxAhead);
     // 8 KiB blocks exhaust a count-only queue on a single late reply.
@@ -565,7 +573,7 @@ class CinemaCloudPrefetch {
         _repairing ||
         block.done ||
         block.repaired ||
-        _running >= _limit ||
+        _running >= _dispatchLimit ||
         _queue.isEmpty ||
         !identical(_queue.first, block) ||
         !playing() ||

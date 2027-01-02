@@ -211,6 +211,25 @@ Uint8List _largeTable(int length) {
 }
 
 void main() {
+  test('a prefetched cluster requires matching identity, bytes and age', () {
+    final hints = CloudReadHints();
+    addTearDown(hints.clear);
+    final now = DateTime(2027);
+    final sample = Uint8List.fromList([1,2,3]);
+    hints.primeCluster('id', 90, sample, now);
+    sample[0] = 9;
+    expect(hints.takeCluster('id2', 90, 93, now), isNull);
+    expect(hints.takeCluster('id', 90, 92, now), isNull);
+    expect(hints.takeCluster('id', 90, 93, now), [1,2,3]);
+    expect(hints.takeCluster('id', 90, 93, now), isNull);
+    hints.primeCluster('id', 90, sample, now);
+    expect(hints.takeCluster('id', 90, 93, now.add(const Duration(minutes: 1))), isNull);
+    expect(hints.bytes, 0);
+    hints.primeCluster('id', 90, sample, now);
+    hints.clear();
+    expect(hints.takeCluster('id', 90, 93, now), isNull);
+  });
+
   test(
     'a dry share demotes slow mirrors but never overrides an explicit pick',
     () async {
@@ -517,6 +536,62 @@ void main() {
       expect(cloud.starts.where((a) => a == moov), hasLength(1));
     },
   );
+
+  test(
+    'manual Mac directory hit reads header concurrently and verifies the video track',
+    () async {
+      final cloud = _Cloud(_movie());
+      final concurrent = Completer<void>();
+      var overlap = false;
+      await cloud.serve((r, a, b) async {
+        if (a > 0 && a < 384 << 10 && !concurrent.isCompleted) {
+          concurrent.complete();
+        }
+        if (a == 0) {
+          await concurrent.future.timeout(
+            const Duration(milliseconds: 500),
+            onTimeout: () {},
+          );
+          overlap = concurrent.isCompleted;
+        }
+        cloud.send(r, a, b);
+      });
+      final stream = await cloud.open(segmented: true);
+      expect(overlap, isTrue);
+      expect(stream.startup?.confirmed4K, isTrue);
+      expect(stream.startup?.mediaBytes, greaterThanOrEqualTo(64 << 10));
+      await cloud.verify(stream, 0);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  for (final changed in [false, true]) {
+    test(
+      'manual segmented header renews stalled grant once, ETag changed=$changed',
+      () async {
+        final cloud = _Cloud(_movie());
+        await cloud.serve((r, a, b) async {
+          if (a == 0 || a == 12) return cloud.short(r, a, 12);
+          if (a == 24) {
+            expect(r.headers.value('if-range'), '"movie1"');
+            if (changed) r.response.headers.set('etag', '"movie2"');
+          }
+          cloud.send(r, a, b);
+        });
+        final opening = cloud.open(segmented: true);
+        if (changed) {
+          await expectLater(opening, throwsFormatException);
+        } else {
+          final stream = await opening;
+          expect(stream.startup?.confirmed4K, isTrue);
+          await cloud.verify(stream, 0);
+        }
+        expect(cloud.grants, 2);
+        expect(cloud.starts.where((p) => p < 25), [0, 12, 24]);
+      },
+      skip: !Platform.isMacOS,
+    );
+  }
 
   test('limits consecutive header truncations to one resume', () async {
     final cloud = _Cloud(_movie());

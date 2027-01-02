@@ -10,7 +10,44 @@ class CloudReadHints {
   int _bytes = 0, _generation = 0;
   final _indexes = <(String, int, int), ({DateTime expires, Uint8List data})>{};
   final _folders = <String, ({DateTime expires, String folder, int page})>{};
-  int get bytes => _bytes + (_movie?._data?.length ?? 0);
+  int get bytes => _bytes + (_movie?._data?.length ?? 0) +
+      (_cluster?.bytes.length ?? 0);
+
+  // A single selected MKV can skip its attachments before the Play gesture.
+  // The short-lived media prefix stays separate from reusable movie indexes.
+  ({String id, int start, Uint8List bytes, DateTime expires})? _cluster;
+  Timer? _clusterExpiry;
+  void _dropCluster() {
+    _cluster = null;
+    _clusterExpiry?.cancel();
+    _clusterExpiry = null;
+  }
+
+  void primeCluster(String? identity, int start, Uint8List bytes, DateTime now) {
+    if (identity == null || identity.isEmpty || identity.length > 1024 ||
+        start <= 0 || bytes.isEmpty || bytes.length > 128 << 10) {
+      return;
+    }
+    _dropCluster();
+    const life = Duration(seconds: 60);
+    _cluster = (id: identity, start: start,
+      bytes: Uint8List.fromList(bytes).asUnmodifiableView(), expires: now.add(life));
+    _clusterExpiry = Timer(life, _dropCluster);
+  }
+
+  Uint8List? takeCluster(String? identity, int start, int end, DateTime now) {
+    final c = _cluster;
+    if (c == null) return null;
+    if (!now.isBefore(c.expires)) {
+      _dropCluster();
+      return null;
+    }
+    if (c.id != identity || c.start != start || c.bytes.length != end - start) {
+      return null;
+    }
+    _dropCluster();
+    return c.bytes;
+  }
   // At most one validated trailing movie index. Only a decoder that
   // actually reads it can allocate the buffer. Never retain video ranges.
   static const movieLimit = 32 << 20;
@@ -73,6 +110,7 @@ class CloudReadHints {
 
   void clear() {
     _generation++;
+    _dropCluster();
     _releaseMovie();
     _indexes.clear();
     _folders.clear();

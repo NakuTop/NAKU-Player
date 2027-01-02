@@ -36,6 +36,25 @@ Future<Uint8List?> _frame(CinemaTimelineFrames frames, int second) =>
     frames.frame(_at(second), stillInterested: _yes);
 
 void main() {
+  test(
+    'hiding the window retires the decoder but reuses a cached hover',
+    () async {
+      final decoder = _Decoder();
+      final frames = CinemaTimelineFrames(
+        (at) async => _local(at),
+        createDecoder: (_) => decoder,
+      );
+      addTearDown(frames.close);
+      expect(await _frame(frames, 12), [12]);
+      frames.suspend();
+      expect(decoder.closes, 1);
+      expect(await _frame(frames, 13), [12]);
+      expect(decoder.calls, [_at(12)]);
+      frames.trim();
+      expect(frames.cached(_at(13)), isNull);
+    },
+  );
+
   testWidgets(
     'hover burst shares a decoder, then idle eviction keeps just JPEGs',
     (tester) async {

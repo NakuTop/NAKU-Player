@@ -1,5 +1,6 @@
 import 'dart:isolate';
 import 'cinema_cloud_read_hints.dart';
+import 'cinema_detail_cloud_warmup.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -510,6 +511,9 @@ class CinemaQuarkDrive {
     QuarkFile file, {
     required bool reopening,
   }) async {
+    final detail = Platform.isMacOS &&
+        !const bool.fromEnvironment('NAKU_MINI') && !file.supplemental;
+    ({int offset, Uint8List data})? tail;
     final origin = CloudOrigin(
       CloudMedia(
         Uri.parse('naku-cloud:sample'),
@@ -517,6 +521,7 @@ class CinemaQuarkDrive {
         grant.length,
         (_) async => grant,
         authorizeFirstHop: authorizeDownload,
+        segmented: detail,
       ),
     );
     // Match the first playback lane. A fast initial burst is not a sustained rate.
@@ -533,7 +538,12 @@ class CinemaQuarkDrive {
         }
         bytes.add(chunk);
       }
-      return bytes.takeBytes();
+      final data = bytes.takeBytes();
+      if (detail && data.length == end-start &&
+          data.length <= 96 << 10 && start > CloudHead.limit) {
+        tail = (offset: start, data: data);
+      }
+      return data;
     }
 
     final head = BytesBuilder();
@@ -581,6 +591,9 @@ class CinemaQuarkDrive {
       file.video ??= await index.finish(prefix);
     }
     file.head = CloudHead.capture(grant, tag, prefix);
+    if (detail && !slow && file.head != null && file.verifiedSize.isNotEmpty) {
+      CinemaDetailCloudWarmup.register(file.head!, origin, prefix, mp4: tail);
+    }
     return slow;
   }
 
@@ -738,6 +751,7 @@ class CinemaQuarkDrive {
     required bool connected,
     bool supplemental = false,
     bool reopening = false,
+    bool played = false,
     int limitGB = defaultLimitGB,
     void Function(int bytes)? sizeSkipped,
     required bool Function(String path) matches,
@@ -967,7 +981,17 @@ class CinemaQuarkDrive {
           try {
             final initial = await _grant(client, id, token, row, true);
             if (!live()) return;
-            info.slow = await _probe(client, initial, info, reopening: reopening);
+            try {
+              info.slow = await _probe(client, initial, info, reopening: reopening);
+            } on Exception catch (e) {
+              // Only a previously displayed directory gets a second chance
+              // on a dropped read. Never repeat grants or override a denial.
+              if (!played || !live() || (e is! SocketException &&
+                  e is! TimeoutException && e is! HttpException)) {
+                rethrow;
+              }
+              info.slow = await _probe(client, initial, info, reopening: true);
+            }
             if (!live()) return;
             if (supplemental) {
               if (!info.verifiedSupplement || info.manualOnly) continue;

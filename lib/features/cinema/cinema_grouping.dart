@@ -214,6 +214,9 @@ List<CinemaTitleGroup> groupCinemaTitles(
   String preferredSourceId = 'maccms-feifan',
   List<String> sourcePriority = const [],
   bool discoverySuggestions = false,
+  // A history projection may group catalogue-backed public releases. Search,
+  // storage and playback keep strict per-link identity.
+  Set<String> linkedDirectKeys = const {},
 }) {
   final groups = <_Group>[];
   final byName = <String, List<_Group>>{};
@@ -262,7 +265,9 @@ List<CinemaTitleGroup> groupCinemaTitles(
     final possible = lookup
         .expand((key) => byName[key] ?? const <_Group>[])
         .toSet()
-        .where((group) => group.accepts(candidate))
+        .where(
+          (group) => group.accepts(candidate, linkedDirectKeys: linkedDirectKeys),
+        )
         .toList();
     final exactIdMatches = possible
         .where((group) => group.sharesExternalId(candidate))
@@ -587,8 +592,11 @@ class _Group {
       (imdbId.isNotEmpty && imdbId == candidate.imdbId) ||
       (rottenId.isNotEmpty && rottenId == candidate.rottenId);
 
-  bool accepts(_Candidate candidate) {
-    if (candidate.title.isDirectMedia || variants.first.isDirectMedia) {
+  bool accepts(_Candidate candidate, {Set<String> linkedDirectKeys = const {}}) {
+    if ((candidate.title.isDirectMedia &&
+            !linkedDirectKeys.contains(candidate.title.key)) ||
+        (variants.first.isDirectMedia &&
+            !linkedDirectKeys.contains(variants.first.key))) {
       return candidate.title.key == variants.first.key;
     }
 

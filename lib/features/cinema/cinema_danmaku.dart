@@ -484,8 +484,16 @@ class CinemaDanmakuController extends ChangeNotifier {
     _syncPlaying();
   }
 
+  bool _visible = true;
+  void setSurfaceVisible(bool visible) {
+    if (_visible == visible) return;
+    _visible = visible;
+    prepareForSeek();
+    _syncPlaying();
+  }
+
   void _syncPlaying() {
-    if (enabled && player.state.playing && !player.state.buffering) {
+    if (_visible && enabled && player.state.playing && !player.state.buffering) {
       _canvas?.resume();
       _seekWindowTimer?.cancel();
       _seekWindowTimer = null;
@@ -519,6 +527,7 @@ class CinemaDanmakuController extends ChangeNotifier {
   bool reduceLoad = false;
   int _emittedUnderLoad = 0;
   void _tick(Duration position) {
+    if (!_visible) return;
     final time = position.inMilliseconds / 1000 - offset;
     final emit = enabled && player.state.playing && !player.state.buffering;
     // Observe discontinuities even while the video is paused or buffering.

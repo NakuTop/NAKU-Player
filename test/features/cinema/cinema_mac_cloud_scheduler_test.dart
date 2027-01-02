@@ -19,6 +19,10 @@ class _Ranges {
   late final HttpServer _server;
   late final CinemaOriginalStreamView view;
   int? stall;
+  int grants = 0;
+  int? truncate;
+  bool? fresh;
+  final ports = <int>{};
   final reached = Completer<void>(), release = Completer<void>();
 
   int count(int offset) =>
@@ -32,11 +36,23 @@ class _Ranges {
       final parts = req.headers.value('Range')!.substring(6).split('-');
       final from = int.parse(parts.first), to = int.parse(parts.last) + 1;
       _requests.add((from, to));
+      ports.add(req.connectionInfo!.remotePort);
       final response = req.response
         ..statusCode = 206
+        ..headers.set('ETag', '"sample"')
         ..contentLength = to - from
         ..headers.set('Content-Range', 'bytes $from-${to - 1}/$_length');
       try {
+        if (truncate != null && from == truncate! && grants < 2) {
+          truncate = from + 11;
+          response.contentLength = -1;
+          response.add(Uint8List.sublistView(_data, from % 251, from % 251 + 11));
+          await response.close();
+          return;
+        }
+        if (truncate == from && grants == 2) {
+          fresh = req.headers.value('If-Range') == '"sample"';
+        }
         if (stall != null && from <= stall! && to > stall!) {
           stall = null;
           if (!reached.isCompleted) reached.complete();
@@ -63,7 +79,10 @@ class _Ranges {
           id,
           url,
           _length,
-          (_) async => (url: url, version: 'one', length: _length),
+          (_) async {
+            grants++;
+            return (url: url, version: 'one', length: _length);
+          },
           segmented: true,
           verifiedSize: '3840x2160',
         ),
@@ -198,6 +217,73 @@ void main() {
       await source.read(start, start + 2 * mib);
       expect(source.count(start), 1);
       expect(source.count(gap), 2);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'Mac seeks reuse several skipped windows after an in-cache jump',
+    () async {
+      final source = _Ranges();
+      await source.open();
+      await source.idle();
+      await source.read(19 * mib, 20 * mib);
+      await source.idle();
+      final count = source._requests.length;
+      await source.read(10 * mib, 11 * mib);
+      expect(source._requests.length, count);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'memory pressure contains the next seek then releases the reader',
+    () async {
+      final source = _Ranges();
+      await source.open();
+      await source.idle();
+      source.view.setReadPressure(true);
+      await source.read(48 * mib, 49 * mib);
+      await source.idle();
+      expect(source.count(58 * mib), 0);
+      source.view.setReadPressure(false);
+      await source.read(49 * mib, 50 * mib);
+      await source.idle();
+      expect(source.count(58 * mib), 1);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'network transition preserves cached data and rotates only the socket pool',
+    () async {
+      final source = _Ranges();
+      await source.open();
+      await source.read(0, 2 * mib);
+      await source.idle();
+      final ports = Set.of(source.ports);
+      source.ports.clear();
+      source.view.networkChanged();
+      await source.read(1 * mib, 2 * mib);
+      expect(source.ports, isEmpty);
+      await source.read(47 * mib, 48 * mib);
+      expect(source.ports, isNotEmpty);
+      expect(source.ports.intersection(ports), isEmpty);
+    },
+    skip: !Platform.isMacOS,
+  );
+
+  test(
+    'repeated short bodies on an active Mac reader renew the exact missing suffix',
+    () async {
+      final source = _Ranges();
+      await source.open();
+      await source.idle();
+      source.truncate = 48 * mib;
+      await source.read(48 * mib, 49 * mib);
+      expect(source.grants, 2);
+      expect(source.fresh, isTrue);
+      expect(source.count(48 * mib), 1);
     },
     skip: !Platform.isMacOS,
   );

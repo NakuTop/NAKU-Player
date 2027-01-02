@@ -1,4 +1,7 @@
 import 'cinema_cloud_read_hints.dart';
+import 'cinema_detail_cloud_warmup.dart';
+import 'cinema_cloud_quark.dart';
+import 'package:kazumi/services/platform/macos_playback_power.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -414,6 +417,7 @@ class OriginalLookup extends ChangeNotifier {
       _startCloud(explicit: explicit);
 
   void _startCloud({bool explicit = false, bool keepMatches = false}) {
+    _warmup.cancel();
     _explicitCloud = explicit || _explicitCloud;
     final service = _cloudIndex, scope = _work;
     _cancelCloudProgress();
@@ -453,7 +457,46 @@ class OriginalLookup extends ChangeNotifier {
   }
   bool get _dormant => playbackDone && !hasListeners;
 
+  @override
+  void dispose() {
+    _warmup.cancel();
+    _cancelCloudProgress();
+    super.dispose();
+  }
+
+  final _warmup = CinemaDetailCloudWarmup();
+
+  void warmDetail(OriginalSelection? choice, {required bool resume}) {
+    final edition = choice?.edition;
+    final file = edition?.online?.cloud;
+    if (file == null || file.head == null || !Platform.isMacOS ||
+        const bool.fromEnvironment('NAKU_MINI') || !_currentConfig ||
+        !identical(_cloud[edition!.hash], edition) ||
+        !CinemaQuarkDrive.acceptsMedia(file)) {
+      _warmup.cancel();
+      return;
+    }
+    final generation = _cloudGeneration;
+    final network = CinemaMediaNetwork.instance.revision;
+    final power = MacOSPlaybackPower.instance;
+    _warmup.schedule(file, resume: resume, active: () =>
+        generation == _cloudGeneration && _currentConfig &&
+        network == CinemaMediaNetwork.instance.revision &&
+        hasListeners && !power.lowPowerMode && !power.metered &&
+        !power.thermalPressure && !CinemaCloudIndex.privateSession);
+  }
+
+  void rememberDisplayed(OriginalEdition edition) {
+    final scope = work;
+    if (!_currentConfig || scope == null || !_cloud.containsKey(edition.hash) ||
+        CinemaCloudIndex.privateSession) {
+      return;
+    }
+    _cloudIndex?.rememberDisplayed(scope, edition, _shares);
+  }
+
   void stopUnusedCloudWork() {
+    _warmup.cancel();
     if (hasListeners) return;
     if (_otherOpen) closeOtherQualities(notify: false);
     if (!cloudBusy) return;
@@ -723,6 +766,10 @@ class CinemaOriginalSearch {
   /// Only release our cache references. A visible picker, live player or
   /// in-flight request still owns its lookup, and keeps its read grant.
   void releaseIdleLookups() {
+    for (final entry in _queries.values) {
+      entry._warmup.cancel();
+    }
+    CinemaDetailCloudWarmup.clear();
     CloudReadHints.instance.clear();
     _queries.removeWhere((_, entry) => entry._dormant);
     _indexCache.clear();
