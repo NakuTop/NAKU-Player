@@ -3328,9 +3328,35 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       _discovering ??= _discoverRoutes();
       if (_raceFullHD && automaticSelection && !explicit4K &&
           !onlyOriginal && lookup.tvCloudSelection == null) {
-        // The reserve may be cancelled after Quark wins, with no awaiter.
-        tvReserve = _bestRegularRoute(anchor, generation, offset)
-            .catchError((Object _) => null);
+        // A Mini lookup can outlive a 12s startup measurement. Recheck
+        // at expiry while the original still has priority. Never move the
+        // Mini deadline, start a second concurrent race or reuse stale data.
+        Timer? renewal;
+        var renewals = 0;
+        bool waiting() => !skip.isCompleted && _isCurrent(generation) &&
+            identical(skip, _tvCloudSkip) && identical(lookup, _originalLookup) &&
+            lookup.tvCloudSelection == null;
+        void prepareReserve() {
+          final request = _bestRegularRoute(anchor, generation, offset)
+              .catchError((Object _) => null);
+          tvReserve = request;
+          unawaited(request.then((candidate) {
+            if (!waiting() || candidate == null || renewals >= 2) return;
+            final stamp = _probeResults[candidate.key]?.sampledAt;
+            if (stamp == null) return;
+            final expires = stamp.add(CinemaMediaProbeResult.startupLifetime);
+            final left = expires.difference(monotonic.clock.now());
+            if (left > CinemaMediaProbeResult.startupLifetime) return;
+            renewal = Timer(left + const Duration(milliseconds: 2), () {
+              if (!waiting()) return;
+              renewals++;
+              debugPrint('NAKU-TV startup reserveRenewal=$renewals');
+              prepareReserve();
+            });
+          }));
+        }
+        unawaited(skip.future.then((_) => renewal?.cancel()));
+        prepareReserve();
       }
       // The same transient error may arrive either side of the handoff.
       // Retry only once, never on logout, denial, or an incompatible file.
@@ -3650,7 +3676,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         final result = _probeResults[best?.key];
         final changed = await _refreshOrdinaryNetwork(generation, force: false);
         if (!_isCurrent(generation)) return;
-        if (changed || result != null && !result.freshForStartup(DateTime.now()) ||
+        if (changed || result != null && !result.freshForStartup(monotonic.clock.now()) ||
             best != null && cinemaSavedAddressExpired(best.episode.url, DateTime.now())) {
           best = await _bestRegularRoute(anchor, generation, offset);
           if (!_isCurrent(generation)) return;
@@ -8234,7 +8260,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             return candidate;
           }
         }
-        final now = DateTime.now();
+        final now = tv ? monotonic.clock.now() : DateTime.now();
         // A successful read of the opening segment proves nothing about
         // the segment at a later seek or handoff position.
         for (final candidate in candidates) {
@@ -8291,7 +8317,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           final allowance = provisional == null ? null :
               cinemaTVProvisionalGrace(provisional, playbackRate: _rate);
           if (allowance != null) {
-            if (tvComparisonElapsed) break;
+            // A marginal prefix may end the foreground wait, but should
+            // not cancel better reads while the Mini is still searching.
+            if (tvComparisonElapsed && !_tvWaitingForQuark) break;
             tvComparisonLimit ??= Timer(allowance, () {
               tvComparisonElapsed = true;
               wake();

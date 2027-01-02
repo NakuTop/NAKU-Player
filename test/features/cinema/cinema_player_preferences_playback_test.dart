@@ -3,6 +3,8 @@ import 'package:kazumi/features/cinema/mini/mini_client.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_playback_preferences.dart';
 import 'dart:async';
+
+import 'package:clock/clock.dart' as monotonic;
 import 'cinema_video_metadata_test.dart' show metadataMp4;
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_engine.dart';
@@ -2871,10 +2873,18 @@ void main() {
       final fallback = const {
         'idle-sibling-open', 'denied', 'missing', 'skip', 'bounded-retry',
       }.contains(scenario);
+      final reserve = fullHDProbe();
+      if (scenario == 'bounded-retry' || scenario == 'skip') {
+        reserve.immediate = (_) => CinemaMediaProbeResult(
+          ok: true, elapsedMs: 20, mbps: 20, width: 1920, height: 1080,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+          sampledAt: monotonic.clock.now(),
+        );
+      }
       await mount(tester, {}, autoBest: true, selectedTitle: movie,
         qualityMode: CinemaPlaybackQuality.fullHD, miniClient: mini,
         initialOriginalLookup: lookup, originalSearch: search,
-        originalEngine: _OriginalFixture(), probe: fullHDProbe(),
+        originalEngine: _OriginalFixture(), probe: reserve,
         playerFactory: (config) {
           final backend = _Backend(config, videoWidth: fallback ? 1920 : 3840,
               videoHeight: fallback ? 1080 : 2160);
@@ -2891,6 +2901,11 @@ void main() {
         if (i == 119 && (scenario == 'late' || scenario == 'skip')) {
           mini.index.release.complete();
         }
+        if (scenario == 'bounded-retry' && (i == 100 || i == 140 || i == 245)) {
+          expect(backends, isEmpty); // Refresh never takes priority from Mini.
+          expect(reserve.calls, hasLength(i == 100 ? 1 : i == 140 ? 2 : 3));
+        }
+        if (i == 140 && scenario == 'skip') expect(reserve.calls, hasLength(1));
         if (i == 265 && scenario == 'bounded-retry') mini.index.release.complete();
       }
       final opened = backends.map((b) => b.opened?.uri).toList();
