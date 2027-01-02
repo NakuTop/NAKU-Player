@@ -6,6 +6,21 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <link>https://raw.githubusercontent.com/NakuTop/NAKU-Player/main/mini-appcast.xml</link>
     <language>zh-CN</language>
     <item>
+      <title>NAKU 影音服务器 6.1.5</title>
+      <pubDate>Sat, 02 Jan 2027 15:06:45 GMT</pubDate>
+      <sparkle:version>28</sparkle:version>
+      <sparkle:shortVersionString>6.1.5</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+      <description>扩大原画检索范围，支持蓝光 1080p。优先可播的 4K，按季集复核目录与视频轨。搭配安卓电视 6.1.5 可自动选用蓝光版本。</description>
+      <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.1.5/NAKU-Mini-Server-6.1.5-macOS-arm64.zip" length="84207396" type="application/octet-stream" sparkle:edSignature="AZh4QR/P5DgMS6XDWtdjNH4JeZECdWhe1aTNYpUlwzKf5/rk1JgUkTjW62rY6zG+WoB5rkU8MhQcBL2Vd5rwDQ=="></enclosure>
+      <sparkle:deltas>
+        <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.1.5/NAKU-Mini-28-27.delta" length="1061846" type="application/octet-stream" sparkle:edSignature="ShNtbuSkz9znYfQ2fsTzD4N4f49sVWyHjYg3KmN52i/cItgS3v81/eM47UcxLIE2pin1BFASs8rwgQk1bkqIAg==" sparkle:deltaFrom="27"></enclosure>
+        <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.1.5/NAKU-Mini-28-25.delta" length="1082466" type="application/octet-stream" sparkle:edSignature="PpSYoQsTs/4JcSObjuth0ZgCvCRW2fhHtvf6k5YWTxM6/wA//k3+i4xbBoqVZaR6SDN6zSlJgYrV81S8kPPeCA==" sparkle:deltaFrom="25"></enclosure>
+        <enclosure url="https://github.com/NakuTop/NAKU-Player/releases/download/mini-v6.1.5/NAKU-Mini-28-24.delta" length="1179458" type="application/octet-stream" sparkle:edSignature="qXrUCRXUiZjKFJWgn1P+yvan4cNTDFqrXNCwuvgMU1avUQ81Bh+PYMzIV/xXLwGVAkBR3zYmoZHOPWvu6RjRBQ==" sparkle:deltaFrom="24"></enclosure>
+      </sparkle:deltas>
+    </item>
+    <item>
       <title>NAKU 影音服务器 6.0.0</title>
       <pubDate>Fri, 01 Jan 2027 05:01:58 GMT</pubDate>
       <sparkle:version>25</sparkle:version>
@@ -33,6 +48,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     </item>
   </channel>
 </rss><!-- sparkle-signatures:
-edSignature: pBV1OgjxZUH0BlSxisr4C1gjdzdxucjJmBnVjBJHZV98GaFbpHeqW3GalCTkQoW1HUK9B118L2govwtPj3+2AA==
-length: 3141
+edSignature: POp+cS1rm6n4mYHQj4/MYjOoM2YihfqrsCVG28t2tA2AJiQSXYJla6ldnKUuC3SMIGMYXqVX+rUW3JZWbYFhBg==
+length: 5007
 -->

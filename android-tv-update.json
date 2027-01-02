@@ -1,5 +1,122 @@
 [
   {
+    "tag_name": "android-tv-v6.1.5+277",
+    "name": "NAKU TV 6.1.5 · 原画搜索与蓝光 1080p",
+    "body": "- 扩大原画搜索范围，按多语言片名、年份、整季目录和集号交叉匹配，减少遗漏和串集。\n- 加入蓝光 1080p，优先播放实测可用的 4K。蓝光宽银幕版本显示实际分辨率，手动选择仍然优先。\n- 搭配 NAKU 影音服务器 6.1.5，可从同集云盘文件中自动挑选蓝光版本。优化重新打开和拖动后的画质判断，保留常规线路作为备选。\n",
+    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v6.1.5%2B277",
+    "published_at": "2027-01-02T15:09:08Z",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "NAKU-TV-6.1.5-Android-universal.apk",
+        "state": "uploaded",
+        "size": 226803834,
+        "digest": "sha256:b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90",
+        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-6.1.5-Android-universal.apk",
+        "build": 277,
+        "deltas": [
+          {
+            "name": "NAKU-TV-276-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 30936775,
+            "digest": "sha256:2a81e09510a641fa2c47460fd6fbcbb8251eb32a06ff8380a4be9eeb3a0ff7ca",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-276-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.1.4",
+            "base_build": 276,
+            "base_sha256": "113db1b37ef71a204b8516d0b1bb86e43dc89c157200473a4b664849201937ee",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-275-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 30936789,
+            "digest": "sha256:62c961da74c3b0c5cab0dbbb4370c11e6c1f921741f2f7890bc857e51d8d7cb6",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-275-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.1.3",
+            "base_build": 275,
+            "base_sha256": "160e21cf64d8049c1cef73e45b4ab661eb0799a4a3e8b6541dde3720bc3bda77",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-272-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320523,
+            "digest": "sha256:21114d421ed919076bf7ba12ffbee5a14d42fb12442790f15a277bf83a2afe3d",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-272-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.1.2",
+            "base_build": 272,
+            "base_sha256": "5ab7382a1ca1c4a266eb91282d2b2c1a7db9544b7181b7fcaf1c86cfb5e342aa",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-271-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320542,
+            "digest": "sha256:7aed51122a7f101f35fc15c18a731f1a6f7e80c82d3be0d1dc9df10e252c0f7d",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-271-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.1.1",
+            "base_build": 271,
+            "base_sha256": "9d4791b6a2d3244cf5590ebe577fcf066c736babbff3a37fe0aba11f06fac2a9",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-266-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320530,
+            "digest": "sha256:a754e37759d76305ecdebbb2f382fc8e237da33e5d8ef119b3231d421f964bb2",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-266-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.1.0",
+            "base_build": 266,
+            "base_sha256": "b0c40c7d5085c9850e2605d7a825447a8abc1f36836501d4f26d1f7409eb3ba9",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-264-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320533,
+            "digest": "sha256:91ace23ae5c92e94e62f1874be349ec39a4e109669393ec113a31160368e1480",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-264-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "6.0.0",
+            "base_build": 264,
+            "base_sha256": "cea6f7cc144e5af0470333d15b2ac1030698fe77e0064cf37e208e76d217ce3e",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-261-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320542,
+            "digest": "sha256:b7f2ccea4d3d76a3331ca9da95981eb4b6e47db17569a72b0b75299a15d5e073",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-261-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "5.0.1",
+            "base_build": 261,
+            "base_sha256": "7dbed256e39e8e0a94401d6ce81422f4a1430b16a19ba23f5cd7a9270b62a69c",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          },
+          {
+            "name": "NAKU-TV-259-277.gdiff.gz",
+            "state": "uploaded",
+            "size": 33320544,
+            "digest": "sha256:4a2cdf13841e75cf5855e9dc7077ba0487c7abcf68f88a8cfca9e5f7f1145629",
+            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v6.1.5%2B277/NAKU-TV-259-277.gdiff.gz",
+            "format": "gdiff4-gzip",
+            "base_version": "5.0.0",
+            "base_build": 259,
+            "base_sha256": "0cb14df5f5d0f1ce9f2a512177c8537dd99cf77b9240cecd21381182338fc0c2",
+            "target_sha256": "b99b87e7f705cc020b5af6ce49b3f738cc693d035441970726216626d2d72a90"
+          }
+        ]
+      }
+    ]
+  },
+  {
     "tag_name": "android-tv-v6.1.4+276",
     "name": "NAKU TV 6.1.4 · 1080p 自动选源复核",
     "body": "- 保留原画优先。电视可在查找原画时并行准备同一集的常规线路。\n- 修复详情页过早推荐 650p 的问题。首页预读未覆盖的线路会继续参与比较，临时失败的线路可自动复测。\n- 校验视频实际分辨率，优先选择能稳定播放的 1920×1080。保留手动选源和续播位置。\n",
@@ -585,87 +702,6 @@
             "base_build": 219,
             "base_sha256": "fcafad9e7761ce86dfd20ef49e650531bc5520af654d9fe653f6cdcf0b0e65ae",
             "target_sha256": "0cb14df5f5d0f1ce9f2a512177c8537dd99cf77b9240cecd21381182338fc0c2"
-          }
-        ]
-      }
-    ]
-  },
-  {
-    "tag_name": "android-tv-v4.3.26+258",
-    "name": "NAKU TV 4.3.26 · 安卓电视",
-    "body": "综艺选集按期号、播出日期和上下段合并，同一期的不同写法共用一行，保留各条播放线路。原始标题仍可搜索。\n\n正片、加更、纯享和特辑分开显示。上一期、下一期和切换片源跟随当前分类与段落，避免跳到其他版本。\n\n电视详情页的「开始观看」默认播放正片。看过正片时从同一期同一段继续，上次看的是加更或花絮时从正片开始。正片暂无可播线路时可重试，其他内容仍能从选集手动播放。\n",
-    "html_url": "https://github.com/NakuTop/NAKU-Player/releases/tag/android-tv-v4.3.26%2B258",
-    "published_at": "2026-12-28T16:43:58Z",
-    "draft": false,
-    "prerelease": false,
-    "assets": [
-      {
-        "name": "NAKU-TV-4.3.26-Android-universal.apk",
-        "state": "uploaded",
-        "size": 226316341,
-        "digest": "sha256:0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611",
-        "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-4.3.26-Android-universal.apk",
-        "build": 258,
-        "deltas": [
-          {
-            "name": "NAKU-TV-222-258.gdiff.gz",
-            "state": "uploaded",
-            "size": 86622860,
-            "digest": "sha256:de97228250da4008620d7e848811769a1d319e10a519b35bf3d0f778ff5f4e95",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-222-258.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "4.3.7",
-            "base_build": 222,
-            "base_sha256": "9d69873767ae5ea8c688e4e6999fc7020482a31f8cdbe9ec0eca8fbd776c69ce",
-            "target_sha256": "0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611"
-          },
-          {
-            "name": "NAKU-TV-220-258.gdiff.gz",
-            "state": "uploaded",
-            "size": 86702080,
-            "digest": "sha256:de90fb659da5e37cabe4aa1afd6e9c17304ca453684670ecd2804728107e7bef",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-220-258.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "4.3.5",
-            "base_build": 220,
-            "base_sha256": "b1e3bbde7a1bd6aaec77d6a3ef5ef735883b882dfae023f81be6af8cf7c939e1",
-            "target_sha256": "0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611"
-          },
-          {
-            "name": "NAKU-TV-219-258.gdiff.gz",
-            "state": "uploaded",
-            "size": 86702091,
-            "digest": "sha256:2e3c8dc98a9945d0666a9cbd4501edd00ba9ec08635403946b64b09b54a6dd6c",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-219-258.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "4.3.4",
-            "base_build": 219,
-            "base_sha256": "fcafad9e7761ce86dfd20ef49e650531bc5520af654d9fe653f6cdcf0b0e65ae",
-            "target_sha256": "0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611"
-          },
-          {
-            "name": "NAKU-TV-257-258.gdiff.gz",
-            "state": "uploaded",
-            "size": 30453465,
-            "digest": "sha256:181adb201b58f362e1afeb954a44ffa5bb8b918b0e2663cf241a684ce3272748",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-257-258.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "4.3.25",
-            "base_build": 257,
-            "base_sha256": "78079e4c05292a31dc8b41631725e4d293747f81cdc1ab3ce19229c7265d92a9",
-            "target_sha256": "0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611"
-          },
-          {
-            "name": "NAKU-TV-256-258.gdiff.gz",
-            "state": "uploaded",
-            "size": 32831762,
-            "digest": "sha256:90546e40663bfa94c37ced827b4ac243d5faf85c82c76b97acc6278787fe01e0",
-            "browser_download_url": "https://github.com/NakuTop/NAKU-Player/releases/download/android-tv-v4.3.26%2B258/NAKU-TV-256-258.gdiff.gz",
-            "format": "gdiff4-gzip",
-            "base_version": "4.3.24",
-            "base_build": 256,
-            "base_sha256": "4087b7796a916f258ba4f99c1166091717dce2e755237f01dfea30fa19ad152e",
-            "target_sha256": "0b54413368a04d556bc78462b2b81f31cad2d2e041f1cbf0300108c894bee611"
           }
         ]
       }
