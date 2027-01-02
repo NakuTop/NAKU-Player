@@ -98,6 +98,191 @@ class Probe extends CinemaMediaProbe {
 }
 
 void main() {
+  group('Mac full HD comparison', () {
+    CinemaMediaProbeResult sample(int latency, {int height = 1080}) =>
+        CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: latency,
+          width: height == 720 ? 1280 : 1920,
+          height: height,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+          bitrate: 6000000,
+          mbps: 23,
+        );
+    CinemaTitle regular(CinemaSource source, {int roads = 1}) =>
+        movie(source).copyWith(
+          routes: [
+            for (var i = 0; i < roads; i++)
+              CinemaRoute(
+                name: 'm3u8-$i',
+                episodes: [
+                  CinemaEpisode(
+                    name: '正片',
+                    url: 'https://${source.id}.example/$i.m3u8',
+                  ),
+                ],
+              ),
+          ],
+        );
+    CinemaDetailComparison compare(
+      List<CinemaSource> sources,
+      List<CinemaTitle> variants,
+      Probe probe, {
+      Repository? repository,
+      int Function(CinemaPlaybackCandidate)? positionFor,
+    }) {
+      final comparison = CinemaDetailComparison(
+        title: variants.first,
+        source: sources.first,
+        sources: sources,
+        variants: variants.skip(1),
+        repository: repository ?? Repository(),
+        probe: probe,
+        preferFullHD: true,
+        fastStart: true,
+        positionFor: positionFor,
+      );
+      addTearDown(() => probe.transport.dio.close(force: true));
+      addTearDown(comparison.dispose);
+      return comparison;
+    }
+
+    test('initial and manual starts cover all providers and allow a faster late exact match', () async {
+      final sources = List.generate(12, (i) => first.copyWith(id: 'race-$i'));
+      final probe = Probe();
+      final comparison = compare(sources, sources.map(regular).toList(), probe);
+      for (final refresh in [false, true]) {
+        probe.calls.clear();
+        probe.tokens.clear();
+        for (final source in sources) {
+          probe.byUrl['https://${source.id}.example/0.m3u8'] = Completer();
+        }
+        final done = comparison.start(refresh: refresh);
+        await Future<void>.delayed(Duration.zero);
+        expect(probe.calls.toSet(), probe.byUrl.keys.toSet());
+        probe.byUrl.values.first.complete(sample(300));
+        await Future<void>.delayed(Duration.zero);
+        expect(comparison.measuredRecommendation?.source.id, 'race-0');
+        expect(probe.tokens.skip(1).every((t) => !t.isCancelled), isTrue);
+        for (final gate in probe.byUrl.values.skip(1).take(10)) {
+          gate.complete(sample(10, height: 800));
+        }
+        probe.byUrl.values.last.complete(sample(85));
+        await done;
+        expect(comparison.results, hasLength(12));
+        expect(comparison.measuredRecommendation?.source.id, 'race-11');
+      }
+    });
+
+    test('newly discovered sources still compete after the first pass finished', () async {
+      final probe = Probe()
+        ..respond = (url) => sample(url.contains(second.id) ? 90 : 240);
+      final comparison = compare([first, second], [regular(first)], probe);
+      await comparison.start();
+      expect(comparison.measuredRecommendation?.source.id, first.id);
+      comparison.addVariants([regular(second)]);
+      while (comparison.running) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(comparison.measuredRecommendation?.source.id, second.id);
+      expect(probe.calls, hasLength(2));
+      final targets = CinemaRouteProbeBatch.plan(comparison.candidates);
+      final transfer = comparison.handoff()!;
+      for (final target in targets) {
+        final candidate = target.candidates.single;
+        expect(await transfer.take(target)!, same(comparison.results[candidate.key]));
+        expect(transfer.take(target), isNull);
+      }
+      await transfer.drained;
+      transfer.cancel();
+    });
+
+    test('slow catalogue and blocked primary cannot hold a sibling on the same source', () async {
+      final firstGate = Completer<CinemaMediaProbeResult>();
+      final repository = Repository()..firstPending = Completer();
+      final probe = Probe()
+        ..byUrl['https://${second.id}.example/0.m3u8'] = firstGate
+        ..respond = (_) => sample(250);
+      final comparison = compare(
+        [second, first],
+        [regular(second, roads: 2), movie(first, card: true)],
+        probe,
+        repository: repository,
+      );
+      final ready = Completer<void>();
+      comparison.addListener(() {
+        if (comparison.measuredRecommendation != null && !ready.isCompleted) {
+          ready.complete();
+        }
+      });
+      final done = comparison.start();
+      await ready.future.timeout(const Duration(seconds: 1));
+      expect(probe.calls, hasLength(2));
+      expect(comparison.measuredRecommendation?.routeIndex, 1);
+      expect(repository.firstPending!.isCompleted, isFalse);
+      firstGate.complete(sample(5, height: 720));
+      repository.firstPending!.complete(regular(first));
+      await done;
+      expect(comparison.forVariant(regular(second))?.routeIndex, 1);
+      expect(comparison.measuredForSource(second.id)?.routeIndex, 1);
+      expect(probe.calls, hasLength(3));
+    });
+
+    test('two hung paths do not hide the last HD mirror on one source', () async {
+      final probe = Probe();
+      for (var i = 0; i < 2; i++) {
+        probe.byUrl['https://${first.id}.example/$i.m3u8'] = Completer();
+      }
+      probe.respond = (url) => sample(180, height: url.endsWith('/13.m3u8') ? 1080 : 720);
+      final comparison = compare([first], [regular(first, roads: 14)], probe);
+      final ready = Completer<void>();
+      comparison.addListener(() {
+        if (comparison.measuredRecommendation?.routeIndex == 13 &&
+            !ready.isCompleted) {
+          ready.complete();
+        }
+      });
+      final done = comparison.start();
+      await ready.future.timeout(const Duration(seconds: 2));
+      expect(probe.calls.toSet(), hasLength(14));
+      for (final blocked in probe.byUrl.values) {
+        blocked.complete(sample(1, height: 720));
+      }
+      await done;
+      expect(comparison.measuredRecommendation?.routeIndex, 13);
+    });
+
+    test('an old shared probe cannot become fresh on opening the detail page', () async {
+      final probe = Probe()
+        ..respond = (_) => CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: 55,
+          sampledAt: DateTime.now().subtract(const Duration(seconds: 20)),
+          width: 1920,
+          height: 1080,
+          mbps: 28,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+      final comparison = compare([first], [regular(first)], probe);
+      await comparison.start();
+      expect(comparison.playbackSample(comparison.measuredRecommendation!), isNull);
+      expect(comparison.handoff(), isNull);
+    });
+
+    test('changing resume position cannot inherit a completed HLS sample', () async {
+      var position = 0;
+      final probe = Probe()..respond = (_) => sample(90);
+      final comparison = compare([first], [regular(first)], probe,
+          positionFor: (_) => position);
+      await comparison.start();
+      final choice = comparison.measuredRecommendation!;
+      expect(comparison.playbackSample(choice), isNotNull);
+      position = 120;
+      expect(comparison.playbackSample(choice), isNull);
+      expect(comparison.handoff(), isNull);
+    });
+  }, skip: !Platform.isMacOS);
+
   test(
     'automatic show launch uses a playable opening, even from a reversed feed',
     () async {
@@ -251,7 +436,7 @@ void main() {
     },
   );
   test(
-    'detail probes each provider and stops as soon as a sustained full HD arrives',
+    'detail exposes sustainable full HD immediately and releases all completed reads',
     () async {
       final sources = List.generate(6, (i) => first.copyWith(id: 'race-$i'));
       final probe = Probe();
@@ -306,6 +491,13 @@ void main() {
           qualityEvidence: CinemaQualityEvidence.videoHeader,
         ),
       );
+      if (Platform.isMacOS) {
+        await Future<void>.delayed(Duration.zero);
+        expect(comparison.measuredRecommendation?.source.id, sources.last.id);
+        for (final gate in probe.byUrl.values) {
+          if (!gate.isCompleted) gate.complete(low);
+        }
+      }
       await result;
       expect(comparison.measuredRecommendation?.source.id, sources.last.id);
       expect(probe.tokens.every((token) => token.isCancelled), isTrue);

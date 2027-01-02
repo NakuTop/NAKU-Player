@@ -7130,6 +7130,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
 
   void _retryOriginalOnNetworkChange() {
     if (!mounted || _disposing) return;
+    if (_compactQuality) unawaited(_comparison.start());
     if (_canSupplement && (_publicLookup != null || !_hasMeasuredRegular)) {
       unawaited(_discoverPublic(retry: true));
     }
@@ -7321,7 +7322,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
             recommendation?.title.key == title.key &&
             recommendation?.routeIndex == route &&
             recommendation?.episodeIndex == episode
-        ? _comparison.results[recommendation!.key]
+        ? _comparison.playbackSample(recommendation!)
         : null;
     final matches = original?.matches ?? _originalLookup?.playbackMatches;
     final label = cinemaEpisodeLookupLabel(
@@ -8508,7 +8509,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
   }
 
   String _qualityLabel(int tier, CinemaMediaProbeResult? sample) => switch (tier) {
-    1080 when NakuDevice.isTV && sample != null && !sample.exactFullHD =>
+    1080 when (NakuDevice.isTV || Platform.isMacOS) && sample != null && !sample.exactFullHD =>
       '${sample.width}×${sample.height}',
     0 => '待检测',
     2160 => '4K',

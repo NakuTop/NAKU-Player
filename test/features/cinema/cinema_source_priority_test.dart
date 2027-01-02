@@ -57,6 +57,45 @@ CinemaMediaProbeResult result(double speed, {bool ok = true}) =>
     CinemaMediaProbeResult(ok: ok, elapsedMs: 20, firstByteMs: 10, mbps: speed);
 
 void main() {
+  test('Mac respects playback rate, measured raster and speed in that order', () {
+    final hd = candidate(0), alternate = candidate(2), low = candidate(2, juliang: false);
+    CinemaMediaProbeResult sample(int height, double mbps, int elapsed) =>
+        CinemaMediaProbeResult(
+          ok: true,
+          width: height == 720 ? 1280 : 1920,
+          height: height,
+          bitrate: height == 720 ? 2000000 : 6000000,
+          mbps: mbps,
+          elapsedMs: elapsed,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+    final results = {
+      low.key: sample(720, 50, 20),
+      hd.key: sample(1080, 10, 80),
+      alternate.key: sample(1080, 20, 125),
+    };
+    CinemaPlaybackCandidate? best(double rate) => cinemaMacRegularWinner(
+      [low, hd, alternate],
+      results,
+      playbackRate: rate,
+      supported: (_) => true,
+    );
+    expect(best(1), hd);
+    expect(best(2), alternate);
+    results[alternate.key] = sample(1080, 1, 10);
+    expect(best(2), low);
+    results[alternate.key] = sample(800, 55, 20);
+    expect(best(1), hd);
+  });
+
+  test('Mac startup rejects stale throughput and backward clock changes', () {
+    final now = DateTime.utc(2027, 1, 1);
+    final sample = CinemaMediaProbeResult(ok: true, elapsedMs: 50, sampledAt: now);
+    expect(sample.freshForMacStartup(now.add(const Duration(seconds: 11))), isTrue);
+    expect(sample.freshForMacStartup(now.add(const Duration(seconds: 12))), isFalse);
+    expect(sample.freshForMacStartup(now.subtract(const Duration(seconds: 1))), isFalse);
+  });
+
   test('standby diversity uses measured media hosts and preserves mirrors', () {
     final active = candidate(0),
         alias = candidate(2),

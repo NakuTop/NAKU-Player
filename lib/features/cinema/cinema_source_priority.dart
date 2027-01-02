@@ -105,6 +105,74 @@ CinemaPlaybackCandidate? cinemaFastestFullHD(
   return best;
 }
 
+/// The detail card, foreground race and in-player comparison use one
+/// ordering. An exact raster with insufficient bandwidth cannot beat a
+/// lower resolution that can actually sustain the selected playback rate.
+CinemaPlaybackCandidate? cinemaMacRegularWinner(
+  Iterable<CinemaPlaybackCandidate> candidates,
+  Map<String, CinemaMediaProbeResult> results, {
+  required bool Function(CinemaMediaProbeResult) supported,
+  double playbackRate = 1,
+  bool fullHDOnly = false,
+}) {
+  final options = candidates.where((c) {
+    final r = results[c.key];
+    return r != null &&
+        r.ok &&
+        r.confirmedQualityTier < 2160 &&
+        cinemaCandidateQuality(c) >= 0 &&
+        supported(r);
+  }).toList();
+  bool stable(CinemaMediaProbeResult r) =>
+      cinemaSustainableStartup(r, playbackRate: playbackRate);
+  final exact = cinemaFastestFullHD(
+    options,
+    results,
+    supported: stable,
+    playbackRate: playbackRate,
+  );
+  if (exact != null) return exact;
+  final measured = options.where(
+    (c) => results[c.key]!.confirmedQualityTier > 0,
+  );
+  if (!fullHDOnly) {
+    final fallback = cinemaBestRegularCandidate(
+      measured,
+      results: results,
+      supported: stable,
+    );
+    if (fallback != null) return fallback;
+  }
+  final provisional = cinemaFastestFullHD(
+    options,
+    results,
+    supported: (_) => true,
+    playbackRate: playbackRate,
+  );
+  if (fullHDOnly || provisional != null) return provisional;
+  return cinemaBestRegularCandidate(measured, results: results) ??
+      cinemaBestRegularCandidate(
+        options,
+        results: results,
+        supported: stable,
+      ) ??
+      cinemaBestRegularCandidate(options, results: results);
+}
+
+/// Only wait for a close challenger when there is pending work. A slow
+/// discovery tail must not consume the entire connection deadline.
+Duration cinemaMacComparisonGrace(
+  CinemaMediaProbeResult leader, {
+  double playbackRate = 1,
+}) {
+  final window = cinemaFullHDComparisonWindow(
+    leader,
+    playbackRate: playbackRate,
+  );
+  if (window == Duration.zero) return const Duration(milliseconds: 85);
+  return Duration(milliseconds: (leader.routeMs ~/ 2).clamp(135, 260));
+}
+
 /// Select a regular stream by the measured video first. A master-playlist label
 /// or a fast first byte cannot promote a lower resolution to full HD.
 CinemaPlaybackCandidate? cinemaBestRegularCandidate(

@@ -220,6 +220,7 @@ class _OriginalEngine extends CinemaOriginalEngine {
 }
 
 class _DetailProbe extends CinemaMediaProbe {
+  int height = 1080;
   final bool fasterSecond, fasterFirst, verified, failed;
   final measuredUrls = <String>[];
   Completer<void>? gate;
@@ -253,7 +254,7 @@ class _DetailProbe extends CinemaMediaProbe {
           ? 56
           : 28,
       width: 1920,
-      height: 1080,
+      height: height,
       qualityEvidence: verified
           ? CinemaQualityEvidence.videoHeader
           : CinemaQualityEvidence.manifest,
@@ -1389,6 +1390,27 @@ void main() {
       expect(loading(tester), isFalse);
       expect(tester.takeException(), isNull);
     },
+  );
+
+  testWidgets(
+    'Mac detail reports cropped video dimensions without promising full 1080p',
+    (tester) async {
+      final probe = _DetailProbe()..height = 800;
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await mount(tester, detailProbe: probe);
+      ratings.complete('ready-a');
+      posters['ready-a']!.complete(frame);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: regularChip, matching: find.text('1920×800')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: regularChip, matching: find.text('1080p')),
+        findsNothing,
+      );
+    },
+    skip: !Platform.isMacOS,
   );
 
   for (final verified in [true, false]) {

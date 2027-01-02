@@ -58,7 +58,10 @@ class CinemaDetailComparison extends ChangeNotifier {
        _probe =
            probe ??
            CinemaMediaProbe.detail(
-             tvStartup: preferFullHD && fastStart && (Platform.isMacOS || Platform.isAndroid),
+             tvStartup:
+                 preferFullHD &&
+                 fastStart &&
+                 (Platform.isMacOS || Platform.isAndroid),
              preferFullHD: preferFullHD,
              routingPolicy:
                  !NakuDevice.isTV &&
@@ -82,8 +85,14 @@ class CinemaDetailComparison extends ChangeNotifier {
   // separate requests. Give the sample time to confirm the advertised size.
   static const _quickTimeout = Duration(milliseconds: 3200);
   final _quickResults = <String, CinemaMediaProbeResult>{};
+  bool get _macRace =>
+      Platform.isMacOS && !NakuDevice.isTV && fastStart && preferFullHD;
+  static const _handoffAge = CinemaMediaProbeResult.macStartupLifetime;
+  final _samples = <String, ({DateTime at, int position, Set<String> keys})>{};
+  final _activePositions = <CinemaRouteProbeTarget, int>{};
   final int Function(CinemaPlaybackCandidate)? positionFor;
-  int get _probePosition => _anchor == null ? 0 : positionFor?.call(_anchor!) ?? 0;
+  int get _probePosition =>
+      _anchor == null ? 0 : positionFor?.call(_anchor!) ?? 0;
   final CinemaTitle _initialTitle;
   final int initialRoute, initialEpisode;
   final results = <String, CinemaMediaProbeResult>{};
@@ -158,6 +167,7 @@ class CinemaDetailComparison extends ChangeNotifier {
     if (NakuDevice.isTV && preferFullHD) {
       return cinemaTVBestRegularCandidate(options, results);
     }
+    if (_macRace) return _macMeasured(options);
     if (fastStart || cinemaVarietyCategory(_initialTitle.category)) {
       final winner = cinemaFastestFullHD(
         options,
@@ -193,10 +203,24 @@ class CinemaDetailComparison extends ChangeNotifier {
     );
   }
 
+  // A source picker must describe the same edition as the play action. A
+  // quicker 720p rendition is not a better version of a stable Full HD movie.
+  CinemaPlaybackCandidate? _macMeasured(
+    Iterable<CinemaPlaybackCandidate> options,
+  ) => cinemaMacRegularWinner(
+    options.where((c) => !isUltraHD(c)),
+    results,
+    supported: _supported,
+  );
+
   CinemaPlaybackCandidate? measuredForSource(String id) {
     final options = candidates.where((candidate) => candidate.source.id == id);
     if (NakuDevice.isTV && preferFullHD) {
       return cinemaTVBestRegularCandidate(options, results);
+    }
+    if (_macRace) {
+      final mac = _macMeasured(options);
+      if (mac != null) return mac;
     }
     return cinemaBestConfirmedCandidate(
       options,
@@ -213,6 +237,10 @@ class CinemaDetailComparison extends ChangeNotifier {
     if (NakuDevice.isTV && preferFullHD) {
       final best = cinemaTVBestRegularCandidate(options, results);
       if (best != null) return best;
+    }
+    if (_macRace) {
+      final mac = _macMeasured(options);
+      if (mac != null) return mac;
     }
     return cinemaBestConfirmedCandidate(
           options,
@@ -341,6 +369,7 @@ class CinemaDetailComparison extends ChangeNotifier {
       results.clear();
       _checked.clear();
       _quickResults.clear();
+      _samples.clear();
       _fastWinner = null;
     }
     if (running) {
@@ -356,10 +385,13 @@ class CinemaDetailComparison extends ChangeNotifier {
         ? 3
         : Platform.isAndroid
         ? 4
+        : _macRace
+        ? 16
         : 6;
-    Timer? reserveExpiry;
+    Timer? reserveExpiry, siblingHedge;
+    var allowSiblings = false;
     unawaited(token.whenCancel.then((_) => media.cancel()));
-    final race = fastStart && preferFullHD && !refresh;
+    final race = fastStart && preferFullHD && (!refresh || _macRace);
     bool current() => !_disposed && !_paused && !token.isCancelled;
     final tasks = <Future<void>>{};
     final requested = <String>{};
@@ -372,7 +404,8 @@ class CinemaDetailComparison extends ChangeNotifier {
         ? _quickResults
         : <String, CinemaMediaProbeResult>{};
     var loading = 0, measuring = 0;
-    final measuringSources = <String>{}, readingSources = <String>{};
+    final measuringSources = <String, int>{};
+    final readingSources = <String>{};
     void wake() {
       if (_wake?.isCompleted == false) _wake!.complete();
     }
@@ -393,7 +426,8 @@ class CinemaDetailComparison extends ChangeNotifier {
       for (final candidate in candidates) {
         // "4K" in a catalogue is often the name of a multivariant HLS
         // master. The full-HD probe reads only its ordinary renditions.
-        final inspectMaster = fastStart &&
+        final inspectMaster =
+            fastStart &&
             CinemaRouteProbeBatch.isHls(candidate) &&
             !results.containsKey(candidate.key);
         if (preferFullHD &&
@@ -411,7 +445,12 @@ class CinemaDetailComparison extends ChangeNotifier {
         );
       }
       for (var round = 0; groups.values.any((g) => g.length > round); round++) {
-        if (preferFullHD && round > 0 && catalogue.unread.isNotEmpty) break;
+        if (preferFullHD &&
+            !_macRace &&
+            round > 0 &&
+            catalogue.unread.isNotEmpty) {
+          break;
+        }
         final row = groups.values
             .where((g) => round < g.length)
             .map((g) => g[round]);
@@ -421,7 +460,9 @@ class CinemaDetailComparison extends ChangeNotifier {
               : MacRouteExperience.shared.schedule(
                   row,
                   profile,
-                  (c) => c.source.id,
+                  (c) => _macRace
+                      ? MacRouteExperience.routeId(c.source.id, c.route.name)
+                      : c.source.id,
                 );
           final roundCandidates = scheduled.indexed.toList()
             ..sort((a, b) {
@@ -487,14 +528,29 @@ class CinemaDetailComparison extends ChangeNotifier {
           final target = existing ?? next;
           if (existing == null && !completed.containsKey(next.identity)) {
             final sourceIds = next.candidates.map((c) => c.source.id).toSet();
-            if (race
-                ? sourceIds.any(measuringSources.contains) ||
-                      measuring + queued.length >= raceSlots
-                : preferFullHD &&
-                      measuring + queued.length >= _quickParallelism) {
+            if (race) {
+              // Manifests fan out independently. The media budget separately
+              // bounds large video reads so a slow route cannot lock the list.
+              if (measuring + queued.length >= raceSlots) continue;
+              // Give each provider a head start. After that, use all free
+              // manifest slots: a provider may expose many independent CDNs.
+              if (!allowSiblings &&
+                  sourceIds.any((id) => (measuringSources[id] ?? 0) > 0)) {
+                if (_macRace) {
+                  siblingHedge ??= Timer(const Duration(milliseconds: 160), () {
+                    allowSiblings = true;
+                    wake();
+                  });
+                }
+                continue;
+              }
+            } else if (preferFullHD &&
+                measuring + queued.length >= _quickParallelism) {
               continue;
             }
-            measuringSources.addAll(sourceIds);
+            for (final id in sourceIds) {
+              measuringSources[id] = (measuringSources[id] ?? 0) + 1;
+            }
             targets[next.identity] = next;
             queued.add(next);
           } else if (existing != null) {
@@ -510,6 +566,7 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           }
         }
+        final position = queued.isEmpty ? 0 : _probePosition;
         while (measuring < (race ? raceSlots : 3) &&
             queued.isNotEmpty &&
             current() &&
@@ -518,6 +575,7 @@ class CinemaDetailComparison extends ChangeNotifier {
           final sourceIds = target.candidates.map((c) => c.source.id).toSet();
           final attempt = CancelToken();
           _activeReads[target] = attempt;
+          if (_macRace) _activePositions[target] = position;
           unawaited(
             media.whenCancel.then((_) {
               if (_transfer?.owns(target) != true) attempt.cancel();
@@ -530,7 +588,7 @@ class CinemaDetailComparison extends ChangeNotifier {
               await CinemaRouteProbeBatch(_probe).run(
                 [target],
                 cancel: attempt,
-                positionSeconds: _probePosition,
+                positionSeconds: position,
                 budget: preferFullHD
                     ? _quickTimeout
                     : const Duration(seconds: 10),
@@ -543,6 +601,15 @@ class CinemaDetailComparison extends ChangeNotifier {
                     return;
                   }
                   completed[target.identity] = result;
+                  if (_macRace &&
+                      result.ok &&
+                      result.confirmedQualityTier > 0) {
+                    _samples[target.identity] = (
+                      at: result.sampledAt ?? DateTime.now(),
+                      position: position,
+                      keys: target.candidates.map((c) => c.key).toSet(),
+                    );
+                  }
                   final sources = {
                     for (final c in target.candidates) c.source.id: c.source,
                   };
@@ -553,7 +620,10 @@ class CinemaDetailComparison extends ChangeNotifier {
                     results[c.key] = result;
                     pending.remove(c.key);
                   }
+                  // On Mac the first good stream is immediately actionable,
+                  // but keep other samples eligible until the user navigates.
                   if (race &&
+                      !_macRace &&
                       _fastWinner == null &&
                       result.matchesFullHD &&
                       candidates.any(
@@ -589,7 +659,10 @@ class CinemaDetailComparison extends ChangeNotifier {
                       );
                     }
                   }
-                  notifyListeners();
+                  // The scheduler publishes the new recommendation with the
+                  // next batch below. Avoid rebuilding the detail page twice
+                  // for each response when many Mac providers finish together.
+                  if (!_macRace) notifyListeners();
                 },
               );
               if (current() &&
@@ -612,9 +685,17 @@ class CinemaDetailComparison extends ChangeNotifier {
             } finally {
               _transfer?.complete(target, null);
               _activeReads.remove(target);
+              _activePositions.remove(target);
               inFlight.remove(target);
               measuring--;
-              measuringSources.removeAll(sourceIds);
+              for (final id in sourceIds) {
+                final left = measuringSources[id]! - 1;
+                if (left == 0) {
+                  measuringSources.remove(id);
+                } else {
+                  measuringSources[id] = left;
+                }
+              }
             }
           });
         }
@@ -623,6 +704,7 @@ class CinemaDetailComparison extends ChangeNotifier {
         await Future.any([_wake!.future, token.whenCancel.then((_) {})]);
       }
     } finally {
+      siblingHedge?.cancel();
       reserveExpiry?.cancel();
       token.cancel();
       running = false;
@@ -728,12 +810,72 @@ class CinemaDetailComparison extends ChangeNotifier {
     _token?.cancel('离开详情对比');
   }
 
+  CinemaMediaProbeResult? _freshSample(
+    CinemaRouteProbeTarget target,
+    int position,
+  ) {
+    final key = target.identity;
+    final stamp = _samples[key];
+    if (stamp == null ||
+        target.hls && stamp.position != position ||
+        !target.candidates.any((c) => stamp.keys.contains(c.key))) {
+      return null;
+    }
+    final now = DateTime.now();
+    if (now.isBefore(stamp.at) ||
+        now.difference(stamp.at) >= _handoffAge ||
+        cinemaSavedAddressExpired(target.url, now)) {
+      return null;
+    }
+    final result = _quickResults[key];
+    if (result == null ||
+        result.networkRevision != null &&
+            result.networkRevision != CinemaMediaNetwork.instance.revision) {
+      return null;
+    }
+    return result;
+  }
+
+  CinemaMediaProbeResult? playbackSample(CinemaPlaybackCandidate candidate) {
+    if (!_macRace) return results[candidate.key];
+    final target = CinemaRouteProbeBatch.plan([candidate]).firstOrNull;
+    return target == null ? null : _freshSample(target, _probePosition);
+  }
+
   CinemaProbeHandoff? handoff() {
-    if (_disposed || _paused || _activeReads.isEmpty) {
+    if (_disposed || _paused) return null;
+    final position = _probePosition;
+    final completed = <CinemaRouteProbeTarget, CinemaMediaProbeResult>{};
+    var active = _activeReads;
+    if (_macRace) {
+      final current = candidates;
+      final targets = CinemaRouteProbeBatch.plan(
+        current,
+        limit: current.length,
+      );
+      for (final target in targets) {
+        final sample = _freshSample(target, position);
+        if (sample != null) completed[target] = sample;
+      }
+      final finished = completed.keys.map((t) => t.identity).toSet();
+      final currentKeys = current.map((c) => c.key).toSet();
+      active = {
+        for (final entry in _activeReads.entries)
+          if (!finished.contains(entry.key.identity) &&
+              (!entry.key.hls || _activePositions[entry.key] == position) &&
+              entry.key.candidates.any((c) => currentKeys.contains(c.key)))
+            entry.key: entry.value,
+      };
+    }
+    if (active.isEmpty && completed.isEmpty) {
       pause();
       return null;
     }
-    final transfer = _transfer = CinemaProbeHandoff(_activeReads, positionSeconds: _probePosition);
+    final transfer = _transfer = CinemaProbeHandoff(
+      active,
+      positionSeconds: position,
+      completed: completed,
+    );
     pause();
     return transfer;
   }

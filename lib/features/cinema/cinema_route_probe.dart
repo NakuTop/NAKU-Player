@@ -140,15 +140,26 @@ class CinemaRouteProbeTarget {
 /// request (URL, headers, HLS) before it can adopt a running detail read.
 class CinemaProbeHandoff {
   final int positionSeconds;
-  CinemaProbeHandoff(Map<CinemaRouteProbeTarget, CancelToken> active, {this.positionSeconds = 0})
-    : _jobs = {
-        for (final entry in active.entries)
-          if (!entry.value.isCancelled)
-            entry.key: (
-              token: entry.value,
-              result: Completer<CinemaMediaProbeResult?>(),
-            ),
-      };
+  CinemaProbeHandoff(
+    Map<CinemaRouteProbeTarget, CancelToken> active, {
+    this.positionSeconds = 0,
+    Map<CinemaRouteProbeTarget, CinemaMediaProbeResult> completed = const {},
+  }) : _jobs = {
+    for (final entry in active.entries)
+      if (!entry.value.isCancelled)
+        entry.key: (
+          token: entry.value,
+          result: Completer<CinemaMediaProbeResult?>(),
+        ),
+    // Keep finished samples on the same short-lived, single-navigation
+    // handoff. take() checks request identity AND episode, not just a URL.
+    for (final entry in completed.entries)
+      if (entry.value.ok && !active.containsKey(entry.key))
+        entry.key: (
+          token: CancelToken(),
+          result: Completer<CinemaMediaProbeResult?>()..complete(entry.value),
+        ),
+  };
 
   final Map<
     CinemaRouteProbeTarget,
@@ -344,7 +355,7 @@ class CinemaRouteProbeBatch {
 
     try {
       await Future.wait([
-        for (var i = 0; i < targets.length && i < concurrency.clamp(1, 4); i++)
+        for (var i = 0; i < targets.length && i < concurrency.clamp(1, 16); i++)
           worker(),
       ]);
       // Completion order is affected by latency; ties use the original plan.

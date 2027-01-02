@@ -1711,6 +1711,143 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  const macHD = CinemaMediaProbeResult(
+    ok: true, elapsedMs: 140, mbps: 18, bitrate: 5000000,
+    sampleBytes: 262144, width: 1920, height: 1080,
+    qualityEvidence: CinemaQualityEvidence.videoHeader,
+  );
+  const macLow = CinemaMediaProbeResult(
+    ok: true, elapsedMs: 20, mbps: 80, bitrate: 3000000,
+    sampleBytes: 262144, width: 1280, height: 720,
+    qualityEvidence: CinemaQualityEvidence.videoHeader,
+  );
+
+  testWidgets('Mac HD race gives line 14 a chance behind two hung routes', (tester) async {
+    await enableMacSources(tester);
+    final title = juliangTitle.copyWith(routes: [
+      for (var i = 1; i <= 14; i++)
+        CinemaRoute(name: 'route $i', episodes: [
+          CinemaEpisode(name: '第1集', url: 'https://cdn$i.invalid/e1.mp4'),
+          CinemaEpisode(name: '第2集', url: 'https://cdn$i.invalid/e2.mp4'),
+        ]),
+    ]);
+    final probe = _Probe();
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(tester, {}, selectedSource: juliangSource, selectedTitle: title,
+        autoBest: true, probe: probe, qualityMode: CinemaPlaybackQuality.fullHD);
+    await tester.pump(const Duration(milliseconds: 140));
+    const winner = 'https://cdn14.invalid/e1.mp4';
+    for (final e in probe.requests.entries) {
+      if (e.key != winner && !e.key.contains('cdn1.') && !e.key.contains('cdn2.')) {
+        e.value.complete(macLow);
+      }
+    }
+    probe.requests[winner]?.complete(macHD);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(probe.calls, hasLength(14));
+    expect(probe.calls.every((url) => url.endsWith('e1.mp4')), isTrue);
+    expect(backends.single.opened!.uri, winner);
+    expect(probe.tokens.every((token) => token.isCancelled), isTrue);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('Mac HD race compares a close challenger after a strong sample', (tester) async {
+    await enableMacSources(tester);
+    final probe = _Probe();
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(tester, {}, selectedSource: juliangSource, selectedTitle: juliangTitle,
+        autoBest: true, probe: probe, qualityMode: CinemaPlaybackQuality.fullHD);
+    await waitForProbe(tester, probe);
+    probe.requests.values.first.complete(macHD);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 40));
+    probe.requests.values.last.complete(const CinemaMediaProbeResult(
+      ok: true, elapsedMs: 180, mediaQueueMs: 100, mbps: 26,
+      sampleBytes: 262144, width: 1920, height: 1080,
+      qualityEvidence: CinemaQualityEvidence.videoHeader,
+    ));
+    await tester.pumpAndSettle();
+    expect(backends.single.opened!.uri, probe.requests.keys.last);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('Mac HD race resumes the same episode on a better route and preserves the clock', (tester) async {
+    await enableMacSources(tester);
+    final history = CinemaHistory(title: juliangTitle, routeIndex: 0,
+        episodeIndex: 1, positionSeconds: 83, durationSeconds: 900, updatedAt: DateTime.now());
+    final probe = _Probe()..immediate = (url) => url.endsWith('/2.mp4') ? macHD : macLow;
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(tester, {}, selectedSource: juliangSource, selectedTitle: juliangTitle,
+        variants: [fallbackTitle()], autoBest: true, probe: probe,
+        resumeHistory: history, initialPosition: 83, initialEpisode: 1,
+        qualityMode: CinemaPlaybackQuality.fullHD);
+    await tester.pumpAndSettle();
+    expect(backends.single.opened!.uri, endsWith('/2.mp4'));
+    expect(backends.single.opened!.start, const Duration(seconds: 83));
+    expect(probe.calls, isNot(contains('https://fixture.invalid/1.mp4')));
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('Mac HD race choosing a numbered episode leaves automatic selection on', (tester) async {
+    await enableMacSources(tester);
+    final probe = _Probe()..immediate = (url) =>
+        url.endsWith('/2.mp4') || url.endsWith('/juliang.mp4') ? macHD : macLow;
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(tester, {}, selectedSource: juliangSource, selectedTitle: juliangTitle,
+        variants: [fallbackTitle()], autoBest: true, probe: probe,
+        renderToolbar: true, qualityMode: CinemaPlaybackQuality.fullHD);
+    await tester.pumpAndSettle();
+    expect(backends.single.opened!.uri, endsWith('/juliang.mp4'));
+    await tester.tap(find.byTooltip('选集').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, '第2集'));
+    await tester.pumpAndSettle();
+    expect(backends.last.opened!.uri, endsWith('/2.mp4'));
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  testWidgets('Mac HD race starts a measured fallback then upgrades a late full raster once', (tester) async {
+    await enableMacSources(tester);
+    final probe = _Probe();
+    addTearDown(() => probe.transport.dio.close(force: true));
+    var now = Duration.zero;
+    await mount(tester, {'privateMode':false, 'autoPlay':true}, selectedSource: juliangSource,
+        selectedTitle: juliangTitle, autoBest: true, probe: probe,
+        backgroundClock: () => now,
+        qualityMode: CinemaPlaybackQuality.fullHD,
+        playerFactory: (config) {
+          final backend = _Backend(config);
+          backends.add(backend);
+          return _Player(backend);
+        });
+    await waitForProbe(tester, probe);
+    probe.requests.values.first.complete(macLow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1700));
+    await tester.pumpAndSettle();
+    final current = backends.single;
+    expect(current.opened!.uri, probe.requests.keys.first);
+    probe.requests.values.last.complete(macHD);
+    for (var i = 0; i < 28; i++) {
+      final active = backends.last;
+      now += const Duration(seconds: 1);
+      active.reportBuffer(active.state.position + const Duration(seconds: 40));
+      await active.seek(active.state.position + const Duration(seconds: 1));
+      await tester.pump(const Duration(seconds: 1));
+    }
+    await tester.pumpAndSettle();
+    expect(backends, hasLength(2));
+    expect(backends.last.opened!.uri, probe.requests.keys.last);
+    expect(backends.last.opened!.start, current.state.position);
+    await unmount(tester);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('a stalled variety clip switches to the same segment before retrying the stalled route', (tester) async {
     await enableMacSources(tester);
     final show=CinemaTitle(id:'s4',sourceId:_source.id,title:'旅行节目第四季',category:'大陆综艺',routes:const [
