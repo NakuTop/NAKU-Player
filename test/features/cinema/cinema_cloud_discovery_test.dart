@@ -681,11 +681,23 @@ echo '{"merged_by_type":{"quark":[{"note":"next"}]}}'
       const path =
           '/大话西游之大圣娶亲.A.Chinese.Odyssey.Part.II.Cinderella.1995.2160p.UHD.Blu-Ray.60fps.mkv';
       expect(CinemaCloudIndex.matches(film, path), isTrue);
+      final disc = path.replaceFirst('2160p', '1080p');
+      expect(CinemaCloudIndex.matches(film, disc), isTrue);
+      expect(originalLowerResolution(disc), isTrue);
+      // A release name may nominate the encode but cannot prove its track.
+      final unprobed = QuarkFile(disc, 4000000000, 1920, 1080);
+      expect(unprobed.verifiedSize, isEmpty);
+      expect(unprobed.bluRay1080, isFalse);
       for (final other in [
         path.replaceFirst('Part.II', 'Part.I'),
         path.replaceFirst('1995', '2021'),
         path.replaceFirst('Cinderella', 'Trailer'),
-        path.replaceFirst('2160p', '1080p'),
+        disc.replaceFirst('Part.II', 'Part.I'),
+        disc.replaceFirst('1995', '2021'),
+        disc.replaceFirst('Cinderella', 'Trailer'),
+        disc.replaceFirst('UHD.Blu-Ray.', ''),
+        disc.replaceFirst('UHD.Blu-Ray', 'WEB-DL'),
+        disc.replaceFirst('1080p', '720p'),
         path.replaceFirst('大话西游之大圣娶亲', '大话西游之月光宝盒'),
         path.replaceFirst('Cinderella', 'Chapter.II'),
         path.replaceFirst('A.Chinese.Odyssey', 'Other.Story'),
