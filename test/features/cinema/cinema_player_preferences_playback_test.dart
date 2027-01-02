@@ -2073,6 +2073,8 @@ void main() {
     probe.requests[winner]?.complete(androidHD);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 260));
+    expect(backends, isEmpty); // One HD sample still has competition.
+    await tester.pump(const Duration(milliseconds: 440));
     expect(probe.calls, hasLength(14));
     expect(probe.calls.every((url) => url.endsWith('e1.mp4')), isTrue);
     expect(backends.single.opened!.uri, winner);
@@ -7791,6 +7793,8 @@ void main() {
       );
       // Only the untested alternate joins the short foreground comparison.
       await tester.pump(const Duration(milliseconds: 300));
+      expect(backends, isEmpty); // One HD sample still has competition.
+      await tester.pump(const Duration(milliseconds: 400));
       expect(probe.calls, ['https://fixture.invalid/backup.mp4']);
       expect(probe.tokens.every((token) => token.isCancelled), isTrue);
       probe.calls.clear();
@@ -7854,6 +7858,8 @@ void main() {
       );
       // Only the untested alternate joins the short foreground comparison.
       await tester.pump(const Duration(milliseconds: 300));
+      expect(backends, isEmpty); // One HD sample still has competition.
+      await tester.pump(const Duration(milliseconds: 400));
       expect(probe.calls, ['https://fixture.invalid/backup.mp4']);
       expect(probe.tokens.every((token) => token.isCancelled), isTrue);
       probe.calls.clear();
@@ -7955,7 +7961,7 @@ void main() {
           return _Player(backend);
         },
       );
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 700));
       expect(backends.first.opened!.uri, endsWith('/1.mp4'));
       probe.immediate = (url) => url.contains('backup') ? tvMeasuredHD : low;
       expect(backends, hasLength(1));

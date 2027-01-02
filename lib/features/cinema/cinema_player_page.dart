@@ -8105,7 +8105,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final activeSources = <String, int>{};
     final samples = <String, CinemaMediaProbeResult>{};
     final tv = NakuDevice.isTV;
-    final watch = Stopwatch()..start();
+    final watch = monotonic.clock.stopwatch()..start();
     // Keep the player's routing, cookies, network and read permits. A full
     // 1.5 MiB read per candidate used to consume slower peers' queue budgets.
     CinemaMediaProbe tvProbe({required bool quick}) => CinemaMediaProbe(
@@ -8325,11 +8325,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               prefixGrace: grace, independentHD: hosts.length,
               waitingForMini: _tvWaitingForQuark,
             );
-            if (watch.elapsed >= until) break;
+            final remaining = until - watch.elapsed;
+            if (remaining <= Duration.zero || (settled && tvDeadline == until)) break;
             if (tvDeadline != until) {
               tvDeadline = until;
               settlement?.cancel();
-              settlement = Timer(until - watch.elapsed, wake);
+              settled = false;
+              // The timer can wake a fraction of a millisecond early. Mark
+              // only this deadline settled so a changed race can reschedule.
+              settlement = Timer(remaining, () {
+                settled = true;
+                wake();
+              });
             }
           } else {
             if (grace == Duration.zero || settled) break;
