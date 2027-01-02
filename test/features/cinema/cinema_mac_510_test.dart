@@ -90,15 +90,23 @@ void main() {
     void tap() {}
     for (final width in [
       220,
+      284,
       320,
+      340,
       360,
+      372,
       440,
+      489,
+      490,
       519,
       520,
       680,
       719,
       720,
+      829,
+      830,
       840,
+      932,
       852,
       920,
       1280,
@@ -130,6 +138,8 @@ void main() {
                   onPrevious: tap,
                   onNext: tap,
                   onTracks: tap,
+                  onEpisodes: width >= 284 ? tap : null,
+                  onSources: width >= 284 ? tap : null,
                   onDanmaku: tap,
                   onQuality: tap,
                   resolution: '3840 × 2160',
@@ -152,7 +162,16 @@ void main() {
       if (width >= 320) {
         expect(find.byType(Slider).hitTestable(), findsOneWidget);
       }
+      if (width >= 284) {
+        final rowY = t.getCenter(find.byIcon(Icons.pause)).dy;
+        for (final menu in ['选集', '片源', '静音', '全屏']) {
+          final button = find.byTooltip(menu).hitTestable();
+          expect(button, findsOneWidget);
+          expect(t.getCenter(button).dy, closeTo(rowY, 0.1));
+        }
+      }
       expect(find.byType(SingleChildScrollView), findsNothing);
+      expect(find.byType(BackdropFilter), findsNothing);
     }
   });
 }

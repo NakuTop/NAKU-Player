@@ -1880,6 +1880,69 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final scenario in ['low HLS variant', 'expired segment', 'outage']) {
+    testWidgets('Mac buffered HD recheck is bounded after $scenario', (tester) async {
+      await enableMacSources(tester);
+      final show = juliangTitle.copyWith(routes: [
+        juliangTitle.routes.first,
+        const CinemaRoute(name: 'hls', episodes: [
+          CinemaEpisode(name: '第1集', url: 'https://fixture.invalid/adaptive.m3u8'),
+        ]),
+      ]);
+      var now = Duration.zero;
+      var rechecks = 0;
+      const failure = CinemaMediaProbeResult(ok: false, elapsedMs: 400);
+      final probe = _Probe()..immediate = (url) {
+        if (!url.endsWith('.m3u8')) return macLow;
+        if (now == Duration.zero) {
+          return scenario == 'low HLS variant'
+              ? const CinemaMediaProbeResult(
+                  ok: true, elapsedMs: 120, mbps: 16, bitrate: 3000000,
+                  sampleBytes: 262144, width: 1156, height: 650,
+                  qualityEvidence: CinemaQualityEvidence.videoHeader,
+                  sampledRange: (start: 0, end: 2))
+              : failure;
+        }
+        // Do not count regular monitoring after a successful handoff.
+        if (backends.length > 1) return macHD;
+        rechecks++;
+        if (scenario == 'outage') return failure;
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: 140, mbps: 18, bitrate: 5000000,
+          sampleBytes: 262144, width: 1920, height: 1080,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+          sampledRange: (start: 0, end: scenario == 'expired segment' && rechecks == 1 ? 1.0 : 60.0),
+        );
+      };
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await mount(tester, {'privateMode': false, 'autoPlay': true},
+          selectedSource: juliangSource, selectedTitle: show,
+          autoBest: true, probe: probe, backgroundClock: () => now,
+          qualityMode: CinemaPlaybackQuality.fullHD);
+      await tester.pumpAndSettle();
+      final first = backends.single;
+      expect(first.opened!.uri, endsWith('/juliang.mp4'));
+      for (var i = 0; i < 32; i++) {
+        final active = backends.last;
+        now += const Duration(seconds: 1);
+        active.reportBuffer(active.state.position + const Duration(seconds: 40));
+        await active.seek(active.state.position + const Duration(seconds: 1));
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await tester.pumpAndSettle();
+      expect(rechecks, scenario == 'low HLS variant' ? 1 : 2);
+      if (scenario == 'outage') {
+        expect(backends.single, same(first));
+      } else {
+        expect(backends, hasLength(2));
+        expect(backends.last.opened!.uri, endsWith('/adaptive.m3u8'));
+        expect(backends.last.opened!.start, first.state.position);
+      }
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
+
   testWidgets('a stalled variety clip switches to the same segment before retrying the stalled route', (tester) async {
     await enableMacSources(tester);
     final show=CinemaTitle(id:'s4',sourceId:_source.id,title:'旅行节目第四季',category:'大陆综艺',routes:const [
@@ -4476,6 +4539,12 @@ void main() {
           target: find.byType(CinemaPlayerPage));
       final volume = find.byKey(const ValueKey('cinema-fixed-volume'));
       expect(volume.hitTestable(), findsOneWidget);
+      final row = tester.getCenter(volume).dy;
+      for (final tool in ['选集', '片源', '播放选项', '全屏']) {
+        final button = find.byTooltip(tool).hitTestable();
+        expect(button, findsOneWidget);
+        expect(tester.getCenter(button).dy, closeTo(row, 0.1), reason: tool);
+      }
       final previous = backends.last.state.volume;
       await tester.tap(find.byTooltip('静音').hitTestable());
       await tester.pumpAndSettle();

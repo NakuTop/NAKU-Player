@@ -71,6 +71,41 @@ void main() {
       try {
         if (path == '/master.m3u8') {
           out.write(master);
+        } else if (path == '/duplicates.m3u8' || path == '/denied.m3u8' ||
+            path == '/blocked.m3u8' || path == '/crowded.m3u8') {
+          final extra = path == '/crowded.m3u8'
+              ? [
+                  for (var i = 3; i <= 6; i++)
+                    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1920x1080\n'
+                    'crop$i.m3u8\n',
+                ].join()
+              : '';
+          final first = path == '/denied.m3u8' ? 'reject' : 'crop';
+          final alternate = path == '/blocked.m3u8' ? 'stall' : 'crop2';
+          final dimensions = path == '/denied.m3u8' ? '1280x650' : '1920x1080';
+          out.write(
+            '#EXTM3U\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080\n'
+            '$first.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=$dimensions\n'
+            '$alternate.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=$dimensions\n'
+            '$alternate.m3u8\n'
+            '$extra'
+            '#EXT-X-STREAM-INF:BANDWIDTH=4000000,CODECS="avc1.640028,mp4a.40.2"\n'
+            'hidden.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160\n'
+            '4k.m3u8\n'
+            '#EXT-X-STREAM-INF:BANDWIDTH=5000000,CODECS="mp4a.40.2"\n'
+            'audio.m3u8\n',
+          );
+        } else if (path == '/recover-a.ts' && !exactFirst) {
+          out.statusCode = 503;
+        } else if (path == '/reject-a.ts') {
+          out.statusCode = 403;
+        } else if (path.startsWith('/crop') && path.endsWith('.ts')) {
+          out.add(Uint8List(96 * 1024)
+            ..setAll(0, metadataMp4(width: 1280, height: 650)));
         } else if (path == '/mapped.m3u8' || path == '/bad-map.m3u8') {
           final init = path == '/mapped.m3u8' ? 'init' : 'bad';
           out.write(
@@ -154,6 +189,23 @@ void main() {
     },
   );
 
+  for (final scenario in ['duplicates', 'denied', 'blocked', 'crowded']) {
+    test('real 1080p beats a 650p fallback after $scenario', () async {
+      final source = url('/$scenario.m3u8');
+      final result = await probe.measure(
+        source, {}, hls: true, timeout: const Duration(seconds: 2),
+      );
+      expect(result.exactFullHD, isTrue, reason: result.qualityLabel);
+      expect(result.hlsVariants, [Uri.parse(url('/hidden.m3u8'))]);
+      expect(seen['/$scenario.m3u8'], 1);
+      expect(seen['/hidden-a.ts'], 1);
+      expect(seen['/audio.m3u8'], isNull);
+      expect(seen['/4k.m3u8'], isNull);
+      expect(seen['/crop2.m3u8'] ?? 0, lessThanOrEqualTo(1));
+      if (scenario == 'blocked') expect(letGo.isCompleted, isFalse);
+    });
+  }
+
   test('a slow unlabelled 1080p rendition gets the remaining HLS budget', () async {
     stall = true;
     final pending = probe.measure(url('/master.m3u8'), {}, hls: true,
@@ -197,6 +249,20 @@ void main() {
       expect(bad.ok, isFalse);
     },
   );
+
+  for (final path in ['/labelled.m3u8', '/recover.m3u8']) {
+    test('Mac next race rechecks a weak or failed cached video: $path', () async {
+      final first = await probe.measure(url(path), {}, hls: true);
+      expect(first.exactFullHD, isFalse);
+      expect(first.ok, path == '/labelled.m3u8');
+      exactFirst = true;
+      final fresh = await probe.measure(url(path), {}, hls: true);
+      expect(fresh.exactFullHD, isTrue, reason: fresh.qualityLabel);
+      expect(seen[path], 2);
+      expect(await probe.measure(url(path), {}, hls: true), same(fresh));
+      expect(seen[path], 2);
+    });
+  }
 
   test(
     'handoff reuses only the same measured VOD segment and request headers',

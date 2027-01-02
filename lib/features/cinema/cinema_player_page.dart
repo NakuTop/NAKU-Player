@@ -1582,15 +1582,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     // The decoder can disagree with the opening sample. Recover any
     // discovery stopped by the early win only once the buffer is healthy.
     _discovering ??= _discoverRoutes();
+    final now = _tvBackgroundNow;
+    bool mayRecheck(CinemaPlaybackCandidate c) {
+      if (!mac) return true;
+      final retry = playback.hdRetryAfter[c.episode.url];
+      if (retry != null) return now >= retry;
+      final sample = _probeResults[c.key];
+      // A low opening segment only identifies the rendition served then.
+      // A later HLS read may expose a different variant at the current point.
+      return sample == null || sample.exactFullHD ||
+          sample.confirmedQualityTier == 0 ||
+          sample.confirmedQualityTier < 2160 && CinemaRouteProbeBatch.isHls(c);
+    }
     final alternatives = _catalogue.matching(current).where((c) =>
         c.source.kind == CinemaSourceKind.maccms &&
         c.source.id != originalCatalogSource.id &&
         c.episode.url != current.episode.url &&
         !playback.hdChecked.contains(c.episode.url) &&
         (!mac || c.source.changeable || c.source.id == current.source.id) &&
-        (!mac || !_probeResults.containsKey(c.key) ||
-            _probeResults[c.key]!.exactFullHD ||
-            _probeResults[c.key]!.confirmedQualityTier == 0) &&
+        mayRecheck(c) &&
         !_attempts.contains(c) &&
         !_refusedRoutes.contains(_mediaRouteKey(c)) &&
         cinemaCandidateQuality(c) >= 0 &&
@@ -1598,12 +1608,31 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final ranked = CinemaRouteProbeBatch.independentFirst(
       alternatives, _probeResults, avoid: current,
     );
+    bool deferred(CinemaPlaybackCandidate c) =>
+        mac && playback.hdRetryAfter.containsKey(c.episode.url);
+    final firstPass = ranked.where((c) => !deferred(c));
+    final remaining = firstPass.where((c) => _probeResults[c.key]?.exactFullHD != true);
+    bool knownLower(CinemaPlaybackCandidate c) =>
+        mac && (_probeResults[c.key]?.confirmedQualityTier ?? 0) > 0;
     final target = CinemaRouteProbeBatch.plan([
-      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD == true),
-      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD != true),
+      ...firstPass.where((c) => _probeResults[c.key]?.exactFullHD == true),
+      ...remaining.where((c) => !knownLower(c)),
+      if (mac) ...remaining.where(knownLower),
+      if (mac) ...ranked.where(deferred),
     ], limit: 1).firstOrNull;
     if (target == null) return;
     final candidate = target.candidates.first;
+    final address = candidate.episode.url;
+    // Retry a transient miss only once, after untested alternatives. Never
+    // retry a confirmed lower rendition again in this playback session.
+    void finishCheck({bool retry = false}) {
+      if (mac && retry && !playback.hdRetryAfter.containsKey(address)) {
+        playback.hdRetryAfter[address] = _tvBackgroundNow + const Duration(seconds: 6);
+      } else {
+        playback.hdRetryAfter.remove(address);
+        playback.hdChecked.add(address);
+      }
+    }
     final token = CancelToken();
     if (mac) playback.standbyProbe = token;
     _ownOptionalProbe(token);
@@ -1620,15 +1649,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             ).measureAt(target.url, target.headers, hls: target.hls,
               positionSeconds: at, cancel: token, timeout: const Duration(seconds: 4));
       if (token.isCancelled || !eligible()) return;
-      playback.hdChecked.add(candidate.episode.url);
       if (!_canReuseMeasurement(sample) ||
           !sample.exactFullHD ||
           (!mac && !CinemaTVMediaEnvironment.instance.supports(sample)) ||
           !cinemaSustainableStartup(sample, playbackRate: _rate) ||
           target.hls && !sample.covers(playback.position.inSeconds) ||
           !_catalogue.matching(current).any((c) => c.key == candidate.key)) {
+        finishCheck(retry: mac && (sample.exactFullHD ||
+            sample.confirmedQualityTier == 0 &&
+                (sample.ok || !cinemaTVRejectsOrdinaryRead(sample))));
         return;
       }
+      finishCheck();
       _probeResults[candidate.key] = sample;
       _regularHDPromoted = true;
       await _useBestRoute(
@@ -1637,7 +1669,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
     } catch (_) {
       // A background read must not interrupt the playing route.
-      if (!token.isCancelled) playback.hdChecked.add(candidate.episode.url);
+      if (!token.isCancelled && !_regularHDPromoted) finishCheck(retry: true);
     } finally {
       if (identical(playback.standbyProbe, token)) playback.standbyProbe = null;
       _releaseOptionalProbe(token);
@@ -5698,14 +5730,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     );
   }
 
-  Widget _macBar(_CinemaPlayback? playback) {
+  Widget _macBar(_CinemaPlayback? playback, {required bool bottomMenus}) {
     final enabled = !_loading || _recoveryTimer != null;
     final skip = _preferences.buttonSkipSeconds;
     final h = playback?.height ?? 0;
     final w = playback?.width ?? 0;
     return CinemaMacControls(
       key: const ValueKey('cinema-mac-controls'),
-      playing: playback?.player.stream.playing,
       volume: playback?.player.stream.volume,
       initialVolume: _volume,
       onVolume: playback == null ? null : _setVolume,
@@ -5721,6 +5752,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       onForward: playback == null ? null : () => _seekBy(skip),
       onPrevious: enabled && _adjacentEpisode(-1) != null ? () => _changeEpisode(-1) : null,
       onNext: enabled && _hasNext ? () => _changeEpisode(1) : null,
+      onEpisodes: bottomMenus && _canChooseEpisode ? _showEpisodes : null,
+      onSources: bottomMenus && _canChooseSource ? _showSourcePicker : null,
       onTracks: playback == null ? null : _showTracks,
       tracksLabel: _usesNASPlayback ? '外挂字幕 / 播放器音轨' : '字幕与音轨',
       onDanmaku: playback?.danmaku == null ? null : _showDanmaku,
@@ -5732,7 +5765,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   Widget _macPlaybackOptions() => IconButton(
     key: const ValueKey('cinema-mac-playback-options'),
     tooltip: '播放选项',
-    icon: const Icon(Icons.tune_rounded),
+    icon: const Icon(Icons.tune_rounded, size: 21),
     onPressed: _openMacOptions,
   );
 
@@ -9460,6 +9493,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               : const Duration(milliseconds: 200),
           builder: (_, value, _) => AnimatedIcon(
             icon: AnimatedIcons.play_pause,
+          size: _usesMacDesktopPlayer && !_pip ? 32 : null,
             progress: AlwaysStoppedAnimation(value),
             color: Colors.white,
           ),
@@ -10566,6 +10600,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (!Platform.isMacOS && widget.videoSurfaceBuilder == null) {
         playback?.observeControllerInitialization();
       }
+      final edge = macDesktop
+          ? (constraints.maxWidth >= 1000 ? 32.0 : constraints.maxWidth >= 640 ? 22.0 : 12.0)
+          : 16.0;
+      // Only mini-sized windows lack room for four side-by-side targets.
+      final bottomMenus = macDesktop && constraints.maxWidth - 2 * edge >= 284;
       final controlsTheme = MaterialDesktopVideoControlsThemeData(
         visibleOnMount: true,
         toggleFullscreenOnDoublePress: false,
@@ -10584,7 +10623,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         volumeBarTransitionDuration: _preferences.disableAnimations
             ? Duration.zero
             : const Duration(milliseconds: 150),
-        buttonBarHeight: _pip ? 48 : 72,
+        buttonBarHeight: _pip ? 48 : macDesktop
+            ? 57 + MediaQuery.textScalerOf(context).scale(13) * 1.35
+            : 72,
+        controlsBackdrop: macDesktop ? const CinemaMacEdges() : null,
+        topButtonBarMargin: EdgeInsets.symmetric(horizontal: macDesktop ? edge - 8 : edge),
+        bottomButtonBarMargin: EdgeInsets.symmetric(horizontal: edge),
+        seekBarMargin: EdgeInsets.symmetric(horizontal: edge),
+        seekBarContainerHeight: macDesktop ? 26 : 36,
+        seekBarHeight: macDesktop ? 4 : 3.2,
+        seekBarHoverHeight: macDesktop ? 6 : 5.6,
+        seekBarThumbSize: macDesktop ? 11 : 12,
+        seekBarBufferColor: macDesktop ? const Color(0x75ffffff) : const Color(0x3DFFFFFF),
         automaticallyImplySkipNextButton: false,
         automaticallyImplySkipPreviousButton: false,
         seekBarPreviewBuilder: macDesktop && playback != null
@@ -10600,10 +10650,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             : null,
         seekBarPreviewWidth: 190,
         onSeek: macDesktop ? _seekTo : null,
-        seekBarPositionColor: _refinedPalette
+        seekBarPositionColor: macDesktop ? Colors.white : _refinedPalette
             ? CinemaTheme.controlTint
             : const Color(0xFF3388FF),
-        seekBarThumbColor: _refinedPalette
+        seekBarThumbColor: macDesktop ? Colors.white : _refinedPalette
             ? CinemaTheme.controlTint
             : const Color(0xFF3388FF),
         volumeBarActiveColor: _refinedPalette
@@ -10629,7 +10679,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 IconButton(
                   tooltip: '返回',
                   onPressed: mobile && _fullscreen ? _toggleFullscreen : _leave,
-                  icon: const Icon(Icons.arrow_back_rounded),
+                  color: macDesktop ? Colors.white : null,
+                  icon: Icon(macDesktop ? Icons.chevron_left_rounded : Icons.arrow_back_rounded,
+                      size: macDesktop ? 30 : null),
                 ),
                 Expanded(
                   child: macDesktop || _showPlaying
@@ -10662,17 +10714,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                         ),
                       ),
                     ),
-                  if (_canChooseEpisode)
+                  if (!bottomMenus && _canChooseEpisode)
                     IconButton(
                       tooltip: '选集',
                       onPressed: _showEpisodes,
-                      icon: const Icon(Icons.playlist_play_rounded),
+                      icon: const Icon(Icons.view_list_outlined),
                     ),
-                  if (_canChooseSource)
+                  if (!bottomMenus && _canChooseSource)
                     IconButton(
                       tooltip: '片源',
                       onPressed: _showSourcePicker,
-                      icon: const Icon(Icons.alt_route_rounded),
+                      icon: const Icon(Icons.layers_outlined),
                     ),
                 ],
                 if (mobile) ...[
@@ -10703,6 +10755,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                 if (!mobile)
                   IconButton(
                     tooltip: widget.store.isFavorite(_title) ? '已收藏' : '收藏',
+                    color: macDesktop ? Colors.white : null,
                     onPressed: _toggleFavorite,
                     icon: Icon(
                       widget.store.isFavorite(_title)
@@ -10761,13 +10814,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                           stream: playback.displayPosition,
                           initialData: playback.position,
                           builder: (context, snapshot) => Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            padding: macDesktop ? const EdgeInsets.only(top: 5) : const EdgeInsets.symmetric(horizontal: 12),
                             child: Row(
                               children: [
                                 Text(
                                   _time(snapshot.data ?? Duration.zero),
                                   style: TextStyle(
-                                    fontSize: macDesktop ? 12 : 11,
+                                    fontSize: macDesktop ? 13 : 11,
+                                    fontWeight: macDesktop ? FontWeight.w500 : null,
                                     fontFeatures: const [FontFeature.tabularFigures()],
                                     color: macDesktop ? Colors.white : const Color(0xFFBBBBBB),
                                   ),
@@ -10785,7 +10839,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                                 Text(
                                   _time(playback.duration),
                                   style: TextStyle(
-                                    fontSize: macDesktop ? 12 : 11,
+                                    fontSize: macDesktop ? 13 : 11,
+                                    fontWeight: macDesktop ? FontWeight.w500 : null,
                                     fontFeatures: const [FontFeature.tabularFigures()],
                                     color: macDesktop ? Colors.white : const Color(0xFFBBBBBB),
                                   ),
@@ -10795,7 +10850,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                           ),
                         ),
                       if (macDesktop)
-                        _macBar(playback)
+                        _macBar(playback, bottomMenus: bottomMenus)
                       else
                       SizedBox(
                         height: 44,
@@ -11688,7 +11743,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     ],
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 14),
-      child: Text(_rate == 1 ? '倍速' : '$_rate×'),
+      child: _usesMacDesktopPlayer && !_pip
+          ? Text(_rate == _rate.roundToDouble() ? '${_rate.toInt()}×' : '$_rate×',
+              style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600,
+                  fontFeatures: [FontFeature.tabularFigures()]))
+          : Text(_rate == 1 ? '倍速' : '$_rate×'),
     ),
   );
 
@@ -12126,9 +12185,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           var compact = constraints.maxWidth < scale.scale(14) * 19 ||
               _usesMacDesktopPlayer && MediaQuery.sizeOf(context).width < 520;
           final episode = _playingEpisodeName;
-          const heading = TextStyle(fontSize: 14, color: Colors.white);
+          final heading = _usesMacDesktopPlayer
+              ? TextStyle(fontSize: compact ? 14 : 16, color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                  shadows: const [Shadow(color: Colors.black45, blurRadius: 6)])
+              : const TextStyle(fontSize: 14, color: Colors.white);
           if (!compact && _usesMacDesktopPlayer && _showPlaying &&
-              episode.isNotEmpty && constraints.maxWidth < scale.scale(14) * title.length) {
+              episode.isNotEmpty && constraints.maxWidth < scale.scale(heading.fontSize!) * title.length) {
             final measure = TextPainter(
               text: TextSpan(text: title, style: DefaultTextStyle.of(context).style.merge(heading)),
               textDirection: Directionality.of(context),
@@ -13222,6 +13285,7 @@ class _CinemaPlayback {
   CancelToken? standbyProbe;
   Duration nextStandbyCheck = Duration.zero;
   final hdChecked = <String>{};
+  final hdRetryAfter = <String, Duration>{};
   Duration hdCheckAfter = Duration.zero;
   int standbyIndex = 0;
 

@@ -101,6 +101,9 @@ class MaterialDesktopVideoControlsThemeData {
   /// Buttons to be displayed in the top button bar.
   final List<Widget> topButtonBar;
 
+  /// Optional non-interactive background following the controls' visibility.
+  final Widget? controlsBackdrop;
+
   /// Margin around the top button bar.
   final EdgeInsets topButtonBarMargin;
 
@@ -205,6 +208,7 @@ class MaterialDesktopVideoControlsThemeData {
     this.bufferingIndicatorBuilder,
     this.primaryButtonBar = const [],
     this.topButtonBar = const [],
+    this.controlsBackdrop,
     this.topButtonBarMargin = const EdgeInsets.symmetric(horizontal: 16.0),
     this.bottomButtonBar = const [
       MaterialDesktopSkipPreviousButton(),
@@ -257,6 +261,7 @@ class MaterialDesktopVideoControlsThemeData {
     Duration? controlsTransitionDuration,
     Widget Function(BuildContext)? bufferingIndicatorBuilder,
     List<Widget>? topButtonBar,
+    Widget? controlsBackdrop,
     EdgeInsets? topButtonBarMargin,
     List<Widget>? bottomButtonBar,
     EdgeInsets? bottomButtonBarMargin,
@@ -308,6 +313,7 @@ class MaterialDesktopVideoControlsThemeData {
       controlsTransitionDuration:
           controlsTransitionDuration ?? this.controlsTransitionDuration,
       topButtonBar: topButtonBar ?? this.topButtonBar,
+      controlsBackdrop: controlsBackdrop ?? this.controlsBackdrop,
       topButtonBarMargin: topButtonBarMargin ?? this.topButtonBarMargin,
       bottomButtonBar: bottomButtonBar ?? this.bottomButtonBar,
       bottomButtonBarMargin:
@@ -676,36 +682,40 @@ class _MaterialDesktopVideoControlsState
                           clipBehavior: Clip.none,
                           alignment: Alignment.bottomCenter,
                           children: [
-                            // Top gradient.
-                            if (_theme(context).topButtonBar.isNotEmpty)
-                              Container(
-                                decoration: const BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    stops: [0.0, 0.2],
-                                    colors: [
-                                      Color(0x61000000),
-                                      Color(0x00000000),
-                                    ],
+                            if (_theme(context).controlsBackdrop case final backdrop?)
+                              Positioned.fill(child: IgnorePointer(child: backdrop))
+                            else ...[
+                              // Top gradient.
+                              if (_theme(context).topButtonBar.isNotEmpty)
+                                Container(
+                                  decoration: const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      stops: [0.0, 0.2],
+                                      colors: [
+                                        Color(0x61000000),
+                                        Color(0x00000000),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                            // Bottom gradient.
-                            if (_theme(context).bottomButtonBar.isNotEmpty)
-                              Container(
-                                decoration: const BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    stops: [0.5, 1.0],
-                                    colors: [
-                                      Color(0x00000000),
-                                      Color(0x61000000),
-                                    ],
+                              // Bottom gradient.
+                              if (_theme(context).bottomButtonBar.isNotEmpty)
+                                Container(
+                                  decoration: const BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      stops: [0.5, 1.0],
+                                      colors: [
+                                        Color(0x00000000),
+                                        Color(0x61000000),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
+                            ],
                             // A popup route outlives the hover region. Keep
                             // its button state alive so its selected result is
                             // delivered after the controls fade out.

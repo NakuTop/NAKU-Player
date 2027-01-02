@@ -954,7 +954,11 @@ class CinemaMediaProbe {
     }
     final cached = _cache.remove(key);
     if (cached != null &&
-        (!_macRegular || cached.result.freshForMacStartup(DateTime.now())) &&
+        // A prefix, an origin failure or a lower rendition must not decide
+        // the next HD race. Concurrent subscribers still share the same job.
+        (!_macRegular ||
+            (cached.result.exactFullHD &&
+                cached.result.freshForMacStartup(DateTime.now()))) &&
         DateTime.now().difference(cached.at) <
             (cached.result.ok
                 ? const Duration(minutes: 1)
@@ -1075,7 +1079,8 @@ class CinemaMediaProbe {
     var codec = rendition?.codec ?? '';
     var hasUhdVariant = retry?.hasUhdVariant ?? false;
     final selectedVariants = <Uri, Uri>{...?retry?.path};
-    _HlsVariantRetry? alternate, hdChallenger;
+    _HlsVariantRetry? alternate;
+    final hdChallengers = <Uri, _HlsVariantRetry>{};
     var stage = CinemaMediaStage.file;
     var playlistRead = false, reusableVod = false;
     bool hasMediaSlot = false;
@@ -1088,6 +1093,57 @@ class CinemaMediaProbe {
         hasMediaSlot = false;
       }
     }
+
+    // A rejected rendition may also need a conventional lower fallback. A
+    // successful low measurement is already a fallback; only look for HD.
+    Future<CinemaMediaProbeResult?> compareSiblings([
+      CinemaMediaProbeResult? primary,
+    ]) async {
+      releaseSlot();
+      var best = primary;
+      if (best != null && best.confirmedQualityTier > 0) {
+        owner?.confirmedFallback = best;
+      }
+      final backup = alternate;
+      final choices = <Uri, _HlsVariantRetry>{
+        if (primary == null && backup != null) backup.variant.uri: backup,
+        ...hdChallengers,
+      }.values.iterator;
+      // Bound work per master. Two simultaneous reads let a valid stream
+      // pass a stalled sibling. Both share the original deadline, permits
+      // and cancellation, including an early return on confirmed full HD.
+      final active = <Uri, Future<(Uri, CinemaMediaProbeResult)>>{};
+      while (!token.isCancelled) {
+        while (active.length < 2 && choices.moveNext()) {
+          final remaining = timeout - timer.elapsed;
+          if (remaining <= Duration.zero) break;
+          final next = choices.current;
+          final uri = next.variant.uri;
+          active[uri] = _measure(
+            url,
+            headers,
+            atSeconds: atSeconds,
+            cancel: token,
+            timeout: remaining,
+            hls: true,
+            networkRevision: networkRevision,
+            retry: next,
+          ).then((result) => (uri, result));
+        }
+        if (active.isEmpty) break;
+        final (uri, result) = await Future.any(active.values);
+        active.remove(uri);
+        if (token.isCancelled) break;
+        if (result.exactFullHD) return result;
+        final tier = result.confirmedQualityTier;
+        if (tier > (best?.confirmedQualityTier ?? 0) && tier <= 1080) {
+          best = result;
+          owner?.confirmedFallback = best;
+        }
+      }
+      return best;
+    }
+
     try {
       final source = Uri.parse(url);
       var target = rendition?.uri ?? source;
@@ -1155,19 +1211,20 @@ class CinemaMediaProbe {
               );
               if (backup != null) alternate = option(backup);
               if (_macRegular) {
-                // A master may label a low rendition as 1080p, or omit
-                // RESOLUTION on the real 1080p video. Try at most one other
-                // credible HD candidate. Never inspect a known UHD stream.
-                final extra = cinemaPreferredHlsVariant(
-                  variants.where((v) =>
-                      v.uri != variant.uri &&
-                      (cinemaIsFullHDRaster(v.width, v.height) ||
-                          v.width == null && v.height == null)),
-                  fullHD: true,
-                );
-                if (extra != null) {
-                  hdChallenger = option(extra);
-                  alternate ??= hdChallenger;
+                // Give the highest-rate unlabelled video a slot alongside
+                // labelled HD. Repeated false labels must not crowd it out.
+                final peers = variants.where((v) =>
+                    v.uri != variant.uri &&
+                    (cinemaIsFullHDRaster(v.width, v.height) ||
+                        v.width == null && v.height == null &&
+                            cinemaPreferredHlsVariant([v], fullHD: true) != null))
+                    .toList()
+                  ..sort((a, b) => b.bitrate.compareTo(a.bitrate));
+                final labelled = peers.where((v) => v.width != null).firstOrNull;
+                final hidden = peers.where((v) => v.width == null).firstOrNull;
+                for (final peer in [?labelled, ?hidden, ...peers]) {
+                  if (hdChallengers.length >= 4) break;
+                  hdChallengers.putIfAbsent(peer.uri, () => option(peer));
                 }
               }
             }
@@ -1529,43 +1586,19 @@ class CinemaMediaProbe {
             'firstByteMs=$firstByte transferable=$transferred');
       }
       final primary = measured();
-      final challenger = hdChallenger;
-      if (challenger != null &&
+      if (hdChallengers.isNotEmpty &&
           !primary.exactFullHD &&
           primary.confirmedQualityTier < 2160 &&
           !token.isCancelled) {
-        // Do not let a speculative second variant discard a working stream
-        // when an individual subscriber's earlier deadline expires.
-        if (primary.confirmedQualityTier > 0) {
-          owner?.confirmedFallback = primary;
-        }
-        releaseSlot();
-        final extra = await _measure(
-          url,
-          headers,
-          atSeconds: atSeconds,
-          cancel: token,
-          // The first rendition was mislabeled. The subscriber deadline
-          // still bounds the extra read and supplies confirmedFallback.
-          timeout: timeout - timer.elapsed,
-          hls: true,
-          networkRevision: networkRevision,
-          retry: challenger,
-        );
-        if (!token.isCancelled &&
-            (extra.exactFullHD ||
-                extra.confirmedQualityTier <= 1080 &&
-                    extra.confirmedQualityTier > primary.confirmedQualityTier)) {
-          return extra;
-        }
+        return await compareSiblings(primary) ?? primary;
       }
       return primary;
     } catch (error) {
       final remaining = timeout - timer.elapsed;
       // A readable master can point at a video CDN that rejects one rendition.
-      // Reuse the master path and the original deadline for a single alternate.
+      // Reuse the master path and the original deadline.
       if (!token.isCancelled &&
-          alternate != null &&
+          (alternate != null || hdChallengers.isNotEmpty) &&
           remaining > Duration.zero &&
           error is DioException &&
           const {
@@ -1575,22 +1608,8 @@ class CinemaMediaProbe {
             444,
             451,
           }.contains(error.response?.statusCode)) {
-        releaseSlot();
-        final result = await _measure(
-          url,
-          headers,
-          atSeconds: atSeconds,
-          cancel: token,
-          timeout: remaining,
-          hls: true,
-          networkRevision: networkRevision,
-          retry: alternate,
-        );
-        if (!token.isCancelled &&
-            result.confirmedQualityTier > 0 &&
-            result.confirmedQualityTier <= 1080) {
-          return result;
-        }
+        final result = await compareSiblings();
+        if (result != null && !token.isCancelled) return result;
       }
       return CinemaMediaProbeResult(
         stage: stage,

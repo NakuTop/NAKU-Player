@@ -47,13 +47,14 @@ CinemaTitle movie(CinemaSource source, {bool card = false}) => CinemaTitle(
 class Repository extends CinemaRepository {
   final calls = <String>[];
   Completer<CinemaTitle>? firstPending;
+  CinemaTitle Function(CinemaSource source)? respond;
   @override
   Future<CinemaTitle> detail(CinemaSource source, CinemaTitle title) async {
     calls.add(source.id);
     if (source.id == first.id && firstPending != null) {
       return firstPending!.future;
     }
-    return movie(source);
+    return respond?.call(source) ?? movie(source);
   }
 }
 
@@ -162,6 +163,122 @@ void main() {
       await done;
       expect(pending, isTrue);
       expect(comparison.measuredRecommendation?.source.id, second.id);
+    });
+
+    test('Mac detail recovers a transient failure without a manual refresh', () async {
+      final probe = Probe();
+      var reads = 0;
+      probe.respond = (url) => url.contains(first.id)
+          ? sample(25, height: 650)
+          : ++reads == 1
+          ? const CinemaMediaProbeResult(ok: false, elapsedMs: 400, reason: '连接超时')
+          : sample(140);
+      final comparison = compare([first, second], [regular(first), regular(second)], probe);
+      await comparison.start();
+      expect(comparison.measuredRecommendation?.source.id, second.id);
+      expect(probe.calls, hasLength(3));
+    });
+
+    test('Mac detail reads an HLS master again if its first rendition is low', () async {
+      final probe = Probe();
+      probe.respond = (_) => probe.calls.length == 1
+          ? CinemaMediaProbeResult(
+              ok: true,
+              elapsedMs: 20,
+              width: 1152,
+              height: 650,
+              qualityEvidence: CinemaQualityEvidence.videoHeader,
+              mbps: 22,
+              hlsVariants: [Uri.parse('https://cdn.example/low.m3u8')],
+            )
+          : sample(80);
+      final comparison = compare([first], [regular(first)], probe);
+      await comparison.start();
+      expect(comparison.results.values.single.exactFullHD, isTrue);
+      expect(probe.calls, hasLength(2));
+    });
+
+    test('Mac detail finishes a short HD sample before settling for 650p', () async {
+      final probe = Probe();
+      probe.respond = (url) => url.contains(first.id)
+          ? sample(15, height: 650)
+          : CinemaMediaProbeResult(
+              ok: true,
+              elapsedMs: 200,
+              width: 1920,
+              height: 1080,
+              qualityEvidence: CinemaQualityEvidence.videoHeader,
+              bitrate: 6000000,
+              sampleBytes: 131072,
+              segmentBytes: 3000000,
+              mbps: 3.5,
+              tvCompletion: Future.value(sample(450)),
+            );
+      final comparison = compare([first, second], [regular(first), regular(second)], probe);
+      await comparison.start();
+      expect(comparison.measuredRecommendation?.source.id, second.id);
+      expect(comparison.results[comparison.measuredRecommendation!.key]?.mbps, 23);
+      expect(probe.calls, hasLength(2));
+    });
+
+    test('Mac detail retries a failed catalogue without replacing the working fallback', () async {
+      final probe = Probe()
+        ..respond = (url) => sample(80, height: url.contains(first.id) ? 650 : 1080);
+      final repository = Repository();
+      repository.respond = (source) {
+        if (repository.calls.length == 1) throw TimeoutException('offline');
+        return regular(source);
+      };
+      final comparison = compare([first, second], [regular(first), movie(second, card: true)],
+          probe, repository: repository);
+      await comparison.start();
+      expect(comparison.measuredRecommendation?.source.id, second.id);
+      expect(repository.calls, [second.id, second.id]);
+      expect(probe.calls, hasLength(2));
+    });
+
+    test('Mac detail keeps the verified fallback after one failed master recheck', () async {
+      final low = CinemaMediaProbeResult(
+        ok: true, elapsedMs: 15, width: 1152, height: 650, mbps: 14,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+        hlsVariants: [Uri.parse('https://cdn.example/low.m3u8')],
+      );
+      final probe = Probe();
+      probe.respond = (_) => probe.calls.length == 1
+          ? low
+          : const CinemaMediaProbeResult(ok: false, elapsedMs: 800, reason: '视频连接失败');
+      final comparison = compare([first], [regular(first)], probe);
+      await comparison.start();
+      await comparison.start();
+      expect(probe.calls, hasLength(2));
+      expect(comparison.results.values.single, same(low));
+      expect(comparison.playbackSample(comparison.measuredRecommendation!), same(low));
+    });
+
+    test('Mac detail hands off a pending master recheck instead of the low rendition', () async {
+      final full = Completer<CinemaMediaProbeResult>();
+      final probe = Probe();
+      probe.respond = (url) {
+        probe.byUrl[url] = full;
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: 15, width: 1152, height: 650, mbps: 14,
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+          hlsVariants: [Uri.parse('https://cdn.example/low.m3u8')],
+        );
+      };
+      final comparison = compare([first], [regular(first)], probe);
+      final done = comparison.start();
+      await Future<void>.delayed(Duration.zero);
+      expect(probe.calls, hasLength(2));
+      expect(comparison.playbackSample(comparison.measuredRecommendation!), isNull);
+      final target = CinemaRouteProbeBatch.plan(comparison.candidates).single;
+      final transfer = comparison.handoff()!;
+      final received = transfer.take(target)!;
+      full.complete(sample(180));
+      expect((await received)?.exactFullHD, isTrue);
+      await done;
+      await transfer.drained;
+      transfer.cancel();
     });
 
     test('initial and manual starts cover all providers and allow a faster late exact match', () async {

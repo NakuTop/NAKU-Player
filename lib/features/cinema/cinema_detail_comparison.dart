@@ -100,6 +100,13 @@ class CinemaDetailComparison extends ChangeNotifier {
   final results = <String, CinemaMediaProbeResult>{};
   final pending = <String>{};
   final _checked = <String>{};
+  // Discovery can add multiple batches. Recheck a provisional result at most
+  // once per media URL, including when several providers share that URL.
+  final _rechecked = <String>{};
+  final _retriedDetails = <String>{};
+  static const _confirmationTimeout = Duration(seconds: 3);
+  int _networkChecks = 0;
+  bool get measuringHD => running || _macRace && _networkChecks > 0;
   CinemaPlaybackCandidate? _anchor;
   CinemaPlaybackCandidate? _fastWinner;
   final _activeReads = <CinemaRouteProbeTarget, CancelToken>{};
@@ -348,13 +355,32 @@ class CinemaDetailComparison extends ChangeNotifier {
     unawaited(start());
   }
 
+  bool _needsMacConfirmation(CinemaMediaProbeResult sample) {
+    if (!sample.ok) {
+      return !cinemaTVRejectsOrdinaryRead(sample) &&
+          (sample.reason.contains('超时') ||
+              sample.reason.contains('连接失败') ||
+              sample.reason.startsWith('HTTP 5'));
+    }
+    if (sample.confirmedQualityTier >= 2160) return false;
+    if (sample.exactFullHD && cinemaSustainableStartup(sample)) return false;
+    return sample.hlsVariants.isNotEmpty ||
+        sample.hlsFallbackSource != null ||
+        cinemaTVNeedsFullSample(sample, playbackRate: 1);
+  }
+
   Future<void> start({bool refresh = false}) async {
     if (_disposed) return;
     if (refresh) _paused = false;
     if (_paused) return;
     if (_probe.routingPolicy == CinemaMediaRoutingPolicy.directOnly) {
       final network = CinemaMediaNetwork.instance;
-      await network.refresh();
+      _networkChecks++;
+      try {
+        await network.refresh();
+      } finally {
+        _networkChecks--;
+      }
       if (_disposed || _paused) return;
       if (_networkRevision != null && _networkRevision != network.revision) {
         if (running) {
@@ -370,6 +396,8 @@ class CinemaDetailComparison extends ChangeNotifier {
       _probe.invalidate();
       results.clear();
       _checked.clear();
+      _rechecked.clear();
+      _retriedDetails.clear();
       _quickResults.clear();
       _samples.clear();
       _fastWinner = null;
@@ -402,6 +430,7 @@ class CinemaDetailComparison extends ChangeNotifier {
         : null;
     final queued = <CinemaRouteProbeTarget>[];
     final targets = <String, CinemaRouteProbeTarget>{};
+    CinemaMediaProbe? confirmationProbe;
     final completed = preferFullHD
         ? _quickResults
         : <String, CinemaMediaProbeResult>{};
@@ -568,6 +597,56 @@ class CinemaDetailComparison extends ChangeNotifier {
             }
           }
         }
+        // Never let an early low-resolution fallback freeze a short read or a
+        // temporary failure in _checked. Finish primary discovery first, then
+        // spend one bounded pass on ambiguous candidates of this episode only.
+        if (_macRace && tasks.isEmpty && queued.isEmpty && !_again) {
+          final winner = measuredRecommendation;
+          final best = winner == null ? null : results[winner.key];
+          if (best != null &&
+              best.confirmedQualityTier > 0 &&
+              (!best.exactFullHD || !cinemaSustainableStartup(best))) {
+            for (final title in catalogue.variants) {
+              final loaded = catalogue.loaded(title);
+              if (catalogue.sourceFor(title).kind != CinemaSourceKind.maccms ||
+                  !(catalogue.errors.containsKey(title.key) ||
+                      loaded != null && !_hasPlayableRoute(loaded)) ||
+                  !_retriedDetails.add(title.key)) {
+                continue;
+              }
+              launch(() async {
+                // A transient detail error suppresses all routes for that
+                // source. Late success still joins the race on this page.
+                var late = false;
+                final read = load(title, retry: true).then<void>((_) {
+                  if (late && !_paused && !_disposed) unawaited(start());
+                }, onError: (Object _) {});
+                await read.timeout(_confirmationTimeout, onTimeout: () {
+                  late = true;
+                });
+              });
+            }
+            for (final target in CinemaRouteProbeBatch.plan(
+              fairCandidates().where(_autoEligible),
+              limit: candidates.length,
+            )) {
+              final key = target.identity;
+              final previous = completed[key];
+              if (previous == null ||
+                  !_needsMacConfirmation(previous) ||
+                  !_rechecked.add(key)) {
+                continue;
+              }
+              targets[key] = target;
+              queued.add(target);
+              pending.addAll(target.candidates.map((c) => c.key));
+              for (final id in target.candidates.map((c) => c.source.id).toSet()) {
+                measuringSources[id] = (measuringSources[id] ?? 0) + 1;
+              }
+              if (queued.length >= raceSlots) break;
+            }
+          }
+        }
         final position = queued.isEmpty ? 0 : _probePosition;
         while (measuring < (race ? raceSlots : 3) &&
             queued.isNotEmpty &&
@@ -585,92 +664,134 @@ class CinemaDetailComparison extends ChangeNotifier {
           );
           inFlight[target] = attempt;
           measuring++;
+          final previous = completed[target.identity];
           launch(() async {
+            void record(CinemaMediaProbeResult result) {
+              if (previous != null &&
+                  previous.ok &&
+                  (!result.ok ||
+                      result.confirmedQualityTier < previous.confirmedQualityTier)) {
+                result = previous;
+              }
+              _transfer?.complete(target, result);
+              if (!current() || attempt.isCancelled || media.isCancelled) {
+                return;
+              }
+              completed[target.identity] = result;
+              if (_macRace &&
+                  !identical(result, previous) &&
+                  result.ok &&
+                  result.confirmedQualityTier > 0) {
+                _samples[target.identity] = (
+                  at: result.sampledAt ?? DateTime.now(),
+                  position: position,
+                  keys: target.candidates.map((c) => c.key).toSet(),
+                );
+              }
+              final sources = {
+                for (final c in target.candidates) c.source.id: c.source,
+              };
+              for (final source in sources.values) {
+                onMeasured?.call(source, result);
+              }
+              for (final c in target.candidates) {
+                results[c.key] = result;
+                pending.remove(c.key);
+              }
+              // On Mac the first good stream is immediately actionable,
+              // but keep other samples eligible until the user navigates.
+              if (race &&
+                  !_macRace &&
+                  _fastWinner == null &&
+                  result.matchesFullHD &&
+                  candidates.any(
+                    (c) => target.candidates.any((t) => t.key == c.key),
+                  ) &&
+                  _supported(result) &&
+                  cinemaSustainableStartup(result)) {
+                _fastWinner = target.candidates.first;
+                // The winner is immediately actionable. Let one active
+                // alternate CDN finish sampling without delaying playback.
+                final others = inFlight.entries
+                    .where((e) => !identical(e.key, target))
+                    .toList();
+                final winnerHost = Uri.tryParse(target.url)?.host;
+                final reserve =
+                    others
+                        .where(
+                          (e) =>
+                              Uri.tryParse(e.key.url)?.host != winnerHost,
+                        )
+                        .firstOrNull ??
+                    others.firstOrNull;
+                for (final entry in others) {
+                  if (!identical(entry.value, reserve?.value)) {
+                    entry.value.cancel();
+                  }
+                }
+                queued.clear();
+                if (reserve != null) {
+                  reserveExpiry = Timer(
+                    const Duration(milliseconds: 700),
+                    () => reserve.value.cancel(),
+                  );
+                }
+              }
+              // The scheduler publishes the new recommendation with the
+              // next batch below. Avoid rebuilding the detail page twice
+              // for each response when many Mac providers finish together.
+              if (!_macRace) notifyListeners();
+            }
+
             try {
-              await CinemaRouteProbeBatch(_probe).run(
+              // Re-read the master or truncated header with a fresh sample
+              // cache. Keep the existing connection pool and media budget.
+              final verification = previous != null && _macRace;
+              final timeout = verification ? _confirmationTimeout : _quickTimeout;
+              final probe = verification && _ownsProbe
+                  ? confirmationProbe ??= CinemaMediaProbe(
+                      transport: _probe.transport,
+                      mediaReadBudget: _probe.mediaReadBudget,
+                      routingPolicy: _probe.routingPolicy,
+                      preferFullHD: true,
+                      allowHlsVariantFallback: true,
+                    )
+                  : _probe;
+              CinemaMediaProbeResult? shortHD;
+              await CinemaRouteProbeBatch(probe).run(
                 [target],
                 cancel: attempt,
                 positionSeconds: position,
                 // Let the probe return a confirmed fallback on its own
                 // deadline before the batch cancels the subscriber.
                 budget: _macRace
-                    ? _quickTimeout + const Duration(milliseconds: 150)
+                    ? timeout + const Duration(milliseconds: 150)
                     : preferFullHD
-                    ? _quickTimeout
+                    ? timeout
                     : const Duration(seconds: 10),
                 probeTimeout: preferFullHD
-                    ? _quickTimeout
+                    ? timeout
                     : const Duration(seconds: 9),
                 onResult: (_, result) {
-                  _transfer?.complete(target, result);
-                  if (!current() || attempt.isCancelled || media.isCancelled) {
-                    return;
+                  if (_macRace && result.exactFullHD &&
+                      result.tvCompletion != null &&
+                      !cinemaSustainableStartup(result)) {
+                    shortHD = result;
+                  } else {
+                    record(result);
                   }
-                  completed[target.identity] = result;
-                  if (_macRace &&
-                      result.ok &&
-                      result.confirmedQualityTier > 0) {
-                    _samples[target.identity] = (
-                      at: result.sampledAt ?? DateTime.now(),
-                      position: position,
-                      keys: target.candidates.map((c) => c.key).toSet(),
-                    );
-                  }
-                  final sources = {
-                    for (final c in target.candidates) c.source.id: c.source,
-                  };
-                  for (final source in sources.values) {
-                    onMeasured?.call(source, result);
-                  }
-                  for (final c in target.candidates) {
-                    results[c.key] = result;
-                    pending.remove(c.key);
-                  }
-                  // On Mac the first good stream is immediately actionable,
-                  // but keep other samples eligible until the user navigates.
-                  if (race &&
-                      !_macRace &&
-                      _fastWinner == null &&
-                      result.matchesFullHD &&
-                      candidates.any(
-                        (c) => target.candidates.any((t) => t.key == c.key),
-                      ) &&
-                      _supported(result) &&
-                      cinemaSustainableStartup(result)) {
-                    _fastWinner = target.candidates.first;
-                    // The winner is immediately actionable. Let one active
-                    // alternate CDN finish sampling without delaying playback.
-                    final others = inFlight.entries
-                        .where((e) => !identical(e.key, target))
-                        .toList();
-                    final winnerHost = Uri.tryParse(target.url)?.host;
-                    final reserve =
-                        others
-                            .where(
-                              (e) =>
-                                  Uri.tryParse(e.key.url)?.host != winnerHost,
-                            )
-                            .firstOrNull ??
-                        others.firstOrNull;
-                    for (final entry in others) {
-                      if (!identical(entry.value, reserve?.value)) {
-                        entry.value.cancel();
-                      }
-                    }
-                    queued.clear();
-                    if (reserve != null) {
-                      reserveExpiry = Timer(
-                        const Duration(milliseconds: 700),
-                        () => reserve.value.cancel(),
-                      );
-                    }
-                  }
-                  // The scheduler publishes the new recommendation with the
-                  // next batch below. Avoid rebuilding the detail page twice
-                  // for each response when many Mac providers finish together.
-                  if (!_macRace) notifyListeners();
                 },
               );
+              // The donated segment is already being finished on this socket.
+              // Consume its speed now, without waiting for slower catalogues.
+              if (shortHD case final sample?) {
+                _rechecked.add(target.identity);
+                final full = await Future.any<CinemaMediaProbeResult?>([
+                  sample.tvCompletion!,
+                  attempt.whenCancel.then((_) => null),
+                ]).timeout(_confirmationTimeout, onTimeout: () => null);
+                record(full ?? sample);
+              }
               if (current() &&
                   !media.isCancelled &&
                   !attempt.isCancelled &&
@@ -689,6 +810,9 @@ class CinemaDetailComparison extends ChangeNotifier {
                 }
               }
             } finally {
+              if (previous != null && current()) {
+                pending.removeAll(target.candidates.map((c) => c.key));
+              }
               _transfer?.complete(target, null);
               _activeReads.remove(target);
               _activePositions.remove(target);
@@ -821,6 +945,9 @@ class CinemaDetailComparison extends ChangeNotifier {
     int position,
   ) {
     final key = target.identity;
+    // A previous low rendition is still visible while its master is re-read.
+    // Pass the active read to the player, not the provisional sample.
+    if (_activeReads.keys.any((read) => read.identity == key)) return null;
     final stamp = _samples[key];
     if (stamp == null ||
         target.hls && stamp.position != position ||

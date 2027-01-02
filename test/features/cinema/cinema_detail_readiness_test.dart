@@ -727,11 +727,47 @@ void main() {
     await frames(tester);
     expect(highlighted(tester, regularChip), isFalse);
     expect(find.descendant(of: regularChip, matching: find.text('检测中')), findsOneWidget);
+    expect(find.textContaining('650p'), findsNothing);
     probe.height = 1080;
     probe.firstSourceGate!.complete();
     await tester.pumpAndSettle();
     expect(find.descendant(of: regularChip, matching: find.text('1080p')), findsOneWidget);
     expect(highlighted(tester, regularChip), isTrue);
+  }, skip: !Platform.isMacOS);
+
+  testWidgets('Mac detail passes the ongoing race instead of pinning early 650p on play',
+      (tester) async {
+    final probe = _DetailProbe()
+      ..height = 650
+      ..firstSourceGate = Completer<void>();
+    addTearDown(() => probe.transport.dio.close(force: true));
+    CinemaPlayerPage? opened;
+    await mount(
+      tester,
+      detailProbe: probe,
+      originalSearch: CinemaOriginalSearch(
+        identity: (_) async => [],
+        get: (_) async => {'hits': [], 'torrents': []},
+      ),
+      playerPageBuilder: (page) {
+        opened = page;
+        return const SizedBox();
+      },
+    );
+    ratings.complete('ready-a');
+    posters['ready-a']!.complete(frame);
+    await frames(tester);
+    await tester.ensureVisible(primary);
+    await tester.tap(primary);
+    await tester.pumpAndSettle();
+    expect(opened?.autoSelectBestRoute, isTrue);
+    expect(opened?.manualRouteSelection, isFalse);
+    expect(opened?.measuredQuality, isNull);
+    expect(opened?.probeHandoff, isNotNull);
+    probe.height = 1080;
+    probe.firstSourceGate!.complete();
+    await tester.pumpAndSettle();
+    opened?.probeHandoff?.cancel();
   }, skip: !Platform.isMacOS);
 
   for (final mode in ['开始观看', '常规画质', '原画']) {

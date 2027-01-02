@@ -7257,12 +7257,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
       .where((c) => !_comparison.isUltraHD(c) && cinemaCandidateQuality(c) >= 0)
       .firstOrNull;
 
-  void _comparisonChanged() {
-    if (!mounted || _disposing) return;
-    if (widget.source.id == cinemaNASSource.id) return;
-    if (_compactQuality || NakuDevice.isTV)
-      _streaming4K = _comparison.streaming4K;
-    final measured = _comparison.measuredRecommendation;
+  void _publishMeasuredQuality() {
+    if (widget.onQualityConfirmed == null) return;
     final tier = _comparison.candidates.fold<int>(
       0,
       (highest, candidate) => math.max(
@@ -7270,7 +7266,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
         _comparison.results[candidate.key]?.confirmedQualityTier ?? 0,
       ),
     );
+    if (Platform.isMacOS && _compactQuality && tier < 1080 &&
+        (_comparison.measuringHD || _discovering)) {
+      return;
+    }
     widget.onQualityConfirmed?.call(tier);
+  }
+
+  void _comparisonChanged() {
+    if (!mounted || _disposing) return;
+    if (widget.source.id == cinemaNASSource.id) return;
+    if (_compactQuality || NakuDevice.isTV)
+      _streaming4K = _comparison.streaming4K;
+    final measured = _comparison.measuredRecommendation;
+    _publishMeasuredQuality();
     final best = measured ?? _comparison.recommended;
     _checkPublicFallback();
     if (!_variantChosen && !_routeChosen) {
@@ -7319,6 +7328,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         original == null &&
             qualityMode != CinemaPlaybackQuality.ultraHD &&
             !manual &&
+            !_checkingRegularHD(_comparison.results[recommendation?.key]) &&
             recommendation?.title.key == title.key &&
             recommendation?.routeIndex == route &&
             recommendation?.episodeIndex == episode
@@ -7728,6 +7738,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           onDone: () {
             if (!mounted || _disposing) return;
             setState(() => _discovering = false);
+            if (Platform.isMacOS && _compactQuality) _publishMeasuredQuality();
             _checkPublicFallback();
           },
           onError: (Object error, StackTrace stack) {
@@ -7736,6 +7747,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 _discovering = false;
                 _discoveryFailed = true;
               });
+              if (Platform.isMacOS && _compactQuality) _publishMeasuredQuality();
               _checkPublicFallback();
             }
           },
@@ -8447,6 +8459,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _ when cloudFallback != null => '夸克 · ${cloudFallback.edition.online!.cloud!.verifiedSize}',
       (_, final original?, _) when original.selection != null => '原画线路',
       (_, _?, _) when tier <= 0 => '超高清线路',
+      (final route?, _, _)
+          when !route.title.isDirectMedia && _checkingRegularHD(result) =>
+        '正在检测 1080p 线路',
       (final route?, _, _) => [
         if (tier > 0) '实测 ${_qualityLabel(tier, result)}',
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
@@ -8794,6 +8809,14 @@ class _TitleDetailsState extends State<_TitleDetails> {
     );
   }
 
+  // Keep playback available, but keep the action status and its quality
+  // chip in sync while a higher-resolution candidate is still being checked.
+  bool _checkingRegularHD(CinemaMediaProbeResult? sample) =>
+      Platform.isMacOS && _compactQuality &&
+      !_variantChosen && !_routeChosen &&
+      (_comparison.measuringHD || _discovering) &&
+      (sample == null || !sample.exactFullHD || !cinemaSustainableStartup(sample));
+
   Widget _qualityControls(
     CinemaTitle title,
     AsyncSnapshot<CinemaTitle> snapshot,
@@ -8810,12 +8833,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           (matches: supplemental.matches, edition: next),
     ];
     final sample = regular == null ? null : _comparison.results[regular.key];
-    // Keep the automatic action clickable during discovery without
-    // advertising a provisional lower resolution as the final winner.
-    final checkingHD = Platform.isMacOS && _compactQuality &&
-        !_variantChosen && !_routeChosen &&
-        (_comparison.running || _discovering) &&
-        (sample == null || !sample.exactFullHD || !cinemaSustainableStartup(sample));
+    final checkingHD = _checkingRegularHD(sample);
     final showChoices = _availableShowChoices();
     final direct = _publicEpisodes ??
         (regular?.title.isDirectMedia == true ? regular : null);
