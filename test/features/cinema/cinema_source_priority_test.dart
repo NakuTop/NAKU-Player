@@ -57,6 +57,60 @@ CinemaMediaProbeResult result(double speed, {bool ok = true}) =>
     CinemaMediaProbeResult(ok: ok, elapsedMs: 20, firstByteMs: 10, mbps: speed);
 
 void main() {
+  test('measured disc ranks above regular HD but never above UHD', () {
+    final regular = candidate(0);
+    final uhd = candidate(1);
+    const disc = CinemaPlaybackCandidate(
+      source: other,
+      routeIndex: 0,
+      episodeIndex: 0,
+      title: CinemaTitle(
+        id: 'd',
+        sourceId: 'other',
+        title: '同片',
+        category: '电影',
+        routes: [
+          CinemaRoute(
+            name: '线路',
+            episodes: [
+              CinemaEpisode(
+                name: '1080p BluRay',
+                url: 'https://test.invalid/b',
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+    CinemaMediaProbeResult track(int width, int height, {bool header = true}) =>
+        CinemaMediaProbeResult(
+          ok: true,
+          elapsedMs: 1,
+          width: width,
+          height: height,
+          qualityEvidence: header
+              ? CinemaQualityEvidence.videoHeader
+              : CinemaQualityEvidence.manifest,
+        );
+    final results = {
+      regular.key: track(1920, 1080),
+      disc.key: track(1920, 800),
+    };
+    CinemaPlaybackCandidate? select() => cinemaRecommendedCandidate(
+      [regular, disc, if (results.containsKey(uhd.key)) uhd],
+      sourceOrder: [preferred.id, other.id],
+      results: results,
+    );
+    expect(select(), disc);
+    results[uhd.key] = track(3840, 2160);
+    expect(select(), uhd);
+    results.remove(uhd.key);
+    results[disc.key] = track(1920, 1080, header: false);
+    expect(select(), regular);
+    results[disc.key] = track(1280, 720);
+    expect(select(), regular);
+    expect(cinemaMeasuredDisc(regular, track(1920, 1080)), isFalse);
+  });
   test('user order beats provider names and later-source speed', () {
     final a = CinemaRouteMeasurement(candidate(0), result(900));
     final b = CinemaRouteMeasurement(candidate(2, juliang: false), result(2));

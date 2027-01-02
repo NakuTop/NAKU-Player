@@ -1,5 +1,13 @@
 import 'cinema_models.dart';
 
+// Strictly edition-only: keep numbered episodes, split films and extras separate.
+final _discEdition = RegExp(
+  r'^(?:正片)?(?:(?:1080p|2160p|4k|UHD)[ ._-]*)?'
+  r'(?:blu[ ._-]?ray(?:[ ._-]?(?:remux|rip))?|bd[ ._-]?(?:remux|rip)|brrip|[蓝藍]光(?:原[盘盤])?|bd(?=[ ._-]*1080p))'
+  r'(?:[ ._-]*(?:1080p|2160p|4k|UHD))?(?:版|中字|国语|英语|中英双字)?$',
+  caseSensitive: false,
+);
+
 int cinemaVersionQuality(String label) {
   final text = label.toUpperCase();
   if (RegExp(
@@ -8,8 +16,12 @@ int cinemaVersionQuality(String label) {
     return -10;
   }
   if (RegExp(r'4320|8K').hasMatch(text)) return 5;
-  if (RegExp(r'2160|4K|UHD|蓝光原盘').hasMatch(text)) return 4;
-  if (RegExp(r'1080|FHD|蓝光|BLURAY').hasMatch(text)) return 3;
+  if (RegExp(r'2160|4K|UHD').hasMatch(text)) return 4;
+  if (RegExp(
+    r'1080|FHD|蓝光|藍光|BLU[ ._-]?RAY|BD[ ._-]?(?:RIP|REMUX)|BRRIP',
+  ).hasMatch(text)) {
+    return 3;
+  }
   if (RegExp(r'720|HD|BD|高清').hasMatch(text)) return 2;
   if (RegExp(r'480|DVD|SD').hasMatch(text)) return 1;
   return 0;
@@ -26,10 +38,12 @@ bool cinemaHasMovieVersions(CinemaTitle title, int route) {
   // Only explicit full-film edition labels; never numbered episodes or parts.
   return episodes.isNotEmpty &&
       episodes.every(
-        (episode) => RegExp(
-          r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
-          caseSensitive: false,
-        ).hasMatch(episode.name.trim()),
+        (episode) =>
+            _discEdition.hasMatch(episode.name.trim()) ||
+            RegExp(
+              r'^(?:(?:TC|TS|TD|CAM|HDCAM|HD|BD|SD|DVD|FHD|UHD|4K|720P?|1080P?|2160P?)(?:中字|国语|英语|中英双字|高清|版)?|播放|正片|高清|蓝光|超清|抢先版|枪版)$',
+              caseSensitive: false,
+            ).hasMatch(episode.name.trim()),
       );
 }
 

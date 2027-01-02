@@ -1,3 +1,4 @@
+import 'cinema_source_priority.dart';
 import 'cinema_source_glow.dart';
 import 'cinema_poster_lift.dart';
 import 'cinema_original_engine.dart';
@@ -6771,7 +6772,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
             ?.name ??
         '已移除片源';
     final width = measured?.width ?? 0, height = measured?.height ?? 0;
-    final quality = switch (measured?.confirmedQualityTier ?? 0) {
+    final quality = choice != null && cinemaMeasuredDisc(choice, measured)
+        ? width == 1920 && height == 1080 ? '蓝光 1080p' : '蓝光'
+        : switch (measured?.confirmedQualityTier ?? 0) {
       0 => _comparison.pending.contains(choice?.key) ? '检测中' : '待检测',
       final tier => _qualityLabel(tier),
     };

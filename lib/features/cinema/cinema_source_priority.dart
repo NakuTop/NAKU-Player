@@ -1,6 +1,23 @@
+import 'cinema_bluray.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_route_probe.dart';
+
+// The Windows client can inspect direct streams, not mounted disc images.
+// Only a release/route label plus a measured track qualifies as Blu-ray.
+bool cinemaMeasuredDisc(CinemaPlaybackCandidate c, CinemaMediaProbeResult? r) =>
+    r != null &&
+    r.ok &&
+    r.qualityEvidence == CinemaQualityEvidence.videoHeader &&
+    cinemaBluRayFrame(r.width ?? 0, r.height ?? 0) &&
+    cinemaBluRaySource('${c.route.name} ${c.episode.name}') &&
+    cinemaCandidateQuality(c) >= 0;
+
+int _originalRank(CinemaPlaybackCandidate c, CinemaMediaProbeResult? r) {
+  if (r == null || !r.ok || cinemaCandidateQuality(c) < 0) return 0;
+  if (r.confirmedQualityTier >= 2160) return 2;
+  return cinemaMeasuredDisc(c, r) ? 1 : 0;
+}
 
 int _quality(
   CinemaPlaybackCandidate candidate,
@@ -20,7 +37,7 @@ int _quality(
   };
 }
 
-/// Source order, then resolution, then speed. Labels are only a fallback when
+/// Measured originals, then user source order. Labels are only a fallback when
 /// the actual video dimensions are not yet available.
 CinemaPlaybackCandidate? cinemaRecommendedCandidate(
   Iterable<CinemaPlaybackCandidate> candidates, {
@@ -42,6 +59,11 @@ CinemaPlaybackCandidate? cinemaRecommendedCandidate(
           .indexed
           .toList()
         ..sort((a, b) {
+          final tier = _originalRank(
+            b.$2,
+            results[b.$2.key],
+          ).compareTo(_originalRank(a.$2, results[a.$2.key]));
+          if (tier != 0) return tier;
           final source = (priority[a.$2.source.id] ?? priority.length)
               .compareTo(priority[b.$2.source.id] ?? priority.length);
           if (source != 0) return source;
