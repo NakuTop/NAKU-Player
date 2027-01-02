@@ -76,11 +76,13 @@ class MiniRecentFiles {
   List<OriginalEdition> recall(OriginalWork work) {
     final now = _clock();
     _entries.removeWhere((r) => !r.until.isAfter(now));
-    return matching(
-      work,
-      _entries,
-      (r) => r.work,
-    ).take(3).map((r) => r.file).toList();
+    final files = matching(work, _entries, (r) => r.work).map((r) => r.file);
+    // Blu-ray fallbacks arrive last. A reverse-insertion snapshot must
+    // not hide a verified UHD ticket for the very same episode.
+    return [
+      ...files.where((file) => !file.bluRay1080),
+      ...files.where((file) => file.bluRay1080),
+    ].take(3).toList();
   }
 
   static List<T> matching<T>(

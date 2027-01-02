@@ -33,6 +33,30 @@ bool miniAllowSlowStart(OriginalEdition edition, {required bool pinned}) =>
     (edition.transport == OriginalTransport.cloud &&
         originalQuarkQuickStart(edition));
 
+// Check the opened track again. A grant for one disc encode cannot be
+// reused for a provider replacement with a different frame size.
+bool miniAcceptsFrame(OriginalEdition edition, int width, int height) {
+  final source = edition.online;
+  if (edition.transport != OriginalTransport.cloud) {
+    return edition.acceptsOriginalFrame(width, height);
+  }
+  if (source?.supplemental == true) {
+    return cinemaVerifiedQuarkSupplement(source?.cloud, width, height);
+  }
+  if (edition.bluRay1080) {
+    return source?.cloud?.verifiedSize == '$width×$height' &&
+        edition.acceptsOriginalFrame(width, height);
+  }
+  return QuarkFile.isOriginalFrame(width, height);
+}
+
+String _quarkFilename(OriginalEdition edition, String path, bool uhd) {
+  final suffix = path.split('.').last.toLowerCase();
+  final ext = const {'mp4', 'mkv', 'mov', 'm4v'}.contains(suffix) ? suffix : 'mkv';
+  final quality = edition.bluRay1080 ? 'BluRay-1080p' : uhd ? '4K' : 'Original';
+  return 'Quark-$quality.$ext';
+}
+
 class _Peer {
   _Peer(this.id, this.address);
   final String id;
@@ -400,7 +424,7 @@ class MiniHostController extends ChangeNotifier {
           .send(client, p.address, '/mini/attach', {
             'epoch': _epoch,
             'port': _server!.port,
-            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.1'),
+            'version': const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.5'),
             if (_cloud.enabled) 'quark': _cloudGeneration,
             if (_cloud.enabled) 'quarkQualities': 1,
           })
@@ -536,6 +560,8 @@ class MiniHostController extends ChangeNotifier {
       }
       lease.touched = miniNow;
       final stream = lease.stream, sample = stream?.startup;
+      final edition = lease.selection.edition;
+      final uhd = !edition.bluRay1080 && lease.mode != 'hd' && sample?.confirmed4K == true;
       auth.reply(request, msg, {
         'stage': lease.stage.index,
         'failed': lease.failed,
@@ -566,10 +592,10 @@ class MiniHostController extends ChangeNotifier {
           'id': stream.file.id,
           'length': stream.file.length,
           'servedLength': stream.servedLength,
-          'file': lease.selection.edition.transport == OriginalTransport.cloud
-              ? 'Quark-${lease.selection.edition.online?.supplemental == true ? 'Original' : '4K'}.${const {'mp4','mkv','mov','m4v'}.contains(stream.file.path.split('.').last.toLowerCase()) ? stream.file.path.split('.').last.toLowerCase() : 'mkv'}'
+          'file': edition.transport == OriginalTransport.cloud
+              ? _quarkFilename(edition, stream.file.path, uhd)
               : stream.file.path,
-          'uhd': sample?.confirmed4K == true,
+          'uhd': uhd,
           'bytes': sample?.mediaBytes ?? 0,
           'rate': sample?.mediaMbps,
           'readMs': sample?.readTime.inMilliseconds ?? 0,
@@ -806,11 +832,8 @@ class MiniHostController extends ChangeNotifier {
                     pinned: s.pinned,
                   ),
                   acceptsVideo: (v) => s.policy.acceptsColor(v.dvProfile) &&
-                      s.policy.acceptsTransfer(v) && (selection.edition.transport == OriginalTransport.cloud
-                      ? selection.edition.online?.supplemental == true
-                          ? cinemaVerifiedQuarkSupplement(selection.edition.online?.cloud, v.width, v.height)
-                          : QuarkFile.isOriginalFrame(v.width, v.height)
-                      : v.width >= 3840 || v.height >= 2160),
+                      s.policy.acceptsTransfer(v) &&
+                      miniAcceptsFrame(selection.edition, v.width, v.height),
                   onStage: stage,
                 )).stream);
       if (s.cancel.isCancelled) {

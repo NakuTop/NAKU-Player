@@ -54,6 +54,7 @@ OriginalEdition _edition(
   String key, {
   int bytes = 20000000000,
   String measured = '3840×2072',
+  bool disc = false,
   bool slow = false,
   String? tag,
   Uri? service,
@@ -73,6 +74,7 @@ OriginalEdition _edition(
         bytes,
         (_) async => grant,
         verifiedSize: measured,
+        bluRay1080: disc,
         directorySize: '3840×2160',
         slowAt: slow ? DateTime.now() : null,
         head: CloudHead.capture(grant, tag, [1, 2, 3]),
@@ -141,6 +143,22 @@ void main() {
       await tester.tap(find.text(selected.name));
       await tester.pumpAndSettle();
       expect(lookup.chosen, same(selected));
+    },
+  );
+
+  testWidgets('UHD stays first and manual Blu-ray keeps the real raster',
+    (tester) async {
+      final disc = _edition('bd', measured: '1920×800', disc: true, bytes: 5000000000);
+      final uhd = _edition('uhd', slow: true);
+      final lookup = _Lookup()..cloudFiles.addAll([disc, uhd]);
+      await _open(tester, lookup);
+      expect(find.descendant(of: find.byType(ListTile).first,
+          matching: find.text(uhd.name)), findsOneWidget);
+      expect(find.textContaining('蓝光 1920×800'), findsOneWidget);
+      expect(find.textContaining('4K · 1920'), findsNothing);
+      await tester.tap(find.text(disc.name));
+      await tester.pumpAndSettle();
+      expect(lookup.chosen, same(disc));
     },
   );
 

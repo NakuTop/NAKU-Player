@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'cinema_archive_media.dart';
+import 'cinema_bluray.dart';
 import 'cinema_original_match.dart';
 
 final _identifier = RegExp(r'^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,99}$');
@@ -35,17 +36,24 @@ List<OriginalEdition> archiveOriginals(
   }
   final result = <OriginalEdition>[];
   for (final v in cinemaArchiveVideos((id: id, file: null), json)) {
+    final disc =
+        cinemaBluRayFrame(v.width, v.height) &&
+        cinemaBluRayMember(v.file, listing: fields['title']?.toString() ?? '');
     if (v.seconds < (work.series ? 300 : 2400) ||
         v.size < 64 << 20 ||
-        v.width < 3840 ||
-        v.height < 1350 ||
+        !disc && !cinemaUhdFrame(v.width, v.height) ||
         v.size * 8 / v.seconds > 500000000 ||
         _excluded.hasMatch(v.file) ||
         originalExcludedRelease(v.file)) {
       continue;
     }
     final file = v.file.split('/').last;
-    if (work.matchRelease(file, tagged4K: true, verifiedIdentity: verified) !=
+    final identity = disc ? cinemaBluRayIdentity(file) : file;
+    if (work.matchRelease(
+          identity,
+          tagged4K: true,
+          verifiedIdentity: verified,
+        ) !=
         false) {
       continue;
     }
@@ -57,6 +65,7 @@ List<OriginalEdition> archiveOriginals(
           OriginalTransport.archive,
           link,
           seconds: v.seconds,
+          discCandidate: disc,
           source: 'Internet Archive',
         ),
         size: v.size,
@@ -64,8 +73,9 @@ List<OriginalEdition> archiveOriginals(
     );
   }
   result.sort(
-    (a, b) =>
-        (a.size * b.online!.seconds).compareTo(b.size * a.online!.seconds),
+    (a, b) => a.bluRay1080 != b.bluRay1080
+        ? (a.bluRay1080 ? 1 : -1)
+        : (a.size * b.online!.seconds).compareTo(b.size * a.online!.seconds),
   );
   return result;
 }
@@ -132,7 +142,7 @@ class CinemaArchiveIndex {
           if (clean.isEmpty || clean.length > 150 || !current()) return;
           final query = Uri.https('archive.org', '/advancedsearch.php', {
             'q':
-                'mediatype:movies AND title:"$clean" AND (title:2160p OR title:4K OR title:"4 K" OR subject:2160p OR subject:4K)',
+                'mediatype:movies AND title:"$clean" AND (title:2160p OR title:4K OR title:"4 K" OR subject:2160p OR subject:4K OR title:bluray OR title:"Blu-ray" OR subject:bluray OR title:BDRemux OR title:BDRip)',
             'fl[]': ['title', 'identifier'],
             'sort[]': 'downloads desc',
             'rows': '24',
@@ -143,7 +153,12 @@ class CinemaArchiveIndex {
           final docs = data['response']['docs'];
           if (docs is! List) return;
           final reads = <Future<void>>[];
-          for (final doc in docs.whereType<Map>()) {
+          // Preserve original popularity within each tier and the read budget.
+          final rows = docs.whereType<Map>();
+          bool uhd(Map doc) =>
+              originalQualityLabel(doc['title']?.toString() ?? '');
+          for (final doc
+              in rows.where(uhd).followedBy(rows.where((d) => !uhd(d)))) {
             final id = doc['identifier'], title = doc['title'];
             if (id is! String ||
                 title is! String ||

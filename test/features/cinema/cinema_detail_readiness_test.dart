@@ -602,7 +602,7 @@ void main() {
       ratings.complete('ready-a');
       posters['ready-a']!.complete(frame);
       await frames(tester);
-      final chip = find.descendant(of: originalChip, matching: find.text('4K 原画'));
+      final chip = find.descendant(of: originalChip, matching: find.text('原画'));
       expect(chip, findsOneWidget);
       expect(find.byKey(const ValueKey('detail-cloud-files')), findsOneWidget);
       await tester.ensureVisible(chip);
@@ -650,7 +650,7 @@ void main() {
           findsOneWidget,
         );
         expect(
-          find.descendant(of: originalChip, matching: find.text('4K')),
+          find.descendant(of: originalChip, matching: find.text('原画')),
           findsOneWidget,
         );
         expect(

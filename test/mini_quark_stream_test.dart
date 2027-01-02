@@ -100,6 +100,7 @@ class _Season extends CinemaCloudIndex {
   int calls = 0;
   int? secondSize;
   int revisits = 0;
+  bool includeDisc = false;
 
   @override
   Future<void> search(
@@ -147,6 +148,11 @@ class _Season extends CinemaCloudIndex {
     final edition = _cloud(CinemaQuarkDrive.service, n).edition;
     collection.mediaIds.add(edition.online!.uri);
     share?.call(collection);
+    if (current() && includeDisc) {
+      final disc = _cloud(CinemaQuarkDrive.service, secondSize!, disc: true).edition;
+      collection.mediaIds.add(disc.online!.uri);
+      found(disc);
+    }
     if (current()) {
       found(_cloud(CinemaQuarkDrive.service, 40000000000).edition);
       found(edition);
@@ -157,12 +163,13 @@ class _Season extends CinemaCloudIndex {
 OriginalSelection _wrap(OriginalEdition e) =>
     (edition: e, matches: OriginalMatches(_work, [e]));
 
-OriginalSelection _cloud(Uri service, int n, {bool lower = false}) {
+OriginalSelection _cloud(Uri service, int n, {bool lower = false, bool disc = false}) {
   final id = Uri.parse(
+    disc ? 'naku-cloud:synthetic-disc' :
     lower ? 'naku-cloud:synthetic-hd' : 'naku-cloud:synthetic',
   );
   final signed = service.replace(
-    path: lower ? '/raw/hd.mp4' : '/raw/movie.mp4',
+    path: lower || disc ? '/raw/hd.mp4' : '/raw/movie.mp4',
     queryParameters: {'sig': _grant},
   );
   final media = CloudMedia(
@@ -172,7 +179,8 @@ OriginalSelection _cloud(Uri service, int n, {bool lower = false}) {
     (_) async => (url: signed, length: n, version: 'v1'),
     segmented: true,
     supplemental: lower,
-    verifiedSize: lower ? '1920×1080' : '3840×2160',
+    bluRay1080: disc,
+    verifiedSize: lower || disc ? '1920×1080' : '3840×2160',
     authorizeFirstHop: (request, uri) async {
       if (uri != signed ||
           !cloudLoopback(request.uri) ||
@@ -185,6 +193,7 @@ OriginalSelection _cloud(Uri service, int n, {bool lower = false}) {
   );
   return _wrap(
     OriginalEdition.fromOnline(
+      disc ? 'Coastal.Lights.2024.BluRay.1080p.mp4' :
       lower ? 'Coastal.Lights.2024.1080p.mp4' : 'Coastal.Lights.2024.2160p.mp4',
       OriginalOnline(OriginalTransport.cloud, id, source: '夸克', cloud: media),
       size: n,
@@ -377,7 +386,7 @@ void main() {
             selection.edition.online?.cloud?.service,
             CinemaQuarkDrive.service,
           );
-          final lower = selection.edition.online!.supplemental;
+          final lower = selection.edition.online!.supplemental || selection.edition.bluRay1080;
           final length = lower ? hdBytes.length : bytes.length;
           expect(selection.edition.size, length);
           if (selection.matches.work.key != _work.key) {
@@ -389,13 +398,7 @@ void main() {
             cancel: cancel,
             measurePayload: true,
             allowSlow: true,
-            acceptsVideo: (v) => lower
-                ? cinemaVerifiedQuarkSupplement(
-                    selection.edition.online!.cloud,
-                    v.width,
-                    v.height,
-                  )
-                : QuarkFile.isOriginalFrame(v.width, v.height),
+            acceptsVideo: (v) => miniAcceptsFrame(selection.edition, v.width, v.height),
             onStage: stage,
           );
           return ready.stream;
@@ -425,7 +428,7 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       expect(tv.connected, true);
-      expect(tv.serverVersion, const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.1'));
+      expect(tv.serverVersion, const String.fromEnvironment('NAKU_MINI_VERSION', defaultValue: '6.1.5'));
       expect(tv.cloud('local'), isNull);
       final drive = tv.cloud('auto')!;
       OriginalSelection? first;
@@ -686,15 +689,16 @@ void main() {
         hdBytes.sublist(pos, pos + 2048),
       );
       final decoder = Platform.environment['NAKU_MINI_TEST_DECODER'];
-      if (hdClip != null && decoder != null) {
+      Future<void> verifyFullHD(Uri url, int seconds) async {
+        if (hdClip == null || decoder == null) return;
         final frame = await Process.run(decoder, [
           '-v',
           'error',
           '-xerror',
           '-ss',
-          '5',
+          '$seconds',
           '-i',
-          selected.url.toString(),
+          url.toString(),
           '-frames:v',
           '1',
           '-pix_fmt',
@@ -706,6 +710,7 @@ void main() {
         expect(frame.exitCode, 0, reason: frame.stderr.toString());
         expect((frame.stdout as List<int>).length, 1920 * 1080);
       }
+      await verifyFullHD(selected.url, 5);
       await selected.close();
       final fresh = <OriginalEdition>[];
       await drive.search(_work, fresh.add, current: () => true);
@@ -714,7 +719,52 @@ void main() {
         drive.recentMatches(_work).any((e) => e.online!.supplemental),
         isFalse,
       );
+      // The same resolution is automatic only with a verified Blu-ray
+      // grant. Exercise the real authenticated TV query, reopen and seek.
+      index.includeDisc = true;
+      final automatic = <OriginalEdition>[];
+      await drive.search(_work, automatic.add, current: () => true);
+      expect(automatic.map((e) => e.online!.resolution), ['3840×2160', '1920×1080']);
+      final disc = automatic.last;
+      expect(disc.bluRay1080, true);
+      expect(disc.online!.supplemental, false);
+      expect(disc.name, contains('蓝光'));
+      expect(disc.name, contains('8 集'));
+      expect(CinemaMiniClient.canPrepareResume(disc), true);
+      expect(drive.recentMatches(_work).first.bluRay1080, false);
+      expect(automatic.first.online!.miniPlaybackOrder, lessThan(disc.online!.miniPlaybackOrder));
+      expect(index.revisits, 1);
+      for (final seconds in [0, 5]) {
+        final playback = (await tv.open(
+          _wrap(disc), CancelToken(), (_) {},
+          position: Duration(seconds: seconds),
+        ))!;
+        expect(playback.startup!.confirmed4K, false);
+        expect(playback.file.path, contains('BluRay-1080p'));
+        _notOnTV(playback.file.path);
+        final req = await player.getUrl(playback.url);
+        final offset = seconds == 0 ? 0 : hdBytes.length * 2 ~/ 3;
+        req.headers.set('range', 'bytes=$offset-${offset + 2047}');
+        final result = await req.close();
+        expect(result.statusCode, 206);
+        expect(await result.expand((b) => b).toList(), hdBytes.sublist(offset, offset + 2048));
+        await verifyFullHD(playback.url, seconds);
+        if (seconds == 0 && hdClip != null && helper.isNotEmpty) {
+          final backup = (await tv.open(
+            _wrap(disc), CancelToken(), (_) {}, mode: 'remux', sharedOnly: true,
+          ))!;
+          expect(backup.startup!.confirmed4K, false);
+          expect(backup.miniMode, 'remux');
+          await verifyFullHD(backup.url, 0);
+          await backup.close();
+        }
+        await playback.close();
+      }
       host.refreshCloudAccess();
+      await expectLater(
+        tv.open(_wrap(disc), CancelToken(), (_) {}),
+        throwsFormatException,
+      );
       await expectLater(
         tv.open(_wrap(choice), CancelToken(), (_) {}),
         throwsFormatException,

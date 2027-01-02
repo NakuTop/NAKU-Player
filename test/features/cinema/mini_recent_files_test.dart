@@ -30,6 +30,32 @@ void main() {
         size: 8000000000,
       );
   setUp(recent.clear);
+  test('recent Blu-rays cannot bury the only UHD grant before the limit', () {
+    final uhd = file('uhd');
+    recent.remember(work(), uhd);
+    for (var i = 0; i < 4; i++) {
+      recent.remember(
+        work(),
+        OriginalEdition.fromOnline(
+          '蓝光 1080p',
+          OriginalOnline(
+            OriginalTransport.cloud,
+            Uri.parse('mini-media:disc-$i'),
+            miniVerified: true,
+            miniBluRay1080: true,
+            miniResolution: '1920×1080',
+            miniTicket: 'disc-$i',
+          ),
+          size: 2000000000,
+        ),
+      );
+    }
+    final rows = recent.recall(work());
+    expect(rows.map((r) => r.online?.miniTicket), ['uhd', 'disc-3', 'disc-2']);
+    recent.discard('uhd');
+    expect(recent.recall(work()).first.bluRay1080, true);
+  });
+
   test(
     'sparse poster can reopen a feature but never bridge conflicting IDs',
     () {

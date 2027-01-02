@@ -11,6 +11,9 @@ import '../cinema_cloud_quark.dart' show QuarkFile;
 import '../cinema_original_match.dart';
 import 'mini_wire.dart';
 import 'mini_recent_files.dart';
+import 'mini_cloud_resolution.dart';
+
+export 'mini_cloud_resolution.dart' show validMiniResolution;
 
 /// One client per pairing epoch. It has no Quark cookie, download URL or
 /// access to Mac files. The opaque ticket is sent only in /mini/open.
@@ -149,6 +152,7 @@ class MiniCloudClient extends CinemaCloudIndex {
           'session': session,
           'cursor': cursor,
           if (supplemental) 'otherQualities': true,
+          if (first && !supplemental) 'acceptBluRay1080': true,
           if (first) 'work': miniWork(work),
           if (first) 'limits': CinemaTVMediaEnvironment.instance.playbackLimits,
           if (first)
@@ -236,10 +240,12 @@ class MiniCloudClient extends CinemaCloudIndex {
           }
           final resolution = row['resolution'] as String? ?? '';
           final part = row['part'];
+          final disc = row['bluRay1080'] == true;
           if (supplemental != (row['otherQualities'] == true) ||
               part != null && (!supplemental || part != 1 && part != 2) ||
-              (supplemental || resolution.isNotEmpty) &&
-                  (row['verified'] != true || !validMiniResolution(resolution, supplemental))) {
+              (supplemental || disc || resolution.isNotEmpty) &&
+                  (row['verified'] != true ||
+                      !validMiniResolution(resolution, supplemental, bluRay1080: disc))) {
             throw const FormatException();
           }
           final episodes = (response['episodes'] as List?)
@@ -254,7 +260,7 @@ class MiniCloudClient extends CinemaCloudIndex {
               : '';
           final edition = OriginalEdition(
             hash: hash,
-            name: '夸克原画$range',
+            name: disc ? '夸克蓝光 1080p$range' : '夸克原画$range',
             size: size,
             pack: false,
             seeds: 0,
@@ -270,6 +276,7 @@ class MiniCloudClient extends CinemaCloudIndex {
               miniResolution: resolution,
               miniPart: part as int?,
               miniSupplemental: supplemental,
+              miniBluRay1080: disc,
               miniTranslation: row['translate'] == true
                   ? (lines) => _translate(ticket, hash, lines)
                   : null,
@@ -324,12 +331,4 @@ class MiniCloudClient extends CinemaCloudIndex {
       client.close(force: true);
     }
   }
-}
-
-bool validMiniResolution(String value, bool supplemental) {
-  if (!RegExp(r'^[1-9]\d{2,3}×[1-9]\d{2,3}$').hasMatch(value)) return false;
-  final dimensions = value.split('×');
-  final width = int.parse(dimensions.first), height = int.parse(dimensions.last);
-  return width >= 240 && height >= 144 && width <= 8192 && height <= 4320 &&
-      (supplemental || QuarkFile.isOriginalFrame(width, height));
 }

@@ -276,7 +276,7 @@ func TestDirectIndexesNoChannelDependency(t *testing.T) {
 
 func TestListingKeepsOnlyOwnQuarkLabel(t *testing.T) {
 	q := task{"ikantv", "春晓"}
-	rows, err := sourceListings(q, []byte(`{"code":0,"data":[{"title":"春晓","links":[
+	rows, _, err := sourceListings(q, []byte(`{"code":0,"data":[{"title":"春晓","links":[
     {"type":"quark","work_title":"冬日","url":"https://pan.quark.cn/s/wrong001"},
     {"type":"quark","work_title":"春晓","url":"https://pan.quark.cn.attacker.invalid/s/evil123"},
     {"type":"baidu","work_title":"春晓","url":"https://pan.quark.cn/s/wrong002"},
@@ -285,7 +285,7 @@ func TestListingKeepsOnlyOwnQuarkLabel(t *testing.T) {
 		t.Fatal("unbound link", err)
 	}
 	for _, bad := range []string{`{"data":[]}`, `{"code":429,"data":[]}`, `<html>blocked</html>`} {
-		if _, err := sourceListings(q, []byte(bad)); err == nil {
+		if _, _, err := sourceListings(q, []byte(bad)); err == nil {
 			t.Fatal("accepted bad response")
 		}
 	}
@@ -306,12 +306,309 @@ func TestInternationalMemberIsOnlyAListingLead(t *testing.T) {
     {"disk_name":"Spring Dawn","disk_type":"QUARK","size":510000000000,"link":"https://pan.quark.cn/s/largepack"}
     ]}}`)
 	q := task{"melost", "Spring Dawn"}
-	rows, err := sourceListings(q, body)
+	rows, _, err := sourceListings(q, body)
 	if err != nil || len(rows) != 4 || rows[0].Title != "春晓 第一季" || !strings.HasSuffix(rows[3].Links[0].URL, "backup12") {
 		t.Fatalf("mis-ranked or unbound member: %d, %v", len(rows), err)
 	}
 	out := quarkBatch(q, rows).Groups["quark"]
 	if out[0]["listed"] != "" || out[0]["note"] != "春晓 第一季" || out[0]["aka"] != "" {
 		t.Fatal("inferred identity/quality from snippet")
+	}
+}
+
+func TestSecondSpellingOnIndependentIndex(t *testing.T) {
+	for _, sample := range []struct {
+		terms []string
+		alias string
+	}{
+		{[]string{"花开时节", "花开时节 4K", "A Time to Bloom", "A Time to Bloom S02", "另一译名", "别名"}, "A Time to Bloom"},
+		{[]string{"漫长冬季", "冬の物語"}, "冬の物語"},
+		{[]string{"蓝海", "蓝海 S01", "蓝海第一季"}, ""},
+	} {
+		queries := sample.terms
+		jobs := plan(queries)
+		if len(jobs) > 40 {
+			t.Fatal("too many jobs", len(jobs))
+		}
+		seen := map[task]bool{}
+		for _, j := range jobs {
+			if seen[j] {
+				t.Fatal("duplicate", j)
+			}
+			seen[j] = true
+		}
+		if sample.alias != "" && !seen[task{"ikantv", sample.alias}] {
+			t.Fatal("alternate index skipped", jobs)
+		}
+		if seen[task{"ikantv", queries[0] + " 4K"}] || seen[task{"ikantv", "蓝海 S01"}] {
+			t.Fatal("scope used as an alias", jobs)
+		}
+	}
+}
+
+func TestPublicCatalogueLabelledQuarkEntries(t *testing.T) {
+	q := task{"ouge", "蓝海"}
+	body := []byte(`{"code":1,"list":[{"vod_name":"蓝海","vod_year":"2020","vod_down_url":"夸克原盘$https://pan.quark.cn/s/correct1#备用$https://pan.quark.cn/s/correct2$$$高清$https://pan.quark.cn.bad.invalid/s/unsafe1$$$https://example.invalid/?url=https://pan.quark.cn/s/unsafe2"}]}`)
+	hits, err := catalogueResults(q, body)
+	rows := quarkBatch(q, hits).Groups["quark"]
+	if err != nil || len(rows) != 2 || rows[0]["year"] != "2020" || !strings.HasSuffix(rows[0]["url"], "/correct1") || !strings.HasSuffix(rows[1]["url"], "/correct2") {
+		t.Fatal("lost a labelled share or accepted a redirect", len(rows), err)
+	}
+}
+
+func TestLateDirectoryPagesRemainIndependent(t *testing.T) {
+	for _, source := range []string{"melost", "melost2160"} {
+		t.Run(source, func(t *testing.T) {
+			original := catalogueHTTP
+			defer func() { catalogueHTTP = original }()
+			var calls []string
+			out := make(chan []byte, 6)
+			catalogueHTTP = &http.Client{Transport: transportStub(func(r *http.Request) (*http.Response, error) {
+				var req struct {
+					Q          string
+					Page, Size int
+				}
+				if e := json.NewDecoder(r.Body).Decode(&req); e != nil || req.Size != 40 {
+					t.Fatal("invalid page", req, e)
+				}
+				calls = append(calls, req.Q)
+				var items []map[string]any
+				if len(calls) == 1 {
+					for range 40 {
+						items = append(items, map[string]any{"disk_name": "蓝海", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/same001"})
+					}
+				} else {
+					if len(out) != 1 {
+						t.Fatal("first result blocked by second request")
+					}
+					if source == "melost" && (req.Page != 2 || req.Q != "蓝海 4K") || source == "melost2160" && (req.Page != 1 || req.Q != "蓝海") {
+						t.Fatal(req)
+					}
+					items = append(items, map[string]any{"disk_name": "蓝海", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/same001"}, map[string]any{"disk_name": "蓝海 UHD", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/other002"})
+				}
+				b, _ := json.Marshal(map[string]any{"code": 200, "data": map[string]any{"list": items}})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+			})}
+			if v := search(context.Background(), task{source, "蓝海"}, &channelHealth{}, out); len(v) > 0 {
+				out <- v
+			}
+			if len(calls) != 2 || len(out) != 2 {
+				t.Fatalf("missing broader catalogue search for %s, %v", source, calls)
+			}
+			first, second := string(<-out), string(<-out)
+			if !strings.Contains(first, "same001") || strings.Contains(second, "same001") || !strings.Contains(second, "other002") {
+				t.Fatal("independent rows required")
+			}
+		})
+	}
+}
+
+func TestDirectCatalogueFollowupsAreBounded(t *testing.T) {
+	for _, scenario := range []string{"rate-limit", "strong", "cancel", "no-result"} {
+		t.Run(scenario, func(t *testing.T) {
+			original := catalogueHTTP
+			defer func() { catalogueHTTP = original }()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			requests := 0
+			catalogueHTTP = &http.Client{Transport: transportStub(func(r *http.Request) (*http.Response, error) {
+				requests++
+				status := 200
+				items := []map[string]any{}
+				switch scenario {
+				case "rate-limit":
+					status = 429
+				case "strong":
+					for _, id := range []string{"film001", "film002", "film003", "film004"} {
+						items = append(items, map[string]any{"disk_name": "蓝海 4K", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/" + id})
+					}
+				case "cancel":
+					cancel()
+				}
+				b, _ := json.Marshal(map[string]any{"code": 200, "data": map[string]any{"list": items}})
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(b)))}, nil
+			})}
+			out := make(chan []byte, 4)
+			search(ctx, task{"melost", "蓝海"}, &channelHealth{}, out)
+			if requests != 1 || len(out) > 1 {
+				t.Fatal("unnecessary follow-up", requests, len(out))
+			}
+		})
+	}
+}
+
+func TestSixQueriesKeepInternationalDianying4K(t *testing.T) {
+	const second = "Endless Nights"
+	for _, fourth := range []string{"长夜 S01", "长夜 4K", "漫漫长夜"} {
+		names := []string{"长夜", second, "漫长的夜", fourth, "长夜第一季", "nights"}
+		jobs := plan(names)
+		if len(jobs) > 40 {
+			t.Fatal("job cap exceeded", len(jobs))
+		}
+		seen := map[task]bool{}
+		for _, j := range jobs {
+			seen[j] = true
+		}
+		for _, want := range []task{{"dianying4k", second}, {"ikantv", second}, {"Quark_Movies", fourth}, {"dianyingshare", "长夜"}} {
+			if !seen[want] {
+				t.Fatal("missing query", want)
+			}
+		}
+	}
+}
+
+func TestMelostHostBudgetAnd429(t *testing.T) {
+	for _, scenario := range []string{"first-limited", "second-limited", "all-full", "short", "empty-2160"} {
+		t.Run(scenario, func(t *testing.T) {
+			original := catalogueHTTP
+			defer func() { catalogueHTTP = original }()
+			health := &channelHealth{}
+			out := make(chan []byte, 12)
+			pages, plain, requests := 0, 0, 0
+			catalogueHTTP = &http.Client{Transport: transportStub(func(r *http.Request) (*http.Response, error) {
+				var req struct {
+					Q    string
+					Page int
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatal(err)
+				}
+				requests++
+				if req.Page == 2 {
+					pages++
+				}
+				if req.Q == "蓝海" {
+					plain++
+				}
+				status, count := 200, 40
+				switch scenario {
+				case "first-limited":
+					if requests == 1 {
+						status = 429
+					}
+				case "second-limited":
+					if requests == 2 {
+						status = 429
+					}
+				case "short":
+					count = 1
+				case "empty-2160":
+					if strings.HasSuffix(req.Q, "2160p") {
+						count = 0
+					}
+				}
+				list := make([]map[string]any, count)
+				for i := range list {
+					list[i] = map[string]any{"disk_name": "蓝海 Blue Sea", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/test001"}
+				}
+				data, _ := json.Marshal(map[string]any{"code": 200, "data": map[string]any{"list": list}})
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+			})}
+			for _, job := range []task{{"melost", "蓝海"}, {"melost", "Blue Sea"}, {"melost2160", "蓝海"}} {
+				search(context.Background(), job, health, out)
+			}
+			switch scenario {
+			case "first-limited":
+				if requests != 1 || len(out) != 0 {
+					t.Fatal("requests after HTTP 429", requests)
+				}
+			case "second-limited":
+				if requests != 2 || len(out) != 1 {
+					t.Fatal("lost successful page or resent on 429", requests, len(out))
+				}
+			case "short":
+				if pages != 0 {
+					t.Fatal("short page had no more entries", pages)
+				}
+			case "all-full", "empty-2160":
+				if requests != 5 || pages != 1 || plain != 1 {
+					t.Fatal("queries did not share page and plain supplements", requests, pages, plain)
+				}
+			}
+		})
+	}
+}
+
+func TestLabelledExtrasCannotConsumeAFeatureSlot(t *testing.T) {
+	labels := []string{"预告片", "花絮", "先导预告", "預告", "幕后特辑", "幕后花絮", "Trailer", "TEASER", "Featurette", "片段", "彩蛋", "Sample"}
+	var parts []string
+	for n := range 3 {
+		for _, label := range labels {
+			parts = append(parts, label+"$https://pan.quark.cn/s/extra"+strings.Repeat("x", n)+strings.Repeat("z", len(parts)))
+		}
+	}
+	parts = append(parts, "独家版本$https://pan.quark.cn/s/main987")
+	body, _ := json.Marshal(map[string]any{"code": 1, "list": []map[string]any{{"vod_name": "蓝海", "vod_year": "2020", "vod_down_url": strings.Join(parts, "#")}}})
+	q := task{"ouge", "蓝海"}
+	hits, err := catalogueResults(q, body)
+	entries := quarkBatch(q, hits).Groups["quark"]
+	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0]["url"], "main987") || entries[0]["note"] != "蓝海" || entries[0]["aka"] != "" {
+		t.Fatal("extra consumed feature slot or leaked label", len(entries), err)
+	}
+}
+
+func TestFeatureTitleIsNotAnExtraLabel(t *testing.T) {
+	q := task{"ouge", "幕后玩家"}
+	body := []byte(`{"code":1,"list":[{"vod_name":"幕后玩家","vod_down_url":"幕后玩家 4K$https://pan.quark.cn/s/right001#幕后玩家 预告$https://pan.quark.cn/s/wrong001"}]}`)
+	hits, err := catalogueResults(q, body)
+	rows := quarkBatch(q, hits).Groups["quark"]
+	if err != nil || len(rows) != 1 || !strings.HasSuffix(rows[0]["url"], "right001") {
+		t.Fatal("work title confused with bonus label", len(rows), err)
+	}
+}
+
+func TestOriginalListingCountControlsNextPage(t *testing.T) {
+	for _, n := range []int{1, 39, 40} {
+		func() {
+			original := catalogueHTTP
+			defer func() { catalogueHTTP = original }()
+			out := make(chan []byte, 4)
+			requests := 0
+			catalogueHTTP = &http.Client{Transport: transportStub(func(r *http.Request) (*http.Response, error) {
+				requests++
+				var req struct{ Page int }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Fatal(err)
+				}
+				rows := make([]map[string]any, n)
+				for i := range rows {
+					rows[i] = map[string]any{"disk_name": "其他作品", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/skip123"}
+				}
+				if req.Page == 2 {
+					rows = []map[string]any{{"disk_name": "蓝海", "disk_type": "QUARK", "link": "https://pan.quark.cn/s/correct001"}}
+				}
+				data, _ := json.Marshal(map[string]any{"code": 200, "data": map[string]any{"list": rows}})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+			})}
+			search(context.Background(), task{"melost", "蓝海"}, &channelHealth{}, out)
+			if n == 40 {
+				if requests != 2 || len(out) != 2 || strings.Contains(string(<-out), "skip123") || !strings.Contains(string(<-out), "correct001") {
+					t.Fatal("full but completely filtered page suppressed follow-up", requests)
+				}
+			} else if requests != 1 {
+				t.Fatal("short original page should stop", n, requests)
+			}
+		}()
+	}
+}
+
+func TestDiscOriginalDiscovery(t *testing.T) {
+	seen := map[task]bool{}
+	for _, j := range plan([]string{"北境之光"}) {
+		seen[j] = true
+	}
+	for _, source := range []string{"melost", "melost2160", "melostDisc"} {
+		q := task{source, "北境之光"}
+		if !seen[q] || channel(q) {
+			t.Fatal("missing independent direct query", q)
+		}
+	}
+	rows, _, err := sourceListings(task{"melostDisc", "北境之光"}, []byte(`{"code":200,"data":{"list":[
+		{"disk_type":"QUARK","disk_name":"北境之光 WEB 1080p","link":"https://pan.quark.cn/s/plain000"},
+		{"disk_type":"QUARK","disk_name":"北境之光 1080p Blu-ray","link":"https://pan.quark.cn/s/bluray00"},
+		{"disk_type":"QUARK","disk_name":"北境之光 4K","link":"https://pan.quark.cn/s/ultrahd0"}
+	]}}`))
+	if err != nil || len(rows) != 3 || !strings.Contains(rows[0].Title, "4K") || !strings.Contains(rows[1].Title, "Blu-ray") {
+		t.Fatal("bad order", rows, err)
 	}
 }

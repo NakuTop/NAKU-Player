@@ -550,6 +550,8 @@ void main() {
             res.statusCode = 207;
             res.write('''<d:multistatus xmlns:d="DAV:">
           <d:response><d:href>/movies/Fjord%202026%202160p.mp4</d:href><d:propstat><d:prop><d:getcontentlength>64</d:getcontentlength></d:prop></d:propstat></d:response>
+          <d:response><d:href>/movies/Fjord.2026.BluRay.1080p.mp4</d:href><d:getcontentlength>65</d:getcontentlength></d:response>
+          <d:response><d:href>/movies/Fjord.2026.WEB-DL.1080p.mp4</d:href><d:getcontentlength>66</d:getcontentlength></d:response>
           <d:response><d:href>https://other.invalid/movies/Fjord.2026.2160p.mp4</d:href><d:getcontentlength>9000</d:getcontentlength></d:response>
           </d:multistatus>''');
           } else {
@@ -566,7 +568,12 @@ void main() {
             davAuth: 'Basic test',
           ),
         ).search(work, files.add, current: () => true);
-        final src = CloudOrigin(files.single.online!.cloud!);
+        expect(files, hasLength(2));
+        final disc = files.singleWhere((e) => e.bluRay1080);
+        expect(disc.online!.cloud!.verifiedSize, isEmpty);
+        expect(disc.acceptsOriginalFrame(1920,1080), isTrue);
+        expect(disc.acceptsOriginalFrame(1280,720), isFalse);
+        final src = CloudOrigin(files.singleWhere((e) => !e.bluRay1080).online!.cloud!);
         await (await src.range(client, 2, 5)).drain<void>();
         expect(requests, ['PROPFIND', 'GET']);
       },

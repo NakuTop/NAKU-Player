@@ -1,3 +1,4 @@
+import 'cinema_bluray.dart';
 import 'cinema_cloud_read_hints.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -133,6 +134,30 @@ class CloudShare {
   }
   final String provider, title, code;
   final Uri link;
+
+  static final _bytesLabel = RegExp(
+    r'(?<![\d.a-z])(\d{1,3}(?:\.\d{1,3})?)\s*(gi?b|g)(?![a-z\d])',
+    caseSensitive: false,
+  );
+
+  // A catalogue size can be stale, rounded, or the sum of many files.
+  // Rank a single labelled movie earlier, but only inspect() enforces size.
+  int inspectionPriority(OriginalWork work, int limitGB) {
+    if (work.show != null) return rank;
+    if (work.series) {
+      return rank + (cloudSeasonDirectory(localWork ?? work, title) ? 60 : 0);
+    }
+    if (level == 0) return rank + (originalQualityLabel(title) ? 21 : 0);
+    if (level != 3 || originalLowerResolution(title)) return rank;
+    final size = _bytesLabel.allMatches(title).singleOrNull;
+    if (size == null) return rank;
+    final amount = double.tryParse(size[1]!);
+    if (amount == null || amount < 1) return rank;
+    final gigabyte = size[2]!.toLowerCase() == 'gib' ? 1 << 30 : 1000000000;
+    return rank + (CinemaQuarkDrive.acceptsSize(
+      (amount * gigabyte).round(), limitGB: limitGB,
+    ) ? 6 : -12);
+  }
 
   static const _hosts = {
     'pan.quark.cn': '夸克',
@@ -448,6 +473,10 @@ class CinemaCloudIndex {
     final seen = <String>{};
     var verified = false;
     final reported = <String>{};
+    String memberIdentity(String path, String listing) =>
+        !supplemental && cinemaBluRayMember(path, listing: listing)
+            ? cinemaBluRayIdentity(path)
+            : path;
     final shares = <String>{};
     // Retain cropped 2160p editions without prematurely ending the
     // full-width search or reducing its directory budget.
@@ -469,9 +498,14 @@ class CinemaCloudIndex {
       CloudShare? directory,
       OriginalWork? localWork,
     }) {
+      // Mounted files have no provider video metadata. A disc-labelled
+      // filename nominates a candidate, never a pre-verified track.
+      final mountedDisc = service != CinemaQuarkDrive.service &&
+          !supplemental && cinemaBluRay1080Label(path);
       if (!live() ||
           size <= 0 ||
           seen.length >= 24 ||
+          ((inspectedFile?.bluRay1080 == true || mountedDisc) && seen.length >= 20) ||
           (supplemental &&
               (inspectedFile == null ||
                   !inspectedFile.supplemental ||
@@ -506,6 +540,7 @@ class CinemaCloudIndex {
             OriginalTransport.cloud,
             id,
             source: label,
+            discCandidate: mountedDisc,
             cloud: CloudMedia(
               id,
               service,
@@ -513,6 +548,7 @@ class CinemaCloudIndex {
               resolve,
               authorization: auth,
               head: inspectedFile?.head,
+              bluRay1080: !supplemental && inspectedFile?.bluRay1080 == true,
               dvProfile: inspectedFile?.video?.dvProfile,
               inspectedVideo: inspectedFile?.video,
               localChineseSubtitle: inspectedFile?.localChineseSubtitle,
@@ -593,12 +629,13 @@ class CinemaCloudIndex {
           ),
           listedEpisode: work.series && work.show == null
               ? (path, siblings) => cloudListedEpisode(
-                  hit.localWork ?? work, path, listing: hit.title, siblings: siblings,
+                  hit.localWork ?? work, memberIdentity(path, hit.title),
+                  listing: hit.title, siblings: siblings,
                 )
               : null,
           folderIdentity: (path) => cloudFolderIdentity(
             hit.localWork ?? work,
-            supplemental ? cloudSupplementalIdentity(path) : path,
+            supplemental ? cloudSupplementalIdentity(path) : memberIdentity(path, hit.title),
             listing: hit.title,
           ),
           plausible: (path) =>
@@ -672,15 +709,29 @@ class CinemaCloudIndex {
       }
     }
 
+    // Some indexes stream a full page of bare names ahead of slower UHD
+    // listings. Leave room for them within the same inspection limit.
+    var collecting = true;
+    final discoveryClock = Stopwatch()..start();
+    final priorities = <CloudShare, int>{};
+    int priority(CloudShare hit) => priorities.putIfAbsent(
+      hit, () => hit.inspectionPriority(work, limitGB),
+    );
+
     void pump() {
-      int priority(CloudShare hit) => hit.rank +
-          (work.series && work.show == null && cloudSeasonDirectory(hit.localWork ?? work,hit.title) ? 60 : 0);
+      if (!live() || pending.isEmpty || inspecting.length >= 3) return;
       pending.sort((a, b) => priority(b).compareTo(priority(a)));
+      final limit = config.quark && responsive < 2 ? 24 : 12;
       while (live() &&
           (!supplemental || !loginExpired && responsive < 2) &&
           inspecting.length < 3 &&
           pending.isNotEmpty &&
-          inspected < (config.quark && responsive < 2 ? 24 : 12)) {
+          inspected < limit) {
+        if (collecting && builtin && !supplemental && !verified &&
+            discoveryClock.elapsedMilliseconds < 9000 &&
+            inspected >= limit - limit ~/ 6 && pending.first.level < 3) {
+          break;
+        }
         final next = pending.removeAt(0);
         inspected++;
         late final Future<void> job;
@@ -692,9 +743,9 @@ class CinemaCloudIndex {
       }
     }
 
-    var channelsUnreachable = false;
+    var channelsUnreachable = false, localAnswered = false;
+    var localResults = false;
     bool? catalogueRetry;
-    final discoveryClock = Stopwatch()..start();
     void consume(Map d) {
       if (d['catalogue_retry_allowed'] case final bool permitted) {
         catalogueRetry = permitted;
@@ -706,7 +757,15 @@ class CinemaCloudIndex {
       }
       final groups = d['merged_by_type'];
       if (groups is! Map) return;
+      final quark = groups['quark'];
+      if (quark is List) {
+        if (quark.whereType<Map>().any((row) => row['source'] != 'nakuCatalogue')) {
+          localResults = true;
+        }
+        if (quark.isEmpty || localResults) localAnswered = true;
+      }
       final previous = shares.length;
+      final batch = <String, CloudShare>{};
       for (final result in groups.values.whereType<List>()) {
         for (final row in result.whereType<Map>().take(128)) {
           if (!live() || shares.length >= 128) break;
@@ -715,14 +774,36 @@ class CinemaCloudIndex {
           final isQuark = hit.link.host == 'pan.quark.cn';
           if (!isQuark && (quarkOnly || nonQuark >= 20)) continue;
           final identity = isQuark ? hit.link.pathSegments[1] : hit.link.path;
-          if (!shares.add(_hash('${hit.link.host}/$identity'))) continue;
-          if (isQuark) {
-            pending.add(hit);
-          } else {
-            nonQuark++;
+          final key = _hash('${hit.link.host}/$identity');
+          if (shares.contains(key)) continue;
+          final old = batch[key];
+          if (old == null) {
+            if (batch.length < 128) batch[key] = hit;
+          } else if (isQuark && hit.level > old.level &&
+              (old.code.isEmpty || hit.code == old.code) &&
+              old.link.query == hit.link.query) {
+            // Evaluate duplicate descriptions before opening the directory.
+            // Never combine a code, URL or trusted alias from different rows.
+            batch[key] = hit;
           }
-          share?.call(hit);
         }
+      }
+      for (final entry in batch.entries) {
+        if (!live() || shares.length >= 128) break;
+        final hit = entry.value;
+        final isQuark = hit.link.host == 'pan.quark.cn';
+        if (!isQuark && nonQuark >= 20) continue;
+        if (builtin && !supplemental && shares.length >= 120 &&
+            (!isQuark || hit.level < 3)) {
+          continue;
+        }
+        shares.add(entry.key);
+        if (isQuark) {
+          pending.add(hit);
+        } else {
+          nonQuark++;
+        }
+        share?.call(hit);
       }
       if (live() && shares.length > previous) {
         pump();
@@ -781,6 +862,8 @@ class CinemaCloudIndex {
         ]);
       }
       Future<void> drain() async {
+        collecting = false;
+        pump();
         while (live() && inspecting.isNotEmpty) {
           await Future.any(inspecting.toList());
         }
@@ -795,10 +878,11 @@ class CinemaCloudIndex {
           onTimeout: () {},
         );
       }
-      // Aliases mostly fan out to the same channel host. A second full
-      // wave after a transport failure starves inspection of earlier leads.
-      // This flag belongs only to this invocation, never to the next route.
-      if (channelsUnreachable || catalogueRetry != null && shares.isEmpty) {
+      // The helper pauses the failed channel host. An independent index
+      // that did answer can still query a different spelling on this route.
+      // If local lookup produced nothing, retry only the healthy directory.
+      if (channelsUnreachable && !localResults ||
+          !localAnswered && catalogueRetry != null && shares.isEmpty) {
         if (live() &&
             catalogueRetry == true &&
             (quarkOnly || supplemental) &&
@@ -836,15 +920,25 @@ class CinemaCloudIndex {
                   seen.length < 6) &&
           inspected < 24 &&
           (const bool.fromEnvironment('NAKU_MINI') || supplemental ||
-           shares.isNotEmpty || reported.contains('PanSou'))) {
-        await attempt(
-          'PanSou',
-          () => worker.search(
-            cloudRetryNames(work, names, supplemental: supplemental),
-            consume,
-            live,
-          ),
-        );
+           localAnswered || shares.isNotEmpty || reported.contains('PanSou'))) {
+        // Once the first wave is complete, keep the last slots useful even
+        // when the alias request stalls or never produces another batch.
+        final release = Timer(const Duration(milliseconds: 900), () {
+          collecting = false;
+          pump();
+        });
+        try {
+          await attempt(
+            'PanSou',
+            () => worker.search(
+              cloudRetryNames(work, names, supplemental: supplemental),
+              consume,
+              live,
+            ),
+          );
+        } finally {
+          release.cancel();
+        }
       }
       await drain();
     }
@@ -979,6 +1073,12 @@ class CinemaCloudIndex {
     bool supplemental = false,
     String listingTitle = '',
   }) {
+    if (!supplemental &&
+        (tagged4K ? cinemaBluRayMember(path, listing: listingTitle)
+                  : cinemaBluRay1080Label(path))) {
+      path = cinemaBluRayIdentity(path);
+      tagged4K = true; // Only relax the identity check, not the track probe.
+    }
     if (supplemental) {
       if (work.show != null || !cloudSupplementalFeature(work, path)) {
         return false;

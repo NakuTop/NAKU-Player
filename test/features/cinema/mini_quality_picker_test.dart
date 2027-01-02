@@ -100,6 +100,16 @@ void main() {
     }
   });
 
+  test('disc negotiation cannot turn an arbitrary quality into a Blu-ray', () {
+    for (final d in ['1920×1080', '1920×804', '1440×1080']) {
+      expect(validMiniResolution(d, false, bluRay1080: true), isTrue);
+      expect(validMiniResolution(d, true, bluRay1080: true), isFalse);
+    }
+    for (final d in ['', '1080p', '1280×720', '1920×650', '3840×2160']) {
+      expect(validMiniResolution(d, false, bluRay1080: true), isFalse);
+    }
+  });
+
   testWidgets(
     'remote selects an inspected alternative exactly once and never promotes it',
     (tester) async {

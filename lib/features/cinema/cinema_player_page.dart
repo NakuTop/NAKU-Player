@@ -1214,7 +1214,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         final actual = error.mode ?? mode;
         tried.add(actual);
         final next = miniRetryMode(actual, decoder: true);
-        if (next == null || tried.contains(next) || (keepUhd && next == 'hd')) rethrow;
+        // Full HD is a compatibility transcode, not a downgrade for a Blu-ray.
+        if (next == null || tried.contains(next) ||
+            (keepUhd && next == 'hd' && !file.bluRay1080)) rethrow;
         _logOriginal(_originalAttempts[selection.edition.hash] ?? 0,
             'output', 'failed=$actual retry=$next');
         mode = next;
@@ -1475,7 +1477,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                     CinemaTVMediaEnvironment.instance.supportsDolbyVision
                 : (v) => (v.dvProfile != 5 || !Platform.isAndroid ||
                           CinemaTVMediaEnvironment.instance.supportsDolbyVision) &&
-                      (v.width >= 3840 || v.height >= 2160 ||
+                      (selection.edition.acceptsOriginalFrame(v.width, v.height) ||
                           cinemaVerifiedQuarkSupplement(
                             selection.edition.online?.cloud, v.width, v.height,
                           )) &&
@@ -3571,9 +3573,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       if (wantsQuark) {
         setState(() => _phase = '正在匹配夸克原画');
         await lookup.firstQuark(_chooseOriginal);
-      } else if (_nextOriginal() == null) {
-        setState(() => _phase = '正在匹配原画');
-        await lookup.nextAvailable(_chooseOriginal, playback: true);
+      } else {
+        if (_nextOriginal() == null) setState(() => _phase = '正在匹配原画');
+        await lookup.preferHigherOriginal(_chooseOriginal);
       }
     }
     if (wantsOriginal &&
@@ -7343,9 +7345,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         }
         if (online?.supplemental != true &&
             (!_pinnedOriginalVersion || original.edition.online!=null) &&
-            playback.width < 3840 &&
-            playback.height < 2160) {
-          _fail(generation, '此版本实测低于 4K。', failure: CinemaPlaybackFailure.format);
+            !original.edition.acceptsOriginalFrame(playback.width, playback.height)) {
+          _fail(generation, '此版本实测画质与原画不符。', failure: CinemaPlaybackFailure.format);
           return;
         }
       }
@@ -7855,7 +7856,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         _tvNeedsFreshTicket = true;
       }
       final raw = _originalEngine.measured(_original!.matches, _original!.edition);
-      final belowUhd = raw != null && raw.width < 3840 && raw.height < 2160 &&
+      final belowUhd = raw != null && !_original!.edition.acceptsOriginalFrame(raw.width, raw.height) &&
           _original?.edition.online?.verifiedMiniAlternative != true;
       if (lease != null && !belowUhd &&
           selection != null &&
@@ -12591,7 +12592,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     }
     _miniRestart = null;
     if (stream == null || !paired() ||
-        seeking && mode != 'hd' && stream.miniMode == 'hd') {
+        seeking && mode != 'hd' && stream.miniMode == 'hd' && !file.edition.bluRay1080) {
       if (seeking) {
         _logOriginal(attempt, stage, 'status=retained target=$at');
         setState(() => playback?.miniSeekNotice = '定位未完成，已保留原画');

@@ -1,3 +1,4 @@
+import 'cinema_bluray.dart';
 import 'cinema_cloud_origin.dart';
 import 'dart:math' as math;
 import 'dart:convert';
@@ -77,7 +78,7 @@ final _encoderSetting = RegExp(
 // "E01 - 2160p" is a rendition, while "E01-02" names two episodes.
 // A second spelling of the same episode is not a range either.
 final _technicalSeparator = RegExp(
-  r'[-–—]\s*(?=(?:2160p|4k|(?:3840|4096)\s*[x×]\s*\d{3,4}|(?:8|10|12)[ .-]*bit)(?![a-z0-9]))',
+  r'[-–—]\s*(?=(?:2160p|1080p|4k|(?:3840|4096)\s*[x×]\s*\d{3,4}|(?:8|10|12)[ .-]*bit)(?![a-z0-9]))',
   caseSensitive: false,
 );
 final _translatedEpisode = RegExp(
@@ -198,15 +199,17 @@ class OriginalWork {
     );
     if (target.section != label.section ||
         target.edition != label.edition ||
-        target.part != label.part)
+        target.part != label.part) {
       return false;
+    }
     if (target.day.isNotEmpty &&
             label.day.isNotEmpty &&
             target.day != label.day ||
         target.issue.isNotEmpty &&
             label.issue.isNotEmpty &&
-            target.issue != label.issue)
+            target.issue != label.issue) {
       return false;
+    }
     return target.day.isNotEmpty && target.day == label.day ||
         target.issue.isNotEmpty && target.issue == label.issue;
   }
@@ -255,6 +258,34 @@ class OriginalWork {
         originalNameKey(prefix.substring(year.end)).isEmpty;
   }
 
+  /// Torrent indexes must carry their own disc provenance. A file reader
+  /// checks the track again before handing it off for playback.
+  bool? matchOriginalRelease(
+    String name, {
+    bool verifiedIdentity = false,
+    bool tagged4K = false,
+  }) {
+    final disc = cinemaBluRay1080Label(name);
+    final identity = disc ? cinemaBluRayIdentity(name) : name;
+    final match = matchRelease(
+      identity,
+      verifiedIdentity: verifiedIdentity,
+      tagged4K: disc || tagged4K,
+    );
+    if (match != null || !disc || !verifiedIdentity || series ||
+        _year.hasMatch(identity) || _scope.hasMatch(identity) ||
+        _unsuitable.hasMatch(name) || _multiple.hasMatch(name) ||
+        !originalVideoFilename(name)) {
+      return match;
+    }
+    // A verified film file can omit the year and have codec tags after
+    // the rendition. Require an exact title before that rendition.
+    final boundary = _lowerResolution.firstMatch(name);
+    if (boundary == null) return null;
+    final prefix = cinemaBluRayIdentity(name.substring(0, boundary.start));
+    return _matchesPrefix(prefix) ? false : null;
+  }
+
   /// Match work identity before ranking. A season pack still needs a unique
   /// member from its real manifest before it can be played.
   bool? matchRelease(
@@ -289,12 +320,14 @@ class OriginalWork {
       if (mark == null || !matchesBroadcast(normalized)) return null;
       final prefix = normalized.substring(0, mark.start);
       final statedSeason = _scope.firstMatch(prefix);
-      if (statedSeason != null && _numbers(statedSeason).season != season)
+      if (statedSeason != null && _numbers(statedSeason).season != season) {
         return null;
+      }
       if (!_matchesPrefix(
         statedSeason == null ? prefix : prefix.substring(0, statedSeason.start),
-      ))
+      )) {
         return null;
+      }
       if (season != 1 && statedSeason == null && show!.day.isEmpty) return null;
       return false;
     }
@@ -425,10 +458,12 @@ class OriginalOnline {
     this.kind,
     this.uri, {
     this.headers = const {},
+    this.discCandidate = false,
     this.cloud,
     this.miniTicket,
     this.miniRank = 0,
     this.miniVerified = false,
+    this.miniBluRay1080 = false,
     this.miniRequiresConversion = false,
     this.miniResolution = '',
     this.miniSupplemental = false,
@@ -438,6 +473,8 @@ class OriginalOnline {
     this.seconds = 0,
     this.source = '',
   });
+  // Direct film releases still require a real track probe before playback.
+  final bool discCandidate;
   final CloudMedia? cloud;
   // Opaque and session-local. Not part of identity, sync or history.
   final String? miniTicket;
@@ -445,9 +482,11 @@ class OriginalOnline {
   // Keep verified/slow flags independent of the hardware negotiation.
   // Among equally healthy grants, start the one the TV can play natively.
   final bool miniRequiresConversion;
-  int get miniPlaybackOrder => miniRank * 2 + (miniRequiresConversion ? 1 : 0);
+  int get miniPlaybackOrder =>
+      (miniBluRay1080 ? 8 : 0) + miniRank * 2 + (miniRequiresConversion ? 1 : 0);
   // Trust the paired Mini's track probe, never a release name or rank.
   final bool miniVerified;
+  final bool miniBluRay1080;
   final String miniResolution;
   final bool miniSupplemental;
   final int? miniPart;
@@ -506,7 +545,24 @@ class OriginalEdition {
   final bool pack;
   final bool subtitleHint;
   bool get chineseSubtitles => subtitleHint || originalChineseSubtitles(name);
+  bool get bluRay1080 {
+    final media = online;
+    if (media == null) return cinemaBluRay1080Label(name);
+    if (media.kind != OriginalTransport.cloud) return media.discCandidate;
+    if (media.miniTicket != null) {
+      return media.miniVerified && media.miniBluRay1080 &&
+          !media.miniSupplemental && media.uri.scheme == 'mini-media';
+    }
+    return (media.cloud?.bluRay1080 == true || media.discCandidate) &&
+        media.cloud?.supplemental != true;
+  }
+
+  bool acceptsOriginalFrame(int width, int height) =>
+      cinemaUhdFrame(width, height) ||
+      bluRay1080 && cinemaBluRayFrame(width, height);
+
   int compareAvailability(OriginalEdition other) {
+    if (bluRay1080 != other.bluRay1080) return bluRay1080 ? 1 : -1;
     if (chineseSubtitles != other.chineseSubtitles) {
       return chineseSubtitles ? -1 : 1;
     }
@@ -514,7 +570,10 @@ class OriginalEdition {
   }
 
   OriginalEdition mergeIndexEvidence(OriginalEdition other) {
-    final labelled = !chineseSubtitles && other.chineseSubtitles ? other : this;
+    // Conflicting labels for the same hash cannot promote a disc rip to UHD.
+    final labelled = bluRay1080 != other.bluRay1080
+        ? (bluRay1080 ? this : other)
+        : !chineseSubtitles && other.chineseSubtitles ? other : this;
     final uri = Uri.parse(magnet);
     final existing = uri.queryParametersAll['tr'] ?? const <String>[];
     final trackers = {
@@ -523,6 +582,7 @@ class OriginalEdition {
     };
     final count = seeds >= other.seeds ? seeds : other.seeds;
     if (identical(labelled, this) &&
+        (chineseSubtitles || !other.chineseSubtitles) &&
         count == seeds &&
         trackers.length == existing.length) {
       return this;
@@ -533,7 +593,7 @@ class OriginalEdition {
       size: labelled.size,
       pack: labelled.pack,
       seeds: count,
-      subtitleHint: labelled.chineseSubtitles,
+      subtitleHint: chineseSubtitles || other.chineseSubtitles,
       magnet: Uri.parse(labelled.magnet)
           .replace(
             queryParameters: {
@@ -545,14 +605,24 @@ class OriginalEdition {
     );
   }
 
+  String get bluRayLabel {
+    final raster = online?.resolution ?? '';
+    return raster.isEmpty || raster == '1920×1080' ? '蓝光 1080p' : '蓝光 $raster';
+  }
+
   String get label {
     if (online case final media?) {
+      final disc = media.discCandidate ? ' · 蓝光' : '';
       return switch (media.kind) {
-        OriginalTransport.cloud => '${media.source} · ${(size / 1e9).toStringAsFixed(1)} GB',
+        OriginalTransport.cloud => [
+          if (media.source.isNotEmpty) media.source,
+          if (bluRay1080) bluRayLabel,
+          '${(size / 1e9).toStringAsFixed(1)} GB',
+        ].join(' · '),
         OriginalTransport.archive =>
-          '公开原文件 · ${(size / 1e9).toStringAsFixed(1)} GB',
-        OriginalTransport.hls => '${media.source} · HLS',
-        _ => '${media.source} · 直连',
+          '公开原文件$disc · ${(size / 1e9).toStringAsFixed(1)} GB',
+        OriginalTransport.hls => '${media.source}$disc · HLS',
+        _ => '${media.source}$disc · 直连',
       };
     }
     final s = name.toLowerCase();
@@ -566,7 +636,7 @@ class OriginalEdition {
     return [
       if (chineseSubtitles) '中字',
       if (pack) '整季',
-      format,
+      bluRay1080 ? bluRayLabel : format,
       '${(size / (1 << 30)).toStringAsFixed(1)} GB',
     ].join(' · ');
   }
@@ -595,18 +665,49 @@ class OriginalFile {
   final String path;
 }
 
+final _genericFeature = RegExp(
+  r'^(?:movie|main(?:feature)?|feature|video|正片|[0-9]{1,5}|[a-f0-9]{20,64})$',
+);
+
 OriginalFile? originalMainFile(
   OriginalWork work,
   OriginalEdition edition,
   List<OriginalFile> manifest,
 ) {
+  final disc = edition.bluRay1080;
+  bool eligibleVideo(OriginalFile file) {
+    if (!disc) return !_lowerResolution.hasMatch(file.path);
+    if (!cinemaBluRayMember(file.path, listing: edition.name)) return false;
+    final leaf = file.path.replaceAll('\\', '/').split('/').last;
+    if (_quality.hasMatch(leaf) && !_lowerResolution.hasMatch(leaf)) return false;
+    if (work.show != null) return true;
+    if (work.series) {
+      // A matching episode number in a file explicitly naming another
+      // series is never sufficient, even in an apparently correct pack.
+      final marker = _scope.firstMatch(leaf);
+      if (marker == null || marker.start == 0) return true;
+      return work.matchRelease(cinemaBluRayIdentity(leaf), tagged4K: true) != null;
+    }
+    // Reject a different feature inside a generic or mixed collection.
+    final stem = cinemaBluRayIdentity(leaf).replaceFirst(_video, '');
+    if (_year.hasMatch(stem) || _scope.hasMatch(stem)) {
+      return work.matchRelease(stem, tagged4K: true) != null;
+    }
+    if (cinemaBluRay1080Label(leaf)) {
+      return work.matchOriginalRelease(leaf, verifiedIdentity: true) != null;
+    }
+    final boundary = _lowerResolution.firstMatch(leaf);
+    final prefix = boundary == null ? stem : leaf.substring(0, boundary.start);
+    return work._matchesPrefix(prefix) ||
+        _genericFeature.hasMatch(originalNameKey(prefix));
+  }
   final videos = manifest
       .where(
         (f) =>
             f.id >= 0 &&
             f.length > 0 &&
             _video.hasMatch(f.path) &&
-            !_lowerResolution.hasMatch(f.path) &&
+            eligibleVideo(f) &&
             !_unsuitable.hasMatch(f.path),
       )
       .toList();

@@ -262,6 +262,7 @@ class OriginalPlaybackRace {
 
   final _attempted = <String>{};
   final _pending = <String, CancelToken>{};
+  final _uhdRequests = <String>{};
   final _ready = Queue<PreparedOriginal>();
   Completer<PreparedOriginal?>? _taker;
   Timer? _hedge, _comparison;
@@ -356,6 +357,7 @@ class OriginalPlaybackRace {
       token.cancel('原画换线结束');
     }
     _pending.clear();
+    _uhdRequests.clear();
     _activeKinds.clear();
     final retry = _retry;
     _retry = null;
@@ -391,6 +393,7 @@ class OriginalPlaybackRace {
         _pending.keys.where(miniWaiting!).firstOrNull ?? _pending.keys.last;
     final token = _pending.remove(hash);
     _activeKinds.remove(hash);
+    _uhdRequests.remove(hash);
     _attempted.remove(hash);
     token?.cancel('已有可用原画和备用线路');
   }
@@ -401,12 +404,21 @@ class OriginalPlaybackRace {
       // The manual first remains alone until success or failure. From then
       // on, each take can compare the pair already in flight. A prepared
       // standby never waits for a third version to start.
+      // A light Blu-ray encode often completes its first read before
+      // an already-started UHD candidate. Give UHD a bounded head start.
+      const uhdGrace = Duration(milliseconds: 1800);
+      final waitingForUhd = _uhdRequests.isNotEmpty &&
+          _ready.every((item) => item.selection.edition.bluRay1080);
+      final grace = waitingForUhd && _comparisonWindow < uhdGrace
+          ? uhdGrace
+          : _comparisonWindow;
       if (!comparisonExpired &&
-          _comparisonWindow > Duration.zero &&
-          _ready.length == 1 &&
+          (_uhdRequests.isNotEmpty || _ready.first.selection.edition.bluRay1080) &&
+          grace > Duration.zero &&
+          (_ready.length == 1 || waitingForUhd) &&
           _pending.isNotEmpty) {
         _comparison ??= Timer(
-          _comparisonWindow,
+          grace,
           () => _advance(comparisonExpired: true),
         );
         return;
@@ -421,6 +433,11 @@ class OriginalPlaybackRace {
       _hasSelection = true;
       var choice = _ready.first;
       for (final version in _ready.skip(1)) {
+        if (version.selection.edition.bluRay1080 !=
+            choice.selection.edition.bluRay1080) {
+          if (!version.selection.edition.bluRay1080) choice = version;
+          continue;
+        }
         if (preferOriginalStartup(
           version.stream.startup,
           choice.stream.startup,
@@ -504,6 +521,7 @@ class OriginalPlaybackRace {
   void _start(OriginalSelection selection) {
     final hash = selection.edition.hash;
     _activeKinds[hash] = selection.edition.transport;
+    if (!selection.edition.bluRay1080) _uhdRequests.add(hash);
     final token = _pending[hash] = CancelToken();
     _attempted.add(hash);
     unawaited(_prepareSelection(selection, token));
@@ -519,6 +537,7 @@ class OriginalPlaybackRace {
     } catch (error) {
       if (_closed || token.isCancelled) return;
       _pending.remove(selection.edition.hash);
+      _uhdRequests.remove(selection.edition.hash);
       _activeKinds.remove(selection.edition.hash);
       _lastFailure = error;
       if (_firstExclusive && selection.edition.hash == _first.edition.hash) {
@@ -534,6 +553,7 @@ class OriginalPlaybackRace {
       return;
     }
     _pending.remove(selection.edition.hash);
+    _uhdRequests.remove(selection.edition.hash);
     _activeKinds.remove(selection.edition.hash);
     _ready.add((selection: selection, stream: stream));
     _advance();

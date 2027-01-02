@@ -16,7 +16,7 @@ import '../cinema_tv_media_policy.dart';
 const miniModes = <String, String>{
   'auto': '自动',
   'remux': '原画转封装 · 兼容音频',
-  'hevc': '4K 兼容转码',
+  'hevc': 'HEVC 兼容转码',
   'hd': '1080p 流畅转码',
   'local': '仅电视播放',
 };
@@ -452,7 +452,8 @@ class CinemaMiniClient extends ChangeNotifier {
         preferences: trackPreferences?.call(),
       );
       if (cancel.isCancelled || session.closed) throw const FormatException();
-      if (remoteFile && current() && stream.startup?.confirmed4K == true) {
+      if (remoteFile && current() &&
+          (stream.startup?.confirmed4K == true || selection.edition.bluRay1080)) {
         drive?.recent.remember(selection.matches.work, selection.edition, played: true);
       }
       handedOff = true;
@@ -973,7 +974,7 @@ class _RemoteSession {
             ? null
             : Duration(milliseconds: row['duration']),
         startup: (
-          confirmed4K: row['uhd'] == true && output != 'hd',
+          confirmed4K: row['uhd'] == true && output != 'hd' && !selection.edition.bluRay1080,
           mediaBytes: row['bytes'],
           mediaMbps: (row['rate'] as num?)?.toDouble(),
           readTime: Duration(milliseconds: row['readMs']),

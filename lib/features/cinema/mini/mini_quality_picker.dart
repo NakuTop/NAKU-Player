@@ -184,6 +184,7 @@ class _MiniQualityPickerState extends State<MiniQualityPicker> {
                                   Expanded(
                                     child: Text(
                                       [
+                                        if (file.bluRay1080) '蓝光',
                                         file.online!.resolution,
                                         if (file.online!.part case final part?)
                                           part == 1 ? '上' : '下',

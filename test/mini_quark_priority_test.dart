@@ -24,6 +24,8 @@ OriginalEdition _movie({
   String identity = 'fixture',
   int size = 16000000000,
   bool verified = true,
+  bool disc = false,
+  String? resolution,
   int? profile,
   CinemaVideoMetadata? inspected,
   Future<({String name, String text})?> Function()? subtitle,
@@ -38,10 +40,11 @@ OriginalEdition _movie({
     dvProfile: profile,
     inspectedVideo: inspected,
     localChineseSubtitle: subtitle,
-    verifiedSize: verified ? '3840×2160' : '',
+    verifiedSize: verified ? resolution ?? (disc ? '1920×1080' : '3840×2160') : '',
+    bluRay1080: disc,
   );
   return OriginalEdition.fromOnline(
-    'Coastal.Lights.2026.2160p.mp4',
+    disc ? 'Coastal.Lights.2026.1080p.BluRay.mp4' : 'Coastal.Lights.2026.2160p.mp4',
     OriginalOnline(OriginalTransport.cloud, id, source: '夸克', cloud: file),
     size: size,
   );
@@ -56,6 +59,7 @@ class _Index extends CinemaCloudIndex {
 
   OriginalEdition? overrideMovie;
   List<OriginalEdition> selected = [];
+  Completer<void>? afterFirst;
   final paused = <String, Completer<void>>{};
   final active = <String, bool Function()>{};
 
@@ -91,6 +95,9 @@ class _Index extends CinemaCloudIndex {
     if (selected.isNotEmpty) {
       for (final file in selected) {
         if (current()) found(file);
+        if (afterFirst != null && identical(selected.first, file)) {
+          await afterFirst!.future;
+        }
       }
       return;
     }
@@ -112,6 +119,108 @@ MiniMap _request(String name, {int? season, String? date}) => {
 };
 
 void main() {
+  test('automatic disc rows need an opt-in and matching verified track', () async {
+    final movie = _movie(identity: 'disc', disc: true);
+    final index = _Index()
+      ..selected = [
+        _movie(identity: 'plain', resolution: '1920×1080'),
+        _movie(identity: 'low', disc: true, resolution: '1280×720'),
+        _movie(identity: 'unverified', disc: true, verified: false),
+        _movie(identity: 'bad', disc: true, resolution: '3840×2160'),
+        _movie(identity: 'misreported', disc: true,
+            inspected: const CinemaVideoMetadata(1280, 720, 'AVC')),
+        movie,
+      ];
+    final directory = MiniCloudDirectory(index);
+    await directory.configure();
+    final peer = Object();
+    Future<List> select({bool optIn = true}) async {
+      final page = await directory.query(peer, {
+        ..._request('Lights'),
+        if (optIn) 'acceptBluRay1080': true,
+      });
+      if (!optIn) expect(page['directorySize'], '1920×1080');
+      return page['files'] as List;
+    }
+
+    expect(await select(optIn: false), isEmpty);
+    final only = (await select()).single;
+    expect(only['bluRay1080'], true);
+    expect(only['resolution'], '1920×1080');
+    expect(only['otherQualities'], isNull);
+    expect(only['verified'], true);
+    expect(only['hash'], movie.hash);
+    expect(only['name'], isNull);
+    expect(directory.resolve(Object(), only['ticket'], only['hash']), isNull);
+    final target = directory.resolve(peer, only['ticket'], only['hash'])!;
+    expect(target.edition, same(movie));
+    expect(miniAcceptsFrame(movie, 1920, 1080), true);
+    expect(miniAcceptsFrame(movie, 1920, 804), false);
+    expect(miniAcceptsFrame(movie, 1280, 720), false);
+    expect(miniAcceptsFrame(_movie(), 1920, 1080), false);
+    expect(await select(optIn: false), isEmpty, reason: 'cached handles are gated too');
+    final again = (await select()).single;
+    expect(again['ticket'], isNot(only['ticket']));
+    expect(again['hash'], only['hash']);
+  });
+
+  test('the fallback can play while a delayed UHD directory is still open', () async {
+    final gate = Completer<void>();
+    final index = _Index()
+      ..afterFirst = gate
+      ..selected = [
+        _movie(identity: 'disc', disc: true),
+        for (var i = 0; i < 6; i++) _movie(identity: 'late-$i'),
+      ];
+    final directory = MiniCloudDirectory(index);
+    await directory.configure();
+    final peer = Object();
+    final query = {..._request('Lights'), 'acceptBluRay1080': true};
+    try {
+      final first = await directory.query(peer, query);
+      expect(first['done'], false);
+      expect((first['files'] as List).single['bluRay1080'], true);
+      expect(index.active['Lights']!(), true);
+      expect((await directory.query(peer, query))['files'], first['files']);
+    } finally {
+      gate.complete();
+    }
+    final later = await directory.query(peer, {'session': query['session'], 'cursor': 1});
+    final uhd = later['files'] as List;
+    expect(uhd, hasLength(6));
+    expect(uhd.every((r) => r['resolution'] == '3840×2160'), true);
+  });
+
+  test('fast or cached Blu-rays do not take any of the six fresh UHD slots', () async {
+    final discs = [
+      for (var i = 0; i < 7; i++) _movie(identity: 'disc-$i', disc: true),
+    ];
+    final index = _Index()..selected = discs;
+    final directory = MiniCloudDirectory(index);
+    await directory.configure();
+    final peer = Object();
+    MiniMap request() => {..._request('Lights'), 'acceptBluRay1080': true};
+    final warm = await directory.query(peer, request());
+    expect(warm['files'], hasLength(3));
+    index.selected = [
+      ...discs,
+      for (var i = 0; i < 6; i++) _movie(identity: 'uhd-$i'),
+    ];
+    final query = request();
+    final initial = await directory.query(peer, query);
+    final primary = initial['files'] as List;
+    expect(primary, hasLength(6));
+    expect(primary.every((r) => r['resolution'] == '3840×2160'), true);
+    expect(initial['done'], false);
+    final more = {'session': query['session'], 'cursor': 6};
+    final rest = await directory.query(peer, more);
+    final fallback = rest['files'] as List;
+    expect(rest['done'], true);
+    expect(fallback.map((r) => r['hash']).toSet(), hasLength(3));
+    expect(fallback.every((r) => r['bluRay1080'] == true), true);
+    expect((await directory.query(peer, more))['files'], equals(fallback));
+  });
+
   test('cached versions cannot crowd out the sixth fresh file or overflow old TVs', () async {
     final index = _Index()
       ..selected = [for (var i = 0; i < 3; i++) _movie(identity: 'old-$i')];

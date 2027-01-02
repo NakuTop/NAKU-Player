@@ -137,12 +137,29 @@ Future<String> miniText(Stream<List<int>> stream) async {
   return ascii.decode(bytes.takeBytes());
 }
 
+// Keep TV and Mini searches aligned when catalogue metadata contains many
+// romanizations. Send only actual aliases, never generated search terms.
+List<String> _wireNames(OriginalWork w) {
+  final names = w.names.where((n) => n.trim().isNotEmpty && n.length <= 256).toSet();
+  if (names.length <= 16) return names.toList();
+  final keep = <String>{names.first};
+  for (final script in [
+    RegExp(r'[\u3040-\u30ff]'),
+    RegExp(r'[\uac00-\ud7af]'),
+    RegExp(r'^(?!.*[\u3040-\u30ff\uac00-\ud7af]).*[\u3400-\u9fff]'),
+    RegExp('[a-zA-Z]'),
+  ]) {
+    final alias = names.where(script.hasMatch).firstOrNull;
+    if (alias != null) keep.add(alias);
+  }
+  keep.addAll(names.take(16));
+  final selected = keep.take(16).toSet();
+  return names.where(selected.contains).toList();
+}
+
 MiniMap miniWork(OriginalWork w) {
   return {
-    'names': w.names
-        .where((n) => n.isNotEmpty && n.length <= 256)
-        .take(16)
-        .toList(),
+    'names': _wireNames(w),
     'years': w.years.toList(),
     if (w.actors.isNotEmpty && w.actors.length <= 512 &&
         !w.actors.contains('://') && !RegExp(r'[\x00-\x1f]').hasMatch(w.actors))

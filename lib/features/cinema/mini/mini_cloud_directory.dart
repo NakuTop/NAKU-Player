@@ -8,6 +8,7 @@ import '../cinema_original_match.dart';
 import 'mini_wire.dart';
 import 'mini_output.dart';
 import 'mini_recent_files.dart';
+import 'mini_cloud_resolution.dart';
 
 /// Only the Mini resolves URLs. A ticket is scoped to one paired TV and
 /// one approved media file. It is useless without the authenticated channel.
@@ -280,8 +281,11 @@ class MiniCloudDirectory {
       if (broaden && (work.show != null || work.series && work.episode == null)) {
         throw const FormatException();
       }
+      // Old TVs reject the whole page if an automatic row is not UHD.
+      // Negotiate on the first request and keep its contract on cursor retries.
       job = _jobs[id] = _Lookup(peer, work, request['dolbyVision'] == true,
-          broaden, MiniOutputPolicy(request['limits']));
+          broaden, !broaden && request['acceptBluRay1080'] == true,
+          MiniOutputPolicy(request['limits']));
       // The same paired TV may reopen a movie with only the localized
       // name. Reissue a fresh handle for a verified match without extending
       // the original approval. Always refresh in parallel.
@@ -310,17 +314,15 @@ class MiniCloudDirectory {
                 scope.imdbId == work.imdbId &&
                 scope.doubanId == work.doubanId) &&
             miniColorSupported(g.selection.edition.online?.cloud?.dvProfile,
-                dolbyVision: job.dolbyVision) &&
-            job.hashes.add(g.selection.edition.hash)) {
-          if (!_makeRoom()) break;
-          // Re-open always receives its own opaque, peer-bound ticket.
-          final token = miniId();
-          final fresh = _Grant(peer, g.selection, g.created, g.expires)
-            ..episodes.addAll(g.episodes);
-          _files[token] = fresh;
-          job.episodes.addAll(g.episodes);
-          job.rows.add(fresh.row(token, translateBatch != null, job.policy));
-          if (job.rows.length == 3) break;
+                dolbyVision: job.dolbyVision)) {
+          if (g.selection.edition.bluRay1080) {
+            if (job.acceptDiscs && job.discs.length < 3) {
+              job.discs.putIfAbsent(g.selection.edition.hash, () => g);
+            }
+            continue;
+          }
+          if (!job.hashes.add(g.selection.edition.hash)) continue;
+          if (!_issue(job, g.renew()) || job.rows.length == 3) break;
         }
       }
       unawaited(_search(job));
@@ -330,9 +332,11 @@ class MiniCloudDirectory {
     }
     job.seen = miniNow;
     if (cursor == job.rows.length && !job.done) {
-      await job.progress.future.timeout(
+      final pending = job;
+      await pending.progress.future.timeout(
         const Duration(milliseconds: 950),
-        onTimeout: () {},
+        // Offer verified Blu-rays while still listening for delayed UHD rows.
+        onTimeout: () => _publishDiscs(pending),
       );
     }
     if (!enabled || !identical(_jobs[id], job)) {
@@ -355,6 +359,28 @@ class MiniCloudDirectory {
     };
   }
 
+  bool _issue(_Lookup job, _Grant grant) {
+    if (!_makeRoom()) return false;
+    final token = miniId();
+    _files[token] = grant;
+    job.episodes.addAll(grant.episodes);
+    job.rows.add(grant.row(token, translateBatch != null, job.policy));
+    job.firstMs ??= job.timer.elapsedMilliseconds;
+    return true;
+  }
+
+  void _publishDiscs(_Lookup job) {
+    if (!enabled || job.done || job.discs.isEmpty) return;
+    for (final grant in job.discs.values) {
+      if (grant.failed || grant.expired(_clock())) continue;
+      if (!_issue(job, grant.renew())) break;
+      job.hashes.add(grant.selection.edition.hash);
+      job.issuedDiscs++;
+    }
+    job.discs.clear();
+    job.wake();
+  }
+
   Future<void> _search(_Lookup job) async {
     // Warm reissues (0..3) are instant hints. Give the fresh lookup its
     // own full six-result allowance, with no extra search or time budget.
@@ -364,7 +390,7 @@ class MiniCloudDirectory {
         !job.done &&
         miniNow < job.deadline &&
         miniNow - job.seen < 11000 &&
-        job.rows.length < limit;
+        job.rows.length - job.issuedDiscs < limit;
     final shares = <CloudShare>[];
     final revisit = <CloudShare>[];
     final directoryHints = <CloudShare>[];
@@ -385,14 +411,13 @@ class MiniCloudDirectory {
       if (entries.length >= 4) entries.removeAt(0);
       entries.add((work: job.work, until: _clock() + 120000, hints: directoryHints));
     }
-    final timer = Stopwatch()..start();
-    int? firstMs;
     var unavailable = false;
     try {
       await index.search(
         job.work,
         (edition) {
           final file = edition.online?.cloud;
+          final inspected = file?.inspectedVideo;
           if (!miniColorSupported(file?.dvProfile, dolbyVision: job.dolbyVision)) {
             job.incompatible++;
             return;
@@ -402,6 +427,16 @@ class MiniCloudDirectory {
               file.manualOnly ||
               file.supplemental != job.supplemental ||
               job.supplemental && !cinemaQuarkSupplementCandidate(edition) ||
+              file.bluRay1080 &&
+                  (!edition.bluRay1080 ||
+                      !file.segmented ||
+                      file.id != edition.online?.uri ||
+                      file.supplementPart != null ||
+                      inspected != null &&
+                          file.verifiedSize != '${inspected.width}×${inspected.height}') ||
+              (file.bluRay1080 || file.verifiedSize.isNotEmpty) &&
+                  !validMiniResolution(file.verifiedSize, job.supplemental,
+                      bluRay1080: file.bluRay1080) ||
               file.service != CinemaQuarkDrive.service ||
               file.length != edition.size ||
               !CinemaQuarkDrive.acceptsMedia(file) ||
@@ -412,10 +447,13 @@ class MiniCloudDirectory {
               !job.hashes.add(edition.hash)) {
             return;
           }
+          if (file.bluRay1080 && !job.acceptDiscs) {
+            // Older clients can still explicitly ask for other qualities.
+            if (!job.work.series) job.listingSize ??= file.verifiedSize;
+            return;
+          }
           // Keep names, headers, account data and share addresses on the Mini.
-          final token = miniId();
-          if (!_makeRoom()) return;
-          _files[token] = _Grant(
+          final grant = _Grant(
             job.peer,
             (edition: edition, matches: OriginalMatches(job.work, [edition])),
             _clock(),
@@ -423,13 +461,20 @@ class MiniCloudDirectory {
           );
           for (final share in shares) {
             if (share.mediaIds.contains(file.id)) {
-              _files[token]!.episodes.addAll(share.seasonEpisodes.take(1024));
-              job.episodes.addAll(share.seasonEpisodes.take(1024));
+              grant.episodes.addAll(share.seasonEpisodes.take(1024));
             }
           }
-          firstMs ??= timer.elapsedMilliseconds;
-          job.rows.add(_files[token]!.row(token, translateBatch != null, job.policy));
-          job.wake();
+          // A fast Blu-ray response must neither terminate the UHD search
+          // early nor consume any of its six fresh slots. Give UHD at most
+          // one poll's head start, then let the TV keep ranking both tiers.
+          if (file.bluRay1080) {
+            if (job.discs.containsKey(edition.hash) ||
+                job.discs.length + job.issuedDiscs < 3) {
+              job.discs[edition.hash] = grant;
+            }
+            return;
+          }
+          if (_issue(job, grant)) job.wake();
         },
         current: current,
         share: (hit) {
@@ -450,6 +495,7 @@ class MiniCloudDirectory {
       unavailable = true;
     } finally {
       final cancelled = job.done || !enabled;
+      if (!cancelled) _publishDiscs(job);
       if (directoryHints.isNotEmpty) {
         // Keep the most promising hints even if a late result was outside
         // the initial 24. A listing is only a hint, never a media grant.
@@ -465,7 +511,7 @@ class MiniCloudDirectory {
         final lower = ranked.firstOrNull?.lower;
         if (!cancelled && !job.work.series && lower != null &&
             !QuarkFile.isOriginalFrame(lower.width, lower.height)) {
-          job.listingSize = '${lower.width}×${lower.height}';
+          job.listingSize ??= '${lower.width}×${lower.height}';
         }
       }
       job.finish();
@@ -494,8 +540,8 @@ class MiniCloudDirectory {
             : 'empty';
         job.reason = result;
         report?.call(
-          'Mini Quark search result=$result ms=${timer.elapsedMilliseconds} '
-          'firstMs=${firstMs ?? -1} shares=${shares.length} '
+          'Mini Quark search result=$result ms=${job.timer.elapsedMilliseconds} '
+          'firstMs=${job.firstMs ?? -1} shares=${shares.length} '
           'inspected=${shares.where((s) => s.inspected).length} '
           'failed=${shares.where((s) => s.failed).length} '
           'overLimit=${shares.where((s) => s.smallestSkipped != null).length} '
@@ -532,6 +578,7 @@ class _Grant {
       'verified': file.verifiedSize.isNotEmpty,
       if (file.verifiedSize.isNotEmpty) 'resolution': file.verifiedSize,
       if (file.supplemental) 'otherQualities': true,
+      if (file.bluRay1080) 'bluRay1080': true,
       if (file.supplementPart != null) 'part': file.supplementPart,
       'subs': edition.chineseSubtitles,
       if (file.localChineseSubtitle != null) 'sidecar': true,
@@ -539,6 +586,10 @@ class _Grant {
       'slow': file.limitedAt(DateTime.now()),
     };
   }
+
+  // Reopening issues a distinct peer-bound ticket without extending approval.
+  _Grant renew() => _Grant(peer, selection, created, expires)
+    ..episodes.addAll(episodes);
 
   final OriginalSelection selection;
   final Object peer;
@@ -548,7 +599,13 @@ class _Grant {
 }
 
 class _Lookup {
-  _Lookup(this.peer, this.work, this.dolbyVision, this.supplemental, this.policy);
+  _Lookup(this.peer, this.work, this.dolbyVision, this.supplemental,
+      this.acceptDiscs, this.policy);
+  final bool acceptDiscs;
+  final timer = Stopwatch()..start();
+  int? firstMs;
+  int issuedDiscs = 0;
+  final discs = <String, _Grant>{};
   final MiniOutputPolicy policy;
   final bool supplemental;
   final bool dolbyVision;
@@ -571,6 +628,8 @@ class _Lookup {
   void finish() {
     if (done) return;
     done = true;
+    discs.clear();
+    timer.stop();
     wake();
   }
 }

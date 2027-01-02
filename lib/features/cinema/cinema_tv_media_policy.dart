@@ -314,12 +314,14 @@ class CinemaTVMediaEnvironment {
         : RegExp(r'(?:x264|h[ .]?264|avc)').hasMatch(name)
         ? 'AVC'
         : '';
+    final width = edition.bluRay1080 ? 1920 : 3840;
+    final height = edition.bluRay1080 ? 1080 : 2160;
     if (codecs is List && codecs.isNotEmpty && codec.isNotEmpty) {
       final size = sizeFor(codec);
-      if (size == null || (size.width < 3840 && size.height < 2160)) return -1;
+      if (size == null || (size.width < width && size.height < height)) return -1;
     }
-    final hint = RegExp(r'(?:^|[^0-9])(?:2160p|4k[ ._-]?)?(50|60|59[.]94)(?:fps|p\b)').firstMatch(name);
-    if (hint != null && !_supportsRate(codec, 3840, 2160, double.tryParse(hint[1]!))) return 1;
+    final hint = RegExp(r'(?:^|[^0-9])(?:2160p|1080p|4k[ ._-]?)?(50|60|59[.]94)(?:fps|p\b)').firstMatch(name);
+    if (hint != null && !_supportsRate(codec, width, height, double.tryParse(hint[1]!))) return 1;
     final display = _snapshot['displayCapabilities'];
     final dv = RegExp(r'(?:\bdv\b|dovi|dolby[ ._-]*vision)').hasMatch(name);
     if (dv &&
