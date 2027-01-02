@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:math';
 import 'package:dio/dio.dart' show CancelToken;
+import 'cinema_bluray.dart';
 import 'cinema_media_cache.dart';
 import 'cinema_media_transport.dart';
 import 'cinema_models.dart';
@@ -30,13 +31,20 @@ List<OriginalEdition> cinemaUhdOnlineCandidates(
       .toList();
   bool known(CinemaPlaybackCandidate c) =>
       hints.contains(c.key) || cinemaCandidateQuality(c) >= 4;
+  bool disc(CinemaPlaybackCandidate c) {
+    // Do not trust a provider, poster or site name as release evidence.
+    final label = '${c.route.name} ${c.episode.name}';
+    return cinemaBluRaySource(label) && (!originalQualityLabel(label) ||
+        cinemaBluRay1080Label(label));
+  }
   final targets = CinemaRouteProbeBatch.plan([
     ...eligible.where(known),
+    ...eligible.where((c) => !known(c) && disc(c)),
     if (explore)
       ...eligible
           .where(
             (c) =>
-                !known(c) &&
+                !known(c) && !disc(c) &&
                 cinemaCandidateQuality(c) == 0 &&
                 CinemaRouteProbeBatch.isHls(c),
           )
@@ -55,6 +63,7 @@ List<OriginalEdition> cinemaUhdOnlineCandidates(
           url,
           headers: Map.unmodifiable(target.headers),
           source: provider.name,
+          discCandidate: target.candidates.every(disc),
         ),
       ),
     );
@@ -70,7 +79,13 @@ String cinemaPinUhdVariant(String text, Uri base, List<Uri> verified) {
       return cinemaTVSelectHlsVariant(text, base, variant.uri);
     }
   }
-  throw const FormatException('实测 4K 线路已变更');
+  throw const FormatException('实测原画线路已变更');
+}
+
+bool _verifiedTrack(CinemaMediaProbeResult sample, bool disc) {
+  if (sample.confirmedQualityTier == 0) return false;
+  final width = sample.width!, height = sample.height!;
+  return cinemaUhdFrame(width, height) || disc && cinemaBluRayFrame(width, height);
 }
 
 /// Split request setup from bandwidth without counting a playlist response
@@ -79,17 +94,19 @@ OriginalStartupEvidence cinemaUhdEvidence(
   List<CinemaMediaProbeResult> samples,
   Duration elapsed, {
   bool allowSlow = false,
+  bool discCandidate = false,
 }) {
   var bytes = 0, micros = 0;
   double? requiredRate;
   for (final sample in samples) {
     final rate = sample.startupMbps;
-    if (sample.confirmedQualityTier < 2160 ||
+    if (!_verifiedTrack(sample, discCandidate) ||
+        sample.confirmedQualityTier != samples.first.confirmedQualityTier ||
         sample.sampleBytes < 64 << 10 ||
         rate == null ||
         !rate.isFinite ||
         rate <= 0) {
-      throw const FormatException('未确认可用 4K 视频');
+      throw const FormatException('未确认可用原画视频');
     }
     final time = max(1, (sample.sampleBytes * 8 / rate).ceil());
     final bits = sample.bitrate;
@@ -114,7 +131,7 @@ OriginalStartupEvidence cinemaUhdEvidence(
   }
   if (bytes == 0) throw const FormatException('视频数据为空');
   return (
-    confirmed4K: true,
+    confirmed4K: samples.first.confirmedQualityTier >= 2160,
     mediaBytes: bytes,
     readTime: Duration(microseconds: micros),
     mediaMbps: requiredRate,
@@ -147,8 +164,8 @@ Future<OriginalStream> prepareCinemaUhdOnline(
       timeout: const Duration(seconds: 8),
       positionSeconds: seconds,
     );
-    if (cancel.isCancelled || result.confirmedQualityTier < 2160) {
-      throw const FormatException('未实测到 4K');
+    if (cancel.isCancelled || !_verifiedTrack(result, web.discCandidate)) {
+      throw const FormatException('未实测到原画');
     }
     final track = CinemaVideoMetadata(
       result.width!,
@@ -177,6 +194,7 @@ Future<OriginalStream> prepareCinemaUhdOnline(
     samples,
     clock.elapsed,
     allowSlow: allowSlow,
+    discCandidate: web.discCandidate,
   );
   if (cancel.isCancelled) throw const FormatException('已停止检测');
   final file = OriginalFile(0, selection.edition.name, selection.edition.size);

@@ -1,4 +1,5 @@
 import 'dart:isolate';
+import 'cinema_bluray.dart';
 import 'cinema_cloud_read_hints.dart';
 import 'cinema_detail_cloud_warmup.dart';
 import 'dart:async';
@@ -71,6 +72,16 @@ class QuarkMp4Probe {
     if (_denied case final error?) throw error;
     return video;
   }
+}
+
+enum _DirectoryRank {
+  exact,
+  directed,
+  related,
+  nextPage,
+  rendition,
+  generic,
+  otherSeason,
 }
 
 /// The user opts into the NAKU web view session. No browser profiles, exported
@@ -668,7 +679,8 @@ class CinemaQuarkDrive {
     if (work.names.isEmpty ||
         _episodeExtras.hasMatch(folder) ||
         originalExcludedRelease(folder) ||
-        cloudLowerRendition(folder, directory: true)) {
+        cloudLowerRendition(folder, directory: true) &&
+            !cinemaBluRayMember(folder, listing: listing)) {
       return episodes;
     }
     final scope = originalEpisode(folder.split('/').last).season;
@@ -699,6 +711,7 @@ class CinemaQuarkDrive {
         int.tryParse('${row['video_width']}') ?? 0,
         int.tryParse('${row['video_height']}') ?? 0,
         limitGB: limitGB,
+        listingTitle: listing,
       );
       // An unverified share label alone cannot establish UHD coverage.
       if (file.eligible(tagged: false)) candidates.add(name);
@@ -724,8 +737,10 @@ class CinemaQuarkDrive {
         episode: number,
         episodeCount: work.episodeCount,
       );
-      final path = '$folder/$name';
-      if (target.matchRelease(name, tagged4K: true) == false ||
+      final raw = '$folder/$name';
+      final path = cinemaBluRayMember(raw, listing: listing)
+          ? cinemaBluRayIdentity(raw) : raw;
+      if (target.matchRelease(path.split('/').last, tagged4K: true) == false ||
           cloudScopedEpisode(target, path, tagged: true) ||
           cloudFolderIdentity(target, path, listing: listing) ==
               CloudFolderIdentity.exact ||
@@ -740,6 +755,47 @@ class CinemaQuarkDrive {
       }
     }
     return episodes;
+  }
+
+  // A collection may group titles into years and decades. Such labels only
+  // guide traversal; the individual film still has to match independently.
+  static final _yearShelf = RegExp(
+    r'^(?:电影[ ._-]*)?((?:18|19|20)\d\d)\s*(年代|年|s)?$',
+    caseSensitive: false,
+  );
+
+  static bool _onShelf(String name, OriginalWork? work) {
+    if (work == null || work.years.isEmpty) return false;
+    final shelf = _yearShelf.firstMatch(name.trim());
+    if (shelf == null) return false;
+    final year = shelf[1]!;
+    if (shelf[2] == null || shelf[2] == '年') return work.years.contains(year);
+    return year.endsWith('0') &&
+        work.years.any((y) => y.startsWith(year.substring(0, 3)));
+  }
+
+  // A page can contain more labelled editions than the grant budget. Give
+  // concrete UHD dimensions the first chance, without trusting them for
+  // playback or changing the relative order within either group.
+  static Iterable<Map> _probeOrder(List<Map> rows) {
+    final wide = <Map>[], namedUhd = <Map>[], remaining = <Map>[];
+    final seen = <String>{};
+    for (final row in rows) {
+      final fid = row['fid'];
+      if (fid is String && seen.add(fid) && row['dir'] != true &&
+          QuarkFile.isOriginalFrame(
+            int.tryParse('${row['video_width']}') ?? 0,
+            int.tryParse('${row['video_height']}') ?? 0,
+          )) {
+        wide.add(row);
+      } else if (row['dir'] != true && row['file_name'] is String &&
+          originalQualityLabel(row['file_name'] as String)) {
+        namedUhd.add(row);
+      } else {
+        remaining.add(row);
+      }
+    }
+    return wide.followedBy(namedUhd).followedBy(remaining);
   }
 
   /// A public listing is not a grant. A file may be shown in the share
@@ -781,8 +837,8 @@ class CinemaQuarkDrive {
     if (!RegExp(r'^[\w-]{5,64}$').hasMatch(id) || pass.length > 64) return;
     final code = pass.isNotEmpty ? pass : link.queryParameters['pwd'] ?? '';
     final token = await _token(client, id, code, connected);
-    final queue = <({String key, String path, int page})>[
-      (key: '0', path: '', page: 1),
+    final queue = <({String key, String path, int page, _DirectoryRank rank})>[
+      (key: '0', path: '', page: 1, rank: _DirectoryRank.exact),
     ];
     // Only reorder folders reached via a fresh parent listing. Never reuse
     // old path metadata, an expired token or the previous episode's grant.
@@ -793,7 +849,7 @@ class CinemaQuarkDrive {
     final fileIds = <String>{};
     final reportedEpisodes = <int>{};
     final visited = <String>{};
-    int count = 0, attempts = 0;
+    int count = 0, attempts = 0, discs = 0;
     while (live() &&
         queue.isNotEmpty &&
         visited.length < 12 &&
@@ -801,7 +857,16 @@ class CinemaQuarkDrive {
         attempts < 6) {
       final preferredIndex = preferred == null ? -1 : queue.indexWhere(
           (entry) => entry.key == preferred.folder && entry.page <= preferred.page);
-      final folder = queue.removeAt(preferredIndex < 0 ? 0 : preferredIndex);
+      // Compare all pending branches, not only siblings on the latest page.
+      // Within a tier the provider's original order is preserved.
+      var next = preferredIndex;
+      if (next < 0) {
+        next = 0;
+        for (var i = 1; i < queue.length; i++) {
+          if (queue[i].rank.index < queue[next].rank.index) next = i;
+        }
+      }
+      final folder = queue.removeAt(next);
       if (!visited.add('${folder.key}/${folder.page}')) continue;
       final rows = await _list(
         client,
@@ -836,7 +901,12 @@ class CinemaQuarkDrive {
         }
       }
       if (rows.length >= 100 && folder.page < 4) {
-        queue.add((key: folder.key, path: folder.path, page: folder.page + 1));
+        queue.add((
+          key: folder.key,
+          path: folder.path,
+          page: folder.page + 1,
+          rank: _DirectoryRank.nextPage,
+        ));
       }
       late final oneMember = completePage &&
           rows.where((entry) => entry['dir'] != true &&
@@ -844,8 +914,8 @@ class CinemaQuarkDrive {
                   .hasMatch('${entry['file_name']}')).take(2).length == 1;
       final splitFiles = <String, QuarkFile>{};
       late final splitPairs = cloudSupplementPairs(members);
-      var matchingSeasons = 0;
-      for (final row in rows) {
+      final parentRelated = folder.path.isNotEmpty && related(folder.path);
+      for (final row in supplemental ? rows : _probeOrder(rows)) {
         if (!live() || count >= 3 || attempts >= 6) return;
         final fid = row['fid'], name = row['file_name'], size = row['size'];
         if (fid is! String ||
@@ -858,31 +928,38 @@ class CinemaQuarkDrive {
         }
         final path = '${folder.path}/$name';
         if (row['dir'] == true) {
-          if ((supplemental || !cloudLowerRendition(name, directory: true)) &&
+          if ((supplemental || !cloudLowerRendition(name, directory: true) ||
+                  cinemaBluRayMember(path, listing: listingTitle)) &&
               !RegExp(
                 r'花絮|预告|^(?:字幕|subs?|subtitles?|extras?|samples?)$',
                 caseSensitive: false,
               ).hasMatch(name)) {
-            final folderEntry = (key: fid, path: path, page: 1);
             final relevant = related(name);
-            if (collection &&
-                !relevant &&
-                !related(folder.path) &&
-                rows.length > 4) {
+            final scope = season == null ? null : originalEpisode(name).season;
+            final desired = scope != null && scope == season;
+            final shelf = collection && _onShelf(name, requestedWork);
+            if (collection && rows.length > 4 &&
+                !relevant && !parentRelated && !desired && !shelf) {
               continue;
             }
-            // Process the selected season before the rest of a large pack.
-            // A relevant name alone is not enough to grant playback.
-            final scope = season == null ? null : originalEpisode(name).season;
-            if (scope != null && scope == season) {
-              queue.insert(matchingSeasons++, folderEntry);
-            } else if (scope == null && (relevant || originalQualityLabel(name))) {
-              // A later generic 4K or special directory must not displace
-              // the requested season after it has already been queued.
-              queue.insert(matchingSeasons, folderEntry);
+            final uhd = originalQualityLabel(name);
+            final _DirectoryRank rank;
+            if (scope != null && !desired) {
+              rank = _DirectoryRank.otherSeason;
+            } else if (desired && (relevant || parentRelated) ||
+                relevant && season == null &&
+                    requestedWork?.matchRelease(name, tagged4K: true) == false) {
+              rank = _DirectoryRank.exact;
+            } else if (desired || relevant && uhd) {
+              rank = _DirectoryRank.directed;
+            } else if (relevant || shelf || parentRelated && uhd) {
+              rank = _DirectoryRank.related;
             } else {
-              queue.add(folderEntry);
+              rank = uhd || parentRelated
+                  ? _DirectoryRank.rendition
+                  : _DirectoryRank.generic;
             }
+            queue.add((key: fid, path: path, page: 1, rank: rank));
           }
           continue;
         }
@@ -913,6 +990,7 @@ class CinemaQuarkDrive {
           limitGB: limitGB,
           supplemental: supplemental,
           supplementPart: split?.number,
+          listingTitle: collection ? '' : listingTitle,
         );
         // Some exact, dated releases have neither a quality label nor directory
         // dimensions. They are probe candidates only, never inferred as UHD.
@@ -976,6 +1054,10 @@ class CinemaQuarkDrive {
         if (digest.isNotEmpty && alreadyChecked?.call(digest, size) == true) {
           continue;
         }
+        // Leave room for a later UHD rendition in a sibling directory.
+        final disc = info.discSource && !info.wide && !originalQualityLabel(name);
+        if (disc && discs >= 2) continue;
+        if (disc) discs++;
         attempts++;
         if (connected) {
           try {
@@ -998,7 +1080,10 @@ class CinemaQuarkDrive {
             } else if (info.video == null && info.width < 3840 && info.height == 2160) {
               // A cropped directory entry must prove the track before use.
               continue;
-            } else if (info.belowUhd) {
+            } else if (info.video == null && info.discSource && !info.wide) {
+              // A directory label or width cannot establish Blu-ray playback.
+              continue;
+            } else if (info.belowUhd && !info.bluRay1080) {
               lower(
                 QuarkFile(path, size, info.video!.width, info.video!.height),
               );
@@ -1084,7 +1169,16 @@ class QuarkFile {
     this.limitGB = CinemaQuarkDrive.defaultLimitGB,
     this.supplemental = false,
     this.supplementPart,
+    this.listingTitle = '',
   });
+  final String listingTitle;
+  late final bool discSource = !supplemental &&
+      cinemaBluRayMember(path, listing: listingTitle);
+  bool get bluRay1080 {
+    final track = video;
+    return discSource && track != null && track.dvProfile != 5 &&
+        cinemaBluRayFrame(track.width, track.height);
+  }
   final int limitGB;
   final bool supplemental;
   final int? supplementPart;
@@ -1101,7 +1195,7 @@ class QuarkFile {
   // Academy-ratio transfers are often cropped to the active image area.
   // Keep the true dimensions. A portrait file or a 1440p rip does not qualify.
   static bool isOriginalFrame(int w, int h) =>
-      (w >= 3840 && h >= 1440) || (h == 2160 && w >= 2880);
+      cinemaUhdFrame(w, h);
   bool get belowUhd =>
       video != null && !isOriginalFrame(video!.width, video!.height);
   bool _rangeChecked = false;
@@ -1120,7 +1214,7 @@ class QuarkFile {
   bool get verifiedSupplement =>
       supplementCandidate && _rangeChecked && _supplementTrack;
   String get verifiedSize =>
-      video == null || (supplemental ? !verifiedSupplement : belowUhd)
+      video == null || (supplemental ? !verifiedSupplement : belowUhd && !bluRay1080)
       ? ''
       : '${video!.width}×${video!.height}';
 
@@ -1206,7 +1300,14 @@ class QuarkFile {
       CinemaQuarkDrive.acceptsSize(size, limitGB: limitGB) &&
       _resolutionCandidate(tagged: tagged);
   bool _resolutionCandidate({required bool tagged}) {
-    if (cloudLowerRendition(path) || originalExcludedRelease(path)) {
+    if (originalExcludedRelease(path)) return false;
+    if (discSource && (cinemaBluRayFrame(width, height) ||
+        width == 0 && height == 0 ||
+        width == 1920 && height == 0 ||
+        width == 0 && height == 1080)) {
+      return true;
+    }
+    if (cloudLowerRendition(path)) {
       return false;
     }
     if (width > 0) return wide;

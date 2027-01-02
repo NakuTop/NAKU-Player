@@ -64,6 +64,112 @@ const master =
     '#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=3840x2160,AUDIO="g"\nuhd.m3u8\n';
 
 void main() {
+  test('archive disc release keeps real raster and stays behind UHD', () {
+    final disc = {
+      ...film,
+      'name': 'Glass.Observatory.1982.BluRay.1080p.mkv',
+      'width': 1920,
+      'height': 800,
+      'size': 2700000000,
+    };
+    final editions = archiveOriginals(
+      work,
+      'movie-1',
+      item([
+        disc,
+        film,
+        {...disc, 'name': 'Glass.Observatory.1982.WEB-DL.1080p.mkv'},
+        {...disc, 'name': 'Glass.Observatory.1982.1080p.mkv'},
+        {...disc, 'name': 'Glass.Observatory.2000.BluRay.1080p.mkv'},
+        {
+          ...disc,
+          'name': 'Glass.Observatory.1982.BluRay.720p.mkv',
+          'width': 1280,
+          'height': 720,
+        },
+      ]),
+    );
+    expect(editions.map((e) => e.bluRay1080), [false, true]);
+  });
+  test(
+    'same-work web discs need two measured media samples at the right tier',
+    () {
+      const source = CinemaSource(
+        id: 'a',
+        name: '蓝光站',
+        kind: CinemaSourceKind.maccms,
+        url: 'https://media.invalid/',
+      );
+      final title = CinemaTitle(
+        id: 'matched',
+        title: 'Movie',
+        sourceId: 'a',
+        category: '电影',
+        routes: [
+          for (final tag in ['1080p', '1080p Blu-ray', '4K', 'WEB-DL 1080p'])
+            CinemaRoute(
+              name: 'line',
+              episodes: [
+                CinemaEpisode(
+                  name: tag,
+                  url: 'https://media.invalid/${Uri.encodeComponent(tag)}.m3u8',
+                ),
+              ],
+            ),
+        ],
+      );
+      final options = cinemaUhdOnlineCandidates([
+        for (int i = 0; i < 4; i++)
+          CinemaPlaybackCandidate(
+            title: title,
+            source: source,
+            routeIndex: i,
+            episodeIndex: 0,
+          ),
+      ], {});
+      expect(options.map((e) => e.bluRay1080), [false, true]);
+      CinemaMediaProbeResult sample(int w, int h, {bool header = true}) =>
+          CinemaMediaProbeResult(
+            ok: true,
+            elapsedMs: 12,
+            width: w,
+            height: h,
+            mbps: 50,
+            sampleBytes: 1000000,
+            qualityEvidence: header
+                ? CinemaQualityEvidence.videoHeader
+                : CinemaQualityEvidence.manifest,
+          );
+      final hd = sample(1920, 800);
+      expect(
+        cinemaUhdEvidence(
+          [hd, hd],
+          Duration.zero,
+          discCandidate: true,
+        ).confirmed4K,
+        isFalse,
+      );
+      expect(
+        () => cinemaUhdEvidence([hd], Duration.zero),
+        throwsFormatException,
+      );
+      for (final other in [
+        sample(1920, 1080, header: false),
+        sample(1280, 720),
+        sample(3840, 2160),
+      ]) {
+        expect(
+          () => cinemaUhdEvidence(
+            [hd, other],
+            Duration.zero,
+            discCandidate: true,
+          ),
+          throwsFormatException,
+        );
+      }
+    },
+  );
+
   test(
     'metadata candidates exclude clips, wrong film, year, upscales and private rows',
     () {
@@ -450,68 +556,92 @@ void main() {
       );
     },
   );
-  test(
-    'an HLS master with separate audio probes two UHD fragments and pins only that video track',
-    () async {
-      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-      final dio = Dio();
-      final transport = CinemaMediaTransport(dio: dio);
-      final root = await Directory.systemTemp.createTemp('uhd-hls-');
-      final cache = CinemaMediaCache(directory: root, transport: transport);
-      final client = HttpClient();
-      addTearDown(() async {
-        client.close(force: true);
-        await cache.shutdown();
-        cache.dispose();
-        dio.close(force: true);
-        await server.close(force: true);
-        await root.delete(recursive: true);
-      });
-      final hits = <String>[];
-      server.listen((r) async {
-        final name = r.uri.pathSegments.last;
-        hits.add(name);
-        final body = switch (name) {
-          'master.m3u8' => utf8.encode(master),
-          'uhd.m3u8' => utf8.encode(
-            '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\na.mp4\n#EXTINF:5,\nb.mp4\n#EXTINF:5,\nc.mp4\n#EXT-X-ENDLIST\n',
+  for (final disc in [false, true]) {
+    test(
+      'two real HLS fragments keep separate audio and pin the selected video (disc=$disc)',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        final dio = Dio();
+        final transport = CinemaMediaTransport(dio: dio);
+        final root = await Directory.systemTemp.createTemp('uhd-hls-');
+        final cache = CinemaMediaCache(directory: root, transport: transport);
+        final client = HttpClient();
+        addTearDown(() async {
+          client.close(force: true);
+          await cache.shutdown();
+          cache.dispose();
+          dio.close(force: true);
+          await server.close(force: true);
+          await root.delete(recursive: true);
+        });
+        final hits = <String>[];
+        server.listen((r) async {
+          final name = r.uri.pathSegments.last;
+          hits.add(name);
+          final body = switch (name) {
+            'master.m3u8' => utf8.encode(
+              disc
+                  ? master.substring(
+                      0,
+                      master.lastIndexOf('#EXT-X-STREAM-INF:'),
+                    )
+                  : master,
+            ),
+            'uhd.m3u8' || 'hd.m3u8' => utf8.encode(
+              '#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\na.mp4\n#EXTINF:5,\nb.mp4\n#EXTINF:5,\nc.mp4\n#EXT-X-ENDLIST\n',
+            ),
+            _ =>
+              (BytesBuilder()
+                    ..add(
+                      metadataMp4(
+                        width: disc ? 1920 : 3840,
+                        height: disc ? 1080 : 2160,
+                        codec: 'hvc1',
+                      ),
+                    )
+                    ..add(Uint8List(300000)))
+                  .takeBytes(),
+          };
+          r.response.contentLength = body.length;
+          r.response.add(body);
+          await r.response.close();
+        });
+        final e = OriginalEdition.fromOnline(
+          'mixed',
+          OriginalOnline(
+            OriginalTransport.hls,
+            Uri.parse('http://127.0.0.1:${server.port}/master.m3u8'),
+            discCandidate: disc,
           ),
-          _ =>
-            (BytesBuilder()
-                  ..add(metadataMp4(width: 3840, height: 2160, codec: 'hvc1'))
-                  ..add(Uint8List(300000)))
-                .takeBytes(),
-        };
-        r.response.contentLength = body.length;
-        r.response.add(body);
-        await r.response.close();
-      });
-      final e = OriginalEdition.fromOnline(
-        'mixed',
-        OriginalOnline(
-          OriginalTransport.hls,
-          Uri.parse('http://127.0.0.1:${server.port}/master.m3u8'),
-        ),
-      );
-      final output = await prepareCinemaUhdOnline(
-        choice(e),
-        CancelToken(),
-        const Duration(seconds: 6),
-        probe: CinemaMediaProbe(transport: transport),
-        cache: cache,
-      );
-      addTearDown(output.close);
-      expect(output.startup!.confirmed4K, isTrue);
-      expect(hits, containsAll(['b.mp4', 'c.mp4']));
-      expect(hits, isNot(contains('a.mp4')));
-      final res = await (await client.getUrl(output.url)).close();
-      final text = await utf8.decodeStream(res);
-      expect(text, contains('AUDIO="g"'));
-      expect(text, contains('RESOLUTION=3840x2160'));
-      expect(text, isNot(contains('RESOLUTION=1920x1080')));
-      expect(hits, isNot(contains('hd.m3u8')));
-    },
-  );
+        );
+        final output = await prepareCinemaUhdOnline(
+          choice(e),
+          CancelToken(),
+          const Duration(seconds: 6),
+          probe: CinemaMediaProbe(transport: transport),
+          cache: cache,
+        );
+        addTearDown(output.close);
+        expect(output.startup!.confirmed4K, !disc);
+        expect(hits, containsAll(['b.mp4', 'c.mp4']));
+        expect(hits, isNot(contains('a.mp4')));
+        final res = await (await client.getUrl(output.url)).close();
+        final text = await utf8.decodeStream(res);
+        expect(text, contains('AUDIO="g"'));
+        expect(
+          text,
+          contains(disc ? 'RESOLUTION=1920x1080' : 'RESOLUTION=3840x2160'),
+        );
+        expect(
+          text,
+          isNot(
+            contains(disc ? 'RESOLUTION=3840x2160' : 'RESOLUTION=1920x1080'),
+          ),
+        );
+        expect(hits, isNot(contains(disc ? 'uhd.m3u8' : 'hd.m3u8')));
+      },
+    );
+  }
 
   test(
     'a short reading with plenty of cached data is not penalised as a slow torrent',

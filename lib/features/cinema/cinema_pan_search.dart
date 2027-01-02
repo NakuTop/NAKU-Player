@@ -280,6 +280,7 @@ class CinemaPanSearch {
       }
     });
     try {
+      var hasRows = false;
       unawaited(child.stderr.drain<void>());
       child.stdin.add(utf8.encode(jsonEncode(names.take(6).toList())));
       await child.stdin.close();
@@ -313,6 +314,7 @@ class CinemaPanSearch {
         if (groups is! Map) continue;
         final quark = groups['quark'];
         if (quark is List && quark.isNotEmpty) {
+          hasRows = true;
           result({
             'merged_by_type': {'quark': quark},
           });
@@ -320,6 +322,10 @@ class CinemaPanSearch {
       }
       if (await child.exitCode != 0 && current()) {
         throw const HttpException('PanSou 暂不可用');
+      }
+      // Distinguish a completed zero-hit local search from a dead helper.
+      if (!hasRows && current()) {
+        result(const {'merged_by_type': {'quark': []}});
       }
     } finally {
       stop.cancel();
@@ -375,6 +381,10 @@ List<String> publicCatalogueNames(List<String> names) {
   }
   if (allowed.isEmpty) return const [];
   final choices = allowed.take(2).toSet();
+  // On a follow-up, reserve a literal single-episode lookup. Season packs
+  // remain eligible and the provider's coordinates still have to match.
+  final member = RegExp(r' S\d{2}E\d{2,4}$', caseSensitive: false);
+  choices.addAll(allowed.where(member.hasMatch).take(1));
   final first = allowed.first;
   if (first.runes.length <= 3) {
     final scope = RegExp(
@@ -409,6 +419,8 @@ List<String> publicCatalogueNames(List<String> names) {
   if (season == null) {
     choices.addAll(allowed.where((s) => !technical.hasMatch(s)));
   }
+  // A retry may include the disc-specific query. Only fill a spare slot.
+  choices.addAll(allowed.where((s) => s.endsWith(' BluRay 1080p')));
   return choices.take(4).toList();
 }
 

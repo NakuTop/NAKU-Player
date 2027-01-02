@@ -1,3 +1,4 @@
+import 'cinema_bluray.dart';
 import 'cinema_original_match.dart';
 import 'cinema_media_identity.dart';
 
@@ -27,13 +28,22 @@ final _leadingLabel = RegExp(
   caseSensitive: false,
 );
 
+// Only title text may leave the app, including on the local helper's
+// second pass. Check the raw value before normalizing control characters.
+final _privateListingText = RegExp(
+  r'://|[\x00-\x1f]|提取码|口令|密码|访问码|\b(?:cookie|token)\s*[:=]',
+  caseSensitive: false,
+);
+bool _queryTitle(String text) =>
+    text.length <= 150 && !_privateListingText.hasMatch(text);
+
 /// A Chinese alias must retain a query slot even when metadata supplies several
 /// international titles first. Keep the actual title spelling for the index.
 List<String> cloudQueryNames(OriginalWork work, {bool supplemental = false}) {
   final seen = <String>{};
   final choices = <String>[];
   for (final raw in work.names) {
-    if (raw.length > 150 || raw.contains('://')) continue;
+    if (!_queryTitle(raw)) continue;
     final clean = cinemaIdentityTypography(
       raw,
     ).replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -145,6 +155,7 @@ List<String> cloudQueryNames(OriginalWork work, {bool supplemental = false}) {
 
 // Only discovery uses a shortened franchise name or a subtitle. Neither
 // enters OriginalWork.keys or proves the identity of a playable member.
+final _plainSequel = RegExp(r'^(.{2,47}[\u3400-\u9fff])\s*([2-9]|[1-9]\d)$');
 final _numberedFilm = RegExp(r'^(.{2,48}?)([1-9]\d?)\s*[:：]\s*(.{2,64})$');
 final _chapterOnly = RegExp(
   r'^第?[零一二三四五六七八九十百0-9]+[部季集篇章]$|^(?:剧场版|特别篇|最终章|大结局)$',
@@ -156,7 +167,10 @@ List<String> _discoveryParts(String raw) {
     return const [];
   }
   final split = title.lastIndexOf(':');
-  if (split < 2) return const [];
+  if (split < 2) {
+    final stem = _plainSequel.firstMatch(title)?[1];
+    return stem == null ? const [] : [stem];
+  }
   final episode = _numberedFilm.firstMatch(title);
   final subtitle = title.substring(split + 1).trim();
   final parent = (episode?[1] ?? title.substring(0, split)).trim();
@@ -190,7 +204,7 @@ List<String> cloudRetryNames(
       (s) =>
           s.length >= 2 &&
           s.length <= 120 &&
-          !s.contains('://') &&
+          _queryTitle(s) &&
           !names.contains(cinemaIdentityTypography(s).trim()),
     );
     final native = names.where(_native.hasMatch).firstOrNull;
@@ -223,20 +237,59 @@ List<String> cloudRetryNames(
   final split = !work.series && work.show == null
       ? _discoveryParts(base)
       : const <String>[];
+  // Leading terms reach more independent catalogues. Rotate in a real
+  // translated title that did not get a slot, then a low-coverage spelling.
+  // These terms never change the set used to identify a playable file.
+  final aliases = <String, String>{};
+  final first = names.map(cinemaPunctuationKey).toList();
+  for (final raw in work.names) {
+    if (!_queryTitle(raw)) continue;
+    final name = cinemaIdentityTypography(
+      raw,
+    ).replaceAll(RegExp(r'\s+'), ' ').trim();
+    final key = cinemaPunctuationKey(name);
+    if (key.runes.length < 2 ||
+        originalQualityLabel(name) ||
+        first.take(2).contains(key)) {
+      continue;
+    }
+    aliases.putIfAbsent(key, () => name);
+  }
+  final untried = aliases.keys.where((k) => !first.contains(k));
+  final alternatives = <String>{
+    for (final key in untried)
+      if (_han.hasMatch(aliases[key]!)) aliases[key]!,
+    for (final key in untried) aliases[key]!,
+    for (final key in first.skip(4).followedBy(first.skip(2)))
+      if (aliases.containsKey(key)) aliases[key]!,
+  };
+  final episode = work.episode;
+  final series = season != null && work.show == null;
+  final code = series ? 'S${season.toString().padLeft(2, '0')}' : '';
   final queries = <String>{
+    ...alternatives.take(1),
     ...split,
     ?other,
-    base,
-    if (season != null && work.show == null) ...[
+    if (series) ...[
       '$base 全集',
-      '$base S${season.toString().padLeft(2, '0')}',
-      '$base 全$season季',
+      if (episode != null && episode > 0 && episode <= 9999)
+        '$base ${code}E${episode.toString().padLeft(2, '0')}',
+      '$base $code',
     ],
+    if (!series) ...alternatives.skip(1).take(1),
     '$base 2160p',
-    if (work.show == null && season == null) '$base UHD',
+    if (work.show == null && !series) '$base UHD',
+    if (work.show == null && base.length < 128) '$base BluRay 1080p',
+    base,
+    if (series) '$base 全$season季',
+    ...alternatives,
     ...names.skip(2),
   };
-  return queries.where((s) => s.length <= 150).take(6).toList();
+  final used = <String>{};
+  return queries
+      .where((s) => _queryTitle(s) && used.add(s.toLowerCase()))
+      .take(6)
+      .toList();
 }
 
 // Descriptive resolution tokens are not proof of picture size. For the
@@ -536,6 +589,8 @@ bool cloudScopedFilm(
   final parts = cinemaIdentityTypography(path).split('/');
   if (parts.length < 2) return false;
   final file = parts.removeLast();
+  if (parts.last.isEmpty || cloudLowerRendition(path)) return false;
+  _skipTechnicalFolders(parts);
   final directory = parts.last;
   if ((!tagged &&
           !originalQualityLabel(file) &&
@@ -582,8 +637,43 @@ final _noisePrefix = RegExp(
   r'^(?:(?:美剧|韩剧|日剧|英剧|国产剧|纪录片|动画|电影)\s*[:：]\s*|【(?:收藏版|超清|纪录片|美剧|经典电影)】\s*)',
 );
 
-// Require the entire base name (or both known translations). A range,
-// update marker or "附前几季" is never used as an episode coordinate.
+// Some catalogues advertise a season range alongside a pack of specials,
+// or attach earlier seasons to a new release. Never apply this to a
+// filename or use the attached extras as an episode coordinate.
+bool _bonusPackDirectory(OriginalWork work, String title) {
+  final season = work.season;
+  if (season == null ||
+      season <= 0 ||
+      work.show != null ||
+      _skipListing.hasMatch(title) ||
+      originalExcludedRelease(title) ||
+      originalLowerResolution(title)) {
+    return false;
+  }
+  final span = _seasonSpan.firstMatch(title) ?? _rangePack.firstMatch(title);
+  if (span == null) return false;
+  final lo = cinemaSeasonNumber(span[1]!);
+  final hi = cinemaSeasonNumber(span[2]!);
+  if (lo == null || hi == null || lo < 1 || lo > season || hi < season) {
+    return false;
+  }
+  final head = title.substring(0, span.start);
+  if (RegExp(
+    r'(?:[+、&]|附带?|含)\s*(?:特别篇|特別篇|番外|特辑)',
+  ).hasMatch(title.substring(span.end))) {
+    return _sameListingNames(work, head.replaceFirst(RegExp(r'全$'), ''));
+  }
+  if (!RegExp(r'(?:附带?|含)\s*$').hasMatch(head)) return false;
+  final marker = _seasonLabel.firstMatch(head);
+  if (marker == null ||
+      !_sameListingNames(work, head.substring(0, marker.start))) {
+    return false;
+  }
+  final current = originalNumber(marker[1] ?? marker[2]);
+  return current != null && current > hi;
+}
+
+// A season range is not an individual episode coordinate.
 bool _containsSeason(OriginalWork work, String raw, {bool directory = false}) {
   final n = work.season;
   if (n == null ||
@@ -649,9 +739,18 @@ enum CloudFolderIdentity { none, manual, exact }
 // A title in a share description is a discovery lead only. A real directory
 // and an opaque video member are both required to inherit an identity.
 final _renditionFolder = RegExp(
-  r'^(?:4k|2160p|uhd|原盘|原画|正片|蓝光|hdr10?|remux|dovi)(?:[ ._-]+(?:4k|2160p|uhd|hdr10?|hevc|x265|remux|dovi|中字))*$',
+  r'^(?:4k|2160p|uhd|原盘|原画|正片|蓝光|hdr(?:10\+?)?|remux|dovi|dv|sdr|hevc|[xh][ ._-]?265|web[ ._-]?dl)(?:[ ._-]+(?:4k|2160p|uhd|hdr(?:10\+?)?|hevc|[xh][ ._-]?265|remux|dovi|dv|sdr|web[ ._-]?dl|中字))*$',
   caseSensitive: false,
 );
+
+// Only cross technical wrappers. Never skip another title, a season or a
+// directory that could signal a sequel, extras or a different resolution.
+void _skipTechnicalFolders(List<String> parts) {
+  while (parts.length > 1 && _renditionFolder.hasMatch(parts.last.trim())) {
+    parts.removeLast();
+  }
+}
+
 final _opaqueMember = RegExp(
   r'^(?:[a-f0-9]{16,128}|[0-9]{8,32}|[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|(?=[a-z0-9_-]*[a-z])(?=[a-z0-9_-]*[0-9])[a-z0-9_-]{10,96})$',
   caseSensitive: false,
@@ -891,9 +990,7 @@ CloudFolderIdentity cloudFolderIdentity(
       RegExp(r'^[a-zA-Z]{4,}[-_]?\d{1,3}$').hasMatch(stem)) {
     return none;
   }
-  if (parts.length > 1 && _renditionFolder.hasMatch(parts.last)) {
-    parts.removeLast();
-  }
+  _skipTechnicalFolders(parts);
   final folder = parts.last.replaceFirst(_leadingLabel, '').trim();
   if (work.series) {
     if (ep != null) {
@@ -1335,26 +1432,27 @@ bool cloudScopedEpisode(
   }
   if (parts.length < 2) return false;
   if (_datedEpisode(work, parts.last, parts[parts.length - 2])) return true;
-  final file = _numberedMember.firstMatch(parts.removeLast());
+  final leaf = parts.removeLast();
+  final dot = leaf.lastIndexOf('.');
+  if (dot <= 0) return false;
+  final file = _numberedMember.firstMatch(
+    leaf.substring(0, dot).replaceFirst(_videoSuffix, '') + leaf.substring(dot),
+  );
   if (file == null ||
       originalNumber(file[2] ?? file[3] ?? file[4] ?? file[5]) != episode ||
       file[1] != null && originalNumber(file[1]) != season) {
     return false;
   }
-  // One optional rendition-only directory, never an arbitrary descendant.
-  if (parts.length > 1 &&
-      RegExp(
-        r'^(?:4K|2160p|UHD)$',
-        caseSensitive: false,
-      ).hasMatch(parts.last)) {
-    parts.removeLast();
-  }
+  _skipTechnicalFolders(parts);
   var parent = parts.removeLast().trim();
-  final folder = _seasonFolder.firstMatch(cinemaMediaBaseTitle(parent));
+  final folder = _seasonFolder.firstMatch(
+    cinemaMediaBaseTitle(parent.replaceFirst(_videoSuffix, '')),
+  );
   if (folder != null) {
     if (parts.isEmpty || originalNumber(folder[1] ?? folder[2]) != season) {
       return false;
     }
+    _skipTechnicalFolders(parts);
     parent = parts.removeLast().trim();
   }
   if (_bilingualSeason(work, parent)) return true;
@@ -1525,6 +1623,66 @@ CloudFilmHint? cloudSupplementalHint(OriginalWork work, Map row) {
 // These catalogues can prefix the real title with its chart number, or
 // concatenate two titles without a date. Only nominate a directory; the
 // listing alone never authenticates a member, a season or a resolution.
+// Mixed folders must explicitly offer two renditions. "UHD BluRay 1080p"
+// alone describes a downscale; no filename or playback check uses this rule.
+final _dualEdition = RegExp(
+  r'(?:4k|2160p|uhd)\s*[+/＆&、]\s*1080p|1080p\s*[+/＆&、]\s*(?:4k|2160p|uhd)',
+  caseSensitive: false,
+);
+final _releaseToken = RegExp(
+  r'(?<![a-z0-9])(?:4k|2160p|uhd|blu[ ._-]?ray|hdr(?:10\+?)?|remux|hevc|[xh]265|dovi|sdr|hd|web[ ._-]?dl)(?![a-z0-9])|(?:简繁英|簡繁英|中英|国英|國英)(?:字幕|双字|双语|雙語)?|中文字幕|内封|内嵌|內嵌|外挂|中字|蓝光|原盘|杜比视界|高码率?|修复版?|修復版?|珍藏版?|完整版|超清',
+  caseSensitive: false,
+);
+// A bracketed upload date after the edition label is not a premiere.
+// Require a full date and an independent, correct year in the title.
+final _postedOn = RegExp(
+  r'[\[【](?:19|20)\d\d[-.](?:0[1-9]|1[0-2])[-.](?:0[1-9]|[12]\d|3[01])[\]】]\s*$',
+);
+final _catalogueIndex = RegExp(
+  r'^(?:[a-z](?:[丨|]|-(?=\[))|(?:top\s*)?\d{1,3}[.、_]|\d{5,8}(?:_|-\[))\s*',
+  caseSensitive: false,
+);
+
+// Only nominate a directory if removing known technical tags leaves the
+// complete title(s). Keep every number, especially sequel and remake years.
+bool _decoratedMovie(OriginalWork work, String raw) {
+  if (work.years.length != 1 ||
+      originalExcludedRelease(raw) ||
+      _extraEpisode.hasMatch(raw) ||
+      originalEpisode(raw) != (season: null, episode: null)) {
+    return false;
+  }
+  if (originalLowerResolution(raw) && !_dualEdition.hasMatch(raw)) {
+    return false;
+  }
+  final title = raw
+      .replaceFirst(_fileIndex, '')
+      .replaceFirst(_catalogueIndex, '')
+      .replaceFirst(_chartVideo, '')
+      .replaceFirst(
+        RegExp(r'\d+(?:\.\d+)?\s*(?:Gi?B|G)[\]】)]?$', caseSensitive: false),
+        '',
+      )
+      .replaceFirst(_dualEdition, ' 4K ');
+  // Separate the metadata tail. Real titles can contain a technical word.
+  final token = _releaseToken.firstMatch(title);
+  if (token == null || token.start < 2) return false;
+  final name =
+      title.substring(0, token.start) +
+      title.substring(token.start).replaceAll(_releaseToken, ' ');
+  if (_sameListingNames(work, name)) return true;
+  for (final match in _filmYear.allMatches(name)) {
+    if (work.years.contains(match[1]) &&
+        _sameListingNames(
+          work,
+          name.replaceRange(match.start, match.end, ' '),
+        )) {
+      return true;
+    }
+  }
+  return false;
+}
+
 final _chartVideo = RegExp(r'\.(?:mp4|mkv|mov|m4v)$', caseSensitive: false);
 
 bool _sameListingNames(OriginalWork work, String title) {
@@ -1609,6 +1767,32 @@ bool cloudRankedMovie(OriginalWork work, String file, {required bool tagged}) {
 
 // A catalogue record for a series of films is useful even when no
 // individual titles are listed. Only traverse the matching franchise.
+// Multi-film directories often omit every individual sequel title.
+final _filmSpan = RegExp(
+  r'(?:系列)?[\s（(【\[]*(?:第\s*)?(\d{1,2})\s*[-~–—至到]\s*(\d{1,2})\s*(?:[两兩二三四五六七八九十])?部',
+);
+bool _includesFilm(OriginalWork work, String title) {
+  if (originalExcludedRelease(title) ||
+      _skipListing.hasMatch(title) ||
+      originalLowerResolution(title) && !originalQualityLabel(title)) {
+    return false;
+  }
+  final span = _filmSpan.firstMatch(title);
+  if (span == null) return false;
+  final parent = originalNameKey(title.substring(0, span.start));
+  if (parent.length < 3) return false;
+  final low = int.parse(span[1]!);
+  final high = int.parse(span[2]!);
+  if (low < 1 || high < low) return false;
+  for (final name in work.names) {
+    final part = _plainSequel.firstMatch(cinemaIdentityTypography(name));
+    if (part == null || originalNameKey(part[1]!) != parent) continue;
+    final number = int.parse(part[2]!);
+    if (low <= number && number <= high) return true;
+  }
+  return false;
+}
+
 bool _franchiseCollection(OriginalWork work, String title) {
   final prefix = title
       .split(_collection)
@@ -1629,13 +1813,23 @@ CloudFilmHint? cloudFilmHint(
 }) {
   final raw = (row['note'] ?? '').toString().trim().split('\n').first;
   if (raw.isEmpty || raw.length > 500) return null;
-  final title = cinemaIdentityTypography(
+  var title = cinemaIdentityTypography(
     raw,
   ).replaceFirst(_leadingLabel, '').trim();
   if (title.isEmpty) return null;
   final film = !work.series && work.show == null;
+  if (quark && film && _postedOn.hasMatch(title)) {
+    final before = title.replaceFirst(_postedOn, '').trim();
+    if (originalQualityLabel(before) &&
+        _filmYear.allMatches(before).any((m) => work.years.contains(m[1]))) {
+      title = before;
+    }
+  }
   // Index descriptions may list a title inside a director's collection.
   // This is a traversal hint only, never an alias or a release.
+  if (film && quark && _includesFilm(work, title)) {
+    return CloudFilmHint(title, 0);
+  }
   if (film &&
       quark &&
       _collection.hasMatch(title) &&
@@ -1656,10 +1850,59 @@ CloudFilmHint? cloudFilmHint(
     return null;
   }
   final uhd = originalQualityLabel(raw);
+  if (quark && !uhd && cinemaBluRay1080Label(title)) {
+    // Qualify the identity separately. Never promote the directory to UHD,
+    // and keep the release evidence for opaque names inside the directory.
+    final clean = cinemaBluRayIdentity(title);
+    if (clean.isEmpty || clean == title) return null;
+    final identity = cloudFilmHint(work, {...row, 'note': clean}, quark: true);
+    if (identity == null) return null;
+    return CloudFilmHint(title, identity.level == 0 ? 0 : 2,
+        catalogueTitle: identity.catalogueTitle);
+  }
+  if (quark && film && uhd) {
+    final marker = _releaseToken.firstMatch(title);
+    if (marker != null &&
+        work.years.isNotEmpty &&
+        _filmYear
+            .allMatches(title, marker.end)
+            .any(
+              (m) =>
+                  !work.years.contains(m[1]) &&
+                  !work.names.any((s) => s.contains(m[1]!)) &&
+                  !RegExp(
+                    r'^\s*[x×]\s*\d{3,4}',
+                    caseSensitive: false,
+                  ).hasMatch(title.substring(m.end)),
+            )) {
+      return null;
+    }
+    if (marker != null &&
+        marker.start > 0 &&
+        RegExp(
+          r'第\s*[一二三四五六七八九十0-9]+\s*[部季集]|外传|外傳|前传|前傳|续集|續集',
+        ).hasMatch(title.substring(marker.end))) {
+      return null;
+    }
+  }
+  if (quark && !film && work.show == null && work.season != null) {
+    final clean = title.replaceFirst(_catalogueIndex, '');
+    if (_bonusPackDirectory(work, clean)) {
+      return CloudFilmHint(title, uhd ? 3 : 2);
+    }
+    if (_extraEpisode.hasMatch(title) &&
+        !work.names.any(_extraEpisode.hasMatch)) {
+      return null;
+    }
+    if (clean != title && work.matchRelease(clean, tagged4K: true) != null) {
+      return CloudFilmHint(title, uhd ? 3 : 2);
+    }
+  }
   if (quark && !film && _containsSeason(work, title)) {
     return CloudFilmHint(title, uhd ? 3 : 2);
   }
   if (quark && film) {
+    if (uhd && _decoratedMovie(work, title)) return CloudFilmHint(title, 3);
     final candidate = _catalogueMovie(work, title, uhd);
     if (candidate != null) {
       // A separate, matching catalogue year must retain its priority even

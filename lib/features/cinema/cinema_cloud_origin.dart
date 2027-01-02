@@ -87,6 +87,7 @@ class CloudMedia {
     this.slowAt,
     this.directorySize = '',
     this.verifiedSize = '',
+    this.bluRay1080 = false,
     this.supplemental = false,
     this.supplementPart,
     this.manualOnly = false,
@@ -104,6 +105,8 @@ class CloudMedia {
   final String directorySize;
   // A parsed video track. Independent from provider metadata and speed.
   final String verifiedSize;
+  // A matching disc release with a measured Full HD video track.
+  final bool bluRay1080;
   // The supplemental lane can offer any measured resolution, including SD.
   // It must never be merged into the 4K race or inherit its quality label.
   final bool supplemental;

@@ -57,6 +57,7 @@ OriginalEdition _edition(
   String key, {
   int bytes = 20000000000,
   String measured = '3840×2072',
+  bool disc = false,
   bool slow = false,
   bool alternate = false,
   int? dv,
@@ -78,6 +79,7 @@ OriginalEdition _edition(
         bytes,
         (_) async => grant,
         verifiedSize: measured,
+        bluRay1080: disc,
         segmented: alternate,
         supplemental: alternate,
         dvProfile: dv,
@@ -285,7 +287,7 @@ void main() {
   );
 
   testWidgets(
-    'return to 4K drops late results and retry works at a narrow width',
+    'return to originals drops late results and retry works at a narrow width',
     (tester) async {
       tester.view.physicalSize = const Size(440, 560);
       tester.view.devicePixelRatio = 1;
@@ -299,7 +301,7 @@ void main() {
       );
       await tester.tap(find.text('查看其他清晰度'));
       await tester.pump();
-      await tester.tap(find.byTooltip('仅看 4K'));
+      await tester.tap(find.byTooltip('仅看原画'));
       await tester.pump();
       drive.ready.complete();
       await tester.pumpAndSettle();
@@ -353,6 +355,22 @@ void main() {
       await tester.tap(find.text(selected.name));
       await tester.pumpAndSettle();
       expect(lookup.chosen, same(selected));
+    },
+  );
+
+  testWidgets('UHD stays first and manual Blu-ray keeps the real raster',
+    (tester) async {
+      final disc = _edition('bd', measured: '1920×800', disc: true, bytes: 5000000000);
+      final uhd = _edition('uhd', slow: true);
+      final lookup = _Lookup()..cloudFiles.addAll([disc, uhd]);
+      await _open(tester, lookup);
+      expect(find.descendant(of: find.byType(ListTile).first,
+          matching: find.text(uhd.name)), findsOneWidget);
+      expect(find.textContaining('蓝光 1920×800'), findsOneWidget);
+      expect(find.textContaining('4K · 1920'), findsNothing);
+      await tester.tap(find.text(disc.name));
+      await tester.pumpAndSettle();
+      expect(lookup.chosen, same(disc));
     },
   );
 

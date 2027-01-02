@@ -163,3 +163,22 @@ test('Pages binds a fixed service and strips browser sessions and unrelated head
   assert.equal(calls[0].headers.get('x-private'),null);
   assert.equal(calls[0].headers.get('accept'),'application/x-ndjson');
 });
+
+test('same-line public links keep the title but never leak share URLs or codes',async t=>{
+  const post=(name,id)=>`<div class="tgme_widget_message" data-post="film/${id}"><div class="tgme_widget_message_text">${name}<a href="https://pan.quark.cn/s/${id}">https://pan.quark.cn/s/${id}</a></div></div>`;
+  const {send}=await fixture(t,post('名称：蓝海 2023 4K ','good123')+post('蓝海 密码 abcd ','secret123')+post('简介：蓝海 ','wrong123'));
+  const r=await send({names:['蓝海']});
+  assert.deepEqual((await r.json()).hits,[{title:'蓝海 2023 4K',id:'good123'}]);
+});
+test('temporary HTML errors do not pass as a complete catalogue wave', async t=>{
+  const {send}=await fixture(t,'<html>please retry later</html>');
+  assert.equal((await send({names:['蓝海']})).status,503);
+});
+test('a slow first channel cannot occupy the first four slots',async t=>{
+  const {send,calls}=await fixture(t,messages);
+  await send({names:['青石','Blue Stone','青青石','青石 1998']});
+  const first=calls.slice(0,6).map(r=>new URL(r.url));
+  assert.equal(new Set(first.map(u=>u.pathname)).size,6);
+  assert.equal(new Set(first.map(u=>u.searchParams.get('q'))).size,4);
+  assert.equal(calls.length,29);
+});

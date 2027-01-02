@@ -72,6 +72,29 @@ void main() {
     return hit;
   }
 
+  test('a smaller Blu-ray persists without outranking same-film UHD', () async {
+    final disc = film(id: 'disc19830', title: '千与千寻 (2001) 1080p BluRay',
+        path: 'Spirited.Away.2001.1080p.BluRay.mkv', bytes: 4000000000);
+    disc.files.single.video = const CinemaVideoMetadata(1920, 800, 'AVC');
+    await open().remember(movie(), disc, now);
+    expect((await open().recall(movie(), now)).single.link, disc.link);
+    final uhd = film(id: 'uhd19830');
+    await open().remember(movie(), uhd, now);
+    expect((await open().recall(movie(), now)).map((r) => r.link), [uhd.link, disc.link]);
+  });
+  test('a disc with the current episode beats a different UHD episode', () async {
+    final disc = directory(id: 'discep008');
+    final member = disc.files.removeLast();
+    disc.files.add(QuarkFile('Euphoria.S01E08.1080p.BluRay.mkv', member.size, 1920, 1080)
+        ..resolve = member.resolve
+        ..video = const CinemaVideoMetadata(1920,1080,'AVC'));
+    await open().remember(work(8), disc, now);
+    final uhd = directory(id: 'uhdep007', episodes: [1,2,3,4,5,6,7]);
+    await open().remember(work(7), uhd, now);
+    expect((await open().recall(work(8), now)).first.link, disc.link);
+    expect((await open().recall(work(7), now)).first.link, uhd.link);
+  });
+
   test(
     'a shared collection can serve two distinct works after restart',
     () async {

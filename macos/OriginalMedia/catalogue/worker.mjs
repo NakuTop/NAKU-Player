@@ -12,16 +12,22 @@ const empty = status => new Response(null, { status, headers: {"Cache-Control":"
 
 async function records(response, terms) {
   const rows = [];
-  let post = null;
+  let post = null, recognised = false;
   const queries = terms.map(key);
   const start = {
     element(element) {
+      recognised = true;
       post = { ids: new Set(), text: "" };
       element.onEndTag(() => {
         const {ids, text} = post;
         post = null;
         if (!ids.size || ids.size > 3 || rows.length >= 32) return;
-        const title = text.split("\n").map(line => line.trim()
+        // A public share may be printed beside the title instead of on
+        // a separate line. Only remove the exact link already bound to
+        // this post. Other URLs, passwords and tokens remain disqualifying.
+        const title = text.split("\n").map(line => line
+          .replace(/https:\/\/pan\.quark\.cn\/s\/([a-zA-Z0-9_-]{5,64})\/?(?=\s|$)/g,
+            (url,id) => ids.has(id) ? "" : url).trim()
           .replace(/^(?:【标题】|片名|名称|资源名称|影片名称|标题)\s*[:：]\s*/, "")
           .replace(/&(?:nbsp|#160|#xA0);/gi, " ").replaceAll("&amp;", "&"))
           .find(line => line && !unsafe.test(line) && queries.some(q => key(line).includes(q))
@@ -33,6 +39,7 @@ async function records(response, terms) {
     }
   };
   const parsed = new HTMLRewriter()
+    .on(".tgme_channel_history", {element() { recognised = true; }})
     .on(".tgme_widget_message[data-post]", start)
     .on(".tgme_widget_message_text", {text({text}) {
       if (post && post.text.length < 1200) post.text += text.slice(0,1200-post.text.length);
@@ -50,6 +57,8 @@ async function records(response, terms) {
     total += part.byteLength;
     if (total > 1024 * 1024) throw Error("Page too large");
   }
+  // A generic HTML interstitial is not evidence of an empty search.
+  if (!recognised) throw Error("Unrecognised catalogue response");
   return rows;
 }
 
@@ -69,9 +78,20 @@ async function lookup(names, publish) {
   // immediately, before a slow channel can consume the entire deadline.
   const jobs = [];
   const limits = [16,6,4,3];
-  for (const [i,channel] of channels.entries()) {
-    for (const [j,name] of names.entries()) {
-      if (i < limits[j]) jobs.push([channel,name]);
+  // Rotate the starting spelling per channel. The first six requests
+  // cover six distinct channels even when several aliases are provided.
+  // Keep all original per-term limits and the same overall request cap.
+  const rotations = channels.map((channel,i) => {
+    const terms = names.filter((_,j) => i < limits[j]);
+    // The fourth spelling can only run on channels 0–2. Give it a
+    // first-wave slot too, without delaying the primary query.
+    const start = names.length === 4 && i === 2 ? 3 :
+      names.length === 4 && i === 3 ? 2 : i % terms.length;
+    return [...terms.slice(start), ...terms.slice(0,start)];
+  });
+  for (let round=0;round<names.length;round++) {
+    for (const [i,terms] of rotations.entries()) {
+      if (round < terms.length) jobs.push([channels[i],terms[round]]);
     }
   }
   const expected = jobs.length;

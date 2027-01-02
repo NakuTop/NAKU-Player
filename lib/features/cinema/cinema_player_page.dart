@@ -1289,7 +1289,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             acceptsVideo: pinned && first.edition.hash == hash
                 ? null
                 : (v) =>
-                      (v.width >= 3840 || v.height >= 2160 ||
+                      (selection.edition.acceptsOriginalFrame(v.width, v.height) ||
                           cinemaVerifiedQuarkSupplement(
                             selection.edition.online?.cloud, v.width, v.height,
                           )) &&
@@ -3108,13 +3108,14 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           !_pinnedOriginalVersion &&
           requestedOriginal != null &&
           lookup.work?.key == requestedOriginal.matches.work.key &&
-          requestedOriginal.edition.online?.cloud?.limitedAt(DateTime.now()) == true) {
+          (requestedOriginal.edition.bluRay1080 ||
+              requestedOriginal.edition.online?.cloud?.limitedAt(DateTime.now()) == true)) {
         // A detail card may already have handed us the first slow result.
         // Count its age and use the same bounded choice as a cold start.
         await lookup.firstQuark(_chooseOriginal, available: requestedOriginal);
-      } else if (requestedOriginal == null && _nextOriginal() == null) {
-        setState(() => _phase = '正在匹配原画');
-        await lookup.nextAvailable(_chooseOriginal, playback: true);
+      } else if (requestedOriginal == null) {
+        if (_nextOriginal() == null) setState(() => _phase = '正在匹配原画');
+        await lookup.preferHigherOriginal(_chooseOriginal);
       }
     }
     if (wantsOriginal &&
@@ -6934,9 +6935,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       if (file?.supplemental != true &&
           (!_pinnedOriginalVersion || original.edition.online!=null) &&
-          playback.width < 3840 &&
-          playback.height < 2160) {
-        _fail(generation, '此版本实测低于 4K。', failure: CinemaPlaybackFailure.format);
+          !original.edition.acceptsOriginalFrame(playback.width, playback.height)) {
+        _fail(generation, '此版本实测画质与原画不符。', failure: CinemaPlaybackFailure.format);
         return;
       }
     } else if (_requireMeasuredFullHD &&

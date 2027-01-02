@@ -1,3 +1,4 @@
+import 'cinema_bluray.dart';
 import 'cinema_cloud_read_hints.dart';
 import 'dart:isolate';
 import 'cinema_cloud_connection.dart';
@@ -149,7 +150,8 @@ bool originalQuarkReadyInstead(OriginalSelection first, OriginalSelection next) 
   final before = first.edition;
   final candidate = next.edition;
   final media = candidate.online?.cloud;
-  if (first.matches.work.key != next.matches.work.key ||
+  if ((!before.bluRay1080 && candidate.bluRay1080) ||
+      first.matches.work.key != next.matches.work.key ||
       before.hash == candidate.hash ||
       media == null || media.supplemental ||
       !originalQuarkQuickStart(candidate)) {
@@ -329,6 +331,10 @@ class OriginalStream {
   Duration? _duration;
   Duration? get containerDuration => _duration;
   bool _measurePayload = false;
+  bool _allowBluRay = false;
+  bool _eligibleTrack(CinemaVideoMetadata metadata) =>
+      cinemaUhdFrame(metadata.width, metadata.height) ||
+      _allowBluRay && cinemaBluRayFrame(metadata.width, metadata.height);
   Duration _resumeAt = Duration.zero;
   bool _allowSlow = false;
   bool Function(CinemaVideoMetadata)? _acceptsHeader;
@@ -488,7 +494,9 @@ class CinemaOriginalEngine {
         continue;
       }
       final video = measured(matches, edition);
-      if (video != null && video.width < 3840 && video.height < 2160) continue;
+      if (video != null && !edition.acceptsOriginalFrame(video.width, video.height)) {
+        continue;
+      }
       if (preferredHash.isNotEmpty && edition.hash == preferredHash) {
         return (matches: matches, edition: edition);
       }
@@ -518,6 +526,11 @@ class CinemaOriginalEngine {
               (measured(matches, e)?.dvProfile ?? e.online?.cloud?.dvProfile) == 5
           ? 1 : 0;
       var comparison = colorRisk(edition).compareTo(colorRisk(best));
+      // Exclude incompatible tracks first. Within the safe candidates do
+      // not let extra seeds, history or a warm 1080p read outrank UHD.
+      if (comparison == 0 && edition.bluRay1080 != best.bluRay1080) {
+        comparison = edition.bluRay1080 ? 1 : -1;
+      }
       if (comparison == 0) comparison = penalty(edition).compareTo(penalty(best));
       if (comparison == 0) comparison = rank.compareTo(bestRank);
       if (comparison == 0 && historyRank != null) {
@@ -596,6 +609,7 @@ class CinemaOriginalEngine {
           ...skipped,
           for (final e in primary.matches.editions)
             if (e.pack ||
+                (!first.bluRay1080 && e.bluRay1080) ||
                 e.size <= 0 ||
                 e.size * 2 > first.size ||
                 // Popular listings can vastly overstate actual connections.
@@ -1034,6 +1048,7 @@ class CinemaOriginalEngine {
           onFirstBytes?.call();
         };
         lease._measurePayload = measurePayload || lease.archive!=null;
+        lease._allowBluRay = choice.edition.bluRay1080;
         lease._resumeAt = resumeAt;
         lease._allowSlow = allowSlow;
         lease._acceptsHeader = acceptsVideo;
@@ -1046,7 +1061,8 @@ class CinemaOriginalEngine {
         lease._acceptsHeader = null;
         if (video != null) {
           record(choice.matches, choice.edition, video);
-          if (acceptsVideo != null && !acceptsVideo(video)) {
+          if (lease._allowBluRay && !lease._eligibleTrack(video) ||
+              acceptsVideo != null && !acceptsVideo(video)) {
             throw OriginalVideoRejected(video);
           }
         }
@@ -1054,7 +1070,7 @@ class CinemaOriginalEngine {
         final sample = lease._startupSample;
         lease._startup = (
           confirmed4K:
-              video != null && (video.width >= 3840 || video.height >= 2160),
+              video != null && cinemaUhdFrame(video.width, video.height),
           mediaBytes: sample?.bytes ?? 0,
           readTime: sample?.elapsed ?? Duration.zero,
           readyTime: clock.elapsed,
@@ -1077,10 +1093,12 @@ class CinemaOriginalEngine {
           final supplemental = video != null && cinemaVerifiedQuarkSupplement(
             choice.edition.online?.cloud, video.width, video.height,
           );
-          if ((!evidence.confirmed4K && !supplemental) ||
+          final disc = video != null && lease._allowBluRay &&
+              cinemaBluRayFrame(video.width, video.height);
+          if ((!evidence.confirmed4K && !disc && !supplemental) ||
               lease._view == null ||
               evidence.mediaBytes < 64 << 10) {
-            throw const FormatException('未确认 4K 视频轨或有效视频数据');
+            throw const FormatException('未确认原画视频轨或有效视频数据');
           }
           if (!allowSlow &&
               evidence.mediaMbps != null &&
@@ -1681,7 +1699,7 @@ class CinemaOriginalEngine {
           offset != null &&
           offset >= 0 &&
           metadata != null &&
-          (metadata.width >= 3840 || metadata.height >= 2160 ||
+          (stream._eligibleTrack(metadata) ||
               (stream.archive is CloudOrigin && cinemaVerifiedQuarkSupplement(
                 (stream.archive as CloudOrigin).file, metadata.width, metadata.height,
               ))) &&

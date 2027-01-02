@@ -140,12 +140,15 @@ class CloudSeasonLibrary {
 
   static int _rank(Map row, int? episode) {
     final bucket = row['sizeClass'];
+    // Inspected coverage of this episode outranks an unrelated UHD season.
+    // Within that scope, try UHD before any faster or previously seen disc.
+    final quality = row['bluRay1080'] == true ? 0 : 40000;
     final displayed = row['displayed'] == (episode ?? 0) ? 20000 : 0;
     if (episode == null) {
       final small = bucket is int && bucket >= 0 && bucket < 1000
           ? 1000 - bucket
           : 0;
-      return displayed + (row['cropped'] == true ? 0 : 1000) + small;
+      return quality + displayed + (row['cropped'] == true ? 0 : 1000) + small;
     }
     final members = row['episodes'];
     if (members is! List) return 0;
@@ -153,7 +156,7 @@ class CloudSeasonLibrary {
         .whereType<int>()
         .where((n) => n > 0 && n < 10000)
         .toSet();
-    return displayed + (known.contains(episode) ? 10000 : 0) + known.length;
+    return (known.contains(episode) ? 100000 : 0) + quality + displayed + known.length;
   }
 
   // Keep different versions when available. A second mirror of the same
@@ -166,12 +169,12 @@ class CloudSeasonLibrary {
     if (ordered.length < 3 || ordered.first['sizeClass'] == null) {
       return ordered;
     }
-    final needEpisode = episode != null && ranks[ordered.first]! >= 10000;
+    final needEpisode = episode != null && ranks[ordered.first]! >= 100000;
     final alternate = ordered.indexWhere(
       (r) =>
           r['sizeClass'] != null &&
           r['sizeClass'] != ordered.first['sizeClass'] &&
-          (!needEpisode || ranks[r]! >= 10000),
+          (!needEpisode || ranks[r]! >= 100000),
       1,
     );
     if (alternate > 1) ordered.insert(1, ordered.removeAt(alternate));
@@ -241,7 +244,7 @@ class CloudSeasonLibrary {
       if (work.series) return true;
       if (f.needsIdentity || !_movieFile(scope, f.path)) return false;
       return f.folderBased ||
-          CinemaCloudIndex.matches(scope, f.path, tagged4K: true);
+          CinemaCloudIndex.matches(scope, f.path, tagged4K: true, listingTitle: hit.title);
     });
     if (verified.isEmpty) return;
     // A coarse bucket makes alternate encodes distinguishable. Do not
@@ -274,7 +277,9 @@ class CloudSeasonLibrary {
       'directory': link.pathSegments.last,
       if (!work.series) 'movie': true,
       if (buckets.isNotEmpty) 'sizeClass': buckets.first,
-      if (!work.series && verified.every((f) => (f.video?.width ?? 0) < 3840))
+      if (verified.every((f) => f.bluRay1080))
+        'bluRay1080': true
+      else if (!work.series && verified.every((f) => (f.video?.width ?? 0) < 3840))
         'cropped': true,
       'season': work.season,
       'episodes': ids,

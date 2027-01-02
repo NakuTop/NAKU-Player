@@ -22,6 +22,16 @@ CinemaTitle movie(List<String> names, {String category = '科幻片'}) => Cinema
 );
 
 void main() {
+  test('Blu-ray movie editions keep episode and split-film boundaries', () {
+    for (final label in ['蓝光原盘 1080p', 'Blu-ray 1080p', '1080p.BDRemux', 'BD1080p']) {
+      final value = movie(['正片', label, '2160p']);
+      expect(cinemaHasMovieVersions(value,0), isTrue, reason:label);
+      expect(cinemaPreferredEpisode(value,0), 2);
+      expect(cinemaVersionQuality(label), 3);
+    }
+    expect(cinemaHasMovieVersions(movie(['蓝光1080p 上集','蓝光1080p 下集']),0),isFalse);
+    expect(cinemaHasMovieVersions(movie(['S01E01.BluRay.1080p']),0),isFalse);
+  });
   test('mixed full-film descriptors join the same playable movie', () {
     const source = CinemaSource(
       id: 'zuid',

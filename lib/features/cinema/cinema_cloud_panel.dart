@@ -243,6 +243,10 @@ List<_Choice> _choices(OriginalLookup lookup, int limitGB) {
     final measuredA = a.media.verifiedSize.isNotEmpty;
     final measuredB = b.media.verifiedSize.isNotEmpty;
     if (measuredA != measuredB) return measuredA ? -1 : 1;
+    if (measuredA && measuredB && a.media.bluRay1080 != b.media.bluRay1080 &&
+        !a.media.supplemental && !b.media.supplemental) {
+      return a.media.bluRay1080 ? 1 : -1;
+    }
     if ((a.media.dvProfile == 5) != (b.media.dvProfile == 5)) {
       return a.media.dvProfile == 5 ? 1 : -1;
     }
@@ -326,7 +330,7 @@ class _NoMovies extends StatelessWidget {
       if (needsLogin) return '目录已匹配，关联夸克后可检查原文件';
       if (lookup.cloudBusy ||
           (lookup.work == null && !lookup.done && hits.isEmpty)) {
-        return '正在匹配 4K 原画…';
+        return '正在匹配原画…';
       }
       if (files.any((f) => f.blocked == 23018)) {
         return '目录已匹配，夸克未开放免转存读取';
@@ -336,12 +340,12 @@ class _NoMovies extends StatelessWidget {
         return '调高至 $suggested GB 可继续检查较大的同名文件';
       }
       if (lower != null) {
-        return '目录最高 ${lower.width}×${lower.height}，未找到 4K 原画';
+        return '目录最高 ${lower.width}×${lower.height}，未找到 4K 或蓝光 1080p';
       }
       if (lookup.cloudErrors.isNotEmpty || hits.any((hit) => hit.failed)) {
         return '部分夸克分享暂时无法核对，请重试';
       }
-      return '未匹配到可读取的 4K 原画';
+      return '未找到可读取的 4K 或蓝光 1080p';
     }
 
     return Padding(
@@ -446,7 +450,7 @@ Future<OriginalEdition?> _cloudMovieDialog(
             children: [
               if (expanded)
                 IconButton(
-                  tooltip: '仅看 4K',
+                  tooltip: '仅看原画',
                   onPressed: () => lookup.closeOtherQualities(),
                   icon: const Icon(Icons.arrow_back_rounded),
                 ),
@@ -499,7 +503,11 @@ Future<OriginalEdition?> _cloudMovieDialog(
                     title: Text(
                       [
                         if (file.media.verifiedSize.isNotEmpty)
-                          '${_resolutionLabel(file.media.verifiedSize)}${file.media.dvProfile == 5 ? " · 杜比视界 P5" : ""}'
+                          file.media.bluRay1080
+                              ? (file.media.verifiedSize == '1920×1080'
+                                  ? '蓝光 1080p · 1920×1080'
+                                  : file.edition.bluRayLabel)
+                              : '${_resolutionLabel(file.media.verifiedSize)}${file.media.dvProfile == 5 ? " · 杜比视界 P5" : ""}'
                         else if (file.media.directorySize.isNotEmpty)
                           '目录 ${file.media.directorySize}'
                         else

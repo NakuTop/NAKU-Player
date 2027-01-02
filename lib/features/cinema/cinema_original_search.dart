@@ -1,3 +1,4 @@
+import 'cinema_bluray.dart';
 import 'cinema_cloud_read_hints.dart';
 import 'cinema_detail_cloud_warmup.dart';
 import 'cinema_cloud_quark.dart';
@@ -11,6 +12,7 @@ import 'package:xml/xml.dart';
 import 'package:kazumi/services/network/macos_system_proxy.dart';
 import 'package:kazumi/services/platform/naku_device.dart';
 import 'cinema_media_identity.dart';
+import 'cinema_playback_candidates.dart' show cinemaPlaybackEpisodePart;
 import 'cinema_archive_index.dart';
 import 'cinema_cloud_index.dart';
 import 'cinema_models.dart';
@@ -262,7 +264,18 @@ class OriginalLookup extends ChangeNotifier {
   final _shares = <CloudShare>[];
   final _unavailable = <String>{};
   List<CloudShare> get cloudShares => List.unmodifiable(_currentConfig ? _shares : const <CloudShare>[]);
-  List<OriginalEdition> get cloudFiles => List.unmodifiable(_currentConfig ? _cloud.values : const <OriginalEdition>[]);
+  // Keep arrival order for equally clear releases. Cloud, public and
+  // torrent callbacks can arrive in either order.
+  List<OriginalEdition> _qualityOrder(Iterable<OriginalEdition> entries) {
+    final original = <OriginalEdition>[], discs = <OriginalEdition>[];
+    for (final entry in entries) {
+      (entry.bluRay1080 ? discs : original).add(entry);
+    }
+    return List.unmodifiable(original..addAll(discs));
+  }
+
+  List<OriginalEdition> get cloudFiles =>
+      _currentConfig ? _qualityOrder(_cloud.values) : const [];
   Set<String> get cloudErrors => Set.unmodifiable(_unavailable);
   bool get cloudBusy => _cloudBusy || _cloudStarting;
 
@@ -520,7 +533,7 @@ class OriginalLookup extends ChangeNotifier {
     if (_archive.isEmpty && playable.isEmpty) return matches;
     return OriginalMatches(
       scope,
-      List.unmodifiable([
+      _qualityOrder([
         if (matches?.work.key == scope.key) ...matches!.editions,
         ...playable,
         ..._archive.values,
@@ -644,6 +657,31 @@ class OriginalLookup extends ChangeNotifier {
     );
   }
 
+  // A cached Blu-ray may arrive before the current UHD query has even
+  // returned. Automatic starts give the faster tier a bounded head start.
+  // Pinned and resumed files take the separate explicit-selection path.
+  static const _uhdWindow = Duration(milliseconds: 2700);
+
+  Future<OriginalSelection?> preferHigherOriginal(
+    OriginalSelection? Function(OriginalMatches?) choose, {
+    OriginalSelection? available,
+    Duration grace = _uhdWindow,
+    bool cloudOnly = false,
+  }) async {
+    final first = available ?? await nextAvailable(choose, playback: true);
+    if (first == null || !first.edition.bluRay1080 || playbackDone ||
+        cloudOnly && !cloudBusy || grace <= Duration.zero) {
+      return first;
+    }
+    await nextAvailable((m) {
+      final other = choose(m);
+      if (cloudOnly && !cloudBusy) return other ?? first;
+      return other != null && !other.edition.bluRay1080 ? other : null;
+    }, playback: true, budget: grace);
+    // Re-evaluate membership after waiting (logout, change of account, etc).
+    return choose(playbackMatches);
+  }
+
   // Do not wait for a full catalogue on a healthy link. A slow initial
   // range can precede a much lighter encode in a later directory.
   Future<OriginalSelection?> firstQuark(
@@ -653,6 +691,14 @@ class OriginalLookup extends ChangeNotifier {
   }) async {
     final initial = available ?? await nextAvailable(choose, playback: true);
     if (initial == null || playbackDone || !cloudBusy) return initial;
+    if (initial.edition.bluRay1080) {
+      return preferHigherOriginal(
+        choose,
+        available: initial,
+        grace: grace ?? _uhdWindow,
+        cloudOnly: true,
+      );
+    }
     final budget = grace ?? originalQuarkChoiceWindow(initial);
     if (budget <= Duration.zero) return initial;
     await nextAvailable((m) {
@@ -937,8 +983,9 @@ class CinemaOriginalSearch {
   Future<OriginalWork?> _work(
     CinemaTitle t,
     String label,
-    List<CinemaDiscoveryTitle> found,
-  ) async {
+    List<CinemaDiscoveryTitle> found, {
+    bool allowCatalogueYear = false,
+  }) async {
     if (cinemaVarietyCategory(t.category)) {
       final show = CinemaShowEpisode(label);
       if (show.day.isEmpty && show.issue.isEmpty ||
@@ -1099,8 +1146,7 @@ class CinemaOriginalSearch {
       final String? premiere =
           publicYears.firstOrNull ??
           (validYear.hasMatch(storedYear) ? storedYear : null) ??
-          (t.doubanId.isEmpty &&
-                  releaseId.isEmpty &&
+          ((allowCatalogueYear || t.doubanId.isEmpty && releaseId.isEmpty) &&
                   validYear.hasMatch(t.year) &&
                   !RegExp(
                     '重映|复映|復映|再上映|re-release',
@@ -1188,7 +1234,7 @@ class CinemaOriginalSearch {
               work.imdbId.isNotEmpty && work.imdbId == resolvedWork?.imdbId;
           rows.removeWhere(
             (_, e) =>
-                work.matchRelease(
+                work.matchOriginalRelease(
                   e.name,
                   tagged4K: true,
                   verifiedIdentity: sharedId,
@@ -1236,7 +1282,7 @@ class CinemaOriginalSearch {
             if (e == null) continue;
             final chosen = resolvedWork!;
             if (chosen.key != work.key &&
-                chosen.matchRelease(
+                chosen.matchOriginalRelease(
                       e.name,
                       tagged4K: true,
                       verifiedIdentity:
@@ -1300,16 +1346,17 @@ class CinemaOriginalSearch {
         await Future.wait([
           for (final name in work.names.take(3))
             for (final term in terms)
-              for (final knaben in [true, false])
-                byName(
-                  [
-                    name,
-                    if (work.season != 1) '第${work.season}季',
-                    term,
-                    '2160p',
-                  ].join(' '),
-                  knaben,
-                ),
+              for (final tier in ['2160p', '1080p BluRay'])
+                for (final knaben in [true, false])
+                  byName(
+                    [
+                      name,
+                      if (work.season != 1) '第${work.season}季',
+                      term,
+                      tier,
+                    ].join(' '),
+                    knaben,
+                  ),
         ]);
         return;
       }
@@ -1338,6 +1385,9 @@ class CinemaOriginalSearch {
       final broadQuery = work.series
           ? '$internationalName S$s'
           : '$internationalName ${work.years.firstOrNull ?? '4K'}';
+      final discQuery = !work.series && work.years.isEmpty
+          ? '$internationalName 1080p BluRay'
+          : '$broadQuery 1080p BluRay';
       final datedFirstSeason =
           work.season == 1 &&
               cinemaSeasonName(cinemaCleanWorkTitle(t.title, t.year)) == null
@@ -1347,6 +1397,7 @@ class CinemaOriginalSearch {
         for (final knaben in [true, false]) byName(broadQuery, knaben),
         for (final query in {
           if (work.imdbId.isNotEmpty) work.imdbId,
+          discQuery,
           for (final name in work.names.take(12))
             '$name ${work.series ? 'S$s' : work.years.firstOrNull ?? ''} 2160p',
         })
@@ -1412,6 +1463,11 @@ class CinemaOriginalSearch {
               (row) => parseOriginalIndexRow(work, row, knaben: false),
             ),
         batch(primary),
+        // Broad search pages can be filled entirely with WEB encodes.
+        // Probe one targeted disc page per host, not one per alias.
+        for (final knaben in [true, false])
+          byName(discQuery, knaben),
+        if (work.series) byName('$internationalName S${s}E$e 1080p BluRay', true),
         for (final alias in {
           ...work.names.where((n) => _latin(n) > 0).take(3),
           ...work.names
@@ -1509,7 +1565,15 @@ class CinemaOriginalSearch {
           _seriesHint(t) ||
           cinemaVarietyCategory(t.category) ||
           RegExp(r'电影|電影|片$').hasMatch(t.category);
-      final local = knownKind ? await _work(t, label, const []) : null;
+      final local = knownKind
+          ? await _work(t, label, const [],
+              allowCatalogueYear: cloudOnly && t.doubanId.isNotEmpty &&
+                  RegExp(r'电影|電影|片$').hasMatch(t.category) &&
+                  !_seriesHint(t) &&
+                  originalEpisode(label) == (season: null, episode: null) &&
+                  cinemaPlaybackEpisodePart(label).isEmpty &&
+                  !RegExp(r'第\s*[一二三四五六七八九十百0-9]+\s*[碟盘盤部期]').hasMatch(label))
+          : null;
       // An index can already match a provider alias while the official title
       // is still resolving. Keep listening for both on this open detail page.
       Future<List<CinemaDiscoveryTitle>> imdbTypes() async {
@@ -1795,7 +1859,7 @@ OriginalEdition? parseOriginalStream(
       return null;
     }
     final hash = info.toLowerCase();
-    if (originalExcludedRelease(header) || originalLowerResolution(header)) {
+    if (originalExcludedRelease(header)) {
       return null;
     }
     if (path.isEmpty) {
@@ -1814,7 +1878,7 @@ OriginalEdition? parseOriginalStream(
     }
     if (path.length > 1400 ||
         originalExcludedRelease(path) ||
-        originalLowerResolution(path)) {
+        !_eligibleStreamRelease(row, header, path)) {
       return null;
     }
     // Never substitute the total size of a multi-episode torrent for a file.
@@ -1831,7 +1895,7 @@ OriginalEdition? parseOriginalStream(
       if (manifest == null || manifest.isEmpty) {
         if (path.isEmpty ||
             (originalVideoFilename(path) &&
-                work.matchRelease(
+                work.matchOriginalRelease(
                       path.split('/').last,
                       verifiedIdentity: true,
                       tagged4K:
@@ -1909,6 +1973,21 @@ List<OriginalFile>? _inlineFiles(Object? raw) {
   return result;
 }
 
+// Provider quality, pack name and filename may each carry only one tag.
+// A plain 1080p, a conflicting source or an unverified description cannot
+// turn an unrelated file into a disc candidate.
+bool _eligibleStreamRelease(Map row, String header, String path) {
+  final label = row['name'] is String ? row['name'] as String : '';
+  // A provider declaring a UHD-only stream and handing back a lower
+  // release is an inconsistent row, not a second verified edition.
+  if (originalQualityLabel(label) && !cinemaBluRay1080Label(label) &&
+      (originalLowerResolution(header) || originalLowerResolution(path))) {
+    return false;
+  }
+  final text = [label, header, path].join(' ');
+  return !originalLowerResolution(text) || cinemaBluRay1080Label(text);
+}
+
 OriginalEdition? _parseOriginalFile(
   OriginalWork work,
   Map row,
@@ -1925,6 +2004,18 @@ OriginalEdition? _parseOriginalFile(
   }
   final filename = path.replaceAll('\\', '/').split('/').last;
   if (!originalVideoFilename(filename)) return null;
+  final header = details.split('\n').first;
+  if (!_eligibleStreamRelease(row, header, path)) return null;
+  final disc = cinemaBluRay1080Label(path) || verifiedIdentity &&
+      cinemaBluRay1080Label([
+        if (row['name'] is String) row['name'],
+        header,
+        path,
+      ].join(' '));
+  String releaseLabel(String title) {
+    if (!disc || cinemaBluRay1080Label(title)) return title;
+    return '${cinemaBluRayIdentity(title)} 1080p BluRay';
+  }
   // An ID-scoped index may label the tier separately from the release name.
   // Stream dimensions must still be verified by the player before playback.
   final tagged4K =
@@ -1942,10 +2033,10 @@ OriginalEdition? _parseOriginalFile(
     final unit = 'KMGT'.indexOf(match[2]!.toUpperCase()) + 1;
     size = (amount * (1 << (10 * unit))).round();
   }
-  var release = filename;
+  var release = releaseLabel(filename);
   if (!work.series &&
       verifiedIdentity &&
-      !originalLowerResolution(path) &&
+      (disc || !originalLowerResolution(path)) &&
       RegExp(
         r'^(?:movie|main(?:[ ._-]*feature)?|feature|video)\.(?:mkv|mp4|m4v|ts|m2ts)$',
         caseSensitive: false,
@@ -1955,9 +2046,10 @@ OriginalEdition? _parseOriginalFile(
         .split('/')
         .reversed
         .skip(1)
+        .map(releaseLabel)
         .where(
           (part) =>
-              work.matchRelease(
+              work.matchOriginalRelease(
                 part,
                 verifiedIdentity: true,
                 tagged4K: tagged4K,
@@ -1967,8 +2059,8 @@ OriginalEdition? _parseOriginalFile(
         .firstOrNull;
     if (parent != null) release = parent;
   }
-  if (work.series && work.matchRelease(filename, tagged4K: tagged4K) == null) {
-    if (originalLowerResolution(path)) return null;
+  if (work.series && work.matchOriginalRelease(release, tagged4K: tagged4K) == null) {
+    if (!disc && originalLowerResolution(path)) return null;
     final stem = filename.substring(0, filename.lastIndexOf('.'));
     final marker = originalEpisode(stem);
     final generic = RegExp(
@@ -1977,7 +2069,7 @@ OriginalEdition? _parseOriginalFile(
     );
     if (marker.episode != work.episode ||
         marker.season != null && marker.season != work.season ||
-        (!generic.hasMatch(stem) && work.matchRelease('$stem 2160p') == null)) {
+        (!generic.hasMatch(stem) && work.matchOriginalRelease(releaseLabel(stem), tagged4K: true) == null)) {
       return null;
     }
     final contexts = [
@@ -1985,7 +2077,8 @@ OriginalEdition? _parseOriginalFile(
       details.split('\n').first,
     ];
     final parent = contexts
-        .where((n) => work.matchRelease(n, tagged4K: tagged4K) != null)
+        .map(releaseLabel)
+        .where((n) => work.matchOriginalRelease(n, tagged4K: tagged4K) != null)
         .firstOrNull;
     if (parent == null) return null;
     final candidate = OriginalEdition(
@@ -2046,7 +2139,7 @@ OriginalEdition? _originalEdition(
       !RegExp(r'^[a-f0-9]{40}$').hasMatch(hash)) {
     return null;
   }
-  final pack = work.matchRelease(
+  final pack = work.matchOriginalRelease(
     name,
     verifiedIdentity: verifiedIdentity,
     tagged4K: tagged4K,

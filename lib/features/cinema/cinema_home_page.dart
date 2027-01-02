@@ -8318,7 +8318,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
                           widget.historyEpisode != null
                 ? '继续观看'
                 : _compactQuality && original != null
-                ? '播放 4K'
+                ? (original.selection?.edition.bluRay1080 == true
+                    ? '播放${original.selection!.edition.bluRayLabel}' : '播放 4K')
                 : '开始观看',
           ),
         ),
@@ -8469,7 +8470,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
       (_, _, true) => '正在查找常规线路…',
       _ when _checkingPublic || _checkingCatalogue || _checkingQuark => '正在查找其他片源…',
       _ when retryTV && _supportedOriginal != null =>
-        '暂无常规线路，可手动选择 4K 原画',
+        '暂无常规线路，可手动选择原画',
       _ when !_uhdReady(snapshot) => '正在匹配原画…',
       _
           when !widget.store.enabledSources.any(
@@ -8912,7 +8913,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
           ),
         if (_originalSearch.quarkPlaybackOnly && _originalLookup != null)
           _qualityChip(
-            showOtherQualities ? '原画列表' : '4K 原画',
+            showOtherQualities && original == null ? '原画列表'
+                : original?.selection?.edition.bluRay1080 == true
+                ? original!.selection!.edition.bluRayLabel : original == null ? '原画' : '4K 原画',
             key: const ValueKey('source-original'),
             highlighted: regular == null && original != null,
             hint: showOtherQualities ? '查看其他清晰度' : '用夸克免转存播放原画',
@@ -8921,18 +8924,19 @@ class _TitleDetailsState extends State<_TitleDetails> {
           )
         else
           _qualityChip(
-            '4K',
+            original?.selection?.edition.bluRay1080 == true
+                ? original!.selection!.edition.bluRayLabel : original == null ? '原画' : '4K',
             key: const ValueKey('source-original'),
             highlighted: regular == null && original != null,
             hint: original == null
                 ? (_originalLookup?.incomplete == true
                       ? '部分原画索引待重试'
                       : uhdReady
-                      ? '暂无匹配的 4K 资源'
-                      : '正在查找 4K 资源')
+                      ? '暂无匹配的原画'
+                      : '正在查找原画')
                 : original.selection?.edition.chineseSubtitles == true
-                ? '播放 4K · 中文字幕'
-                : '播放 4K',
+                ? '播放原画 · 中文字幕'
+                : '播放原画',
             onPlay: original == null
                 ? (_originalLookup?.incomplete == true
                       ? _retryQualityOptions
@@ -9160,7 +9164,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                   key: const ValueKey('tv-detail-original'),
                   label: Text(
                     original != null
-                        ? '4K 原画'
+                        ? (original.selection?.edition.bluRay1080 == true ? original.selection!.edition.bluRayLabel : '4K 原画')
                         : !lookup.playbackDone
                         ? '正在匹配原画'
                         : lookup.incomplete

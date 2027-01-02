@@ -57,9 +57,8 @@ func plan(names []string) []task {
 			break
 		}
 	}
-	// Give a second spelling a slot on an independent public catalogue.
-	// Reuse the fourth quarkres slot to keep the first wave bounded, even
-	// when the whole channel host is unreachable.
+	// A technical suffix is a useful channel query, but not a distinct
+	// spelling. Prefer a genuine alias on independent directory hosts.
 	quarkresSlots := 4
 	if len(queries) > 0 {
 		q := strings.TrimRight(queries[0], "。！？!? ")
@@ -68,13 +67,8 @@ func plan(names []string) []task {
 				alternate := directoryQuery(q)
 				jobs = append(jobs, task{"meitizy", q}, task{"yunsou", q}, task{"panso", alternate}, task{"ikantv", q}, task{"melost", q})
 				// Full-text indexes treat 4K and 2160p as unrelated terms.
-				// Swap a low-priority repeated alias for the second spelling
-				// when all six slots are used. Preserve the 40-job limit.
 				if !uhdLabel.MatchString(q) {
 					jobs = append(jobs, task{"melost2160", q})
-					if len(queries) == len(limits) {
-						limits[1]--
-					}
 				}
 				// The share is often named in Chinese but its MKV files
 				// are indexed only under the international title.
@@ -86,8 +80,17 @@ func plan(names []string) []task {
 						}
 					}
 				}
-				if alternate == q && len(queries) > 1 {
-					alternate = strings.TrimRight(queries[1], "。！？!? ")
+				for _, raw := range queries[1:] {
+					name := strings.TrimRight(raw, "。！？!? ")
+					if utf8.RuneCountInString(name) > 100 || utf8.RuneCountInString(titleKey(name)) < 2 ||
+						titleKey(name) == titleKey(q) || technicalQuery.MatchString(name) || directorySeason.MatchString(name) {
+						continue
+					}
+					jobs = append(jobs, task{"ikantv", name})
+					if alternate == q {
+						alternate = name
+					}
+					break
 				}
 				if titleKey(alternate) != titleKey(q) && len([]rune(titleKey(alternate))) >= 2 && len([]rune(alternate)) <= 100 {
 					jobs = append(jobs, task{"yunsou", alternate})
@@ -105,11 +108,45 @@ func plan(names []string) []task {
 			jobs = append(jobs, task{"quarkres", q})
 		}
 	}
+	// Spend only repeat-channel slots on additional direct queries.
+	// Never drop a whole provider, an alias, or raise the 40-job cap.
+	total := len(jobs)
+	for i := range queries {
+		total += limits[i]
+	}
+	if total > 40 {
+		// Keep all four leading channels for the second spelling, including
+		// dianying4k. Retire a repeat of a lower-priority scoped term first.
+		for i := len(queries) - 1; i >= 2 && total > 40; i-- {
+			if limits[i] > 1 && (technicalQuery.MatchString(queries[i]) || directorySeason.MatchString(queries[i])) {
+				limits[i]--
+				total--
+			}
+		}
+		if total > 40 {
+			cut := min(total-40, limits[1]-4)
+			limits[1] -= cut
+			total -= cut
+		}
+		for i := len(queries) - 1; i >= 2 && total > 40; i-- {
+			if limits[i] > 1 {
+				limits[i]--
+				total--
+			}
+		}
+	}
 	for i, c := range channels {
 		for n, q := range queries {
 			if i < limits[n] {
 				jobs = append(jobs, task{c, q})
 			}
+		}
+	}
+	// Spend only a spare slot. Never evict UHD or a translated title.
+	if len(jobs) < 40 && len(queries) != 0 {
+		q := strings.TrimRight(queries[0], "。！？!? ")
+		if n := utf8.RuneCountInString(titleKey(q)); n >= 2 && n <= 100 && !technicalQuery.MatchString(q) && !discLabel.MatchString(q) {
+			jobs = append(jobs, task{"melostDisc", q})
 		}
 	}
 	return jobs
@@ -171,6 +208,10 @@ func catalogueLinks(s string) []model.Link {
 	return links
 }
 
+// MacCMS labels identify bonus links, never the work itself. Filter before
+// spending any of the per-work link budget; only vod_name carries identity.
+var bonusLabel = regexp.MustCompile(`(?i)预告|預告|花絮|先导片|先導片|幕后|幕後|特辑|特輯|彩蛋|片段|片花|宣传片|宣傳片|抢先看|搶先看|(?:^|[^a-z])(?:trailers?|teasers?|featurettes?|clips?|sample|behind[ ._-]+the[ ._-]+scenes)(?:[^a-z]|$)`)
+
 func catalogueResults(t task, b []byte) ([]model.SearchResult, error) {
 	var entries []model.SearchResult
 	key := titleKey(t.title)
@@ -194,9 +235,31 @@ func catalogueResults(t task, b []byte) ([]model.SearchResult, error) {
 				continue
 			}
 			var links []model.Link
+			seen := make(map[string]bool)
 			for _, raw := range strings.Split(r.Download, "$$$") {
-				if u := strings.TrimSpace(raw); quarkShare(u) {
-					links = append(links, model.Link{Type: "quark", URL: u})
+				// MacCMS supports label$url#label$url as well as bare links.
+				// Only accept a complete field, never a URL inside a redirect.
+				for _, field := range strings.Split(raw, "#") {
+					label, value, labelled := strings.Cut(field, "$")
+					if labelled {
+						// A work name can itself contain a term like "幕后".
+						extra := strings.ReplaceAll(label, r.Name, "")
+						if len(label) > 256 || strings.Contains(label, "://") || nonVideoCard.MatchString(extra) || bonusLabel.MatchString(extra) {
+							continue
+						}
+					} else {
+						value = field
+					}
+					if u := strings.TrimSpace(value); quarkShare(u) && !seen[u] {
+						seen[u] = true
+						links = append(links, model.Link{Type: "quark", URL: u})
+						if len(links) == 32 {
+							break
+						}
+					}
+				}
+				if len(links) == 32 {
+					break
 				}
 			}
 			if len(links) == 0 {
@@ -280,7 +343,7 @@ func readPage(client *http.Client, req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode == http.StatusTooManyRequests && req.URL.Hostname() == "www.panso.vip" {
+	if res.StatusCode == http.StatusTooManyRequests && (req.URL.Hostname() == "www.panso.vip" || req.URL.Hostname() == "www.melost.cn") {
 		return nil, directoryLimited
 	}
 	if res.StatusCode == http.StatusTooManyRequests && req.URL.Hostname() == "apis.451024.xyz" {
@@ -299,11 +362,14 @@ func readPage(client *http.Client, req *http.Request) ([]byte, error) {
 
 // These two directories return the public share on the result itself.
 // Never request a redirect, a transfer or a file from a directory host.
+var technicalQuery = regexp.MustCompile(`(?i)(?:^|[ ._-])(?:4K|UHD|(?:720|1080|2160)p?|(?:18|19|20)\d\d|S\d{1,2}(?:E\d{1,3})?)$`)
 var internationalTitle = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9 :&'.,!?_-]{2,99}$")
 var catalogueMarkup = regexp.MustCompile("(?i)</?em>")
 var catalogueNoise = regexp.MustCompile("(?i)(?:提取码|访问码|口令|密码|://|<|>|[\\x00-\\x1f])")
 var memberBoundary = regexp.MustCompile("(?i)(?:^|[[:space:]])(?:file|folder):|[\\r\\n]+")
 var mediaMember = regexp.MustCompile("(?i)\\.(?:mkv|mov|mp4|m4v)(?:$|[[:space:]])")
+var discLabel = regexp.MustCompile("(?i)(?:blu[ ._-]?ray|bd[ ._-]?(?:remux|rip|mv)|br[ ._-]?rip|蓝光|藍光)")
+var discPixels = regexp.MustCompile("(?i)(?:1080[pＰ]|1920[x×]1080)")
 var hasLowTag = regexp.MustCompile("(?i)(?:1080[pＰ]|720[pＰ]|1920x1080)")
 
 func shareLabel(raw string) string {
@@ -317,10 +383,13 @@ func shareLabel(raw string) string {
 	return title
 }
 
-func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
+const listingPageSize = 40
+
+func sourceListings(t task, b []byte) ([]model.SearchResult, bool, error) {
+	full := false
 	key := titleKey(t.title)
 	if utf8.RuneCountInString(key) < 2 || len(b) > 2<<20 {
-		return nil, io.ErrUnexpectedEOF
+		return nil, false, io.ErrUnexpectedEOF
 	}
 	type choice struct {
 		title, link, pass, edition string
@@ -338,6 +407,8 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 		}
 		if uhdLabel.MatchString(title) {
 			score += 4
+		} else if discLabel.MatchString(title) && discPixels.MatchString(title) {
+			score += 2
 		}
 		if directorySeason.MatchString(title) {
 			score++
@@ -357,7 +428,7 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 			}
 		}
 		if json.Unmarshal(b, &data) != nil || data.Code == nil || *data.Code != 0 || data.Data == nil || len(data.Data) > 100 {
-			return nil, io.ErrUnexpectedEOF
+			return nil, false, io.ErrUnexpectedEOF
 		}
 		for _, row := range data.Data {
 			for _, link := range row.Links {
@@ -371,7 +442,7 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 				add(title, link.URL, link.Password, "", 0, false)
 			}
 		}
-	case "melost", "melost2160":
+	case "melost", "melost2160", "melostDisc":
 		var data struct {
 			Code int
 			Data struct {
@@ -386,8 +457,11 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 			}
 		}
 		if json.Unmarshal(b, &data) != nil || data.Code != 200 || data.Data.List == nil || len(data.Data.List) > 100 {
-			return nil, io.ErrUnexpectedEOF
+			return nil, false, io.ErrUnexpectedEOF
 		}
+		// A full source page can collapse to one item after deduplicating
+		// mirrors. A genuinely short page never warrants another request.
+		full = len(data.Data.List) == listingPageSize
 		for _, r := range data.Data.List {
 			if !strings.EqualFold(r.Kind, "quark") || r.Enabled != nil && !*r.Enabled || r.Size < 0 || (r.Size > 0 && r.Size < 64<<20) || len(r.Files) > 64000 {
 				continue
@@ -395,7 +469,7 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 			// An index can label a 1080p or even a ZIP as UHD. The member
 			// summary is for queue order only, never proof of identity or quality.
 			score := 0
-			video, high, matched := false, false, false
+			video, high, disc, matched := false, false, false, false
 			// Highlight tags split international words. Keep member boundaries
 			// so a subtitle cannot lend its name to an unrelated video.
 			members := catalogueMarkup.ReplaceAllString(r.Files, "")
@@ -409,6 +483,8 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 				}
 				if uhdLabel.MatchString(line) && !hasLowTag.MatchString(line) {
 					high = true
+				} else if discLabel.MatchString(line) && discPixels.MatchString(line) {
+					disc = true
 				}
 			}
 			if !video && strings.Contains(r.Files, "file:") && !strings.Contains(r.Files, "folder:") {
@@ -416,6 +492,8 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 			}
 			if high {
 				score += 9
+			} else if disc {
+				score += 4
 			} else if video {
 				score++
 			}
@@ -428,7 +506,7 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 			add(r.Title, r.Link, r.Pass, edition, score, matched)
 		}
 	default:
-		return nil, io.ErrUnexpectedEOF
+		return nil, false, io.ErrUnexpectedEOF
 	}
 	sort.SliceStable(choices, func(i, j int) bool { return choices[i].score > choices[j].score })
 	// Keep one fallback share per edition, after the distinct editions.
@@ -453,40 +531,125 @@ func sourceListings(t task, b []byte) ([]model.SearchResult, error) {
 		result = append(result, hit)
 	}
 	result = append(result, backups...)
-	return result[:min(8, len(result))], nil
+	return result[:min(8, len(result))], full, nil
 }
 
-func lookupListings(ctx context.Context, t task) ([]model.SearchResult, error) {
+func lookupListings(ctx context.Context, t task, page int, plain bool) ([]model.SearchResult, bool, error) {
 	var req *http.Request
 	var err error
 	switch t.source {
 	case "ikantv":
 		req, err = http.NewRequestWithContext(ctx, http.MethodGet, "https://api.naspt.vip/api/open/pansou/search?kw="+url.QueryEscape(t.title)+"&limit=50", nil)
-	case "melost", "melost2160":
+	case "melost", "melost2160", "melostDisc":
 		q := t.title
-		if t.source == "melost2160" {
+		if !plain && t.source == "melostDisc" {
+			q += " BluRay 1080p"
+		} else if !plain && t.source == "melost2160" {
 			q += " 2160p"
-		} else if !uhdLabel.MatchString(q) {
+		} else if !plain && !uhdLabel.MatchString(q) {
 			q += " 4K"
 		}
-		body, _ := json.Marshal(map[string]any{"q": q, "page": 1, "size": 40, "type": "QUARK", "exact": false, "format": []string{}, "user": "", "exclude_user": []string{}, "share_time": ""})
+		body, _ := json.Marshal(map[string]any{"q": q, "page": page, "size": listingPageSize, "type": "QUARK", "exact": false, "format": []string{}, "user": "", "exclude_user": []string{}, "share_time": ""})
 		req, err = http.NewRequestWithContext(ctx, http.MethodPost, "https://www.melost.cn/v1/search/disk", bytes.NewReader(body))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
 	default:
-		return nil, io.ErrUnexpectedEOF
+		return nil, false, io.ErrUnexpectedEOF
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("User-Agent", "NAKUPlayer/4.4")
 	req.Header.Set("Accept", "application/json")
 	b, err := readPage(catalogueHTTP, req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return sourceListings(t, b)
+}
+
+// One helper handles one title. All spellings share at most one second
+// page and one literal-title request. A 429 from any of them closes only
+// this host for the rest of that lookup. Already returned rows stay valid.
+type listingBudget struct {
+	mu                           sync.Mutex
+	limited, secondPage, literal bool
+}
+
+func (b *listingBudget) read(ctx context.Context, t task, page int, plain bool) ([]model.SearchResult, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	b.mu.Lock()
+	if b.limited || page > 1 && b.secondPage || plain && b.literal {
+		b.mu.Unlock()
+		return nil, false, directoryLimited
+	}
+	if page > 1 {
+		b.secondPage = true
+	}
+	if plain {
+		b.literal = true
+	}
+	b.mu.Unlock()
+	rows, full, err := lookupListings(ctx, t, page, plain)
+	if errors.Is(err, directoryLimited) {
+		b.mu.Lock()
+		b.limited = true
+		b.mu.Unlock()
+	}
+	return rows, full, err
+}
+
+// Stream the first page before attempting any supplemental request. Both
+// requests share the original deadline and worker slot.
+func searchListings(ctx context.Context, t task, budget *listingBudget, emit chan<- []byte) {
+	first, full, err := budget.read(ctx, t, 1, false)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	send := func(hits []model.SearchResult) {
+		body, _ := json.Marshal(quarkBatch(t, hits))
+		select {
+		case emit <- body:
+		case <-ctx.Done():
+		}
+	}
+	send(first)
+	seen := make(map[string]bool)
+	strong := 0
+	for _, hit := range first {
+		seen[hit.Links[0].URL] = true
+		if uhdLabel.MatchString(hit.Title) && !weakListing.MatchString(hit.Title) {
+			strong++
+		}
+	}
+	if ctx.Err() != nil || strong >= 4 || t.source == "melostDisc" {
+		return
+	}
+	// The less common 2160p query can broaden to the literal title.
+	// A full page of unrelated entries may hide a match on page two.
+	plain := t.source == "melost2160"
+	page := 2
+	if plain {
+		page = 1
+	} else if !full {
+		return
+	}
+	rows, _, err := budget.read(ctx, t, page, plain)
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	fresh := rows[:0]
+	for _, row := range rows {
+		if !seen[row.Links[0].URL] {
+			fresh = append(fresh, row)
+		}
+	}
+	if len(fresh) > 0 {
+		send(fresh)
+	}
 }
 
 func publicCatalogue(ctx context.Context, t task) ([]model.SearchResult, error) {
@@ -811,7 +974,7 @@ func searchDirectory(ctx context.Context, t task, emit chan<- []byte) {
 
 func channel(t task) bool {
 	switch t.source {
-	case "aipan", "quarkres", "quark4k", "ouge", "yunsou", "meitizy", "panso", "melost", "melost2160", "ikantv":
+	case "aipan", "quarkres", "quark4k", "ouge", "yunsou", "meitizy", "panso", "melost", "melost2160", "melostDisc", "ikantv":
 		return false
 	}
 	return true
@@ -820,10 +983,11 @@ func channel(t task) bool {
 // A failed channel page is not a failed host. Only transport failures
 // before any healthy page can close the shared channel queue.
 type channelHealth struct {
-	mu      sync.Mutex
-	failed  int
-	reached bool
-	stop    context.CancelFunc
+	listings listingBudget
+	mu       sync.Mutex
+	failed   int
+	reached  bool
+	stop     context.CancelFunc
 }
 
 func (h *channelHealth) report(err error) {
@@ -849,8 +1013,9 @@ func fetch(ctx context.Context, t task) ([]model.SearchResult, error) {
 	var catalog model.PluginSearchResult
 	var problem error
 	switch t.source {
-	case "ikantv", "melost", "melost2160":
-		return lookupListings(ctx, t)
+	case "ikantv":
+		hits, _, err := lookupListings(ctx, t, 1, false)
+		return hits, err
 	case "ouge", "quark4k":
 		return publicCatalogue(ctx, t)
 	case "aipan":
@@ -905,6 +1070,10 @@ func search(parent context.Context, t task, health *channelHealth, emit chan<- [
 	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
+	if t.source == "melost" || t.source == "melost2160" || t.source == "melostDisc" {
+		searchListings(ctx, t, &health.listings, emit)
+		return nil
+	}
 	if t.source == "panso" {
 		searchDirectory(ctx, t, emit)
 		return nil
