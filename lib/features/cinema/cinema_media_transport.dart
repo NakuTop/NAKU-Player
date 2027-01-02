@@ -319,13 +319,19 @@ class CinemaMediaTransport {
         }
       }
     }
-    return stream(
+    final response = await stream(
       uri,
       headers,
       cancel: cancel,
       range: range,
       metadata: metadata,
     );
+    // Internal provenance, never copied from an upstream HTTP header. A
+    // prefetched prefix or shared socket must not inflate TV delivery speed.
+    if (NakuDevice.isTV && !metadata) {
+      response.extra = {...response.extra, 'nakuFreshOriginRead': true};
+    }
+    return response;
   }
 
   static Dio _create() {

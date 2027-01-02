@@ -30,7 +30,34 @@ public final class NakuTVPlayerEventsTest {
         expected.put("height", s.height);
         return expected;
     }
+    private static void routeMetrics() {
+        NakuTVPlayerEvents.RouteMetrics stats = new NakuTVPlayerEvents.RouteMetrics();
+        stats.phase(0, false, true);
+        stats.phase(5000, true, false);
+        stats.segment(5150, 1000, 8000000, 4000, true); // pre-playback
+        stats.segment(6000, 1000, 1000000, 4000, true);
+        stats.segment(6002, 2, 800000, 4000, false); // cache
+        stats.phase(7000, false, true);
+        stats.phase(7150, true, false); // short transition
+        stats.phase(8000, false, true);
+        stats.phase(8500, false, true);
+        stats.phase(9000, false, false); // pause during stall
+        stats.phase(11000, false, true); // still waiting after resume
+        stats.phase(13000, true, false);
+        stats.phase(15000, false, false); // seek
+        stats.phase(18500, true, false);
+        stats.segment(19000, 2300, 2000000, 4000, true); // crosses seek
+        stats.segment(19000, 400, 100, -1, true); // bad duration
+        stats.phase(19500, true, false);
+        Map<String, Object> r = stats.snapshot();
+        check((long)r.get("playedMs") == 5850L, "exclude pause, buffering, seek and startup");
+        check((long)r.get("rebufferMs") == 1000L && (int)r.get("rebufferCount") == 1, "one real stall");
+        check((long)r.get("mediaBytes") == 1800000L && (long)r.get("mediaBitrateBps") == 1800000L, "mux bitrate");
+        check((long)r.get("networkBytes") == 1000000L && (double)r.get("networkMbps") == 8.0, "no warm hits");
+    }
+
     public static void main(String[] args) {
+        routeMetrics();
         NakuTVPlayerEvents.SeekWindow seeks = new NakuTVPlayerEvents.SeekWindow();
         check(seeks.accept(1, 40888, 1000), "first key");
         check(!seeks.accept(1, 40888, 1123), "duplicate does not flush a warm decoder");

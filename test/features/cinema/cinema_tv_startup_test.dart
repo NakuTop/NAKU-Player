@@ -320,6 +320,9 @@ void main() {
     test(
       'TV accepts $status once, forwards prefix + unread tail without a second download',
       () async {
+        final wasTV = NakuDevice.isTV;
+        NakuDevice.isTV = true;
+        addTearDown(() => NakuDevice.isTV = wasTV);
         final origin = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         final dio = Dio();
         final transport = CinemaMediaTransport(dio: dio);
@@ -391,6 +394,7 @@ void main() {
             range: status == 206 ? 'bytes=0-' : null,
           );
           expect(response.statusCode, status);
+          expect(response.extra['nakuFreshOriginRead'], isNull);
           tail.complete();
           final verified = await result.tvCompletion?.timeout(const Duration(seconds: 2));
           expect(verified?.sampleBytes, status == 206 ? 512 * 1024 : body.length);
@@ -407,6 +411,7 @@ void main() {
             {},
           );
           await second.data!.stream.drain<void>();
+          expect(second.extra['nakuFreshOriginRead'], isTrue);
           expect(reads, 2);
         } finally {
           if (!tail.isCompleted) tail.complete();

@@ -12,6 +12,64 @@ public final class NakuTVPlayerEvents {
 
     public static final int TARGET_BUFFER_BYTES = 64 * 1024 * 1024;
 
+    /** Aggregates a single media epoch on Media3's application thread.
+     * Samples from the foreground ticker cost O(1), even on very long VODs. */
+    static final class RouteMetrics {
+        private long lastMs = -1, eligibleSince = -1;
+        private boolean playing, stalled;
+        private long playedMs, rebufferMs, stallMs;
+        private int rebufferCount;
+        private long mediaBytes, mediaDurationMs, mediaReadMs, networkBytes, networkMs;
+
+        void phase(long now, boolean moving, boolean buffering) {
+            long elapsed = lastMs < 0 ? 0 : Math.max(0, now - lastMs);
+            lastMs = now;
+            if (playing) playedMs += elapsed;
+            if (stalled) {
+                // Debounce very short transitions, including an in-buffer seek
+                // that briefly reports BUFFERING before its discontinuity.
+                long prior = stallMs;
+                stallMs += elapsed;
+                if (prior < 250 && stallMs >= 250) {
+                    rebufferCount++;
+                    rebufferMs += stallMs;
+                } else if (prior >= 250) rebufferMs += elapsed;
+            }
+            if (!buffering) stallMs = 0;
+            if (moving && eligibleSince < 0) eligibleSince = now;
+            playing = moving;
+            stalled = buffering && !moving && eligibleSince >= 0;
+            if (!playing && !stalled) eligibleSince = -1;
+        }
+
+        // Only completed media segments with a real duration qualify. The
+        // average is weighted by duration, not a mean of per-request peaks.
+        void segment(long end, long elapsed, long bytes, long duration, boolean upstream) {
+            if (eligibleSince < 0 || elapsed <= 0 || end - elapsed < eligibleSince ||
+                    duration <= 0 || duration > 120_000 || bytes <= 0 || bytes > 128L * 1024 * 1024) return;
+            mediaBytes += bytes;
+            mediaDurationMs += duration;
+            mediaReadMs += elapsed;
+            if (upstream) {
+                networkBytes += bytes;
+                networkMs += elapsed;
+            }
+        }
+
+        Map<String,Object> snapshot() {
+            Map<String,Object> values = new HashMap<>();
+            values.put("playedMs", playedMs);
+            values.put("rebufferMs", rebufferMs);
+            values.put("rebufferCount", rebufferCount);
+            values.put("mediaBitrateBps", mediaDurationMs > 0 ? mediaBytes * 8000L / mediaDurationMs : 0L);
+            values.put("mediaBytes", mediaBytes);
+            values.put("mediaReadMs", mediaReadMs);
+            values.put("networkBytes", networkBytes);
+            values.put("networkMbps", networkMs > 0 ? networkBytes * .008 / networkMs : 0.0);
+            return values;
+        }
+    }
+
     /** Avoid resubmitting the same remote key to the decoder while it is
      * flushing. The TV may route a media button via two input callbacks. */
     static final class SeekWindow {

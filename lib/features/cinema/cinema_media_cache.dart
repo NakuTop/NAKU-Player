@@ -950,6 +950,10 @@ class CinemaMediaCache extends ChangeNotifier {
       }
       final response = request.response;
       response.statusCode = upstream.statusCode ?? 200;
+      if (NakuDevice.isTV && resource.persist &&
+          request.method == 'GET' && upstream.extra['nakuFreshOriginRead'] == true) {
+        response.headers.set('X-Naku-Origin', 'fresh');
+      }
       for (final name in ['content-type', 'content-range', 'accept-ranges']) {
         final value = upstream.headers.value(name);
         if (value != null) response.headers.set(name, value);

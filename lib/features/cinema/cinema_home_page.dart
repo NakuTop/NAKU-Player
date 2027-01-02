@@ -438,6 +438,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   String? _tvFocusTitle;
 
   OriginalLookup? _focusDrive;
+  Timer? _focusMiniDelay;
+  CinemaTVHistoryLookup? _regularDrive;
+
   String? _focusEpisode;
   Timer? _focusSettle;
   VoidCallback? _focusAttach;
@@ -466,6 +469,10 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   int? _focusOffset;
 
   void _clearTVFocus() {
+    _focusMiniDelay?.cancel();
+    _focusMiniDelay = null;
+    _regularDrive?.cancel();
+    _regularDrive = null;
     _focusSettle?.cancel();
     _focusSettle = null;
     final attach = _focusAttach;
@@ -553,6 +560,50 @@ class _CinemaHomePageState extends State<CinemaHomePage>
       );
       debugPrint('NAKU-TV startup focus=begin');
       unawaited(startup.start());
+      if (!NakuDevice.isTV || _store.extras['miniPlaybackMode'] == 'local') return;
+      // History previously waited for the first Mini round trip *after*
+      // OK. Resolve only the exact episode on a settled tile. Do not open
+      // an original stream or start a file preview for a regular resume.
+      _focusMiniDelay = Timer(const Duration(milliseconds: 320), () async {
+        final network = CinemaMediaNetwork.instance;
+        await network.refresh();
+        if (!mounted || !identical(_tvStartup, startup) ||
+            ModalRoute.of(context)?.isCurrent != true ||
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed ||
+            CinemaPlayerPreferences.read().privateMode ||
+            network.tracksAndroid && network.revision <= 0) {
+          return;
+        }
+        final mini = CinemaMiniClient.instance;
+        void pairingChanged() {
+          if (!mounted || !identical(_tvStartup, startup)) return;
+          final drive = mini.cloud(_store.extras['miniPlaybackMode']);
+          final existing = _regularDrive;
+          if (existing != null) {
+            if (existing.current(drive)) return;
+            _regularDrive = null;
+            existing.cancel();
+            mini.removeListener(pairingChanged);
+            _focusAttach = null;
+            return;
+          }
+          // An authenticated attach may follow the first focused tile.
+          if (drive == null || ModalRoute.of(context)?.isCurrent != true ||
+              CinemaPlayerPreferences.read().privateMode) {
+            return;
+          }
+          _regularDrive = CinemaTVHistoryLookup(
+            search: widget.originalSearch ?? CinemaOriginalSearch.instance,
+            title: scoped,
+            episode: cinemaEpisodeLookupLabel(anchor.episode, title: scoped),
+            drive: drive,
+            network: network,
+          );
+        }
+        _focusAttach = pairingChanged;
+        mini.addListener(pairingChanged);
+        pairingChanged();
+      });
     });
   }
 
@@ -796,6 +847,8 @@ class _CinemaHomePageState extends State<CinemaHomePage>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (NakuDevice.isTV && state == AppLifecycleState.resumed) {
       _recoverTVCatalogue();
+    } else if (NakuDevice.isTV) {
+      _clearTVFocus();
     }
   }
 
@@ -1383,6 +1436,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         ? CinemaPlaybackQuality.ultraHD
         : CinemaPlaybackQuality.fullHD;
     CinemaTVStartup? startup;
+    var tvHistoryDrive = false;
     if ((Platform.isAndroid || Platform.isMacOS) && widget.store == null &&
         resumeHistory != null && (initialPositionSeconds ?? 0) > 0 &&
         (qualityMode ?? defaultQuality) == CinemaPlaybackQuality.fullHD &&
@@ -1405,6 +1459,21 @@ class _CinemaHomePageState extends State<CinemaHomePage>
             variants: resumeHistory.variants, repository: _repository,
           );
           unawaited(startup.start());
+        }
+        // The short segment cache may have expired while a paired Mini
+        // query is still running. Transfer the latter independently.
+        final drive = _regularDrive;
+        if (NakuDevice.isTV && drive != null && initialOriginalLookup == null &&
+            focused != null && focused.anchor.key == anchor.key &&
+            identical(focused.anchor.source, source) && focused.offset == position) {
+          initialOriginalLookup = drive.take(
+            title: detail,
+            episode: cinemaEpisodeLookupLabel(anchor.episode, title: detail),
+            drive: CinemaMiniClient.instance.cloud(_store.extras['miniPlaybackMode']),
+          );
+          tvHistoryDrive = initialOriginalLookup != null;
+          if (tvHistoryDrive) _regularDrive = null;
+          debugPrint('NAKU-TV startup historyMini=$tvHistoryDrive');
         }
         debugPrint('NAKU-TV startup press focused=${identical(startup, focused)}');
       }
@@ -1460,6 +1529,7 @@ class _CinemaHomePageState extends State<CinemaHomePage>
                     measuredQuality: measuredQuality,
                     probeHandoff: probeHandoff,
                     tvStartup: startup,
+                    tvHistoryDrive: tvHistoryDrive,
                     initialOriginal: initialOriginal,
                     initialOriginalLookup: initialOriginalLookup,
                     showPlaylist: showPlaylist,
@@ -8101,7 +8171,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
     }
 
     attach(_selectedTitle);
-    unawaited(detail.then(attach, onError: (Object _, StackTrace _) {}));
+    // A synchronous catalogue hit, its change notification and detail.then
+    // can all deliver the very same immutable title. Do not restart Mini
+    // metadata matching for the latter delivery. Explicit retries still run.
+    unawaited(detail.then((title) {
+      if (!mounted || _disposing || !identical(detail, _detail)) return;
+      if (NakuDevice.isTV &&
+          identical(_comparison.catalogue.loaded(title) ?? title, _originalScopeInput)) {
+        return;
+      }
+      attach(title);
+    }, onError: (Object _, StackTrace _) {}));
   }
 
   FocusNode? _originalFocus;
@@ -8647,7 +8727,8 @@ class _TitleDetailsState extends State<_TitleDetails> {
         _checkPublicFallback();
       });
     }
-    _matchOriginal();
+    // _selectVariant may already have started the exact lookup above.
+    if (!NakuDevice.isTV || _originalLookup == null) _matchOriginal();
     if (widget.source.id != cinemaNASSource.id) {
       if (_discovering) _discover();
       _comparison.resume();

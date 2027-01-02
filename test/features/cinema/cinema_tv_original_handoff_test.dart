@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_index.dart';
 import 'package:kazumi/features/cinema/cinema_cloud_match.dart';
 import 'package:kazumi/features/cinema/cinema_models.dart';
+import 'package:kazumi/features/cinema/cinema_media_routing.dart';
 import 'package:kazumi/features/cinema/cinema_original_match.dart';
 import 'package:kazumi/features/cinema/cinema_original_search.dart';
 import 'package:kazumi/features/cinema/cinema_search_discovery.dart';
@@ -82,6 +83,76 @@ class _RecentlyPlayed extends _Drive {
 }
 
 void main() {
+  testWidgets('regular history shares only its matching Mini lookup', (tester) async {
+    final drive = _Drive();
+    final service = CinemaOriginalSearch(identity: (_) async => []);
+    final network = CinemaMediaNetwork();
+    final slot = CinemaTVHistoryLookup(
+      search: service, title: _movie, episode: '正片', drive: drive, network: network,
+    );
+    await tester.pump();
+    expect(drive.requests, hasLength(1));
+    expect(slot.take(title: _movie, episode: '第2集', drive: drive), isNull);
+    expect(slot.take(title: _movie.copyWith(year: '2024'), episode: '正片', drive: drive), isNull);
+    expect(slot.take(title: _movie, episode: '正片', drive: _Drive()), isNull);
+    final adopted = slot.take(title: _movie, episode: '正片', drive: drive)!;
+    expect(slot.take(title: _movie, episode: '正片', drive: drive), isNull);
+    slot.cancel();
+    adopted.attachTVCloud(drive);
+    final ready = adopted.firstTVCloud(skip: Completer<void>().future);
+    drive.release.complete();
+    await tester.pump();
+    expect((await ready)?.edition.online?.miniTicket, 'first-ticket');
+    expect(drive.requests, hasLength(1));
+    adopted.dispose();
+  });
+
+  testWidgets('lost focus before identity completes does not start a late Mini read', (tester) async {
+    final drive = _Drive();
+    final identity = Completer<List<CinemaDiscoveryTitle>>();
+    final service = CinemaOriginalSearch(identity: (_) => identity.future);
+    final slot = CinemaTVHistoryLookup(
+      search: service, title: _movie, episode: '正片', drive: drive, network: CinemaMediaNetwork(),
+    );
+    slot.cancel();
+    identity.complete([]);
+    await tester.pump();
+    expect(drive.requests, isEmpty);
+    final resumed = service.findForMini(_movie, '正片', drive);
+    drive.release.complete();
+    await tester.pump();
+    expect(resumed.tvCloudSelection, isNotNull);
+    expect(drive.requests, hasLength(1));
+    resumed.dispose();
+  });
+
+  testWidgets('a stale pairing, changed network or abandoned reservation is never transferred', (tester) async {
+    var id = 'network-a';
+    final network = CinemaMediaNetwork(readAndroidNetwork: () async => id);
+    await network.refresh();
+    for (final reason in ['network', 'pairing', 'focus']) {
+      final drive = _Drive();
+      final service = CinemaOriginalSearch(identity: (_) async => []);
+      final slot = CinemaTVHistoryLookup(
+        search: service, title: _movie, episode: '正片', drive: drive, network: network,
+      );
+      await tester.pump();
+      if (reason == 'network') {
+        id = 'network-b';
+        await network.refresh(force: true);
+      } else if (reason == 'pairing') {
+        drive.revision++;
+      } else {
+        slot.cancel();
+      }
+      expect(slot.take(title: _movie, episode: '正片', drive: drive), isNull, reason: reason);
+      slot.cancel();
+      drive.release.complete();
+      await tester.pump();
+      expect(drive.requests, hasLength(1));
+    }
+  });
+
 
   for (final status in ['Mac mini', '', '夸克登录已失效', '夸克未允许读取', '没有兼容当前屏幕的原画']) {
     testWidgets('verified file during a new TV lookup and result "$status"', (tester) async {

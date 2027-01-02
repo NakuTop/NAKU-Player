@@ -55,6 +55,8 @@ import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.source.ConcatenatingMediaSource2
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.SampleQueue
@@ -378,6 +380,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         @Volatile private var seekStartedMs = 0L
         private var rebufferAtMs = 0L
         private var rebufferTotalMs = 0L
+        private var routeMetrics = NakuTVPlayerEvents.RouteMetrics()
         private var seekTrialMs = 0L
         private var stableFromMs = 0L
         private var stablePosition = 0L
@@ -596,6 +599,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 Log.i("NAKU-TV", "session=$mediaEpoch seekCoalesced=true")
                 return
             }
+            suspendRouteMetrics()
             if (!indexedMini) peerReserve.reset()
             originalResume.cancel()
             startPositionMs = positionMs
@@ -695,6 +699,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
             seekStartedMs = 0L
             rebufferAtMs = 0L
             rebufferTotalMs = 0L
+            routeMetrics = NakuTVPlayerEvents.RouteMetrics()
             seekTrialMs = 0L
             stableFromMs = 0L
             nextPeerSample = openedAtMs + 15_000L
@@ -813,6 +818,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                 else -> "waiting"
             }
             if (!foreground || (!full && phase == diagnosticPhase && now - diagnosticTime < 1000)) return null
+            routeMetrics.phase(now, phase == "playing", phase == "buffering")
             diagnosticPhase = phase
             diagnosticTime = now
             val counters = player.videoDecoderCounters
@@ -840,6 +846,13 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     seekTrialMs = 0L
                 }
             }
+            val route = if (networkHls) routeMetrics.snapshot() else null
+            if (route != null && firstFrame && now >= nextPeerSample) {
+                nextPeerSample = now + 15_000L
+                Log.i("NAKU-TV", "id=$id session=$mediaEpoch playbackRoute playedMs=${route["playedMs"]} " +
+                    "mediaBps=${route["mediaBitrateBps"]} networkBytes=${route["networkBytes"]} " +
+                    "networkMbps=${route["networkMbps"]} stalls=${route["rebufferCount"]} stallMs=${route["rebufferMs"]}")
+            }
             if (peerPlayback && firstFrame && now >= nextPeerSample) {
                 nextPeerSample = now + 15_000L
                 // Reuse the HUD counters. No extra timer, frame listener, titles or URLs.
@@ -849,6 +862,7 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
                     "rebufferTotalMs=$rebufferTotalMs")
             }
             return mapOf("segment" to diagnosticSegment, "time" to now, "phase" to phase,
+                "route" to route,
                 "ahead" to player.totalBufferedDuration.coerceAtLeast(0L),
                 "refillMs" to if (indexedMini && phase == "buffering")
                     peerReserve.refillRemaining(rebufferAtMs, now) else 0L,
@@ -901,6 +915,38 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
         }
 
         private fun fact(value: String): String = value.replace(Regex("[^A-Za-z0-9_./+\\-]"), "_").take(128)
+        fun suspendRouteMetrics() = routeMetrics.phase(SystemClock.elapsedRealtime(), false, false)
+
+        override fun onLoadCompleted(eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData) {
+            if (closed || !foreground || !networkHls || !gate.active(mediaEpoch) ||
+                mediaLoadData.dataType != C.DATA_TYPE_MEDIA ||
+                mediaLoadData.trackType == C.TRACK_TYPE_AUDIO ||
+                mediaLoadData.trackType == C.TRACK_TYPE_TEXT ||
+                mediaLoadData.mediaStartTimeMs < 0 ||
+                mediaLoadData.mediaEndTimeMs <= mediaLoadData.mediaStartTimeMs ||
+                eventTime.windowIndex !in 0 until eventTime.timeline.windowCount) return
+            val item = eventTime.timeline.getWindow(eventTime.windowIndex,
+                androidx.media3.common.Timeline.Window()).mediaItem
+            if (item.mediaId != "$id:$mediaEpoch") return
+            val uri = loadEventInfo.uri
+            // Disk and warm probe hits are real media but not network samples.
+            // Only the app's own loopback relay can mark a fresh upstream GET.
+            val upstream = when {
+                uri.scheme !in setOf("http", "https") -> false
+                uri.host == "127.0.0.1" -> item.localConfiguration?.uri?.authority == uri.authority &&
+                    loadEventInfo.responseHeaders.entries.any {
+                        it.key.equals("X-Naku-Origin", ignoreCase = true) && it.value.singleOrNull() == "fresh"
+                    }
+                uri.host == "localhost" || uri.host == "[::1]" || uri.host == "::1" ||
+                    uri.host?.startsWith("127.") == true -> false
+                else -> true
+            }
+            routeMetrics.segment(loadEventInfo.elapsedRealtimeMs, loadEventInfo.loadDurationMs,
+                loadEventInfo.bytesLoaded, mediaLoadData.mediaEndTimeMs - mediaLoadData.mediaStartTimeMs,
+                upstream)
+        }
+
         override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime,
             decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) {
             val name = fact(decoderName)
@@ -1462,12 +1508,12 @@ class NakuTVPlayer(private val activity: Activity, engine: FlutterEngine) :
     override fun onActivityPaused(value: Activity) {
         if (value !== activity) return
         foreground = false
-        sessions.values.forEach { it.refreshTicker() }
+        sessions.values.forEach { it.suspendRouteMetrics(); it.refreshTicker() }
     }
     override fun onActivityStopped(value: Activity) {
         if (value !== activity) return
         foreground = false
-        sessions.values.forEach { it.refreshTicker() }
+        sessions.values.forEach { it.suspendRouteMetrics(); it.refreshTicker() }
     }
     override fun onActivityCreated(value: Activity, state: Bundle?) {}
     override fun onActivityStarted(value: Activity) {}

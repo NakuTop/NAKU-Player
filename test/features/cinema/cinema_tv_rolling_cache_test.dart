@@ -65,11 +65,15 @@ void main() {
             .fold<int>(0, (n, chunk) => n + chunk.length)
             .timeout(const Duration(seconds: 2));
         expect(size, 9216);
+        expect(res.headers.value('X-Naku-Origin'), 'fresh');
         expect(cache.bytesUsed, 0);
         inventory.release.complete();
         await sweep;
         await cache.refreshTotals();
         expect(cache.bytesUsed, 9216);
+        final replay = await (await http.getUrl(Uri.parse(line))).close();
+        expect(replay.headers.value('X-Naku-Origin'), isNull);
+        await replay.drain<void>();
       } finally {
         if (!inventory.release.isCompleted) inventory.release.complete();
         http.close(force: true);

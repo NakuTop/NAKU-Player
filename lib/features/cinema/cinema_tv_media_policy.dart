@@ -11,6 +11,7 @@ import 'cinema_playback_candidates.dart';
 import 'cinema_route_probe.dart';
 import 'cinema_source_priority.dart';
 import 'cinema_video_metadata.dart';
+import 'cinema_tv_route_score.dart';
 
 /// A short-lived hint about media that actually rendered. Never used as a
 /// bandwidth sample or to select another episode, network or credential.
@@ -537,7 +538,7 @@ CinemaPlaybackCandidate? cinemaTVBestRegularCandidate(
       accepts(r) && cinemaSustainableStartup(r, playbackRate: playbackRate, television: true);
   // Only compare startup time after confirming this decoder can sustain
   // the exact raster. If all sources are marginal keep the largest reserve.
-  final bestHD = cinemaFastestFullHD(options, results,
+  final bestHD = CinemaTVRouteHistory.shared.choose(options, results,
       supported: stable, playbackRate: playbackRate);
   if (bestHD != null) return bestHD;
   CinemaPlaybackCandidate? backupHD;

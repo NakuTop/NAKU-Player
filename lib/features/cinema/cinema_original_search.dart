@@ -267,6 +267,61 @@ originalPlaybackTarget(CinemaTitle title, OriginalSelection selection) {
 
 enum CloudAlternativeStatus { link, expired, restricted, unavailable, empty }
 
+/// A focused, previously regular episode may still have an original. This
+/// reservation owns no media bytes and cannot outlive its pairing or network.
+class CinemaTVHistoryLookup {
+  CinemaTVHistoryLookup({
+    required CinemaOriginalSearch search,
+    required CinemaTitle title,
+    required String episode,
+    required CinemaCloudIndex drive,
+    required CinemaMediaNetwork network,
+  }) : _title = title,
+       _episode = episode,
+       _drive = drive,
+       _revision = drive.revision,
+       _network = network,
+       _networkRevision = network.revision,
+       _lookup = search.findForMini(title, episode, drive);
+
+  final CinemaTitle _title;
+  final String _episode;
+  final CinemaCloudIndex _drive;
+  final int _revision;
+  final CinemaMediaNetwork _network;
+  final int _networkRevision;
+  OriginalLookup? _lookup;
+
+  bool current(CinemaCloudIndex? drive) =>
+      _lookup != null && identical(_drive, drive) &&
+      _revision == _drive.revision && _network.revision == _networkRevision &&
+      identical(_lookup!._cloudIndex, drive);
+
+  OriginalLookup? take({
+    required CinemaTitle title,
+    required String episode,
+    required CinemaCloudIndex? drive,
+  }) {
+    if (!current(drive) || _title.key != title.key || _episode != episode ||
+        _title.title != title.title || _title.year != title.year ||
+        _title.doubanId != title.doubanId ||
+        _title.subtitleImdbId != title.subtitleImdbId) {
+      return null;
+    }
+    final result = _lookup!;
+    _lookup = null;
+    result.handoffTVCloud();
+    return result;
+  }
+
+  void cancel() {
+    final lookup = _lookup;
+    _lookup = null;
+    if (lookup == null || !identical(_drive, lookup._cloudIndex)) return;
+    lookup.stopUnusedCloudWork(suspendTV: true);
+  }
+}
+
 class OriginalLookup extends ChangeNotifier {
   final _ready = Completer<void>();
   final _finished = Completer<void>();
@@ -686,8 +741,15 @@ class OriginalLookup extends ChangeNotifier {
     }
   }
 
-  void stopUnusedCloudWork() {
+  void stopUnusedCloudWork({bool suspendTV = false}) {
     if (_tvHandoff != null || hasListeners) return;
+    // A late identity response must not start another drive query after
+    // the viewer scrolled away. A subsequent attachment can resume it.
+    if (suspendTV && _pairedTV && !done) {
+      _cloudIndex = null;
+      _configuration = -1;
+      _pairedTV = false;
+    }
     if (_otherOpen) closeOtherQualities(notify: false);
     if (!cloudBusy) return;
     _cancelCloudProgress();

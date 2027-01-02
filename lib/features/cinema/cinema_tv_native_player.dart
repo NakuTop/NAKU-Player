@@ -13,6 +13,45 @@ import 'cinema_subtitle_appearance.dart';
 import 'cinema_subtitle_clock.dart';
 import 'cinema_tv_diagnostics.dart';
 
+/// Cumulative for one open(). Counters exclude startup, seeks and pauses.
+/// Media rate includes muxed audio and container overhead, whereas network
+/// delivery excludes disk hits, prepared prefixes and reused probe sockets.
+@immutable
+class CinemaTVRouteMetrics {
+  const CinemaTVRouteMetrics({
+    this.playedMs = 0,
+    this.rebufferMs = 0,
+    this.rebufferCount = 0,
+    this.mediaBitrateBps = 0,
+    this.networkMbps = 0,
+    this.networkBytes = 0,
+    this.mediaBytes = 0,
+    this.mediaReadMs = 0,
+  });
+
+  final int playedMs, rebufferMs, rebufferCount, mediaBitrateBps;
+  final int networkBytes, mediaBytes, mediaReadMs;
+  final double networkMbps;
+
+  factory CinemaTVRouteMetrics._read(Map<dynamic, dynamic> values) {
+    num read(String key) {
+      final value = values[key];
+      return value is num && value.isFinite && value > 0 ? value : 0;
+    }
+
+    return CinemaTVRouteMetrics(
+      playedMs: read('playedMs').toInt(),
+      rebufferMs: read('rebufferMs').toInt(),
+      rebufferCount: read('rebufferCount').toInt(),
+      mediaBitrateBps: read('mediaBitrateBps').toInt(),
+      networkMbps: read('networkMbps').toDouble(),
+      networkBytes: read('networkBytes').toInt(),
+      mediaBytes: read('mediaBytes').toInt(),
+      mediaReadMs: read('mediaReadMs').toInt(),
+    );
+  }
+}
+
 /// TV uses Android's MediaCodec/AudioTrack pipeline and a real SurfaceView.
 /// Implementing Player avoids constructing a libmpv player or GPU texture.
 class CinemaTVNativePlayer extends PlatformPlayer
@@ -45,6 +84,9 @@ class CinemaTVNativePlayer extends PlatformPlayer
   ).receiveBroadcastStream().asBroadcastStream();
   final int id;
   final diagnostics = CinemaTVDiagnostics();
+  CinemaTVRouteMetrics _routeMetrics = const CinemaTVRouteMetrics();
+  CinemaTVRouteMetrics get routeMetrics => _routeMetrics;
+  void Function(CinemaTVRouteMetrics)? onRouteMetrics;
   String? mediaMimeType;
   bool originalPlayback = false;
   bool miniDirect = false;
@@ -68,7 +110,9 @@ class CinemaTVNativePlayer extends PlatformPlayer
   bool canSeekMiniLocally(Duration target) {
     if (target < _windowStart) return false;
     if (miniDirect && !_miniWindow && _indexedOriginal && originalPlayback &&
-        _firstFrame.isCompleted && target < state.duration) return true;
+        _firstFrame.isCompleted && target < state.duration) {
+      return true;
+    }
     if (target == state.position) return true;
     if (target < state.position) {
       return state.position - target <=
@@ -99,6 +143,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     },
   );
   bool _stopped = false;
+  bool _routeFailed = false;
   bool _disposed = false;
   double _captionBottomFraction = CinemaSubtitleAppearance.tvSafeBottomFraction;
   double _captionTextFraction = CinemaSubtitleAppearance.tvDefaultTextFraction;
@@ -183,7 +228,15 @@ class CinemaTVNativePlayer extends PlatformPlayer
     if (_disposed || _stopped || raw is! Map || raw['id'] != id) return;
     if (raw['mediaEpoch'] != null && raw['mediaEpoch'] != _mediaEpoch) return;
     if (raw['indexedOriginal'] case final bool indexed) _indexedOriginal = indexed;
-    if (raw['tvDiagnostics'] case final Map sample) diagnostics.sample(sample);
+    if (raw['error'] is String) _routeFailed = true;
+    if (raw['tvDiagnostics'] case final Map sample) {
+      diagnostics.sample(sample);
+      if (raw['mediaEpoch'] == _mediaEpoch && !_routeFailed &&
+          sample['route'] is Map && _mediaEpoch > 0) {
+        _routeMetrics = CinemaTVRouteMetrics._read(sample['route'] as Map);
+        onRouteMetrics?.call(_routeMetrics);
+      }
+    }
     if (raw['firstFrame'] == true && !_firstFrame.isCompleted) {
       _firstFrame.complete();
     }
@@ -396,6 +449,8 @@ class CinemaTVNativePlayer extends PlatformPlayer
     if (_mediaEpoch > 0) _firstFrame = Completer<void>();
     if (_mediaEpoch > 0) frameCaptions.reset();
     _mediaEpoch++;
+    _routeFailed = false;
+    _routeMetrics = const CinemaTVRouteMetrics();
     _stopped = false;
     _lastTrackRows = null;
     _unsupportedAudioIds = const {};
@@ -617,6 +672,7 @@ class CinemaTVNativePlayer extends PlatformPlayer
     if (_disposed) return;
     await _creation;
     _disposed = true;
+    onRouteMetrics = null;
     await _subscription.cancel();
     try {
       await _channel.invokeMethod<void>('dispose', {'id': id});

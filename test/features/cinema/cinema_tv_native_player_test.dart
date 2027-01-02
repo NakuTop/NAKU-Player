@@ -433,6 +433,53 @@ void main() {
       expect(player.state.playing, true);
     },
   );
+  test('route metrics belong to the active media epoch only', () async {
+    final updates = <CinemaTVRouteMetrics>[];
+    player.onRouteMetrics = updates.add;
+    await player.open(Media('https://fixture.invalid/one.m3u8'));
+    Map<String, dynamic> packet(int epoch) => {
+      'id': player.id,
+      'mediaEpoch': epoch,
+      'tvDiagnostics': {
+        'phase': 'playing',
+        'time': 1234,
+        'segment': epoch,
+        'route': {
+          'playedMs': 8765,
+          'rebufferMs': 400,
+          'rebufferCount': 1,
+          'mediaBitrateBps': 3000000,
+          'networkMbps': 7.5,
+          'networkBytes': 600000,
+          'mediaBytes': 1200000,
+          'mediaReadMs': 800,
+        },
+      },
+    };
+    events.add(packet(1));
+    await Future<void>.delayed(Duration.zero);
+    expect(updates.single.playedMs, 8765);
+    expect(player.routeMetrics.networkMbps, 7.5);
+    expect(player.routeMetrics.mediaBytes, 1200000);
+    expect(player.routeMetrics.networkBytes, 600000);
+    expect(player.routeMetrics.rebufferMs, 400);
+    await player.open(Media('https://fixture.invalid/two.m3u8'));
+    events.add(packet(1));
+    events.add({...packet(2), 'id': player.id + 1});
+    await Future<void>.delayed(Duration.zero);
+    expect(player.routeMetrics.playedMs, 0);
+    expect(player.routeMetrics.networkMbps, 0);
+    events.add({...packet(2), 'error': 'connection lost'});
+    events.add(packet(2));
+    await Future<void>.delayed(Duration.zero);
+    expect(updates, hasLength(1));
+    await player.open(Media('https://fixture.invalid/three.m3u8'));
+    await player.stop();
+    events.add(packet(3));
+    await Future<void>.delayed(Duration.zero);
+    expect(updates, hasLength(1));
+  });
+
   test(
     'diagnostic-only packets reach the HUD without updating the media clock',
     () async {

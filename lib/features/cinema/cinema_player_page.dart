@@ -140,6 +140,7 @@ import 'cinema_tv_diagnostics.dart';
 import 'cinema_tv_original_startup.dart';
 import 'cinema_tv_comfort.dart';
 import 'cinema_tv_media_policy.dart';
+import 'cinema_tv_route_score.dart';
 import 'cinema_tv_startup.dart';
 import 'cinema_tv_session.dart';
 
@@ -397,6 +398,7 @@ class CinemaPlayerPage extends StatefulWidget {
     this.measuredQuality,
     this.probeHandoff,
     this.tvStartup,
+    this.tvHistoryDrive = false,
     this.posterImage,
     this.backgroundPlaybackClock,
   });
@@ -442,6 +444,7 @@ class CinemaPlayerPage extends StatefulWidget {
   final CinemaMediaProbeResult? measuredQuality;
   final CinemaProbeHandoff? probeHandoff;
   final CinemaTVStartup? tvStartup;
+  final bool tvHistoryDrive;
   @visibleForTesting
   final ImageProvider? posterImage;
   @visibleForTesting
@@ -546,6 +549,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
   void _skipTVCloud() {
     if (_tvWaitingForQuark) _tvCloudSkip!.complete();
     _tvCloudSkip = null;
+    _wakeRegularRace?.call();
   }
   OriginalSelection? _original;
   OriginalMatches? _selectionOriginals;
@@ -1661,6 +1665,37 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     _tvRecentHD = null;
     _tvRecentExpiry?.cancel();
     _tvRecentExpiry = null;
+  }
+
+  void _trackTVRoute(CinemaTVNativePlayer player, _CinemaPlayback playback,
+      CinemaPlaybackCandidate route, CinemaMediaProbeResult sample, int generation) {
+    var prior = const CinemaTVRouteMetrics();
+    var reported = false;
+    player.onRouteMetrics = (metrics) {
+      if (!_isCurrent(generation) || !identical(_playback, playback) ||
+          !_pendingPlayIntent || _backgroundPaused || _preferences.privateMode ||
+          !playback.firstFrameRendered || playback.playedOriginal ||
+          !cinemaIsFullHDRaster(playback.width, playback.height) ||
+          sample.networkRevision != _mediaNetwork.revision || _selection?.key != route.key) {
+        return;
+      }
+      final played = metrics.playedMs - prior.playedMs;
+      final blocked = metrics.rebufferMs - prior.rebufferMs;
+      if (played < (reported ? 20000 : 8000) && blocked < 500) return;
+      final rate = metrics.networkBytes >= 512 * 1024 ? metrics.networkMbps : 0.0;
+      final stalls = metrics.rebufferCount - prior.rebufferCount;
+      CinemaTVRouteHistory.shared.observe(route, sample,
+          playedMs: played, stalledMs: blocked, stalls: stalls,
+          mediaBps: metrics.mediaBitrateBps, networkMbps: rate);
+      if (!reported || blocked > 0 || prior.networkBytes < 512 * 1024 && rate > 0) {
+        debugPrint('NAKU-TV route playedMs=${metrics.playedMs} '
+            'mediaBps=${metrics.mediaBitrateBps} networkMbps=${rate.toStringAsFixed(2)} '
+            'bytes=${metrics.networkBytes} stalls=${metrics.rebufferCount} '
+            'stallMs=${metrics.rebufferMs}');
+      }
+      prior = metrics;
+      reported = true;
+    };
   }
 
   void _observeTVResume(_CinemaPlayback playback) {
@@ -3214,6 +3249,19 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         widget.store.extras['miniPlaybackMode'] != 'local' &&
         (anchor.source.kind == CinemaSourceKind.maccms ||
             anchor.source.id == originalCatalogSource.id);
+    // Consume the poster samples before the Mini lookup, not after their
+    // freshness window expires. Never bind another episode or an old network.
+    final tvFocus = NakuDevice.isTV && initial && automaticSelection &&
+        _raceFullHD && _qualityMode == CinemaPlaybackQuality.fullHD &&
+        !compareShow && _showPlaylist == null && !widget.castHandoff &&
+        !_preferences.privateMode && _ordinaryNetworkScoped &&
+        anchor.source.id != originalCatalogSource.id ? widget.tvStartup : null;
+    if (tvFocus != null && tvFocus.matches(anchor, offset, widget.store.sources)) {
+      final samples = tvFocus.measurements(_catalogue.matching(anchor), offset);
+      _probeResults.addAll(samples);
+      debugPrint('NAKU-TV startup prepared=${samples.length} '
+          'ageMs=${tvFocus.elapsed.inMilliseconds} beforeMini=true');
+    }
     var skipDrive = false;
     if (miniEligible && _miniClient.discovering) {
       final skip = _tvCloudSkip = Completer<void>();
@@ -3270,7 +3318,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       // 开始观看 also transfers the live detail query, even with a ready
       // regular route. Match the lifetime of the paired lookup in that case.
       final detailHandoff =
-          initial && identical(lookup, widget.initialOriginalLookup);
+          initial && !widget.tvHistoryDrive && identical(lookup, widget.initialOriginalLookup);
       final waitForMini = explicit4K || detailHandoff;
       requestedOriginal = null;
       _selectionOriginals = null;
@@ -3278,8 +3326,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       final skip = _tvCloudSkip = Completer<void>();
       setState(() => _phase = '正在匹配夸克原画');
       _discovering ??= _discoverRoutes();
-      if (_raceFullHD && measured == null && widget.tvStartup == null &&
-          !onlyOriginal && _qualityMode != CinemaPlaybackQuality.ultraHD) {
+      if (_raceFullHD && automaticSelection && !explicit4K &&
+          !onlyOriginal && lookup.tvCloudSelection == null) {
         // The reserve may be cancelled after Quark wins, with no awaiter.
         tvReserve = _bestRegularRoute(anchor, generation, offset)
             .catchError((Object _) => null);
@@ -3518,17 +3566,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       return;
     }
     final startup = widget.tvStartup;
-    if (startup != null && initial && _raceFullHD && automaticSelection &&
+    if (startup != null && !NakuDevice.isTV && initial && _raceFullHD && automaticSelection &&
         original == null && !onlyOriginal && !compareShow && _showPlaylist == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD && !_preferences.privateMode &&
         _ordinaryNetworkScoped && startup.matches(anchor, offset, widget.store.sources)) {
       final matches = _catalogue.matching(anchor);
       final ready = startup.measurements(matches, offset);
-      final winner = NakuDevice.isTV
-          ? cinemaTVBestRegularCandidate(matches, ready, playbackRate: _rate)
-          : cinemaFastestFullHD(matches, ready, playbackRate: _rate,
-              supported: (r) => _canReuseMeasurement(r) &&
-                  cinemaSustainableStartup(r, playbackRate: _rate));
+      final winner = cinemaFastestFullHD(matches, ready, playbackRate: _rate,
+          supported: (r) => _canReuseMeasurement(r) &&
+              cinemaSustainableStartup(r, playbackRate: _rate));
       final sample = ready[winner?.key];
       debugPrint('NAKU-TV startup prepared=${ready.length} '
           'ageMs=${startup.elapsed.inMilliseconds} full=${sample?.exactFullHD == true}');
@@ -3598,8 +3644,18 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         original == null &&
         _qualityMode == CinemaPlaybackQuality.fullHD &&
         compareRegular) {
-      final best = await (tvReserve ?? _bestRegularRoute(anchor, generation, offset));
+      var best = await (tvReserve ?? _bestRegularRoute(anchor, generation, offset));
       if (!_isCurrent(generation)) return;
+      if (tvReserve != null) {
+        final result = _probeResults[best?.key];
+        final changed = await _refreshOrdinaryNetwork(generation, force: false);
+        if (!_isCurrent(generation)) return;
+        if (changed || result != null && !result.freshForStartup(DateTime.now()) ||
+            best != null && cinemaSavedAddressExpired(best.episode.url, DateTime.now())) {
+          best = await _bestRegularRoute(anchor, generation, offset);
+          if (!_isCurrent(generation)) return;
+        }
+      }
       // A failed short range can still play. A rejected playlist or a
       // decoder-incompatible stream must not be blindly opened on expiry.
       if (best == null && _rejectedTVRoute(anchor)) {
@@ -5023,6 +5079,11 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       }
       candidate.logStage('open-start');
       if (candidate.player case final CinemaTVNativePlayer television) {
+        final evidence = _probeResults[selection.key];
+        if (original == null && localFile == null && !nas && !_preferences.privateMode &&
+            evidence != null && evidence.exactFullHD && _canReuseMeasurement(evidence)) {
+          _trackTVRoute(television, candidate, selection, evidence, generation);
+        }
         television.originalPlayback = original != null;
         television.miniDirect = _originalLease?.miniMode == 'direct' &&
             original?.edition.online?.miniTicket != null;
@@ -8084,6 +8145,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     var tvComparisonElapsed = false;
     Timer? settlement;
     var settled = false;
+    Duration? firstTVHD;
+    Duration? tvDeadline;
     List<CinemaPlaybackCandidate> options() => _catalogue
         .matching(anchor)
         .where((c) => c.source.changeable || c.source.id == anchor.source.id)
@@ -8139,6 +8202,17 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           _probeResults,
           avoid: _attempts.contains(anchor) ? _selection : null,
         );
+        // Candidates discovered after OK can inherit a late poster read too.
+        final focus = widget.tvStartup;
+        if (tv && focus != null && !readingCalendar && !_preferences.privateMode &&
+            _ordinaryNetworkScoped && focus.matches(anchor, position, widget.store.sources)) {
+          final prepared = focus.measurements(candidates, position);
+          for (final entry in prepared.entries) {
+            if (!samples.containsKey(entry.key) && _canReuseMeasurement(entry.value)) {
+              _probeResults.putIfAbsent(entry.key, () => entry.value);
+            }
+          }
+        }
         // Check again as matching sources arrive. Do not turn a cached
         // rendition into a successful measurement at an unrelated position.
         final recent = _tvRecentHD;
@@ -8236,14 +8310,38 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
               : tv
                   ? cinemaTVComparisonGrace(samples[best.key]!, playbackRate: _rate)
                   : window;
-          if (grace == Duration.zero || settled) break;
-          settlement ??= Timer(grace, () {
-            settled = true;
-            wake();
-          });
+          if (tv) {
+            // Preserve original priority. Use its search time to compare
+            // additional HD lanes, then settle without adding a second wait.
+            firstTVHD ??= watch.elapsed;
+            final hosts = <String>{};
+            for (final c in candidates) {
+              final r = samples[c.key];
+              if (r != null && r.exactFullHD && usable(r) && sustained(r)) {
+                hosts.add(r.segmentHost ?? c.source.id);
+              }
+            }
+            final until = firstTVHD + cinemaTVRaceAllowance(
+              prefixGrace: grace, independentHD: hosts.length,
+              waitingForMini: _tvWaitingForQuark,
+            );
+            if (watch.elapsed >= until) break;
+            if (tvDeadline != until) {
+              tvDeadline = until;
+              settlement?.cancel();
+              settlement = Timer(until - watch.elapsed, wake);
+            }
+          } else {
+            if (grace == Duration.zero || settled) break;
+            settlement ??= Timer(grace, () {
+              settled = true;
+              wake();
+            });
+          }
         } else {
           settlement?.cancel();
           settlement = null;
+          firstTVHD = tvDeadline = null;
           settled = false;
         }
         final targets = CinemaRouteProbeBatch.plan(
