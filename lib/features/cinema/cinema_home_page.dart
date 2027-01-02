@@ -19,7 +19,7 @@ import 'cinema_public_work.dart' show cinemaEnrichPublicWork, cinemaCanListPubli
 import 'cinema_cloud_panel.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
-import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch;
+import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch, cinemaSustainableStartup;
 import 'cinema_source_connections.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_series_episodes.dart';
@@ -721,6 +721,9 @@ class _CinemaHomePageState extends State<CinemaHomePage>
         tvStartup: true,
         preferFullHD: true,
         allowHlsVariantFallback: true,
+        supportsVariant: NakuDevice.isTV
+            ? CinemaTVMediaEnvironment.instance.supportsVariant
+            : null,
         routingPolicy: NakuDevice.isTV
             ? CinemaMediaRoutingPolicy.configured
             : CinemaMediaRoutingPolicy.directOnly,
@@ -8292,13 +8295,17 @@ class _TitleDetailsState extends State<_TitleDetails> {
       .where((c) => !_comparison.isUltraHD(c) && cinemaCandidateQuality(c) >= 0)
       .firstOrNull;
 
-  void _comparisonChanged() {
-    if (!mounted || _disposing) return;
-    if (widget.source.id == cinemaNASSource.id) return;
-    if (_compactQuality || NakuDevice.isTV) {
-      _streaming4K = _comparison.streaming4K;
-    }
-    final measured = _comparison.measuredRecommendation;
+  bool get _androidHD => cinemaAndroidMedia && _comparison.preferFullHD;
+
+  // Keep the play action enabled while its provisional fallback is being
+  // checked. The label, phone chip and sample sent on play must agree.
+  bool _checkingRegularHD(CinemaMediaProbeResult? sample) =>
+      _androidHD && !_variantChosen && !_routeChosen &&
+      (_comparison.measuringHD || _discovering) &&
+      (sample == null || !sample.exactFullHD || !cinemaSustainableStartup(sample));
+
+  void _publishMeasuredQuality() {
+    if (widget.onQualityConfirmed == null) return;
     final tier = _comparison.candidates.fold<int>(
       0,
       (highest, candidate) => math.max(
@@ -8306,7 +8313,20 @@ class _TitleDetailsState extends State<_TitleDetails> {
         _comparison.results[candidate.key]?.confirmedQualityTier ?? 0,
       ),
     );
+    if (_androidHD && tier < 1080 && (_comparison.measuringHD || _discovering)) {
+      return;
+    }
     widget.onQualityConfirmed?.call(tier);
+  }
+
+  void _comparisonChanged() {
+    if (!mounted || _disposing) return;
+    if (widget.source.id == cinemaNASSource.id) return;
+    if (_compactQuality || NakuDevice.isTV) {
+      _streaming4K = _comparison.streaming4K;
+    }
+    final measured = _comparison.measuredRecommendation;
+    _publishMeasuredQuality();
     final best = measured ?? _comparison.recommended;
     _checkPublicFallback();
     if (!_variantChosen && !_routeChosen) {
@@ -8355,6 +8375,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
         original == null &&
             qualityMode != CinemaPlaybackQuality.ultraHD &&
             !manual &&
+            !_checkingRegularHD(_comparison.results[recommendation?.key]) &&
             recommendation?.title.key == title.key &&
             recommendation?.routeIndex == route &&
             recommendation?.episodeIndex == episode
@@ -8785,6 +8806,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           onDone: () {
             if (!mounted || _disposing) return;
             setState(() => _discovering = false);
+            if (_androidHD) _publishMeasuredQuality();
             _checkPublicFallback();
           },
           onError: (Object error, StackTrace stack) {
@@ -8793,6 +8815,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
                 _discovering = false;
                 _discoveryFailed = true;
               });
+              if (_androidHD) _publishMeasuredQuality();
               _checkPublicFallback();
             }
           },
@@ -9524,6 +9547,9 @@ class _TitleDetailsState extends State<_TitleDetails> {
       _ when cloudFallback != null => '夸克 · ${cloudFallback.edition.online!.cloud!.verifiedSize}',
       (_, final original?, _) when original.selection != null => '原画线路',
       (_, _?, _) when tier <= 0 => '超高清线路',
+      (final route?, _, _)
+          when !route.title.isDirectMedia && _checkingRegularHD(result) =>
+        '正在检测 1080p 线路',
       (final route?, _, _) => [
         if (tier > 0) '实测 ${_qualityLabel(tier, result)}',
         if (!NakuDevice.isTV) route.source.name else if (tier == 0) '常规线路',
@@ -9934,6 +9960,7 @@ class _TitleDetailsState extends State<_TitleDetails> {
           (matches: supplemental.matches, edition: next),
     ];
     final sample = regular == null ? null : _comparison.results[regular.key];
+    final checkingHD = _checkingRegularHD(sample);
     final showChoices = _availableShowChoices();
     final direct = _publicEpisodes ??
         (regular?.title.isDirectMedia == true ? regular : null);
@@ -9953,12 +9980,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
       children: [
         if (regular?.title.isDirectMedia != true && (regular != null || supplemental == null))
           _qualityChip(
-          (sample?.confirmedQualityTier ?? 0) > 0
+            checkingHD ? '检测中' : (sample?.confirmedQualityTier ?? 0) > 0
               ? _qualityLabel(sample!.confirmedQualityTier, sample)
               : '常规',
           key: const ValueKey('detail-quality-regular'),
-          highlighted: regular != null,
-          hint: regular == null
+          highlighted: regular != null && !checkingHD,
+          hint: checkingHD ? '正在检测 1080p 线路' : regular == null
               ? (hdReady ? '暂无常规线路' : '正在查找常规线路')
               : (sample?.confirmedQualityTier ?? 0) > 0
               ? '优先 1080p · 线路实测 ${_qualityLabel(sample!.confirmedQualityTier, sample)}'

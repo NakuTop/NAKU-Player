@@ -118,6 +118,7 @@ class _RetryProbe extends CinemaMediaProbe {
   _RetryProbe({this.failFirst = true})
     : super(transport: CinemaMediaTransport(dio: Dio()));
   final bool failFirst;
+  Completer<void>? confirmHD;
   int retries = 0;
   final reads = <String>[];
 
@@ -137,6 +138,16 @@ class _RetryProbe extends CinemaMediaProbe {
     int positionSeconds = 0,
   }) async {
     reads.add(url);
+    if (confirmHD != null) {
+      if (reads.length == 1) {
+        return CinemaMediaProbeResult(
+          ok: true, elapsedMs: 18, width: 1152, height: 650, mbps: 20,
+          hlsVariants: [Uri.parse('https://media.invalid/low.m3u8')],
+          qualityEvidence: CinemaQualityEvidence.videoHeader,
+        );
+      }
+      await confirmHD!.future;
+    }
     if (failFirst && retries == 0) {
       return const CinemaMediaProbeResult(ok: false, elapsedMs: 30);
     }
@@ -2074,6 +2085,43 @@ void main() {
       },
     );
   }
+  for (final playNow in [false, true]) {
+    testWidgets('TV does not pin early 650p while checking the master, playNow=$playNow', (tester) async {
+      final probe = _RetryProbe(failFirst: false)..confirmHD = Completer<void>();
+      addTearDown(() => probe.transport.dio.close(force: true));
+      CinemaPlayerPage? opened;
+      await mount(tester, size: const Size(960, 540), probe: probe,
+        playerPageBuilder: (page) {
+          opened = page;
+          return const SizedBox();
+        },
+      );
+      await tester.tap(find.byKey(const ValueKey('tv-nav-mine')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(ValueKey('title-card:${_movie.key}')).first);
+      await tester.pumpAndSettle();
+      final status = find.byKey(const ValueKey('cinema-detail-play-status'));
+      expect(tester.widget<Text>(status).data, isNot(contains('650p')));
+      expect(probe.reads, hasLength(2));
+      if (playNow) {
+        final primary = find.byKey(const ValueKey('cinema-detail-primary-play'));
+        await tester.ensureVisible(primary);
+        await tester.tap(primary);
+        await tester.pumpAndSettle();
+        expect(opened?.manualRouteSelection, isFalse);
+        expect(opened?.measuredQuality, isNull);
+        expect(opened?.probeHandoff, isNotNull);
+      }
+      probe.confirmHD!.complete();
+      await tester.pumpAndSettle();
+      opened?.probeHandoff?.cancel();
+      if (!playNow) {
+        expect(tester.widget<Text>(status).data, contains('1080p'));
+      }
+      await clean(tester);
+    });
+  }
+
   testWidgets('TV retries failed HD reads in place without leaving the title', (tester) async {
     final probe = _RetryProbe();
     await tester.runAsync(() => store.toggleFavorite(_series));

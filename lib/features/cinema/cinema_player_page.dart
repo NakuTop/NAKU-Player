@@ -1838,15 +1838,25 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     // The decoder can disagree with the opening sample. Recover any
     // discovery stopped by the early win only once the buffer is healthy.
     _discovering ??= _discoverRoutes();
+    final now = _tvBackgroundNow;
+    bool mayRecheck(CinemaPlaybackCandidate c) {
+      if (!android) return true;
+      final retry = playback.hdRetryAfter[c.episode.url];
+      if (retry != null) return now >= retry;
+      final sample = _probeResults[c.key];
+      // A low opening segment only identifies the rendition served then.
+      // A later HLS read may expose a different variant at the current point.
+      return sample == null || sample.exactFullHD ||
+          sample.confirmedQualityTier == 0 ||
+          sample.confirmedQualityTier < 2160 && CinemaRouteProbeBatch.isHls(c);
+    }
     final alternatives = _catalogue.matching(current).where((c) =>
         c.source.kind == CinemaSourceKind.maccms &&
         c.source.id != originalCatalogSource.id &&
         c.episode.url != current.episode.url &&
         !playback.hdChecked.contains(c.episode.url) &&
         (!android || c.source.changeable || c.source.id == current.source.id) &&
-        (!android || !_probeResults.containsKey(c.key) ||
-            _probeResults[c.key]!.exactFullHD ||
-            _probeResults[c.key]!.confirmedQualityTier == 0) &&
+        mayRecheck(c) &&
         !_attempts.contains(c) &&
         !_refusedRoutes.contains(_mediaRouteKey(c)) &&
         cinemaCandidateQuality(c) >= 0 &&
@@ -1854,12 +1864,31 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     final ranked = CinemaRouteProbeBatch.independentFirst(
       alternatives, _probeResults, avoid: current,
     );
+    bool deferred(CinemaPlaybackCandidate c) =>
+        android && playback.hdRetryAfter.containsKey(c.episode.url);
+    final firstPass = ranked.where((c) => !deferred(c));
+    final remaining = firstPass.where((c) => _probeResults[c.key]?.exactFullHD != true);
+    bool knownLower(CinemaPlaybackCandidate c) =>
+        android && (_probeResults[c.key]?.confirmedQualityTier ?? 0) > 0;
     final target = CinemaRouteProbeBatch.plan([
-      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD == true),
-      ...ranked.where((c) => _probeResults[c.key]?.exactFullHD != true),
+      ...firstPass.where((c) => _probeResults[c.key]?.exactFullHD == true),
+      ...remaining.where((c) => !knownLower(c)),
+      if (android) ...remaining.where(knownLower),
+      if (android) ...ranked.where(deferred),
     ], limit: 1).firstOrNull;
     if (target == null) return;
     final candidate = target.candidates.first;
+    final address = candidate.episode.url;
+    // Retry a transient miss only once, after untested alternatives. Never
+    // retry a confirmed lower rendition again in this playback session.
+    void finishCheck({bool retry = false}) {
+      if (android && retry && !playback.hdRetryAfter.containsKey(address)) {
+        playback.hdRetryAfter[address] = _tvBackgroundNow + const Duration(seconds: 6);
+      } else {
+        playback.hdRetryAfter.remove(address);
+        playback.hdChecked.add(address);
+      }
+    }
     final token = CancelToken();
     if (android) playback.standbyProbe = token;
     _ownOptionalProbe(token);
@@ -1877,15 +1906,20 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             ).measureAt(target.url, target.headers, hls: target.hls,
               positionSeconds: at, cancel: token, timeout: const Duration(seconds: 4));
       if (token.isCancelled || !eligible()) return;
-      playback.hdChecked.add(candidate.episode.url);
       if (!_canReuseMeasurement(sample) ||
           !sample.exactFullHD ||
           (NakuDevice.isTV && !CinemaTVMediaEnvironment.instance.supports(sample)) ||
           !cinemaSustainableStartup(sample, playbackRate: _rate) ||
           target.hls && !sample.covers(playback.position.inSeconds) ||
           !_catalogue.matching(current).any((c) => c.key == candidate.key)) {
+        finishCheck(retry: android &&
+            (sample.exactFullHD && (!NakuDevice.isTV ||
+                CinemaTVMediaEnvironment.instance.supports(sample)) ||
+             sample.confirmedQualityTier == 0 &&
+                (sample.ok || !cinemaTVRejectsOrdinaryRead(sample))));
         return;
       }
+      finishCheck();
       _probeResults[candidate.key] = sample;
       _regularHDPromoted = true;
       await _useBestRoute(
@@ -1894,7 +1928,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       );
     } catch (_) {
       // A background read must not interrupt the playing route.
-      if (!token.isCancelled) playback.hdChecked.add(candidate.episode.url);
+      if (!token.isCancelled && !_regularHDPromoted) finishCheck(retry: true);
     } finally {
       if (identical(playback.standbyProbe, token)) playback.standbyProbe = null;
       _releaseOptionalProbe(token);
@@ -8149,7 +8183,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     late final quickTV = tvProbe(quick: true);
     late final fullTV = tvProbe(quick: false);
     final verified = <String>{};
-    var verifying = false;
+    var verifying = 0;
     var checkedFallback = false;
     // End an idle discovery tail only after existing media reads have
     // finished. Never cut off a live HD contender for an unverified choice.
@@ -8159,11 +8193,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       comparisonReady = true;
       wake();
     });
-    // With a measured fallback, keep discovery running in the background
-    // rather than let one stalled provider consume the full seven seconds.
-    Timer? regularFallbackLimit;
-    var regularFallbackReady = false;
-    final tvIdle = tv ? Timer(const Duration(milliseconds: 4500), () {
+    // A lower resolution can end an idle catalogue wait, never an active
+    // same-episode read. A healthy HD result still uses its short grace.
+    final tvIdle = android ? Timer(const Duration(milliseconds: 4500), () {
       tvIdleAllowed = true;
       wake();
     }) : null;
@@ -8295,20 +8327,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           supported: (r) => usable(r) && sustained(r),
           playbackRate: _rate,
         );
-        if (android && !tv && best == null && !readingCalendar && !_requireMeasuredFullHD) {
-          final playable = candidates.any((c) {
-            final r = samples[c.key];
-            return r != null && usable(r) && r.confirmedQualityTier > 0 &&
-                r.confirmedQualityTier < 2160 && sustained(r);
-          });
-          if (playable && regularFallbackReady) break;
-          if (playable) {
-            regularFallbackLimit ??= Timer(const Duration(milliseconds: 1550), () {
-              regularFallbackReady = true;
-              wake();
-            });
-          }
-        }
         if (tv && best == null && !readingCalendar) {
           final choice = cinemaTVBestRegularCandidate(
             candidates, samples, playbackRate: _rate, supported: usable,
@@ -8319,7 +8337,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           if (allowance != null) {
             // A marginal prefix may end the foreground wait, but should
             // not cancel better reads while the Mini is still searching.
-            if (tvComparisonElapsed && !_tvWaitingForQuark) break;
+            if (tvComparisonElapsed && !_tvWaitingForQuark &&
+                activeSources.isEmpty && reading.isEmpty && !discovering) break;
             tvComparisonLimit ??= Timer(allowance, () {
               tvComparisonElapsed = true;
               wake();
@@ -8385,38 +8404,50 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         );
         // A single hanging provider must not prevent confirmation of another
         // provider's fast prefix. Share the existing read permits and deadline.
-        CinemaRouteProbeTarget? verify;
-        if (best == null && !verifying && verified.length < 2) {
+        // Verify weak HD prefixes first. A transient failure or an ambiguous
+        // HLS master gets one extra read only after primary reads are issued.
+        // Share the existing request budget and overall seven-second deadline.
+        CinemaMediaProbeResult? sampleFor(CinemaRouteProbeTarget target) =>
+            tested[target.identity] ?? target.candidates
+                .map((c) => samples[c.key]).whereType<CinemaMediaProbeResult>().firstOrNull;
+        final confirmations = <CinemaRouteProbeTarget>{};
+        final slots = (android ? 2 : 1) - verifying;
+        if (best == null && slots > 0 && (android || verified.length < 2)) {
+          final uncertain = <CinemaRouteProbeTarget>[];
           for (final target in targets) {
-            final result = tested[target.identity] ??
-                target.candidates.map((c) => samples[c.key])
-                    .whereType<CinemaMediaProbeResult>().firstOrNull;
-            if (result != null && (target.hls || android) &&
-                !verified.contains(target.identity) &&
-                !measuring.contains(target.identity) &&
-                (android || !target.candidates.any((c) => (activeSources[c.source.id] ?? 0) >= 2)) &&
-                usable(result) &&
-                cinemaTVNeedsFullSample(result, playbackRate: _rate)) {
-              // Leave at least one verification slot for a late Full HD
-              // source, even when unlabelled streams answer first.
-              if (!result.exactFullHD) {
-                if (!checkedFallback) verify ??= target;
-                continue;
-              }
-              verify = target;
-              break;
+            final result = sampleFor(target);
+            if (result == null || verified.contains(target.identity) ||
+                measuring.contains(target.identity)) continue;
+            if (android) {
+              if (!cinemaAndroidNeedsConfirmation(result, playbackRate: _rate)) continue;
+            } else if (!target.hls || !usable(result) ||
+                target.candidates.any((c) => (activeSources[c.source.id] ?? 0) >= 2) ||
+                !cinemaTVNeedsFullSample(result, playbackRate: _rate)) {
+              continue;
+            }
+            if (result.exactFullHD) {
+              confirmations.add(target);
+              if (confirmations.length == slots) break;
+            } else if (android || !checkedFallback) {
+              uncertain.add(target);
             }
           }
-        }
-        if (verify != null && targets.first != verify) {
-          targets.remove(verify);
-          targets.insert(0, verify);
+          final firstPassPending = targets.any((t) =>
+              sampleFor(t) == null && !measuring.contains(t.identity));
+          if (!android || !firstPassPending) {
+            confirmations.addAll(uncertain.take(slots - confirmations.length));
+          }
+          if (confirmations.isNotEmpty) {
+            targets.removeWhere(confirmations.contains);
+            targets.insertAll(0, confirmations);
+          }
         }
         for (final target in targets) {
           final identity = target.identity;
           final sourceKeys = target.candidates.map((c) => c.source.id).toSet();
           final previous = tested[identity];
-          final verifySample = identical(target, verify);
+          final verifySample = confirmations.contains(target);
+          final prior = verifySample ? sampleFor(target) : null;
           if (previous != null && !verifySample) {
             for (final c in target.candidates) {
               observe(c, previous);
@@ -8433,10 +8464,8 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             continue;
           }
           if (verifySample) {
-            verifying = true;
-            final previousResult = previous ?? target.candidates
-                .map((c) => samples[c.key]).whereType<CinemaMediaProbeResult>().firstOrNull;
-            if (previousResult?.exactFullHD != true) checkedFallback = true;
+            verifying++;
+            if (prior?.exactFullHD != true) checkedFallback = true;
             verified.add(identity);
           }
           for (final source in sourceKeys) {
@@ -8447,11 +8476,15 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             );
           }
           Future<CinemaMediaProbeResult> read() async {
-            final completion = previous?.tvCompletion;
-            if (verifySample && previous != null && completion != null) {
-              return await completion.timeout(
+            // Handoff and home preheat samples are not in tested yet.
+            // Finish their existing socket instead of starting a duplicate.
+            final completion = prior?.tvCompletion;
+            if (prior != null && prior.exactFullHD && completion != null) {
+              final full = await completion.timeout(
                 const Duration(milliseconds: 1100), onTimeout: () => null,
-              ) ?? previous;
+              );
+              if (full != null && usable(full) && full.exactFullHD) return full;
+              if (!current()) return prior;
             }
             final inherited = verifySample ? null : widget.probeHandoff?.take(
               target,
@@ -8501,7 +8534,12 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   (result) {
                     if (!current()) return;
                     if (verifySample &&
-                        (!usable(result) || result.confirmedQualityTier == 0)) {
+                        (!usable(result) ||
+                            result.confirmedQualityTier == 0 ||
+                            result.confirmedQualityTier >= 2160 ||
+                            result.confirmedQualityTier <
+                                (prior?.confirmedQualityTier ?? 0) ||
+                            prior?.exactFullHD == true && !result.exactFullHD)) {
                       return;
                     }
                     tested[identity] = result;
@@ -8519,7 +8557,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   },
                 )
                 .whenComplete(() {
-                  if (verifySample) verifying = false;
+                  if (verifySample) verifying--;
                   measuring.remove(identity);
                   for (final source in sourceKeys) {
                     final active = activeSources[source]!;
@@ -8536,13 +8574,13 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
         // Two independent measured alternatives have settled. Don't spend
         // the rest of seven seconds on a catalogue-only tail. A pending
         // detail or media read can still supply a full-size contender.
-        if (comparisonReady && !readingCalendar && activeSources.isEmpty &&
+        if (comparisonReady && !readingCalendar && (!android || !discovering) && activeSources.isEmpty &&
             reading.isEmpty && cinemaTVHasStableAlternatives(
               targets, samples, playbackRate: _rate, supported: usable,
             )) {
           break;
         }
-        if (tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
+        if (tvIdleAllowed && !_tvWaitingForQuark && !readingCalendar && activeSources.isEmpty &&
             reading.isEmpty && samples.values.any((r) =>
                 usable(r) && r.confirmedQualityTier > 0 &&
                 r.confirmedQualityTier < 2160 && sustained(r))) {
@@ -8550,7 +8588,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           // late Full HD route can be verified once playback is buffered.
           break;
         }
-        if (tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
+        if (tv && tvIdleAllowed && !readingCalendar && activeSources.isEmpty &&
             tested.isNotEmpty && !samples.values.any(usable) &&
             _autoBestRoute && !_manualRouteSelection &&
             cinemaTVUnmeasuredRegular(candidates, samples) != null) {
@@ -8639,7 +8677,6 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       widget.probeHandoff?.cancel();
       settlement?.cancel();
       tvIdle?.cancel();
-      regularFallbackLimit?.cancel();
       comparisonTimer.cancel();
       tvComparisonLimit?.cancel();
       deadline.cancel();
@@ -13676,6 +13713,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
                   _regularHDPromoted = false;
                   _tvHlsUpgradeProbes = 0;
                   _playback?.hdChecked.clear();
+                  _playback?.hdRetryAfter.clear();
                   _playback?.hdCheckAfter = Duration.zero;
                 }
                 _automaticProbePending = value && _playback?.ready != true;
@@ -14291,6 +14329,7 @@ class _CinemaPlayback {
   CancelToken? standbyProbe;
   Duration nextStandbyCheck = Duration.zero;
   final hdChecked = <String>{};
+  final hdRetryAfter = <String, Duration>{};
   Duration hdCheckAfter = Duration.zero;
   int standbyIndex = 0;
 

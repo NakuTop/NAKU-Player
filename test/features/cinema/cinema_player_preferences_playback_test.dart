@@ -2008,6 +2008,134 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final tv in [true, false]) {
+    for (final transient in [true, false]) {
+      testWidgets('Android HD parity TV=$tv verifies a provisional master, failed=$transient', (tester) async {
+        await enableMacSources(tester);
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        NakuDevice.isTV = tv;
+        addTearDown(() => NakuDevice.isTV = false);
+        const master = 'https://fixture.invalid/late.m3u8';
+        final title = juliangTitle.copyWith(routes: [
+          juliangTitle.routes.first,
+          const CinemaRoute(name: 'hls', episodes: [
+            CinemaEpisode(name: '第1集', url: master),
+          ]),
+        ]);
+        var reads = 0;
+        final probe = _Probe()..immediate = (url) {
+          if (url != master) return androidLow;
+          if (++reads > 1) return androidHD;
+          if (transient) {
+            return const CinemaMediaProbeResult(ok: false, elapsedMs: 40, reason: 'HTTP 503');
+          }
+          return CinemaMediaProbeResult(
+            ok: true, elapsedMs: 30, mbps: 30, width: 1152, height: 650,
+            hlsVariants: [Uri.parse('https://fixture.invalid/first.m3u8')],
+            qualityEvidence: CinemaQualityEvidence.videoHeader,
+          );
+        };
+        addTearDown(() => probe.transport.dio.close(force: true));
+        await mount(tester, {}, selectedTitle: title, selectedSource: juliangSource,
+            autoBest: true, probe: probe, qualityMode: CinemaPlaybackQuality.fullHD);
+        await tester.pumpAndSettle();
+        expect(reads, 2);
+        expect(backends.single.opened?.uri, master);
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      });
+    }
+    testWidgets('Android HD parity TV=$tv waits past a quick 650p while HD is being read', (tester) async {
+      await enableMacSources(tester);
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      NakuDevice.isTV = tv;
+      addTearDown(() => NakuDevice.isTV = false);
+      final probe = _Probe();
+      addTearDown(() => probe.transport.dio.close(force: true));
+      await mount(tester, {}, selectedSource: juliangSource,
+          selectedTitle: juliangTitle, autoBest: true, probe: probe,
+          qualityMode: CinemaPlaybackQuality.fullHD);
+      await waitForProbe(tester, probe);
+      probe.requests.values.first.complete(const CinemaMediaProbeResult(
+        ok: true, elapsedMs: 15, mbps: 50, width: 1152, height: 650,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1850));
+      expect(backends, isEmpty);
+      probe.requests.values.last.complete(androidHD);
+      await tester.pumpAndSettle();
+      expect(backends.single.opened?.uri, probe.requests.keys.last);
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+    });
+    for (final scenario in ['low HLS variant', 'expired segment', 'outage']) {
+      testWidgets('Android HD parity TV=$tv buffered HD recheck is bounded after $scenario', (tester) async {
+        await enableMacSources(tester);
+        debugDefaultTargetPlatformOverride = TargetPlatform.android;
+        NakuDevice.isTV = tv;
+        addTearDown(() => NakuDevice.isTV = false);
+        final show = juliangTitle.copyWith(routes: [
+          juliangTitle.routes.first,
+          const CinemaRoute(name: 'hls', episodes: [
+            CinemaEpisode(name: '第1集', url: 'https://fixture.invalid/adaptive.m3u8'),
+          ]),
+        ]);
+        var now = Duration.zero;
+        var rechecks = 0;
+        const failure = CinemaMediaProbeResult(ok: false, elapsedMs: 400);
+        final probe = _Probe()..immediate = (url) {
+          if (!url.endsWith('.m3u8')) return androidLow;
+          if (now == Duration.zero) {
+            return scenario == 'low HLS variant'
+                ? const CinemaMediaProbeResult(
+                    ok: true, elapsedMs: 120, mbps: 16, bitrate: 3000000,
+                    sampleBytes: 262144, width: 1156, height: 650,
+                    qualityEvidence: CinemaQualityEvidence.videoHeader,
+                    sampledRange: (start: 0, end: 2))
+                : failure;
+          }
+          // Do not count regular monitoring after a successful handoff.
+          if (backends.length > 1) return androidHD;
+          rechecks++;
+          if (scenario == 'outage') return failure;
+          return CinemaMediaProbeResult(
+            ok: true, elapsedMs: 140, mbps: 18, bitrate: 5000000,
+            sampleBytes: 262144, width: 1920, height: 1080,
+            qualityEvidence: CinemaQualityEvidence.videoHeader,
+            sampledRange: (start: 0, end: scenario == 'expired segment' && rechecks == 1 ? 1.0 : 60.0),
+          );
+        };
+        addTearDown(() => probe.transport.dio.close(force: true));
+        await mount(tester, {'privateMode': false, 'autoPlay': true},
+            selectedSource: juliangSource, selectedTitle: show,
+            autoBest: true, probe: probe, backgroundClock: () => now,
+            qualityMode: CinemaPlaybackQuality.fullHD);
+        await tester.pumpAndSettle();
+        final first = backends.single;
+        expect(first.opened!.uri, endsWith('/juliang.mp4'));
+        for (var i = 0; i < 46; i++) {
+          final active = backends.last;
+          now += const Duration(seconds: 1);
+          active.reportBuffer(active.state.position + const Duration(seconds: 40));
+          await active.seek(active.state.position + const Duration(seconds: 1));
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await tester.pumpAndSettle();
+        expect(rechecks, scenario == 'low HLS variant' ? 1 : 2);
+        if (scenario == 'outage') {
+          expect(backends.single, same(first));
+        } else {
+          expect(backends, hasLength(2));
+          expect(backends.last.opened!.uri, endsWith('/adaptive.m3u8'));
+          expect(backends.last.opened!.start, first.state.position);
+        }
+        await unmount(tester);
+        debugDefaultTargetPlatformOverride = null;
+      });
+    }
+  }
+
   testWidgets('Android HD race starts a measured fallback then upgrades a late full raster once', (tester) async {
     await enableMacSources(tester);
     debugDefaultTargetPlatformOverride = TargetPlatform.android;

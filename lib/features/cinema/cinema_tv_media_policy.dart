@@ -446,6 +446,29 @@ bool cinemaTVNeedsFullSample(
           !cinemaSustainableStartup(sample, playbackRate: playbackRate, television: true);
 }
 
+/// Detail, preheat handoff and startup agree on which first reads are
+/// inconclusive. This predicate never expands a healthy 1080p or UHD read.
+bool cinemaAndroidNeedsConfirmation(
+  CinemaMediaProbeResult sample, {
+  required double playbackRate,
+}) {
+  if (!sample.ok) {
+    return !cinemaTVRejectsOrdinaryRead(sample) &&
+        (sample.reason.contains('超时') ||
+            sample.reason.contains('连接失败') ||
+            sample.reason.startsWith('HTTP 5'));
+  }
+  if (sample.confirmedQualityTier >= 2160 ||
+      NakuDevice.isTV && !CinemaTVMediaEnvironment.instance.supports(sample) ||
+      sample.exactFullHD &&
+          cinemaSustainableStartup(sample, playbackRate: playbackRate)) {
+    return false;
+  }
+  return sample.hlsVariants.isNotEmpty ||
+      sample.hlsFallbackSource != null ||
+      cinemaTVNeedsFullSample(sample, playbackRate: playbackRate);
+}
+
 /// Range refusal is not conclusive: a player may still read a full segment.
 /// Only definitive failures of the manifest or measured video rule out a
 /// direct attempt when the comparison ran out of time.

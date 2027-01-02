@@ -1298,6 +1298,56 @@ void main() {
     },
   );
 
+  for (final playNow in [true, false]) {
+    testWidgets(
+      'Android detail does not commit early 650p before HD arrives, playNow=$playNow',
+      (tester) async {
+        final probe = _DetailProbe()
+          ..height = 650
+          ..firstSourceGate = Completer<void>();
+        addTearDown(() => probe.transport.dio.close(force: true));
+        CinemaPlayerPage? opened;
+        await mount(
+          tester,
+          detailProbe: probe,
+          originalSearch: CinemaOriginalSearch(
+            identity: (_) async => [],
+            get: (_) async => {'hits': [], 'torrents': []},
+          ),
+          playerPageBuilder: (page) {
+            opened = page;
+            return const SizedBox();
+          },
+        );
+        ratings.complete('ready-a');
+        posters['ready-a']!.complete(frame);
+        await frames(tester);
+        if (playNow) {
+          await tester.ensureVisible(primary);
+          await tester.tap(primary);
+          await tester.pumpAndSettle();
+          expect(opened?.autoSelectBestRoute, isTrue);
+          expect(opened?.manualRouteSelection, isFalse);
+          expect(opened?.measuredQuality, isNull);
+          expect(opened?.probeHandoff, isNotNull);
+        } else {
+          expect(highlighted(tester, regularChip), isFalse);
+          expect(find.textContaining('650p'), findsNothing);
+          expect(find.descendant(of: regularChip, matching: find.text('检测中')), findsOneWidget);
+        }
+        probe.height = 1080;
+        probe.firstSourceGate!.complete();
+        await tester.pumpAndSettle();
+        opened?.probeHandoff?.cancel();
+        if (!playNow) {
+          expect(find.descendant(of: regularChip, matching: find.text('1080p')), findsOneWidget);
+          expect(highlighted(tester, regularChip), isTrue);
+        }
+      },
+      variant: const TargetPlatformVariant(<TargetPlatform>{TargetPlatform.android}),
+    );
+  }
+
   testWidgets(
     'Android detail reports cropped video dimensions without promising full 1080p',
     (tester) async {
