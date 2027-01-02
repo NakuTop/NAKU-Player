@@ -1545,7 +1545,9 @@ class CinemaMediaProbe {
           headers,
           atSeconds: atSeconds,
           cancel: token,
-          timeout: const Duration(milliseconds: 900),
+          // The first rendition was mislabeled. The subscriber deadline
+          // still bounds the extra read and supplies confirmedFallback.
+          timeout: timeout - timer.elapsed,
           hls: true,
           networkRevision: networkRevision,
           retry: challenger,

@@ -711,6 +711,29 @@ void main() {
     skip: !Platform.isMacOS,
   );
 
+  testWidgets('Mac detail does not recommend 650p while 1080p is still reading',
+      (tester) async {
+    final probe = _DetailProbe()
+      ..height = 650
+      ..firstSourceGate = Completer<void>();
+    addTearDown(() => probe.transport.dio.close(force: true));
+    await mount(tester, detailProbe: probe,
+        originalSearch: CinemaOriginalSearch(
+          identity: (_) async => [],
+          get: (_) async => {'hits': [], 'torrents': []},
+        ));
+    ratings.complete('ready-a');
+    posters['ready-a']!.complete(frame);
+    await frames(tester);
+    expect(highlighted(tester, regularChip), isFalse);
+    expect(find.descendant(of: regularChip, matching: find.text('检测中')), findsOneWidget);
+    probe.height = 1080;
+    probe.firstSourceGate!.complete();
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: regularChip, matching: find.text('1080p')), findsOneWidget);
+    expect(highlighted(tester, regularChip), isTrue);
+  }, skip: !Platform.isMacOS);
+
   for (final mode in ['开始观看', '常规画质', '原画']) {
     testWidgets(
       'detail uses the first sustainable full HD and opens the displayed choice ($mode)',

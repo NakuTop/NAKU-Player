@@ -154,6 +154,17 @@ void main() {
     },
   );
 
+  test('a slow unlabelled 1080p rendition gets the remaining HLS budget', () async {
+    stall = true;
+    final pending = probe.measure(url('/master.m3u8'), {}, hls: true,
+        timeout: const Duration(seconds: 3));
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    letGo.complete();
+    final result = await pending;
+    expect(result.exactFullHD, isTrue, reason: result.reason);
+    expect(result.hlsVariants, [Uri.parse(url('/hidden.m3u8'))]);
+  });
+
   test(
     'a delayed second rendition cannot erase a measured fallback at timeout',
     () async {

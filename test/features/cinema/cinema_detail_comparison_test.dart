@@ -147,6 +147,23 @@ void main() {
       return comparison;
     }
 
+    testWidgets('Mac detail gives a 1080p challenger time after a quick 650p', (tester) async {
+      final hd = Completer<CinemaMediaProbeResult>();
+      final probe = Probe()
+        ..respond = (_) => sample(20, height: 650);
+      probe.byUrl['https://${second.id}.example/0.m3u8'] = hd;
+      final comparison = compare([first, second], [regular(first), regular(second)], probe);
+      final done = comparison.start();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 3600));
+      final pending = comparison.running;
+      hd.complete(sample(3600));
+      await tester.pump();
+      await done;
+      expect(pending, isTrue);
+      expect(comparison.measuredRecommendation?.source.id, second.id);
+    });
+
     test('initial and manual starts cover all providers and allow a faster late exact match', () async {
       final sources = List.generate(12, (i) => first.copyWith(id: 'race-$i'));
       final probe = Probe();

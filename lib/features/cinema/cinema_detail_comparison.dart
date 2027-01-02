@@ -83,7 +83,9 @@ class CinemaDetailComparison extends ChangeNotifier {
   static const _quickParallelism = 2;
   // A master playlist, a variant playlist and its first video sample are
   // separate requests. Give the sample time to confirm the advertised size.
-  static const _quickTimeout = Duration(milliseconds: 3200);
+  Duration get _quickTimeout => _macRace
+      ? const Duration(seconds: 5)
+      : const Duration(milliseconds: 3200);
   final _quickResults = <String, CinemaMediaProbeResult>{};
   bool get _macRace =>
       Platform.isMacOS && !NakuDevice.isTV && fastStart && preferFullHD;
@@ -589,7 +591,11 @@ class CinemaDetailComparison extends ChangeNotifier {
                 [target],
                 cancel: attempt,
                 positionSeconds: position,
-                budget: preferFullHD
+                // Let the probe return a confirmed fallback on its own
+                // deadline before the batch cancels the subscriber.
+                budget: _macRace
+                    ? _quickTimeout + const Duration(milliseconds: 150)
+                    : preferFullHD
                     ? _quickTimeout
                     : const Duration(seconds: 10),
                 probeTimeout: preferFullHD

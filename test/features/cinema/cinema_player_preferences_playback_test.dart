@@ -1811,6 +1811,37 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  for (final resume in [false, true]) {
+    testWidgets('Mac HD race waits for late 1080p after 650p (resume: $resume)', (tester) async {
+      await enableMacSources(tester);
+      final probe = _Probe();
+      addTearDown(() => probe.transport.dio.close(force: true));
+      final history = resume ? CinemaHistory(title: juliangTitle, routeIndex: 0,
+          episodeIndex: 0, positionSeconds: 83, durationSeconds: 900,
+          updatedAt: DateTime.now()) : null;
+      await mount(tester, {}, selectedSource: juliangSource, selectedTitle: juliangTitle,
+          autoBest: true, probe: probe, resumeHistory: history,
+          initialPosition: resume ? 83 : 0, qualityMode: CinemaPlaybackQuality.fullHD);
+      await waitForProbe(tester, probe);
+      probe.requests.values.first.complete(const CinemaMediaProbeResult(
+        ok: true, elapsedMs: 20, mbps: 80, bitrate: 3000000,
+        sampleBytes: 262144, width: 1156, height: 650,
+        qualityEvidence: CinemaQualityEvidence.videoHeader,
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 2400));
+      final openedEarly = backends.any((e) => e.opened != null);
+      probe.requests.values.last.complete(macHD);
+      await tester.pumpAndSettle();
+      final opened = backends.single.opened!;
+      await unmount(tester);
+      debugDefaultTargetPlatformOverride = null;
+      expect(openedEarly, isFalse);
+      expect(opened.uri, probe.requests.keys.last);
+      if (resume) expect(opened.start, const Duration(seconds: 83));
+    });
+  }
+
   testWidgets('Mac HD race starts a measured fallback then upgrades a late full raster once', (tester) async {
     await enableMacSources(tester);
     final probe = _Probe();
@@ -1828,7 +1859,8 @@ void main() {
     await waitForProbe(tester, probe);
     probe.requests.values.first.complete(macLow);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 1700));
+    // A hung peer cannot block the lower resolution past the shared deadline.
+    await tester.pump(const Duration(milliseconds: 7100));
     await tester.pumpAndSettle();
     final current = backends.single;
     expect(current.opened!.uri, probe.requests.keys.first);

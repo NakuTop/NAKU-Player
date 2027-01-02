@@ -7761,14 +7761,10 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
     // finished. Never cut off a live HD contender for an unverified choice.
     var tvIdleAllowed = false;
     var comparisonReady = false;
-    final comparisonTimer = Timer(const Duration(milliseconds: 2000), () {
+    final comparisonTimer = mac ? null : Timer(const Duration(milliseconds: 2000), () {
       comparisonReady = true;
       wake();
     });
-    // With a measured fallback, keep discovery running in the background
-    // rather than let one stalled provider consume the full seven seconds.
-    Timer? macFallbackLimit;
-    var macFallbackReady = false;
     final tvIdle = tv ? Timer(const Duration(milliseconds: 4500), () {
       tvIdleAllowed = true;
       wake();
@@ -7896,20 +7892,9 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
           supported: (r) => usable(r) && sustained(r),
           playbackRate: _rate,
         );
-        if (mac && best == null && !readingCalendar && !_requireMeasuredFullHD) {
-          final playable = candidates.any((c) {
-            final r = samples[c.key];
-            return r != null && usable(r) && r.confirmedQualityTier > 0 &&
-                r.confirmedQualityTier < 2160 && sustained(r);
-          });
-          if (playable && macFallbackReady) break;
-          if (playable) {
-            macFallbackLimit ??= Timer(const Duration(milliseconds: 1550), () {
-              macFallbackReady = true;
-              wake();
-            });
-          }
-        }
+        // On Mac only a sustainable full raster may end a live race.
+        // A smaller picture is a reserve until discovery and reads settle
+        // or the shared seven-second deadline fires.
         if (tv && best == null && !readingCalendar) {
           final choice = cinemaTVBestRegularCandidate(
             candidates, samples, playbackRate: _rate, supported: usable,
@@ -8023,7 +8008,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
             }
             final inherited = verifySample ? null : widget.probeHandoff?.take(
               target,
-              maxWait: mac ? const Duration(milliseconds: 850)
+              maxWait: mac ? const Duration(seconds: 5)
                   : const Duration(milliseconds: 1500),
               position: position,
             );
@@ -8207,8 +8192,7 @@ class _CinemaPlayerPageState extends State<CinemaPlayerPage>
       widget.probeHandoff?.cancel();
       settlement?.cancel();
       tvIdle?.cancel();
-      macFallbackLimit?.cancel();
-      comparisonTimer.cancel();
+      comparisonTimer?.cancel();
       tvComparisonLimit?.cancel();
       deadline.cancel();
       token.cancel('线路比较结束');

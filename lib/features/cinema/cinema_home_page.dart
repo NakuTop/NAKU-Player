@@ -16,7 +16,7 @@ import 'cinema_public_work.dart' show cinemaEnrichPublicWork, cinemaCanListPubli
 import 'cinema_cloud_panel.dart';
 import 'cinema_detail_comparison.dart';
 import 'cinema_media_transport.dart';
-import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch;
+import 'cinema_route_probe.dart' show CinemaProbeHandoff, CinemaRouteProbeBatch, cinemaSustainableStartup;
 import 'cinema_source_connections.dart';
 import 'cinema_playback_candidates.dart';
 import 'cinema_series_episodes.dart';
@@ -8810,6 +8810,12 @@ class _TitleDetailsState extends State<_TitleDetails> {
           (matches: supplemental.matches, edition: next),
     ];
     final sample = regular == null ? null : _comparison.results[regular.key];
+    // Keep the automatic action clickable during discovery without
+    // advertising a provisional lower resolution as the final winner.
+    final checkingHD = Platform.isMacOS && _compactQuality &&
+        !_variantChosen && !_routeChosen &&
+        (_comparison.running || _discovering) &&
+        (sample == null || !sample.exactFullHD || !cinemaSustainableStartup(sample));
     final showChoices = _availableShowChoices();
     final direct = _publicEpisodes ??
         (regular?.title.isDirectMedia == true ? regular : null);
@@ -8829,12 +8835,16 @@ class _TitleDetailsState extends State<_TitleDetails> {
       children: [
         if (regular?.title.isDirectMedia != true && (regular != null || supplemental == null))
           _qualityChip(
-          (sample?.confirmedQualityTier ?? 0) > 0
+          checkingHD && regular != null
+              ? '检测中'
+              : (sample?.confirmedQualityTier ?? 0) > 0
               ? _qualityLabel(sample!.confirmedQualityTier, sample)
               : '常规',
           key: const ValueKey('detail-quality-regular'),
-          highlighted: regular != null,
-          hint: regular == null
+          highlighted: regular != null && !checkingHD,
+          hint: checkingHD
+              ? '正在检测 1080p 线路'
+              : regular == null
               ? (hdReady ? '暂无常规线路' : '正在查找常规线路')
               : (sample?.confirmedQualityTier ?? 0) > 0
               ? '优先 1080p · 线路实测 ${_qualityLabel(sample!.confirmedQualityTier, sample)}'
